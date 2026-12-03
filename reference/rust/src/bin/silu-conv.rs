@@ -633,14 +633,7 @@ impl FnB {
         let ev2 = self.nx();
         self.line(format!(
             "  %\"{}\" = extractvalue {{i8*, i64}} {}, 1", ev2, pair));
-        let vn = self.uniq_label("str_view");
-        self.reg_names.push(vn.clone());
-        if IN_FN.with(|v| *v.borrow()) {
-            FN_ALLOCAS.with(|f| f.borrow_mut()
-                .push((vn.clone(), "view".into())));
-        } else {
-            MAIN_ALLOCAS.with(|m| m.borrow_mut().push(vn.clone()));
-        }
+        let vn = entry_alloca(self, "str_view", "view");
         for fld in [0u32, 1, 3] {
             let g = self.nx();
             self.line(format!(
@@ -894,14 +887,7 @@ impl FnB {
             "  %\"{}\" = extractvalue {{i8*, i64}} %\"{}\", 1", ev2, iv2));
         if view {
             // dead chain: pair -> str_view field stores (+ unused bitcast)
-            let vn = self.uniq_label("str_view");
-            self.reg_names.push(vn.clone());
-            if IN_FN.with(|v| *v.borrow()) {
-                FN_ALLOCAS.with(|f| f.borrow_mut()
-                    .push((vn.clone(), "view".into())));
-            } else {
-                MAIN_ALLOCAS.with(|m| m.borrow_mut().push(vn.clone()));
-            }
+            let vn = entry_alloca(self, "str_view", "view");
             for fld in [0u32, 1, 3] {
                 let g = self.nx();
                 self.line(format!(
@@ -1299,8 +1285,35 @@ type ClassDef = (String, Vec<(String, String)>);
 thread_local! {
     static F_SLOTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static FUNC_DEFS: RefCell<Vec<Val>> = const { RefCell::new(Vec::new()) };
-    static MAIN_ALLOCAS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static MAIN_ALLOCAS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
     static FN_B: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) }; // local bools
+}
+
+fn alloca_ty(t: &str) -> &'static str {
+    match t {
+        "bool" => "i1",
+        "view" => "{i64, i64, i8*, i64}",
+        "pyobj" => "{i32, i8*}*",
+        "list" | "str" | "inst" | "i8*" => "i8*",
+        "float" => "double",
+        t if t.starts_with("list:") || t.starts_with("inst:")
+            || t == "str" || t == "buf" => "i8*",
+        _ => "i64",
+    }
+}
+
+fn entry_alloca(b: &mut FnB, base: &str, ty: &str) -> String {
+    let nm = b.uniq_label(base);
+    b.reg_names.push(nm.clone());
+    if IN_FN.with(|v| *v.borrow()) {
+        FN_ALLOCAS.with(|f| f.borrow_mut().push((nm.clone(), ty.to_string())));
+    } else {
+        MAIN_ALLOCAS.with(|m| m.borrow_mut().push((nm.clone(), ty.to_string())));
+    }
+    nm
+}
+
+thread_local! {
     static FN_STOR: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
     static FN_PARAM_NAMES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static FN_ASSIGNED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
@@ -1882,9 +1895,7 @@ fn eval_sc_operand(b: &mut FnB, e: &Val) -> ScVal {
 fn emit_sc_inner(b: &mut FnB, e: &Val,
                  truthy: bool, value_only: bool) -> String {
     let is_and = e.head() == "and";
-    let srn = b.uniq_label("sc_result");
-    b.reg_names.push(srn.clone());
-    b.line(format!("  %\"{}\" = alloca {{i32, i8*}}*", srn));
+    let srn = entry_alloca(b, "sc_result", "pyobj");
     let ed_lbl = b.uniq_label("sc_end");
     let ed_b = b.add_block(&ed_lbl);
     let n_ops = e.items().len() - 1;
@@ -2016,14 +2027,10 @@ fn emit_fill(b: &mut FnB, name: &str, fill: &Val, count_e: &Val) {
     };
     let c = b.nx();
     b.line(format!("  %\"{}\" = call i8* @\"rawlist_new\"(i64 8)", c));
-    let fln = b.uniq_label("fill_list");
-    b.reg_names.push(fln.clone());
-    b.line(format!("  %\"{}\" = alloca i8*", fln));
+    let fln = entry_alloca(b, "fill_list", "i8*");
     b.silent();
     b.line(format!("  store i8* %\"{}\", i8** %\"{}\"", c, fln));
-    let fin = b.uniq_label("fill_i");
-    b.reg_names.push(fin.clone());
-    b.line(format!("  %\"{}\" = alloca i64", fin));
+    let fin = entry_alloca(b, "fill_i", "int");
     b.silent();
     b.line(format!("  store i64 0, i64* %\"{}\"", fin));
     let fc_lbl = b.uniq_label("fill_cond");
@@ -2230,19 +2237,19 @@ fn conv_ann_assign(b: &mut FnB, st: &Val) {
         }
         if t == "bool" {
             if is_local_b(&name) { bail("dup bool local"); }
+            let r = if init.head() == "const"
+                && matches!(init.get(1), Val::Bool(_)) {
+                matches!(&init.items()[1], Val::Bool(v) if *v).to_string()
+            } else if init.head() == "and" || init.head() == "or" {
+                emit_sc(b, &init, false)
+            } else { eval_ordered_bool(b, &init) };
+            // the alloca joins the entry batch AFTER the RHS's own entry
+            // allocations (sc_result, views): the py twin declares the
+            // local once the value exists
             FN_ALLOCAS.with(|f| f.borrow_mut().push((name.clone(), "bool".into())));
             FN_B.with(|y| y.borrow_mut().push(name.clone()));
-            if init.head() == "const" && matches!(init.get(1), Val::Bool(_)) {
-                b.silent();
-                let v = matches!(&init.items()[1], Val::Bool(v) if *v);
-                b.line(format!("  store i1 {}, i1* %\"{}\"", v, name));
-            } else {
-                let r = if init.head() == "and" || init.head() == "or" {
-                    emit_sc(b, &init, false)
-                } else { eval_ordered_bool(b, &init) };
-                b.silent();
-                b.line(format!("  store i1 {}, i1* %\"{}\"", r, name));
-            }
+            b.silent();
+            b.line(format!("  store i1 {}, i1* %\"{}\"", r, name));
             return;
         }
         if is_obj_annotation(&t) {
@@ -3984,9 +3991,7 @@ fn conv_block(b: &mut FnB, stmts: &[Val], loops: &mut Vec<String>) -> bool {
 
                 let l = b.nx();
                 b.line(format!("  %\"{}\" = load i8*, i8** {}", l, lst_slot(&iname)));
-                let idxn = b.uniq_label("riter_idx");
-                b.reg_names.push(idxn.clone());
-                b.line(format!("  %\"{}\" = alloca i64", idxn));
+                let idxn = entry_alloca(b, "riter_idx", "int");
                 b.silent();
                 b.line(format!("  store i64 0, i64* %\"{}\"", idxn));
                 let rc_lbl = b.uniq_label("riter_cond");
@@ -4619,12 +4624,8 @@ fn conv_str_for(b: &mut FnB, st: &Val, loops: &mut Vec<String>) {
     let body_b = b.add_block(&body_lbl);
     let end_lbl = b.uniq_label("siter_end");
     let end_b = b.add_block(&end_lbl);
-    let offn = b.uniq_label("siter_off");
-    let seqn = b.uniq_label("siter_seq");
-    b.reg_names.push(offn.clone());
-    b.reg_names.push(seqn.clone());
-    b.line(format!("  %\"{}\" = alloca i64", offn));
-    b.line(format!("  %\"{}\" = alloca i64", seqn));
+    let offn = entry_alloca(b, "siter_off", "int");
+    let seqn = entry_alloca(b, "siter_seq", "int");
     b.silent();
     b.line(format!("  store i64 0, i64* %\"{}\"", offn));
     let bc = b.nx();
@@ -4760,9 +4761,7 @@ fn conv_range_for(b: &mut FnB, st: &Val, loops: &mut Vec<String>) {
     let fs = F_SLOTS.with(|f| f.borrow().clone());
     let sv = eval_mod(b, &args[0], &fs);
     let Typed::I64(total) = sv else { bail("range stop") };
-    let idxn = b.uniq_label("range_counter");
-    b.reg_names.push(idxn.clone());
-    b.line(format!("  %\"{}\" = alloca i64", idxn));
+    let idxn = entry_alloca(b, "range_counter", "int");
     b.silent();
     b.line(format!("  store i64 0, i64* %\"{}\"", idxn));
     let init_lbl = b.uniq_label("loop_init");
@@ -4847,9 +4846,7 @@ fn conv_rawlist_enum_for(b: &mut FnB, st: &Val, loops: &mut Vec<String>) {
         Typed::Inst(r) | Typed::Str(r) => r,
         _ => bail("raw enumerate iter"),
     };
-    let idxn = b.uniq_label("riter_idx");
-    b.reg_names.push(idxn.clone());
-    b.line(format!("  %\"{}\" = alloca i64", idxn));
+    let idxn = entry_alloca(b, "riter_idx", "int");
     b.silent();
     b.line(format!("  store i64 0, i64* %\"{}\"", idxn));
     let cond_lbl = b.uniq_label("riter_cond");
@@ -5024,9 +5021,7 @@ fn conv_dyn_for(b: &mut FnB, st: &Val, loops: &mut Vec<String>) {
     let de = b.nx();
     b.line(format!(
         "  %\"{}\" = call i64 @\"pyobj_dict_entries_bits\"({{i32, i8*}}* {})", de, iter));
-    let idxn = b.uniq_label("iter_idx");
-    b.reg_names.push(idxn.clone());
-    b.line(format!("  %\"{}\" = alloca i64", idxn));
+    let idxn = entry_alloca(b, "iter_idx", "int");
     b.silent();
     b.line(format!("  store i64 0, i64* %\"{}\"", idxn));
     let cond_lbl = b.uniq_label("iter_cond");
@@ -5233,9 +5228,9 @@ fn walk_module(stmts: &[Val]) -> Vec<Val> {
     let mut out = b.render("define i32 @\"main\"()\n");
     let mut alloca_lines = String::new();
     MAIN_ALLOCAS.with(|m| {
-        for vn in m.borrow().iter().rev() {
+        for (nm, ty) in m.borrow().iter().rev() {
             alloca_lines.push_str(&format!(
-                "  %\"{}\" = alloca {{i64, i64, i8*, i64}}\n", vn));
+                "  %\"{}\" = alloca {}\n", nm, alloca_ty(ty)));
         }
     });
     if let Some(epos) = out.find("entry:\n") {
@@ -5656,16 +5651,6 @@ fn convert_func(fd: &Val) -> String {
 
     // allocas: LOCALS reversed first, then PARAMS reversed (spectral)
     let mut alloca_lines = String::new();
-    let alloca_ty = |t: &str| match t {
-        "bool" => "i1",
-        "view" => "{i64, i64, i8*, i64}",
-        "pyobj" => "{i32, i8*}*",
-        "list" | "str" | "inst" | "i8*" => "i8*",
-        "float" => "double",
-        t if t.starts_with("list:") || t.starts_with("inst:")
-            || t == "str" || t == "buf" => "i8*",
-        _ => "i64",
-    };
     FN_ALLOCAS.with(|f| {
         for (nm, ty) in f.borrow().iter().rev() {
             alloca_lines.push_str(&format!("  %\"{}\" = alloca {}\n",
@@ -6132,9 +6117,7 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
             Typed::Pyo(_) => bail("int() of a dynamic value"),
             other => (to_raw(b, other), false),
         };
-        let oname = b.uniq_label("ival");
-        b.reg_names.push(oname.clone());
-        b.line(format!("  %\"{}\" = alloca i64", oname));
+        let oname = entry_alloca(b, "ival", "int");
         b.silent();
         b.line(format!("  store i64 0, i64* %\"{}\"", oname));
         let status = b.nx();
@@ -6185,9 +6168,7 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
             }
             _ => bail("float arg type"),
         };
-        let fname = b.uniq_label("fval");
-        b.reg_names.push(fname.clone());
-        b.line(format!("  %\"{}\" = alloca double", fname));
+        let fname = entry_alloca(b, "fval", "float");
         b.silent();
         b.line(format!("  store double              0x0, double* %\"{}\"", fname));
         let status = b.nx();
@@ -8486,9 +8467,7 @@ fn eval_list_comp(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
         let is_range = iter_node.head() == "call"
             && iter_node.get(1).head() == "name"
             && iter_node.get(1).get(1).str_of() == "range";
-        let idxn = b.uniq_label("lc_i");
-        b.reg_names.push(idxn.clone());
-        b.line(format!("  %\"{}\" = alloca i64", idxn));
+        let idxn = entry_alloca(b, "lc_i", "int");
         b.silent();
         b.line(format!("  store i64 0, i64* %\"{}\"", idxn));
         // (keys ref, fixed bound, dict shape, iterated object). A range
@@ -9721,13 +9700,7 @@ fn emit_pyobj_key_view(b: &mut FnB, py: &str) -> String {
     b.line(format!(
         "  %\"{}\" = sext i32 %\"{}\" to i64", sx, len32));
     // str_view build
-    let vn = b.uniq_label("str_view");
-    b.reg_names.push(vn.clone());
-    if IN_FN.with(|v| *v.borrow()) {
-        FN_ALLOCAS.with(|f| f.borrow_mut().push((vn.clone(), "view".into())));
-    } else {
-        MAIN_ALLOCAS.with(|m| m.borrow_mut().push(vn.clone()));
-    }
+    let vn = entry_alloca(b, "str_view", "view");
     for fld in [0u32, 1, 3] {
         let g = b.nx();
         b.line(format!(
@@ -9776,13 +9749,7 @@ fn emit_slice_view(b: &mut FnB, base: &str, sl: &Val) -> String {
     let ln = b.nx();
     b.line(format!(
         "  %\"{}\" = extractvalue {{i8*, i64}} %\"{}\", 1", ln, sp));
-    let vn = b.uniq_label("str_view");
-    b.reg_names.push(vn.clone());
-    if IN_FN.with(|v| *v.borrow()) {
-        FN_ALLOCAS.with(|f| f.borrow_mut().push((vn.clone(), "view".into())));
-    } else {
-        MAIN_ALLOCAS.with(|m| m.borrow_mut().push(vn.clone()));
-    }
+    let vn = entry_alloca(b, "str_view", "view");
     for fld in [0u32, 1, 3] {
         let g = b.nx();
         b.line(format!(

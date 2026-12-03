@@ -1718,6 +1718,23 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **用户函数循环内 `alloca` 全面清零（2026-12-04）**：
+  实证 `while` 循环体内 1e6 次 `int("42")` 因 `ival` 出参逃逸进调用、
+  优化器无法消除而在 `silu build`（`-O2`）与 `siluc1`（`-O0`/`-O1`/`-O2`）
+  全线栈溢出段错误（`and` 链在 `-O0` 亦然）。将 `silu/typed_codegen.py`、
+  `silu/typed_expr.py`、`silu/typed_call.py` 中用户代码生成全部 17 处
+  内联 `alloca`（`ival`/`fval`/`sc_result`/`iter_idx`/`riter_idx`/
+  `siter_off`/`siter_seq`/`range_counter`/`range_step`/`lc_i`/`fill_list`/
+  `fill_i`/`dict_iter_idx`/`pow_*`/`ctor_i`）统一改走 `_entry_alloca`；
+  `reference/rust/src/bin/silu-conv.rs` 抽出共享 `alloca_ty` +
+  `entry_alloca(b, base, ty)`、泛化 `MAIN_ALLOCAS` 为 `(name, ty)`，
+  并将 `bool` 局部改为右值求完后登记进 `FN_ALLOCAS`（对齐 Python 孪生，
+  消除 `silu_fe.si` 的 `paren`/`sc_result` 入口次序差）。全语料用户函数
+  非 entry `alloca` 由 123+ 清至 0，行多重集与基线逐一相同（纯位移）；
+  `tests/test_ir_invariants.py` 新增全语料 + 17 槽嵌套形状探针 + AST
+  源码守卫（改前代码 9 项变红），`tests/test_semantics_vs_cpython.py`
+  入仓 `long_loop_int_parse_stack`。全门禁绿：ir 33/33×2、ll 32/32×2、
+  电池 302×6=1,812 格 0 findings、pytest 1,993/2。
 - [x] **结构性根因加固与永久不变量门禁（2026-12-04）**：
   ①`dict_rehash::reh_scan_live` 的循环内 `alloca 'reh_s'` 提至 `entry`
   块（根治大动态字典扩容栈溢出）；②`_create_numeric_binary_function`

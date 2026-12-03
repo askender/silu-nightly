@@ -13,8 +13,15 @@ in the compiler runtime or text emitter:
      silently became "uge", turning every float into "nan").
   5. Silent no-op / null fallbacks in typed_codegen (unknown attribute read
      on a typed value, aug_assign on an undefined name).
+  6. Allocas outside the entry block in user functions: an alloca in a
+     loop body is a dynamic one that grows the stack on every iteration.
+     `int(s)` in a two-million-iteration loop segfaulted at every -O level
+     (its out-parameter escapes into a call, so no optimizer removes it).
+     Pinned on the whole corpus, on a program nesting every loop slot
+     inside another loop, and at the source level.
 """
 
+import ast
 import json
 import os
 import re
@@ -28,6 +35,9 @@ from silu.importer import parse_with_imports
 from silu.ir_generator import SiluIRGenerator
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(REPO, "reference"))
+
+import diff_harness as dh  # noqa: E402
 
 
 def _parse_functions(ll_text):
@@ -194,3 +204,161 @@ def test_no_silent_null_fallback_in_converter(tmp_path, src, expected_fragment):
     )
     assert r.returncode != 0, f"expected loud error, got rc=0: {r.stdout}"
     assert expected_fragment in (r.stderr + r.stdout), (r.stderr, r.stdout)
+
+
+# --- user functions: every alloca lives in the entry block ---------------
+# A user-codegen alloca is fine wherever it sits only until the statement
+# moves into a loop: `int(s)` in a two-million-iteration loop grew the
+# stack 8 bytes per iteration and segfaulted on every plane, at every -O
+# level. The hoist is one helper (_entry_alloca), so the rule is pinned
+# three ways: on the IR of real programs, on a program that nests every
+# loop slot inside another loop, and on the converter source itself.
+
+def _user_ll(src: str) -> str:
+    """Full .ll of a Silu source through the Python converter."""
+    tree = parse_with_imports(src)
+    ir_json = json.dumps(SiluIRGenerator().visit(tree))
+    return typed_codegen.TypedCodegen().convert(ir_json)
+
+
+@pytest.fixture(scope="module")
+def runtime_names(runtime_ir):
+    return {name for name, _ in _parse_functions(runtime_ir)}
+
+
+def _non_entry_allocas(ll_text, runtime_names):
+    """`fn::block: line` for every alloca outside the entry block of a
+    function the runtime prefix does not define (main included)."""
+    out = []
+    for fname, blocks in _parse_functions(ll_text):
+        if fname in runtime_names:
+            continue
+        for lbl, lines in blocks[1:]:
+            out += [f"{fname}::{lbl}: {ln.strip()}"
+                    for ln in lines if "= alloca " in ln]
+    return out
+
+
+@pytest.mark.parametrize("rel", dh.CORPUS_LL, ids=dh.CORPUS_LL)
+def test_corpus_user_functions_keep_allocas_in_entry(runtime_names, rel):
+    """The whole .ll corpus: no alloca outside an entry block. 123 sat in
+    loop bodies before the hoist (100 sc_result, 22 iter_idx, 1 riter_idx)."""
+    with open(os.path.join(REPO, rel)) as h:
+        ll = _user_ll(h.read())
+    assert not _non_entry_allocas(ll, runtime_names)
+
+
+# every construct that owns a loop slot, nested inside another loop (where
+# an inline alloca would execute once per outer iteration)
+LOOP_SLOT_SHAPES = """\
+def shapes(xs: list, d: dict, s: str, n: int, e: int) -> int:
+    ti: list[int] = [1, 2, 3]
+    ts: list[str] = ["a", "bb"]
+    di: dict[int, int] = {1: 2, 3: 4}
+    ds: dict[str, int] = {"k": 5, "j": 6}
+    acc = 0
+    for x in xs:
+        for y in xs:
+            acc = acc + int("42")
+            acc = acc + int(float("1.5"))
+            t = x and y
+            u = x or y
+            b = (n > 1) and (n < 5)
+            if b:
+                acc = acc + 1
+            acc = acc + n ** e
+            acc = acc + len([x] * n)
+            acc = acc + len([q for q in xs])
+            acc = acc + len(list(xs))
+            tl: list[int] = [7] * n
+            acc = acc + len(tl)
+            for c in s:
+                acc = acc + 1
+            for k in d:
+                acc = acc + 1
+            for v in ti:
+                acc = acc + v
+            for w in ts:
+                acc = acc + len(w)
+            for k in di:
+                acc = acc + k
+            for k in ds:
+                acc = acc + len(k)
+            for i in range(n):
+                acc = acc + i
+            for i in range(n, 0, e):
+                acc = acc + i
+            for i, q in enumerate(xs):
+                acc = acc + i
+    return acc
+
+print(shapes([1, 2, 3], {"a": 1, "b": 2}, "hi", 3, 1))
+"""
+
+# one name per hoisted site; the program above must still reach each of
+# them, or the coverage check would pass without testing anything
+LOOP_SLOT_NAMES = {
+    "sc_result", "iter_idx", "riter_idx", "siter_off", "siter_seq",
+    "range_counter", "range_step", "lc_i", "ival", "fval", "pow_base",
+    "pow_exp", "pow_res", "ctor_i", "fill_list", "fill_i", "dict_iter_idx",
+}
+
+
+def test_every_loop_slot_shape_is_hoisted(runtime_names):
+    ll = _user_ll(LOOP_SLOT_SHAPES)
+    assert not _non_entry_allocas(ll, runtime_names)
+    seen = set()
+    for _fname, blocks in _parse_functions(ll):
+        for ln in blocks[0][1]:
+            if "= alloca " in ln:
+                # sc_result.1 -> sc_result: a name scoped twice is numbered
+                seen.add(re.sub(r"\.\d+$", "",
+                                re.search(r'%"([^"]+)"', ln).group(1)))
+    assert LOOP_SLOT_NAMES <= seen, f"shape program lost: {LOOP_SLOT_NAMES - seen}"
+
+
+# `.alloca(` outside the runtime emitters (_emit* / _create*, held by the
+# runtime gates above) is allowed only at these entry-block sites.
+ENTRY_BLOCK_SITES = {
+    "silu/typed_codegen.py": {
+        "_entry_alloca": 1,
+        "_declare_var": 1,  # positions at the start of entry first
+        "_cursor_slot": 2,  # slot at the start of entry, seed at its end
+        "_generate_dynamic_function_body": 2,  # parameter prologue
+    },
+    "silu/typed_expr.py": {},
+    "silu/typed_call.py": {},
+    "silu/typed_match.py": {},
+}
+
+
+def _alloca_owners(path):
+    """{enclosing function: number of `.alloca(` calls in it}."""
+    with open(path) as h:
+        tree = ast.parse(h.read())
+    parent = {child: node for node in ast.walk(tree)
+              for child in ast.iter_child_nodes(node)}
+    counts = {}
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "alloca"):
+            scope = parent.get(node)
+            while scope is not None and not isinstance(scope, ast.FunctionDef):
+                scope = parent.get(scope)
+            name = scope.name if scope is not None else "<module>"
+            counts[name] = counts.get(name, 0) + 1
+    return counts
+
+
+@pytest.mark.parametrize("rel,allowed", sorted(ENTRY_BLOCK_SITES.items()))
+def test_user_codegen_allocates_only_in_entry_block(rel, allowed):
+    stray = {}
+    for fn, n in _alloca_owners(os.path.join(REPO, rel)).items():
+        if fn in allowed:
+            assert n == allowed[fn], f"{fn}: {n} allocas, expected {allowed[fn]}"
+        elif not fn.startswith(("_emit", "_create")):
+            stray[fn] = n
+    assert not stray, (
+        f"{rel}: {stray} allocate mid-block; inside a loop that grows "
+        "the stack per iteration - allocate through _entry_alloca")

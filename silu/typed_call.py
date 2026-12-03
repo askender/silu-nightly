@@ -1271,7 +1271,7 @@ class TypedCallMixin:
                 else b.call(self.create_list, [])
             )
             keys = b.call(self.pyobj_iter_keys, [src])
-            idx_ptr = b.alloca(ir.IntType(64), None, "ctor_i")
+            idx_ptr = self._entry_alloca(ir.IntType(64), "ctor_i")
             b.store(ir.const_(ir.IntType(64), 0), idx_ptr)
             cond = self.current_function.append_basic_block("ctor_cond")
             body = self.current_function.append_basic_block("ctor_body")

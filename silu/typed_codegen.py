@@ -7781,7 +7781,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         temporary, released here once the bytes have been read."""
         b = self.current_builder
         i32 = ir.IntType(32)
-        out = b.alloca(ir.IntType(64), None, 'ival')
+        out = self._entry_alloca(ir.IntType(64), 'ival')
         # a refused literal never stores: zero it so the unchecked build
         # answers 0 instead of reading the slot uninitialized
         b.store(ir.const_(ir.IntType(64), 0), out)
@@ -7807,7 +7807,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         """float() of a raw string with Python's grammar
         (rawstr_parse_float); temp as in _rawstr_int_value."""
         b = self.current_builder
-        out = b.alloca(ir.DoubleType(), None, 'fval')
+        out = self._entry_alloca(ir.DoubleType(), 'fval')
         b.store(ir.const_(ir.DoubleType(), 0.0), out)
         status = b.call(self.rawstr_parse_float, [raw_ptr, out])
         if self.checks:
@@ -8300,8 +8300,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self._char_aliases.clear()
 
     def _entry_alloca(self, ty: Any, name: str):
-        """Allocate in the function entry block (a mid-block alloca in a
-        loop would grow the stack per iteration)."""
+        """Allocate in the entry block. Every user-code slot goes through
+        here: an alloca inside a loop is a dynamic one that grows the
+        stack on each iteration (int(s) in a two-million-iteration loop
+        overflowed it). tests/test_ir_invariants.py holds the rule."""
         saved_block = self.current_builder.block
         self.current_builder.position_at_start(
             self.current_function.entry_basic_block
@@ -12460,13 +12462,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 self.rawlist_new, [ir.const_(ir.IntType(64), 8)]
             )
             count_i64 = self._coerce(count_tv, I64)[1]
-            raw_ptr = self.current_builder.alloca(
-                ir.PointerType(ir.IntType(8)), None, 'fill_list'
+            raw_ptr = self._entry_alloca(
+                ir.PointerType(ir.IntType(8)), 'fill_list'
             )
             self.current_builder.store(raw, raw_ptr)
-            fill_idx = self.current_builder.alloca(
-                ir.IntType(64), None, 'fill_i'
-            )
+            fill_idx = self._entry_alloca(ir.IntType(64), 'fill_i')
             self.current_builder.store(ir.const_(ir.IntType(64), 0), fill_idx)
             fill_cond = self.current_function.append_basic_block("fill_cond")
             fill_body = self.current_function.append_basic_block("fill_body")
@@ -13444,7 +13444,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 and iter_node[1][0] == "name"
                 and iter_node[1][1] == "range"
             )
-            idx_ptr = b.alloca(ir.IntType(64), None, "lc_i")
+            idx_ptr = self._entry_alloca(ir.IntType(64), "lc_i")
             b.store(ir.const_(ir.IntType(64), 0), idx_ptr)
             if is_range:
                 # range boxes as a plain int (its count): iterate
@@ -13649,9 +13649,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             operand_kinds.append(self._static_kind_of(n))
         all_i1 = _all_of_kind(operand_kinds, I1)
 
-        result_ptr = self.current_builder.alloca(
-            ir.IntType(1) if all_i1 else ir.PointerType(self.pyobj.pyobj_type), None, 'sc_result',
-
+        result_ptr = self._entry_alloca(
+            ir.IntType(1) if all_i1 else ir.PointerType(self.pyobj.pyobj_type),
+            'sc_result',
         )
         end_block = self.current_function.append_basic_block("sc_end")
 
@@ -13837,7 +13837,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     "==", step, ir.const_(i64, 0)),
                 "ValueError: range() arg 3 must not be zero",
             )
-            step_ptr = self.current_builder.alloca(i64, None, 'range_step')
+            step_ptr = self._entry_alloca(i64, 'range_step')
             self.current_builder.store(step, step_ptr)
         downward = step is not None and (
             runtime_step or step_const < 0)
@@ -13848,7 +13848,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         loop_end = self.current_function.append_basic_block("loop_end")
         incr_block = self.current_function.append_basic_block("loop_incr")
 
-        counter_ptr = self.current_builder.alloca(i64, None, 'range_counter')
+        counter_ptr = self._entry_alloca(i64, 'range_counter')
         self.current_builder.store(start, counter_ptr)
         self.current_builder.branch(loop_init)
         # loop_init kept for block ordering parity with the dynamic backend
@@ -13964,7 +13964,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         incr_block = self.current_function.append_basic_block("riter_incr")
         end_block = self.current_function.append_basic_block("riter_end")
 
-        counter_ptr = self.current_builder.alloca(i64, None, 'riter_idx')
+        counter_ptr = self._entry_alloca(i64, 'riter_idx')
         self.current_builder.store(ir.const_(i64, 0), counter_ptr)
         self.current_builder.branch(cond_block)
 
@@ -14095,8 +14095,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         body_block = self.current_function.append_basic_block("siter_body")
         end_block = self.current_function.append_basic_block("siter_end")
 
-        offset_ptr = self.current_builder.alloca(i64, None, 'siter_off')
-        seq_ptr = self.current_builder.alloca(i64, None, 'siter_seq')
+        offset_ptr = self._entry_alloca(i64, 'siter_off')
+        seq_ptr = self._entry_alloca(i64, 'siter_seq')
         self.current_builder.store(ir.const_(i64, 0), offset_ptr)
         struct_ptr = self.current_builder.bitcast(
             str_ptr, ir.PointerType(self.rawstr_struct_type)
@@ -14457,7 +14457,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         incr_block = self.current_function.append_basic_block("iter_incr")
         end_block = self.current_function.append_basic_block("iter_end")
 
-        counter_ptr = self.current_builder.alloca(i64, None, 'iter_idx')
+        counter_ptr = self._entry_alloca(i64, 'iter_idx')
         self.current_builder.store(ir.const_(i64, 0), counter_ptr)
         self.current_builder.branch(cond_block)
 
@@ -14660,7 +14660,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         probe_block = None
         if not str_keys:
             probe_block = func.append_basic_block("dict_iter_probe")
-        idx_ptr = b.alloca(i64, None, 'dict_iter_idx')
+        idx_ptr = self._entry_alloca(i64, 'dict_iter_idx')
         b.store(zero64, idx_ptr)
         b.branch(cond_block)
 
@@ -14796,7 +14796,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         cond_block, check_block, body_block, incr_block, end_block = (
             self._dict_loop_blocks()
         )
-        idx_ptr = b.alloca(i64, None, 'dict_iter_idx')
+        idx_ptr = self._entry_alloca(i64, 'dict_iter_idx')
         b.store(ir.const_(i64, 0), idx_ptr)
         b.branch(cond_block)
 

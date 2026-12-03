@@ -439,6 +439,13 @@ MATCH_CPYTHON = [
      'def always_int(x):\n    if x:\n        return 1\n    else:\n        return 2\n'
      'print(maybe_int(1), maybe_int(0), maybe_str(1), maybe_str(0))\n'
      'print(always_int(1), always_int(0))\n'),
+    # a slot allocated inside a loop body is a dynamic alloca that grows
+    # the stack on every iteration: int()'s out-parameter escaped into a
+    # call, so no optimizer removed it and two million iterations
+    # overflowed the 8 MiB stack (SIGSEGV on both planes)
+    ("long_loop_int_parse_stack",
+     'total = 0\ni = 0\nwhile i < 2000000:\n'
+     '    total = total + int("42")\n    i = i + 1\nprint(total, i)\n'),
 ]
 
 # CPython has no implicit record constructor, so these Silu programs are

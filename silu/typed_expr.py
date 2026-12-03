@@ -270,9 +270,9 @@ class TypedExprMixin:
             builder.icmp_signed("<", exponent, zero),
             "TypeError: int pow with negative exponent",
         )
-        base_ptr = builder.alloca(i64, None, "pow_base")
-        exp_ptr = builder.alloca(i64, None, "pow_exp")
-        res_ptr = builder.alloca(i64, None, "pow_res")
+        base_ptr = self._entry_alloca(i64, "pow_base")
+        exp_ptr = self._entry_alloca(i64, "pow_exp")
+        res_ptr = self._entry_alloca(i64, "pow_res")
         builder.store(base, base_ptr)
         builder.store(exponent, exp_ptr)
         builder.store(one, res_ptr)

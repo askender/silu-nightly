@@ -5,6 +5,24 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Hoisted all 17 user-codegen mid-block `alloca` sites across
+`silu/typed_codegen.py`, `silu/typed_expr.py`, and `silu/typed_call.py`
+(`ival`, `fval`, `sc_result`, `iter_idx`, `riter_idx`, `siter_off`,
+`siter_seq`, `range_counter`, `range_step`, `lc_i`, `fill_list`, `fill_i`,
+`dict_iter_idx`, `pow_base`/`pow_exp`/`pow_res`, `ctor_i`) to `_entry_alloca`
+and mirrored the hoist in `reference/rust/src/bin/silu-conv.rs` via a shared
+`entry_alloca(b, base, ty)` helper (generalizing `MAIN_ALLOCAS` to
+`Vec<(String, String)>` and registering `bool` locals after RHS evaluation to
+match the Python twin's entry order). Previously, `int(s)` inside a
+two-million-iteration loop overflowed the stack and segfaulted at every `-O`
+level on both `pybuild` and `siluc1` because its `ival` out-parameter escaped
+into `rawstr_parse_int`. Corpus user-function non-entry allocas dropped from
+123+ to 0 (32/32 `ll` byte-identical on both pairs); extended
+`tests/test_ir_invariants.py` with corpus-wide, 17-slot nested-shape, and
+AST source-level gates, and added `long_loop_int_parse_stack` to
+`tests/test_semantics_vs_cpython.py` (302 probes / 1,812 battery cells, 0
+findings).
+
 Structural root-cause hardening and permanent invariant gates: hoisted
 `dict_rehash::reh_s` out of the `reh_scan_live` loop into the entry block
 (eliminating per-entry stack growth on large dynamic dict rehashes);
