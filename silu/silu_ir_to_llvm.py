@@ -121,9 +121,13 @@ from .pyobj_runtime import (  # noqa: F401 - shared runtime helpers
 class SiluToLLVMConverter(PyobjRuntimeMixin):
     """Converts Silu IR to LLVM IR."""
 
+    def _has_repr_value(self):
+        return False
+
     def __init__(self):
         # created lazily by whichever runtime builder runs first
         self.realloc = None
+        self.pyobj_repr_value = None
         # sum-type runtime emitted on first use (RFC S1/S2)
         self.tagged_emitted = False
         # Initialize LLVM (llvmlite >= 0.44 initializes automatically and

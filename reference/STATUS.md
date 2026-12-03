@@ -1726,7 +1726,22 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   （`_convert_obj_number`），rs 尚未镜像，并入 ⑪。
   ②**函数一条路径 return、另一条落空得 0**（三个编译平面；CPython 得
   None）。
-  ③**set 打印成 list**（`{1, 2, 3}` 得 `[1, 2, 3]`，空集得 `[]`）。
+  ✅③**set 打印与 repr**（2026-12-04）：`pyobj_print` 的 tag-8 臂从借用
+  `list_block` 独立为 `set_block`（空集打 `set()`，非空打 `{a, b}`）；
+  `pyobj_repr_append` 的 `ra_set` 同步改为 `set()` / `{...}`。
+  ✅⑦**`str(容器)` 与 `f"{容器}"` 走 repr**（2026-12-04）：`pyobj_str_conv`
+  在 typed 转换器下（`_has_repr_value()` 门控，不破纯动态转换器
+  `SiluToLLVMConverter`）将 tag 4/5/8/9（list/dict/set/tuple）分派到
+  前向声明的 `pyobj_repr_value`（typed 容器经 `_box` 自动转换，
+  `str()` 与 f-string `fmt` 一并受益）。连带在钉 `repr_values_and_escapes`
+  时抓获并根治 `rawstr_repr_escape` 三连 bug：①引号转义条件反转
+  （`esc_dbl` → `not(esc_dbl)`，原先 `repr("a'b")` 打 `"a\'b"`、
+  `repr("a'\"b")` 打 `'a'"b'`）；②`is_cntrl` 用有符号 `< 0x20` 误把所有
+  非 ASCII UTF-8 字节当控制字符 → 改 `icmp_unsigned`；③`esc_hex` 块
+  从未被分支到（控制字节与 UTF-8 字节全掉进 `esc_named` 打成 `\'`）→
+  先判 `is_named` 再判 `is_cntrl|is_del`。rs 前缀 483,796B；3 枚新钉板
+  入语义门禁（一并关闭 repr 轮余项 ③"repr 探针钉进语义门禁"），电池
+  `set/repr` 与 `str/of_containers` 6 格 OPEN BUG 清零。
   ✅④**浮点打印**（2026-12-04）：`float_repr` 改为从 `p=1..17` 搜索
   `%.*e` 最短往返有效数字 + CPython 阈值（`decpt <= -4` 或 `decpt > 16`
   走科学计数法，`1e15` 保持定点 `1000000000000000.0`，次正规数最短表示，
@@ -1747,8 +1762,6 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   ⑥**`del 局部名` 在自举平面被静默丢弃**：siluc/siluc1 接受并继续跑；
   silu_fe 照常发出 delete 节点，转换器对"目标是名字"的 delete 不
   响亮；其余四平面都拒绝。
-  ⑦**`str(容器)` panic**（"str() of this type is not supported"）——
-  repr 值形式已实现的平面应让 str() 走 repr。
   ⑧**类型化 str × int 无臂**：`_typed_binop` 只有 `+` 的 RAWSTR 分支，
   `s: str` 的 `s * n` 掉进整数乘法报内部错 "cannot coerce rawstr to
   i64"（动态 str 走 pyobj_mul 是对的——表示层选择不得改变行为）。

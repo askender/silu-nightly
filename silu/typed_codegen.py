@@ -45,6 +45,9 @@ from silu.typed_call import TypedCallMixin
 class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCallMixin):
     """LLVM backend with unboxed scalars driven by source annotations."""
 
+    def _has_repr_value(self):
+        return True
+
     def __init__(self):
         super().__init__()
         # OBJ kind's LLVM type is per-module (the PyObject struct

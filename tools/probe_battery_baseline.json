@@ -1492,6 +1492,18 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: range for target"
     },
+    "pin/match/repr_values_and_escapes/ir2c": {
+      "verdict": "DIFF",
+      "why": "OPEN BUG (C backend): ir2c has no repr() arm, call_expr fallback degrades repr(...) to 0"
+    },
+    "pin/match/set_print_and_repr/ir2c": {
+      "verdict": "BADCODE",
+      "why": "OPEN BUG (C backend): ir2c has no set/repr() arm, degrades to clang-rejected C"
+    },
+    "pin/match/set_print_and_repr/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: eval expr: List([Str(\"set\"), List([List([Str(\"const\"), Int(1)]), List([Str(\"const\"), Int(2)]), List([Str(\"const\"), Int(3)])])])"
+    },
     "pin/match/str_count/ir2c": {
       "verdict": "DIFF",
       "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
@@ -1527,6 +1539,14 @@
     "pin/match/str_loop_body_rebinds_iterated_name/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: expr_i64 type"
+    },
+    "pin/match/str_of_containers_and_fstrings/ir2c": {
+      "verdict": "CRASH",
+      "why": "OPEN BUG (C backend): ir2c lacks container str()/repr() and set, degrades to invalid C / SIGSEGV"
+    },
+    "pin/match/str_of_containers_and_fstrings/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: call arg type"
     },
     "pin/match/str_valued_dict_as_parameter/rust": {
       "verdict": "REJECT",
@@ -1964,21 +1984,9 @@
       "verdict": "DIFF",
       "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
     },
-    "set/repr/pybuild": {
-      "verdict": "DIFF",
-      "why": "OPEN BUG: sets print like lists"
-    },
     "set/repr/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: eval expr: List([Str(\"set\"), List([List([Str(\"const\"), Int(1)]), List([Str(\"const\"), Int(2)]), List([Str(\"const\"), Int(3)])])])"
-    },
-    "set/repr/siluc": {
-      "verdict": "DIFF",
-      "why": "OPEN BUG: sets print like lists"
-    },
-    "set/repr/siluc1": {
-      "verdict": "DIFF",
-      "why": "OPEN BUG: sets print like lists"
     },
     "set/strings/ir2c": {
       "verdict": "BADCODE",
@@ -2108,21 +2116,9 @@
       "verdict": "BADCODE",
       "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
     },
-    "str/of_containers/pybuild": {
-      "verdict": "PANIC",
-      "why": "OPEN BUG: str() of a container panics instead of using repr()"
-    },
     "str/of_containers/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: len arg"
-    },
-    "str/of_containers/siluc": {
-      "verdict": "PANIC",
-      "why": "OPEN BUG: str() of a container panics instead of using repr()"
-    },
-    "str/of_containers/siluc1": {
-      "verdict": "PANIC",
-      "why": "OPEN BUG: str() of a container panics instead of using repr()"
     },
     "str/padding/ir2c": {
       "verdict": "DIFF",

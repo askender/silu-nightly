@@ -406,6 +406,24 @@ MATCH_CPYTHON = [
      'print(float("inf") ** 2.0, float("inf") ** 0.0, 0.0 ** 0.0,\n'
      '      (-2.0) ** 3.0, 1.0 ** float("inf"), 2.0 ** float("inf"),\n'
      '      0.5 ** float("inf"))\n'),
+    # sets print/repr as set() when empty and {a, b} when non-empty
+    ("set_print_and_repr",
+     'print({1, 2, 3}, {"a"}, set())\n'
+     'print(str(set()), repr(set()), str({"a"}), repr({"a"}))\n'
+     'print([set(), {"x"}])\n'),
+    # str() and f-strings on containers delegate to repr() (both dynamic
+    # and typed containers crossing through _box)
+    ("str_of_containers_and_fstrings",
+     'xs = [1, 2]\nt = (1,)\nd = {"a": 1}\ns = set()\n'
+     'ti: list[int] = [3, 4]\ntd: dict[str, int] = {"k": 9}\n'
+     'print(str(xs), str(t), str(d), str(s), str(ti), str(td))\n'
+     'print(f"{xs} {t} {d} {s}")\n'),
+    # repr(x) as a value: quote selection, escapes, control bytes, UTF-8, containers
+    ("repr_values_and_escapes",
+     'print(repr(""), repr("hi"), repr("a\'b"), repr(\'a"b\'), repr("a\'\\"b"))\n'
+     'print(repr("a\\nb\\tc\\\\d"), repr("\\x00\\x01\\x7f"), repr("你好"))\n'
+     'print(repr([1, "a", (2,)]), repr({"k": (1,)}))\n'
+     'print(repr(True), repr(False), repr(None), repr(42), repr(1.5))\n'),
 ]
 
 # CPython has no implicit record constructor, so these Silu programs are

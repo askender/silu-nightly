@@ -5,6 +5,22 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Sets print and repr as `{a, b}` / `set()`, `str()` and f-strings work on
+containers, and three bugs in `rawstr_repr_escape` are fixed. `pyobj_print`
+and `pyobj_repr_append` previously rendered sets with `[...]` brackets;
+empty sets now render as `set()` and non-empty sets as `{...}`.
+`pyobj_str_conv` now routes list/dict/set/tuple tags (4/5/8/9) to
+`pyobj_repr_value` on the typed backend (gated by `_has_repr_value()` so
+the pure-dynamic converter remains self-contained), so `str(xs)` and
+`f"{xs}"` work on both dynamic and typed containers. Pinning
+`repr_values_and_escapes` in the semantic gate uncovered three latent bugs
+in `rawstr_repr_escape`: the quote-escape condition was inverted
+(`esc_dbl` instead of `not(esc_dbl)`), `is_cntrl` used signed `< 0x20`
+(treating all UTF-8 bytes >= 0x80 as control characters), and `esc_hex` was
+unreachable dead code (sending control and UTF-8 bytes to `esc_named` as
+`\'`). All three are fixed and pinned across control bytes, quotes, and
+multi-byte UTF-8.
+
 float repr and float `**` match CPython's boundaries on every plane.
 `float_repr` previously ran `%.15g`/`%.16g`/`%.17g`, which switched to
 scientific notation a decade early (`1e15` printed `1e+15` instead of

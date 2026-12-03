@@ -1395,13 +1395,14 @@ class PyobjRuntimeMixin:
 
         # Switch on type tag
         tuple_block = self.pyobj_print.append_basic_block("print_tuple")
+        set_block = self.pyobj_print.append_basic_block("print_set")
         switch = builder.switch(tag, default_block)
         switch.add_case(ir.const_(ir.IntType(32), 0), int_block)  # int
         switch.add_case(ir.const_(ir.IntType(32), 1), float_block)  # float
         switch.add_case(ir.const_(ir.IntType(32), 2), str_block)  # str
         switch.add_case(ir.const_(ir.IntType(32), 3), bool_block)  # bool
         switch.add_case(ir.const_(ir.IntType(32), 4), list_block)  # list
-        switch.add_case(ir.const_(ir.IntType(32), 8), list_block)  # set
+        switch.add_case(ir.const_(ir.IntType(32), 8), set_block)  # set
         switch.add_case(ir.const_(ir.IntType(32), 5), dict_block)  # dict
         switch.add_case(ir.const_(ir.IntType(32), 9), tuple_block)  # tuple
 
@@ -1508,6 +1509,76 @@ class PyobjRuntimeMixin:
         t_plain_str = self._create_global_string_with_builder(")", builder)
         t_close = builder.select(t_one, t_comma_str, t_plain_str)
         builder.call(self.printf, [t_close])
+        builder.ret_void()
+
+        # Print set as {a, b} when non-empty and set() when empty
+        # (element order is the set's insertion order, matching repr)
+        builder.position_at_end(set_block)
+        s_struct = self._load_list_struct(builder, obj)
+        s_len = builder.load(builder.gep(s_struct, [zero32, zero32]))
+        s_items = builder.load(
+            builder.gep(s_struct, [zero32, ir.const_(i32, 2)])
+        )
+        s_empty_blk = self.pyobj_print.append_basic_block("set_empty")
+        s_nonempty_blk = self.pyobj_print.append_basic_block("set_nonempty")
+        builder.cbranch(
+            builder.icmp_signed("==", s_len, ir.const_(i64, 0)),
+            s_empty_blk,
+            s_nonempty_blk,
+        )
+
+        builder.position_at_end(s_empty_blk)
+        builder.call(
+            self.printf, [self._create_global_string_with_builder("set()", builder)]
+        )
+        builder.ret_void()
+
+        builder.position_at_end(s_nonempty_blk)
+        builder.call(
+            self.printf, [self._create_global_string_with_builder("{", builder)]
+        )
+        s_check = self.pyobj_print.append_basic_block("set_loop_check")
+        s_body = self.pyobj_print.append_basic_block("set_loop_body")
+        s_sep = self.pyobj_print.append_basic_block("set_sep")
+        s_elem = self.pyobj_print.append_basic_block("set_elem")
+        s_incr = self.pyobj_print.append_basic_block("set_loop_incr")
+        s_done = self.pyobj_print.append_basic_block("set_done")
+        s_idx = builder.alloca(i64, None, 'set_print_idx')
+        builder.store(ir.const_(i64, 0), s_idx)
+        builder.branch(s_check)
+
+        builder.position_at_end(s_check)
+        s_counter = builder.load(s_idx)
+        builder.cbranch(
+            builder.icmp_signed("<", s_counter, s_len), s_body, s_done
+        )
+
+        builder.position_at_end(s_body)
+        builder.cbranch(
+            builder.icmp_signed(">", s_counter, ir.const_(i64, 0)),
+            s_sep,
+            s_elem,
+        )
+
+        builder.position_at_end(s_sep)
+        builder.call(
+            self.printf, [self._create_global_string_with_builder(", ", builder)]
+        )
+        builder.branch(s_elem)
+
+        builder.position_at_end(s_elem)
+        s_item = builder.load(builder.gep(s_items, [s_counter]))
+        builder.call(self.pyobj_repr_print, [s_item])
+        builder.branch(s_incr)
+
+        builder.position_at_end(s_incr)
+        builder.store(builder.add(s_counter, ir.const_(i64, 1)), s_idx)
+        builder.branch(s_check)
+
+        builder.position_at_end(s_done)
+        builder.call(
+            self.printf, [self._create_global_string_with_builder("}", builder)]
+        )
         builder.ret_void()
 
         # Print dict as {'k': v, ...} with repr-style keys and values
@@ -1770,6 +1841,7 @@ class PyobjRuntimeMixin:
         esc_cond = esc.append_basic_block("esc_cond")
         esc_body = esc.append_basic_block("esc_body")
         esc_named = esc.append_basic_block("esc_named")
+        esc_hex_chk = esc.append_basic_block("esc_hex_chk")
         esc_hex = esc.append_basic_block("esc_hex")
         esc_plain = esc.append_basic_block("esc_plain")
         esc_adv = esc.append_basic_block("esc_adv")
@@ -1797,19 +1869,19 @@ class PyobjRuntimeMixin:
         b0x0d = eb.icmp_signed("==", byte_v, ir.const_(i8, 0x0D))
         b0x09 = eb.icmp_signed("==", byte_v, ir.const_(i8, 0x09))
         b_quote = eb.and_(eb.icmp_signed("==", byte_v, ir.const_(i8, 0x27)),
-                          esc_dbl)
+                          eb.not_(esc_dbl))
         is_named = eb.or_(
             eb.or_(b0x5c, eb.or_(b0x0a, eb.or_(b0x0d, b0x09))),
             b_quote,
         )
-        is_cntrl = eb.icmp_signed(
+        eb.cbranch(is_named, esc_named, esc_hex_chk)
+
+        eb.position_at_end(esc_hex_chk)
+        is_cntrl = eb.icmp_unsigned(
             "<", byte_v, ir.const_(i8, 0x20)
         )
         is_del = eb.icmp_signed("==", byte_v, ir.const_(i8, 0x7F))
-        is_special = eb.or_(
-            is_named, eb.or_(is_cntrl, is_del)
-        )
-        eb.cbranch(is_special, esc_named, esc_plain)
+        eb.cbranch(eb.or_(is_cntrl, is_del), esc_hex, esc_plain)
 
         eb.position_at_end(esc_named)
         c2 = eb.select(b0x5c, ir.const_(i8, 0x5C),
@@ -2059,14 +2131,22 @@ class PyobjRuntimeMixin:
         _append_lit(rb, ra_acc, "}")
         rb.ret_void()
 
-        # set: [..] in the set's own walk order - the documented
-        # element-order boundary (CPython's hash-table order cannot be
-        # reproduced); the brackets match the print side
+        # set: set() when empty, {a, b} when non-empty (in the set's own
+        # walk order - the documented element-order boundary)
         rb.position_at_end(ra_set)
         se_struct = self._load_list_struct(rb, ra_obj)
         se_len = rb.load(rb.gep(se_struct, [zero32, zero32]))
         se_items = rb.load(rb.gep(se_struct, [zero32, ir.const_(i32, 2)]))
-        _append_lit(rb, ra_acc, "[")
+        se_empty = ra.append_basic_block("ra_sempty")
+        se_nonempty = ra.append_basic_block("ra_snonempty")
+        rb.cbranch(rb.icmp_signed("==", se_len, zero64), se_empty, se_nonempty)
+
+        rb.position_at_end(se_empty)
+        _append_lit(rb, ra_acc, "set()")
+        rb.ret_void()
+
+        rb.position_at_end(se_nonempty)
+        _append_lit(rb, ra_acc, "{")
         se_i = rb.alloca(i64, None, 'ra_si')
         rb.store(zero64, se_i)
         se_cond = ra.append_basic_block("ra_scond")
@@ -2096,7 +2176,7 @@ class PyobjRuntimeMixin:
         rb.branch(se_cond)
 
         rb.position_at_end(se_done)
-        _append_lit(rb, ra_acc, "]")
+        _append_lit(rb, ra_acc, "}")
         rb.ret_void()
 
         # instances and anything else: str(x) text (the documented
@@ -2113,11 +2193,12 @@ class PyobjRuntimeMixin:
         rb.ret_void()
 
         # PyObject* pyobj_repr_value(PyObject* obj) - the builtin entry
-        self.pyobj_repr_value = ir.func_(
-            self.module,
-            ir.FunctionType(pyobj_ptr, [pyobj_ptr], False),
-            'pyobj_repr_value',
-        )
+        if self.pyobj_repr_value is None:
+            self.pyobj_repr_value = ir.func_(
+                self.module,
+                ir.FunctionType(pyobj_ptr, [pyobj_ptr], False),
+                'pyobj_repr_value',
+            )
         rv = self.pyobj_repr_value
         rv_entry = rv.append_basic_block("rv_entry")
         rvb = ir.builder_(rv_entry)
@@ -4287,6 +4368,19 @@ class PyobjRuntimeMixin:
         switch.add_case(ir.const_(i32, 2), str_case)
         switch.add_case(ir.const_(i32, 3), bool_case)
         switch.add_case(ir.const_(i32, 6), null_block)
+        if self._has_repr_value():
+            self.pyobj_repr_value = ir.func_(
+                self.module,
+                ir.FunctionType(pyobj_ptr, [pyobj_ptr], False),
+                'pyobj_repr_value',
+            )
+            repr_case = self.pyobj_str_conv.append_basic_block("str_repr")
+            switch.add_case(ir.const_(i32, 4), repr_case)
+            switch.add_case(ir.const_(i32, 5), repr_case)
+            switch.add_case(ir.const_(i32, 8), repr_case)
+            switch.add_case(ir.const_(i32, 9), repr_case)
+            builder.position_at_end(repr_case)
+            builder.ret(builder.call(self.pyobj_repr_value, [strconv_arg]))
 
         builder.position_at_end(entry_block)
         int_val = self._load_number_as_i64(builder, strconv_arg)

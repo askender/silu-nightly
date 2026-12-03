@@ -68,12 +68,12 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
 - **`strip()` / `lstrip()` / `rstrip()` 只剥 ASCII 空白**；编译平面
   还不支持 `strip(chars)` 带参与独立的 `lstrip`/`rstrip`（响亮拒绝；
   解释器全部支持）。
-- **`replace("", x)` 编译平面返回空串**（CPython 在每个边界插入）——
-  已知 bug，修复中。
-- f-string：基本插值 `f"hi {name} {1 + 2}"` 三平面一致；**格式 spec
-  （`{x:.2f}`）、调试（`{x=}`）与 `!r` 转换**：三平面一致响亮拒绝
-  （2026-11-28 起，措辞同源）。`repr(x)` 作为**值**（返回带引号字符
-  串）尚未实现。
+- **`replace("", x)`**：四平面均与 CPython 一致在每个码点边界交错插入
+  （2026-11-28 起修复）。
+- f-string：基本插值 `f"hi {name} {1 + 2}"` 及容器插值三平面一致；**格式
+  spec（`{x:.2f}`）、调试（`{x=}`）与 `!r` 转换**：三平面一致响亮拒绝
+  （2026-11-28 起，措辞同源）。`repr(x)` 作为**值**（返回带引号与转义
+  的字符串，含容器递归）与 CPython 一致（ir2c C 后端除外）。
 - `%` 格式化与 `str.format`：解释器支持 `%`（与 CPython 一致），
   编译平面响亮拒绝；`.format` 两边都不支持。
 - 编译平面不支持的 str 方法（响亮拒绝，解释器全部支持）：
@@ -118,13 +118,16 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
   迭代、嵌套（元组进 list/dict 的 repr）、`isinstance(t, tuple)` /
   `isinstance(t, list)` 全部一致——`print((1, 2))` 输出 `(1, 2)`，
   `(1, 2) == [1, 2]` 为 `False`。此前 tuple 与 list 共用 tag-4 盒，
-  repr 打 `[...]`、跨类型相等误答 True。残余：`str(t)`/`repr(t)`
-  作为**值**（非打印）尚未实现（响亮/空盒边界），rs 神谕对 tuple
-  的下标/切片响亮 bail。
+  repr 打 `[...]`、跨类型相等误答 True。`str(t)` 与 `repr(t)` 均与
+  CPython 一致；残余：rs 神谕对 tuple 的下标/切片响亮 bail。
 - **set**：`len` / `in` / `add` / `discard` / 并交差可用（配
-  `sorted(list(s))` 比较）；**`print(s)` 的元素序与 CPython 不同**
-  （且编译平面输出 `[...]`）——元素序取决于各自哈希表内部布局，无法
-  复刻 CPython 的顺序，这是永久边界，不是 bug。
+  `sorted(list(s))` 比较）；`print(s)` / `str(s)` / `repr(s)` 输出
+  `set()`（空集）与 `{a, b}`（2026-12-04 起与 CPython 格式一致）。
+  **元素序与 CPython 不同**——元素序取决于各自内部布局，无法复刻
+  CPython 的哈希序，这是永久边界，不是 bug。
+- **`str(容器)` 与 `f"{容器}"`**（2026-12-04 起）：list / tuple / dict /
+  set 的 `str()` 与 f-string 插值与 CPython 一致走 `repr()`；`repr(x)`
+  作为值（含引号选择、`\xXX` 控制字节转义与 UTF-8 透传）与 CPython 一致。
 - **`d.get(k)` 一参在 `dict[str, str]` 未命中**：编译平面返回空串、
   解释器返回 `None`（typed str 不能为 None）——待裁决（STATUS §四）；
   二参形式与 CPython 一致。
