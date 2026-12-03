@@ -2132,6 +2132,47 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         struct_ptr = self._build_rawstr(builder, total, total, buffer, total_cp)
         builder.ret(builder.bitcast(struct_ptr, i8p))
 
+        # i8* rawstr_repeat(i8* s, i64 n) - s * n on raw slots (n <= 0 -> "")
+        self.rawstr_repeat = ir.func_(
+            self.module,
+            ir.FunctionType(i8p, [i8p, i64], False), 'rawstr_repeat',
+        )
+        rr_entry = self.rawstr_repeat.append_basic_block("entry")
+        rr_cond = self.rawstr_repeat.append_basic_block("cond")
+        rr_body = self.rawstr_repeat.append_basic_block("body")
+        rr_done = self.rawstr_repeat.append_basic_block("done")
+        rb = ir.builder_(rr_entry)
+        rs_arg, rn_arg = self.rawstr_repeat.args
+        rs_struct = rb.bitcast(rs_arg, ir.PointerType(self.rawstr_struct_type))
+        rs_len = _rawstr_load_len(rb, rs_struct)
+        rs_cp = _rawstr_load_cp(rb, rs_struct)
+        rs_data = _rawstr_load_data(rb, rs_struct)
+        rn_pos = rb.select(rb.icmp_signed("<", rn_arg, zero64), zero64, rn_arg)
+        rn_eff = rb.select(rb.icmp_signed("==", rs_len, zero64), zero64, rn_pos)
+        rr_total = rb.mul(rs_len, rn_eff)
+        rr_cp = rb.mul(rs_cp, rn_eff)
+        rr_buf = rb.call(self.malloc, [rr_total])
+        rr_i = rb.alloca(i64, None, 'rrep_i')
+        rb.store(zero64, rr_i)
+        rb.branch(rr_cond)
+
+        rb.position_at_end(rr_cond)
+        rr_iv = rb.load(rr_i)
+        rb.cbranch(rb.icmp_signed("<", rr_iv, rn_eff), rr_body, rr_done)
+
+        rb.position_at_end(rr_body)
+        rr_off = rb.mul(rr_iv, rs_len)
+        rb.call(
+            self.memcpy,
+            [rb.gep(rr_buf, [rr_off]), rs_data, rs_len, ir.const_(ir.IntType(1), 0)],
+        )
+        rb.store(rb.add(rr_iv, one64), rr_i)
+        rb.branch(rr_cond)
+
+        rb.position_at_end(rr_done)
+        rr_out = self._build_rawstr(rb, rr_total, rr_total, rr_buf, rr_cp)
+        rb.ret(rb.bitcast(rr_out, i8p))
+
         # void rawstr_append(i8* s, i8* data, i64 len)
         # Grow in place with doubling. `data` may point into s's own
         # buffer (`s = s + s` appends s to itself) and realloc is then
@@ -9043,7 +9084,14 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         if op == "-" and len(node) == 2:
             return self._resolve_kind(node[1], annotations, candidates, func_ret)
         if op in ("+", "-", "*", "**") and len(node) >= 3:
-            return merge_arith(self._resolve_kind(node[1], annotations, candidates, func_ret), self._resolve_kind(node[2], annotations, candidates, func_ret))
+            lk = self._resolve_kind(node[1], annotations, candidates, func_ret)
+            rk = self._resolve_kind(node[2], annotations, candidates, func_ret)
+            if op == "*" and (
+                (lk == RAWSTR and rk in (I64, I1))
+                or (rk == RAWSTR and lk in (I64, I1))
+            ):
+                return RAWSTR
+            return merge_arith(lk, rk)
         if op in ("/", "//", "%") and len(node) >= 3:
             left, right = self._resolve_kind(node[1], annotations, candidates, func_ret), self._resolve_kind(node[2], annotations, candidates, func_ret)
             if left is None or right is None or OBJ in (left, right):
@@ -11930,37 +11978,38 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         if op == "delete":
             # del obj[key]: raw dicts tombstone natively; everything else
             # goes through the dynamic dict_pop (KeyError when missing,
-            # matching Python's del)
-            if len(node) >= 3:
-                obj_tv = self._convert_node(node[1])
-                if obj_tv[0] in RAWDICT_KINDS:
-                    self._rawdict_key_call(
-                        obj_tv[0], obj_tv[1],
-                        node[2],
-                        self.rawdict_del, self.rawdict_str_del,
+            # matching Python's del). del name is rejected loudly.
+            if len(node) < 3:
+                raise NotImplementedError("Delete of Name not supported")
+            obj_tv = self._convert_node(node[1])
+            if obj_tv[0] in RAWDICT_KINDS:
+                self._rawdict_key_call(
+                    obj_tv[0], obj_tv[1],
+                    node[2],
+                    self.rawdict_del, self.rawdict_str_del,
                     (),
-                    )
-                    return (OBJ, null_obj)
-                if obj_tv[0] in RAWLIST_KINDS:
-                    # del l[i] on a typed list: bounds-checked, the tail
-                    # shifts, a str element is freed. This used to box
-                    # the list and run dict_pop on the copy - a SIGSEGV.
-                    index = self._coerce(self._convert_node(node[2]), I64)[1]
-                    self.current_builder.call(
-                        self.rawlist_str_delete_at
-                        if obj_tv[0] == RAWLIST_S
-                        else self.rawlist_delete_at,
-                        [obj_tv[1], index],
-                    )
-                    return (OBJ, null_obj)
-                obj = self._box(obj_tv)
-                key = self._box(self._convert_node(node[2]))
-                # one ABI for every dynamic container: dict -> pop with a
-                # null default (KeyError on a miss), list -> index delete
-                self.current_builder.call(
-                    self.pyobj_delete_dispatch,
-                    [obj, key],
                 )
+                return (OBJ, null_obj)
+            if obj_tv[0] in RAWLIST_KINDS:
+                # del l[i] on a typed list: bounds-checked, the tail
+                # shifts, a str element is freed. This used to box
+                # the list and run dict_pop on the copy - a SIGSEGV.
+                index = self._coerce(self._convert_node(node[2]), I64)[1]
+                self.current_builder.call(
+                    self.rawlist_str_delete_at
+                    if obj_tv[0] == RAWLIST_S
+                    else self.rawlist_delete_at,
+                    [obj_tv[1], index],
+                )
+                return (OBJ, null_obj)
+            obj = self._box(obj_tv)
+            key = self._box(self._convert_node(node[2]))
+            # one ABI for every dynamic container: dict -> pop with a
+            # null default (KeyError on a miss), list -> index delete
+            self.current_builder.call(
+                self.pyobj_delete_dispatch,
+                [obj, key],
+            )
             return (OBJ, null_obj)
 
         if op == "match":

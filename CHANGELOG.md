@@ -5,6 +5,18 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+`del` of a non-subscript target is loudly rejected on every plane, and
+typed `str * int` / `int * str` now works natively. Previously the
+self-hosted and Rust front ends emitted a 2-element `["delete", name]` node
+that the converters silently dropped; both front ends now reject
+non-subscript `del` with `Delete of Name not supported` (matching the
+Python front end), and both converters raise `NotImplementedError` on short
+delete nodes as defense in depth. Typed string repetition (`s: str`, `s * n`
+and `n * s`, including char views, bool counts, non-positive counts, and
+UTF-8) now runs through `rawstr_repeat` (and `str_repeat` in ir2c) with P9
+temporary ownership tracking instead of failing with "cannot coerce rawstr
+to i64".
+
 Sets print and repr as `{a, b}` / `set()`, `str()` and f-strings work on
 containers, and three bugs in `rawstr_repr_escape` are fixed. `pyobj_print`
 and `pyobj_repr_append` previously rendered sets with `[...]` brackets;

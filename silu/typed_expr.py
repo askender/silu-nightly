@@ -61,6 +61,33 @@ class TypedExprMixin:
             if self._owned_user_phase == 1:
                 self._owned_fresh_add(self._owned_str_fresh, result.name)
             return (RAWSTR, result)
+        if op == "*" and (
+            left[0] in (RAWSTR, RAWCHAR_VIEW)
+            or right[0] in (RAWSTR, RAWCHAR_VIEW)
+        ):
+            if left[0] != OBJ and right[0] != OBJ:
+                if left[0] in (RAWSTR, RAWCHAR_VIEW) and right[0] in (I64, I1):
+                    str_op, cnt_op = left, right
+                elif right[0] in (RAWSTR, RAWCHAR_VIEW) and left[0] in (I64, I1):
+                    str_op, cnt_op = right, left
+                else:
+                    raise NotImplementedError(
+                        "can't multiply str by non-int"
+                    )
+                s_ptr, s_temp = self._rawstr_operand(str_op)
+                cnt_val = self._coerce(cnt_op, I64)[1]
+                result = self.current_builder.call(
+                    self.rawstr_repeat, [s_ptr, cnt_val]
+                )
+                if s_temp is not None:
+                    self.current_builder.call(self.rawstr_free, [s_temp])
+                nm = s_ptr.name
+                if nm in self._owned_str_fresh:
+                    self._owned_fresh_del(self._owned_str_fresh, nm)
+                    self.current_builder.call(self.rawstr_free, [s_ptr])
+                if self._owned_user_phase == 1:
+                    self._owned_fresh_add(self._owned_str_fresh, result.name)
+                return (RAWSTR, result)
         if left[0] == OBJ or right[0] == OBJ:
             l_obj = self._box(left)
             r_obj = self._box(right)

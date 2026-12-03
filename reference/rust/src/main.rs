@@ -1034,13 +1034,13 @@ impl Parser {
     }
 
     fn parse_del(&mut self) -> Val {
-        self.expect("del");
+        let tok = self.expect("del");
         let target = self.parse_expr();
         self.expect_nl();
         if target.is_node() && target.head() == "subscript" {
             return Val::node("delete", vec![target.get(1), target.get(2)]);
         }
-        ns2("delete", target)
+        fe_error("Delete of Name not supported", &tok);
     }
 
     fn parse_assert(&mut self) -> Val {

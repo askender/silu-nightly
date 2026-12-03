@@ -1032,12 +1032,14 @@ class Parser:
         return ["raise", value]
 
     def parse_del(self) -> object:
-        self.expect("del")
+        tok = self.expect("del")
         target = self.parse_expr()
         self.expect_nl()
-        # del obj[key] flattens to (obj, key) like the reference IR
+        # del obj[key] flattens to (obj, key) like the reference IR;
+        # del name / attribute is not part of Silu (matches ast_processor)
         if hoist_is_node(target) and dyn_head(target) == "subscript":
             return ["delete", dyn_get(target, 1), dyn_get(target, 2)]
+        self.error("Delete of Name not supported", tok)
         return ["delete", target]
 
     def parse_assert(self) -> object:

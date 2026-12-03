@@ -1405,20 +1405,21 @@ class SiluToLLVMConverter(PyobjRuntimeMixin):
             # del obj[key]: dict_pop tombstones the entry and panics
             # KeyError itself on a miss (null default = the 1-arg pop
             # domain), so the caller-side null check is gone
-            if len(node) >= 3:
-                obj_val = self._convert_node(node[1], False)
-                key_val = self._convert_node(node[2], False)
-                if obj_val and key_val:
-                    self.current_builder.call(
-                        self.dict_pop,
-                        [
-                            obj_val,
-                            key_val,
-                            ir.const_(
-                                ir.PointerType(self.pyobj.pyobj_type), None
-                            ),
-                        ],
-                    )
+            if len(node) < 3:
+                raise NotImplementedError("Delete of Name not supported")
+            obj_val = self._convert_node(node[1], False)
+            key_val = self._convert_node(node[2], False)
+            if obj_val and key_val:
+                self.current_builder.call(
+                    self.dict_pop,
+                    [
+                        obj_val,
+                        key_val,
+                        ir.const_(
+                            ir.PointerType(self.pyobj.pyobj_type), None
+                        ),
+                    ],
+                )
             return None
 
         elif op == "dict":

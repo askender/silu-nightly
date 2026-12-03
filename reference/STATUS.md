@@ -1759,12 +1759,17 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   响亮 `ValueError`（保留 `** 0.5` -> `llvm.sqrt.f64` 快路以保基准
   逐字节）。钉板入 `test_semantics_vs_cpython.py`（5 枚），探针电池
   13 格 OPEN BUG 清零（基线 586→579）。
-  ⑥**`del 局部名` 在自举平面被静默丢弃**：siluc/siluc1 接受并继续跑；
-  silu_fe 照常发出 delete 节点，转换器对"目标是名字"的 delete 不
-  响亮；其余四平面都拒绝。
-  ⑧**类型化 str × int 无臂**：`_typed_binop` 只有 `+` 的 RAWSTR 分支，
-  `s: str` 的 `s * n` 掉进整数乘法报内部错 "cannot coerce rawstr to
-  i64"（动态 str 走 pyobj_mul 是对的——表示层选择不得改变行为）。
+  ✅⑥**`del 局部名` 全平面响亮拒绝**（2026-12-04）：`silu_fe.si` 与
+  `reference/rust/src/main.rs` 的 `parse_del` 对非下标目标统一报
+  `Delete of Name not supported`（对齐 Python 前端）；`typed_codegen.py`
+  与 `silu_ir_to_llvm.py` 的 `op == "delete"` 对短节点同步兜底抛
+  `NotImplementedError`（纵深防御）。钉板 `del_local_name` 入语义门禁。
+  ✅⑧**类型化 `str * int` / `int * str`**（2026-12-04）：新增
+  `rawstr_repeat` 运行时（`n <= 0` 或空串 O(1) 返回空串，保留 UTF-8
+  码点数，按 P9 追踪 owned 临时值）、`_typed_binop` 的 `*` 臂与
+  `_resolve_kind` 推断，同步补齐 ir2c `str_repeat`；`func/annotated_str_repeat`
+  与新钉板 `typed_str_repeat` 五平面（含 ir2c）全对拍 CPython（rs 前缀
+  485,652B）。
   ⑨**解释器**：缺 `round`/`divmod` 内建（运行期 NameError）、`~`；
   装饰器结果错误（`hi` 而非 `HI`）。
   ⑩**ir2c 表达式级兜底 0**（179 格）：`call_expr` 末尾

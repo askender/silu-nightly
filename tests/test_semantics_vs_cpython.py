@@ -424,6 +424,13 @@ MATCH_CPYTHON = [
      'print(repr("a\\nb\\tc\\\\d"), repr("\\x00\\x01\\x7f"), repr("你好"))\n'
      'print(repr([1, "a", (2,)]), repr({"k": (1,)}))\n'
      'print(repr(True), repr(False), repr(None), repr(42), repr(1.5))\n'),
+    # typed str * int / int * str (and char view / UTF-8 / non-positive / bool)
+    ("typed_str_repeat",
+     'def rep(s: str, n: int) -> str:\n    return s * n\n'
+     'def rrep(n: int, s: str) -> str:\n    return n * s\n'
+     's: str = "ab"\nu: str = "你"\n'
+     'print(rep(s, 3), rrep(3, s), rep(s, 0), rep(s, -2), rep("", 5))\n'
+     'print(s * True, s * False, s[1] * 4, u * 3, len(u * 3))\n'),
 ]
 
 # CPython has no implicit record constructor, so these Silu programs are
@@ -550,6 +557,7 @@ MUST_REJECT = [
     ("bare_range_object", "r = range(5)\nprint(r)\n",
      "range(...) as a value"),
     ("range_membership", "print(3 in range(10))\n", "range(...) as a value"),
+    ("del_local_name", "x = 1\ndel x\nprint(x)\n", "Delete of Name not supported"),
     ("tuple_unpack_arity", "a, b = 1, 2, 3\n", "3 values into 2 targets"),
     ("container_method_on_str_append", "s = 'ab'\nprint(s.append('c'))\n",
      "is not supported on str"),

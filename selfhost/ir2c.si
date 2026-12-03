@@ -727,6 +727,10 @@ class Gen:
                         fb = "((double)(" + b.text + "))"
                     return te("f64_pow(" + fa + ", " + fb + ")", "float")
                 return te("(ipow_i(" + a.text + ", " + b.text + "))", "int")
+            if t == "*" and a.ty == "str" and (b.ty == "int" or b.ty == "bool"):
+                return te("str_repeat(" + a.text + ", " + b.text + ")", "str")
+            if t == "*" and (a.ty == "int" or a.ty == "bool") and b.ty == "str":
+                return te("str_repeat(" + b.text + ", " + a.text + ")", "str")
             if t == "*" and tag(node.arr[1]) == "list":
                 # [e] * n: repeat one constant element
                 lw: JValue = node.arr[1]
@@ -2555,6 +2559,7 @@ RUNTIME: list[str] = [
     "    return str_new(s->data + a, b - a);",
     "}",
     "static Str* str_add(Str* a, Str* b) { if (a->cap > a->len && a->cap - a->len >= b->len) { memcpy(a->data + a->len, b->data, b->len); a->len += b->len; a->cp += b->cp; return a; } Str* r = str_new(\"\", 0); int64_t nc = a->len + b->len; nc = nc * 2 < 16 ? 16 : nc * 2; r->data = silu_malloc(nc); memcpy(r->data, a->data, a->len); memcpy(r->data + a->len, b->data, b->len); r->len = a->len + b->len; r->cap = nc; r->cp = a->cp + b->cp; return r; }",
+    "static Str* str_repeat(Str* s, int64_t n) { if (n <= 0 || s->len == 0) return str_new(\"\", 0); int64_t tot = s->len * n; char* buf = silu_malloc(tot + 1); for (int64_t i = 0; i < n; i++) memcpy(buf + i * s->len, s->data, s->len); buf[tot] = 0; Str* r = str_new(\"\", 0); r->data = buf; r->len = tot; r->cap = tot; r->cp = s->cp * n; return r; }",
     "static int str_eq(Str* a, Str* b) { return a->len == b->len && memcmp(a->data, b->data, a->len) == 0; }",
     "static int str_cmp(Str* a, Str* b) { int64_t n = a->len < b->len ? a->len : b->len; int c = memcmp(a->data, b->data, n); if (c) return c; return a->len < b->len ? -1 : (a->len > b->len ? 1 : 0); }",
     "static int str_ne(Str* a, Str* b) { return !str_eq(a, b); }",
