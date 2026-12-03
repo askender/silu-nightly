@@ -1303,6 +1303,7 @@ thread_local! {
     static FN_B: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) }; // local bools
     static FN_STOR: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
     static FN_PARAM_NAMES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static FN_ASSIGNED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static CV_ERR_NAME: RefCell<Option<String>> = const { RefCell::new(None) };
     static TEMP_STRS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     // P9: concat results / obj->rawstr coercion temps awaiting
@@ -2586,6 +2587,9 @@ fn conv_ann_assign(b: &mut FnB, st: &Val) {
                                init.get(1).int_of(), name));
             } else if init.head() == "name" {
                 let src = init.get(1).str_of();
+                if !is_declared(&src) {
+                    bail(&format!("unknown name: {}", src));
+                }
                 let l = b.nx();
                 b.line(format!("  %\"{}\" = load i64, i64* @\"{}\"", l, src));
                 tail_push(format!("@\"{}\" = global i64 0", name));
@@ -3061,6 +3065,33 @@ fn conv_assign(b: &mut FnB, st: &Val) {
                         tail_push(format!("@\"{}\" = global i8* null", name));
                         b.silent();
                         b.line(format!("  store i8* {}, i8** @\"{}\"", r, name));
+                    }
+                    return;
+                }
+                // str.split() returns a rawlist_str (i8*), NOT a rawstr -
+                // registering it in STR_SLOTS caused len(parts) and
+                // parts[0] to read rawlist memory as a rawstr header
+                let is_split = rhs.head() == "call"
+                    && rhs.get(1).head() == "attribute"
+                    && rhs.get(1).get(2).str_of() == "split";
+                if is_split {
+                    if IN_FN.with(|v| *v.borrow()) {
+                        FN_ALLOCAS.with(|f| f.borrow_mut()
+                            .push((name.clone(), "list".into())));
+                        FN_L.with(|l| l.borrow_mut()
+                            .push((name.clone(), "str".into())));
+                        b.silent();
+                        b.line(format!(
+                            "  store i8* {}, i8** %\"{}\"", r, name));
+                    } else {
+                        tail_push(format!(
+                            "@\"{}\" = global i8* null", name));
+                        LST_SLOTS.with(|t| t.borrow_mut().push(name.clone()));
+                        LST_ELEM.with(|e| e.borrow_mut()
+                            .push((name.clone(), "str".into())));
+                        b.silent();
+                        b.line(format!(
+                            "  store i8* {}, i8** @\"{}\"", r, name));
                     }
                     return;
                 }
@@ -4675,6 +4706,9 @@ fn conv_str_for(b: &mut FnB, st: &Val, loops: &mut Vec<String>) {
     b.silent();
     b.line(format!("  store i8* %\"{}\", i8** %\"{}\"", buf, g2));
     // _declare_var(null store) precedes the final char-struct bitcast
+    if !IN_FN.with(|v| *v.borrow()) {
+        bail("module-level str for target");
+    }
     if !is_local_s(&target) {
         FN_ALLOCAS.with(|f| f.borrow_mut().push((target.clone(), "str".into())));
         FN_S.with(|f| f.borrow_mut().push(target.clone()));
@@ -5065,7 +5099,7 @@ fn conv_dyn_for(b: &mut FnB, st: &Val, loops: &mut Vec<String>) {
     let value_target = targets.last().unwrap();
     b.silent();
     b.line(format!(
-        "  store {{i32, i8*}}* %\"{}\", {{i32, i8*}}** %\"{}\"", val, value_target));
+        "  store {{i32, i8*}}* %\"{}\", {{i32, i8*}}** {}", val, py_slot(value_target)));
     }
     if let Some(counter) = ctr {
         let cl = b.nx();
@@ -5073,7 +5107,7 @@ fn conv_dyn_for(b: &mut FnB, st: &Val, loops: &mut Vec<String>) {
             "  %\"{}\" = load {{i32, i8*}}*, {{i32, i8*}}** %\"{}\"", cl, counter));
         b.silent();
         b.line(format!(
-            "  store {{i32, i8*}}* %\"{}\", {{i32, i8*}}** %\"{}\"", cl, targets[0]));
+            "  store {{i32, i8*}}* %\"{}\", {{i32, i8*}}** {}", cl, py_slot(&targets[0])));
         let cv = b.nx();
         b.line(format!(
             "  %\"{}\" = load {{i32, i8*}}*, {{i32, i8*}}** %\"{}\"", cv, counter));
@@ -5318,6 +5352,48 @@ fn convert_func(fd: &Val) -> String {
     FN_PARAMS.with(|f| *f.borrow_mut() = Vec::new());
     FN_PARAM_NAMES.with(|f| *f.borrow_mut() = params.iter()
         .map(|p| p.str_of()).collect());
+    fn collect_assigned(stmts: &[Val], out: &mut Vec<String>) {
+        for st in stmts {
+            if !matches!(st, Val::List(_)) { continue; }
+            match st.head() {
+                "assign" | "ann_assign" => {
+                    if let Some(Val::Str(nm)) = st.items().get(1) {
+                        if !out.contains(nm) { out.push(nm.clone()); }
+                    }
+                }
+                "aug_assign" => {
+                    let t = st.get(1);
+                    if t.head() == "name" {
+                        let nm = t.get(1).str_of();
+                        if !out.contains(&nm) { out.push(nm); }
+                    }
+                }
+                "if" => {
+                    collect_assigned(&st.get(2).items(), out);
+                    collect_assigned(&st.get(3).items(), out);
+                }
+                "while" => collect_assigned(&st.get(2).items(), out),
+                "for" => {
+                    fn add_tgt(t: &Val, out: &mut Vec<String>) {
+                        if let Val::Str(nm) = t {
+                            if !out.contains(nm) { out.push(nm.clone()); }
+                        } else if t.head() == "name" {
+                            let nm = t.get(1).str_of();
+                            if !out.contains(&nm) { out.push(nm); }
+                        } else if t.head() == "tuple" {
+                            for el in t.get(1).items() { add_tgt(&el, out); }
+                        }
+                    }
+                    add_tgt(&st.get(1), out);
+                    collect_assigned(&st.get(3).items(), out);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut fn_assigned: Vec<String> = Vec::new();
+    collect_assigned(&body, &mut fn_assigned);
+    FN_ASSIGNED.with(|f| *f.borrow_mut() = fn_assigned);
     FN_RET.with(|r| *r.borrow_mut() = rty.to_string());
     IN_FN.with(|v| *v.borrow_mut() = true);
 
@@ -6248,6 +6324,10 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                 b.line(format!("  %\"{}\" = load i64, i64* %\"{}\"", l, n));
                 return Typed::I64(format!("%\"{}\"", l));
             }
+            if IN_FN.with(|v| *v.borrow())
+                && FN_ASSIGNED.with(|f| f.borrow().iter().any(|x| x == &n)) {
+                bail(&format!("read of local '{}' before assignment", n));
+            }
             if STR_SLOTS.with(|t| t.borrow().iter().any(|f| f == &n)) {
                 b.line(format!("  %\"{}\" = load i8*, i8** @\"{}\"", l, n));
                 return Typed::Str(format!("%\"{}\"", l));
@@ -6266,6 +6346,9 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                 // probe evidence)
                 b.line(format!("  %\"{}\" = load i8*, i8** @\"{}\"", l, n));
                 return Typed::Inst(format!("%\"{}\"", l));
+            }
+            if !is_declared(&n) {
+                bail(&format!("unknown name: {}", n));
             }
             b.line(format!("  %\"{}\" = load i64, i64* @\"{}\"", l, n));
             Typed::I64(format!("%\"{}\"", l))
@@ -7826,13 +7909,7 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                 .find(|(k, _, _)| k == &fname).cloned());
             let (_, atys, rty) = match sig {
                 Some(t) => t,
-                None => {
-                    if std::env::var("SB_DBG").is_ok() {
-                        eprintln!("SIG MISS: {}", fname);
-                    }
-                    (String::new(), vec!["int".to_string(); 99],
-                     "int".to_string())
-                }
+                None => bail(&format!("unknown function: {}", fname)),
             };
             let args = e.get(2).items();
             let mut parts = Vec::new();
@@ -8392,7 +8469,8 @@ fn eval_list_comp(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                 scope.push((tname, sv));
             } else if is_local_i(&tname) || is_local_s(&tname) || is_local_f(&tname)
                 || is_local_b(&tname) || fn_ty_of(&tname).is_some()
-                || global_ty_of(&tname).is_some() {
+                || global_ty_of(&tname).is_some()
+                || (!IN_FN.with(|v| *v.borrow()) && is_declared(&tname)) {
                 bail(&format!("comprehension target {} shadows a typed variable", tname));
             }
         }
@@ -9851,6 +9929,13 @@ fn eval_mod(b: &mut FnB, e: &Val, fslots: &[String]) -> Typed {
             b.line(format!("  %\"{}\" = load i8*, i8** @\"{}\"", l, n));
             return Typed::Inst(format!("%\"{}\"", l));
         }
+        if IN_FN.with(|v| *v.borrow())
+            && FN_ASSIGNED.with(|f| f.borrow().iter().any(|x| x == &n)) {
+            bail(&format!("read of local '{}' before assignment", n));
+        }
+        if !is_declared(&n) {
+            bail(&format!("unknown name: {}", n));
+        }
         b.line(format!("  %\"{}\" = load i64, i64* @\"{}\"", l, n));
         return Typed::I64(format!("%\"{}\"", l));
     }
@@ -10352,13 +10437,13 @@ fn eval_mod(b: &mut FnB, e: &Val, fslots: &[String]) -> Typed {
                     ci, g));
                 (ci, false)
             };
+            let mg_lbl = b.uniq_label("get_merge");
             b.silent();
-            b.line(format!("  br label %\"{}\"", "get_merge"));
+            b.line(format!("  br label %\"{}\"", mg_lbl));
             let mb = b.add_block(&miss_lbl);
             b.pos(mb);
             b.silent();
-            b.line(format!("  br label %\"{}\"", "get_merge"));
-            let mg_lbl = b.uniq_label("get_merge");
+            b.line(format!("  br label %\"{}\"", mg_lbl));
             let mg = b.add_block(&mg_lbl);
             b.pos(mg);
             let phi = b.nx();

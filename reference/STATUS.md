@@ -1800,9 +1800,20 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   `len(PStr|Pyo)` 臂（6 行调用 `pyobj_len_raw`，与 `siluc1` 逐字节
   一致），关闭 `len(repr(x))` 余项并顺带让 `str/escapes/rust` 与
   `str/of_containers/rust` 转 MATCH。基线 573→557。
-  ⑪**rs 神谕**：14 个形状产出 clang 拒绝的 IR（应 bail）；
-  `read_before_local_assignment` 被编译通过；`input()` 行的
-  `split()` 运行期 IndexError。详见基线。
+  ✅⑪**rs 神谕 17 格 OPEN BUG 全清零**（2026-12-04）：6 处精准修复——
+  ①未知函数调用（`FN_SIGS` miss）与两处平行 name-eval（`eval_expr` +
+  `eval_mod` + `ann_assign` 名初始化）对未声明名字改响亮 bail（6 格
+  BADCODE 清零）；②`conv_dyn_for` 用 `py_slot(...)` 替代硬编码 `%var`、
+  `conv_str_for` 模块级循环目标响亮 bail（6 格 BADCODE 清零，其中
+  `float_repr_shortest_and_thresholds`/`flow/if_elif_else` 等转 MATCH）；
+  ③`eval_list_comp` 补 `!IN_FN && is_declared` 守卫拦截推导式遮蔽
+  全局（2 格 BADCODE 清零）；④1 参 `d.get` 在分支前分配 `uniq_label("get_merge")`
+  （`dict/typed_get_one_arg` 转 MATCH）；⑤`FN_ASSIGNED` 扫描函数体赋值
+  目标，先读后赋响亮 bail（`read_before_local_assignment` SILENT 清零）；
+  ⑥`str.split()` 自动声明归入 `LST_SLOTS`/`list:str` 而非 `STR_SLOTS`
+  （`io/input_split` 转 MATCH）。**至此 interpret / siluc / pybuild /
+  siluc1 / rust 五平面在 290 探针上全部 0 BADCODE / 0 SILENT /
+  0 CRASH / 0 OPEN BUG**（基线 557→547）。
 
 - [ ] **电池轮 P1 静默错误字节清单（2026-11-28 凌晨，按优先级）**：
   ✅①`-2 ** 2` 优先级（6444a95）；✅⑥f-string spec 响亮化（6444a95）；

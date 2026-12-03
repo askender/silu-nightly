@@ -5,6 +5,18 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Closed all 17 open bugs on the Rust oracle (`reference/rust/src/bin/silu-conv.rs`)
+across the 290-probe battery (`0 BADCODE`, `0 SILENT`, `0 CRASH`, `0 TIMEOUT`):
+unknown function calls and undeclared names now bail loudly instead of emitting
+calls/loads to undefined `@symbols`; `conv_dyn_for` uses `py_slot` instead of
+hardcoding `%var` (and `conv_str_for` bails on module-level targets);
+`eval_list_comp` checks `is_declared` before shadowing a typed global;
+one-argument `d.get()` allocates `uniq_label("get_merge")` before branching;
+function bodies track `FN_ASSIGNED` to bail on reads before local assignment;
+and `str.split()` auto-declares as `list:str` instead of `STR_SLOTS` (fixing
+`io/input_split`). All five planes (`interpret`, `siluc`, `pybuild`, `siluc1`,
+`rust`) now have zero open bugs across all 290 probes.
+
 Rebinding an existing class-instance local from a `list[Class]` element now
 reuses the same `i8*` slot via `inttoptr` on both converters. Previously
 `silu/typed_codegen.py` re-declared the name as a raw `i64` (minting a
