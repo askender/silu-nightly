@@ -10180,6 +10180,13 @@ fn eval_mod(b: &mut FnB, e: &Val, fslots: &[String]) -> Typed {
                     "  %\"{}\" = load i64, i64* %\"{}\"", ld, gl));
                 return Typed::I64(format!("%\"{}\"", ld));
             }
+            if let Typed::PStr(r) | Typed::Pyo(r) = av {
+                let c = b.nx();
+                b.line(format!(
+                    "  %\"{}\" = call i64 @\"pyobj_len_raw\"({{i32, i8*}}* {})",
+                    c, r));
+                return Typed::I64(format!("%\"{}\"", c));
+            }
             bail("len arg");
         }
         let n = ia[0].get(1).str_of();

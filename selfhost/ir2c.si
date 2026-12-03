@@ -636,7 +636,7 @@ class Gen:
                     ft3: str = self.field_type(bc, node.arr[2].s)
                     base_s: TE = self.expr(node.arr[1])
                     return te("(" + base_s.text + ")->" + node.arr[2].s, ft3)
-            return te("0", "int")
+            raise ValueError("ir2c: unsupported attribute access: ." + node.arr[2].s)
         if t == "subscript":
             base: TE = self.expr(node.arr[1])
             key: JValue = node.arr[2]
@@ -1074,12 +1074,7 @@ class Gen:
             fv: TE = self.expr(node.arr[3])
             ty2: str = tv.ty
             return te("(" + self.cond_text(cond0) + " ? " + tv.text + " : " + fv.text + ")", ty2)
-        # dead-value contexts tolerate the 0 degrade (the self-hosting
-        # chain's frontend binary has always carried them - the m5
-        # execution comparison guards the value-consuming sites); the
-        # STATEMENT fallback in gen_stmt is the loud one (the
-        # empty-main class)
-        return te("0", "int")
+        raise ValueError("ir2c: unsupported expression: " + t)
 
 
     def and_rest(self, node: JValue) -> str:
@@ -1223,7 +1218,7 @@ class Gen:
             fn: FnInfo = find_func(nm)
             if fn is not None:
                 return te("fn_" + nm + "(" + self.args_text_typed(args, fn.param_types, 0) + ")", fn.ret)
-            return te("0", "int")
+            raise ValueError("ir2c: unsupported call: " + nm)
         if tag(callee) == "attribute":
             # method call: x.m(args) -> X__m(x, args)
             cls: str = self.class_of_expr(callee.arr[1])
@@ -1389,7 +1384,8 @@ class Gen:
                 return te("list_pop(" + recv2.text + ")", "int")
             if mname == "clear" and len(args.arr) == 0:
                 return te("list_clear(" + recv2.text + ")", "none")
-        return te("0", "int")
+            raise ValueError("ir2c: unsupported method: ." + mname)
+        raise ValueError("ir2c: unsupported call target: " + tag(callee))
 
     def args_text(self, args: JValue) -> str:
         none_t: list[str] = []
@@ -1825,9 +1821,6 @@ class Gen:
             mnm: str = am.arr[2].s
             if mnm == "items" or mnm == "keys" or mnm == "values":
                 return self.gen_dict_for(stmt, am.arr[1], mnm)
-        it0: TE = self.expr(iter_node)
-        if it0.ty == "dict" or it0.ty.startswith("dict:"):
-            return self.gen_dict_for(stmt, iter_node, "keys")
         # for i in range(n) / range(a, b): plain counting loop
         if tag(iter_node) == "call" and tag(iter_node.arr[1]) == "name" and iter_node.arr[1].arr[1].s == "range":
             rargs: JValue = iter_node.arr[2]
@@ -1886,6 +1879,8 @@ class Gen:
             self.emit("}")
             return 0
         it: TE = self.expr(iter_node)
+        if it.ty == "dict" or it.ty.startswith("dict:"):
+            return self.gen_dict_for(stmt, iter_node, "keys")
         if (it.ty.startswith("list:") or it.ty == "list:float" or it.ty == "list:int") and tag(target) == "name":
             elemty: str = it.ty[5:]
             tvx: str = "v_" + target.arr[1].s

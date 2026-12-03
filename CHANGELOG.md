@@ -5,6 +5,20 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+ir2c expression and call fallbacks now fail loudly instead of silently
+degrading to `0`, and `silu-conv.rs` supports `len(repr(x))` / `len(str(x))`.
+All five `te("0", "int")` fallback returns in `selfhost/ir2c.si` (unknown
+attributes, expressions, calls, methods, and call targets) now raise
+`ValueError("ir2c: unsupported ...")`, upgrading 83 probe battery cells from
+silent DIFF/BADCODE/SILENT/CRASH to loud REJECT. Running the m3/m4/m5
+self-hosting toolchain caught two real latent bugs: `silu_fe.si:1123` used
+a list comprehension for tuple unpacking that ir2c had been silently compiling
+to `names = 0` (rewritten as an explicit `for` loop), and `ir2c.si`'s
+`gen_for` called `self.expr(iter_node)` before checking `range`/`enumerate`
+(moved after those checks, also eliminating double evaluation). In
+`reference/rust/src/bin/silu-conv.rs`, `len()` of non-name `PStr`/`Pyo`
+expressions now emits `pyobj_len_raw` byte-identically to `siluc1`.
+
 Non-`@export` decorators are now rejected at the shared parse gate
 (`silu/importer.py:_reject_unsupported_subset`), matching `silu_fe.si` and
 the Rust front end (`only @export is supported` / `@export must decorate a

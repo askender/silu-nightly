@@ -1778,12 +1778,20 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   `round`/`divmod` 已在 `docs/python_differences.md` §1 文档化为非 Silu
   内建（解释器运行期 NameError、编译平面编译期拒绝）。钉板
   `decorator_non_export` 入语义门禁，`interpret` 平面 DIFF 清零（0）。
-  ⑩**ir2c 表达式级兜底 0**（179 格）：`call_expr` 末尾
-  `return te("0", "int")`——未知内建/方法静默变 0（`sorted(xs)` 得 0、
-  `d["zz"]` 未命中得 0）或生成 clang 拒绝的 C，运行期 SIGSEGV 11 格。
-  与"宁报 ERROR"冲突，旧注记"设计线"作废；根治 = 兜底改响亮 + 补齐
-  自举链真正需要的臂（m3/m4/m5 会点名）。repr 在 ir2c 的"坏 C"是它
-  的特例。
+  ✅⑩**ir2c 表达式/调用兜底 0 改响亮 + rs `len(repr/str)`**（2026-12-04）：
+  `selfhost/ir2c.si` 里全部 5 处 `te("0", "int")` 静默兜底（未知属性/
+  未知表达式/未知函数调用/未知方法调用/未知调用目标）全部改为
+  `raise ValueError("ir2c: unsupported ...")`。m3/m4/m5 自举链精准点名
+  两处真问题并同步根治：①`selfhost/silu_fe.si:1123` 元组解包曾用
+  `list_comp`（在 C 版前端二进制里一直被静默编成 `names = 0`）→ 展开
+  成同形状的 4 行 `for` 循环；②`ir2c.si:1824` 的 `gen_for` 在识别
+  `range`/`enumerate` 前就先求值 `self.expr(iter_node)`（过去靠静默 0
+  侥幸通过）→ 移至 `range`/`enumerate` 之后并消除双求值。探针电池 ir2c
+  83 格从 DIFF/BADCODE/SILENT/CRASH 升级为响亮 REJECT（m3/m4/m5
+  72/72 全绿）。同步补齐 `reference/rust/src/bin/silu-conv.rs` 的
+  `len(PStr|Pyo)` 臂（6 行调用 `pyobj_len_raw`，与 `siluc1` 逐字节
+  一致），关闭 `len(repr(x))` 余项并顺带让 `str/escapes/rust` 与
+  `str/of_containers/rust` 转 MATCH。基线 573→557。
   ⑪**rs 神谕**：14 个形状产出 clang 拒绝的 IR（应 bail）；
   `read_before_local_assignment` 被编译通过；`input()` 行的
   `split()` 运行期 IndexError。详见基线。

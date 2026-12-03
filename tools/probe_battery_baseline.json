@@ -2,8 +2,8 @@
  "note": "Known, accepted non-MATCH cells of tools/probe_battery.py, one entry per (probe/plane) with the reason it is accepted. A gate run is clean when every cell is MATCH, is allowed by its probe's kind, or is listed here with the same verdict. Edit with --update-baseline, then annotate every entry that lost its reason.",
  "cells": {
   "builtins/any_all/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported call: any"
   },
   "builtins/any_all/pybuild": {
    "verdict": "REJECT",
@@ -22,8 +22,8 @@
    "why": "loud: NotImplementedError: call to unknown function 'any'"
   },
   "builtins/enumerate/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported call: list"
   },
   "builtins/enumerate/pybuild": {
    "verdict": "REJECT",
@@ -46,8 +46,8 @@
    "why": "loud: Runtime Error: Name 'hex' is not defined"
   },
   "builtins/hex_oct_bin/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported call: hex"
   },
   "builtins/hex_oct_bin/pybuild": {
    "verdict": "REJECT",
@@ -66,20 +66,16 @@
    "why": "loud: NotImplementedError: call to unknown function 'hex'"
   },
   "builtins/len_family/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported expression: set"
   },
   "builtins/len_family/rust": {
    "verdict": "REJECT",
    "why": "loud: silu-conv: unsupported in R2 milestone: len arg"
   },
-  "builtins/map_filter/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
-  },
   "builtins/min_max_abs/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported call: min"
   },
   "builtins/min_max_abs/pybuild": {
    "verdict": "REJECT",
@@ -98,8 +94,8 @@
    "why": "loud: NotImplementedError: call to unknown function 'min'"
   },
   "builtins/range_family/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported call: list"
   },
   "builtins/range_family/pybuild": {
    "verdict": "REJECT",
@@ -117,17 +113,13 @@
    "verdict": "REJECT",
    "why": "loud: NotImplementedError: range(...) as a value is only supported with literal arguments, as len(range(...)) or list(range(...)); use range(...) as the iterable of a for loop"
   },
-  "builtins/reversed/ir2c": {
-   "verdict": "CRASH",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
-  },
   "builtins/reversed/rust": {
    "verdict": "BADCODE",
    "why": "OPEN BUG (oracle): silu-conv emits IR that clang refuses instead of bailing"
   },
   "builtins/sorted/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported call: sorted"
   },
   "builtins/sorted/pybuild": {
    "verdict": "REJECT",
@@ -145,13 +137,9 @@
    "verdict": "REJECT",
    "why": "loud: NotImplementedError: call to unknown function '_builtin_sorted'"
   },
-  "builtins/sorted_key/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
-  },
   "builtins/sum/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported call: sum"
   },
   "builtins/sum/pybuild": {
    "verdict": "REJECT",
@@ -170,8 +158,8 @@
    "why": "loud: NotImplementedError: range(...) as a value is only supported with literal arguments, as len(range(...)) or list(range(...)); use range(...) as the iterable of a for loop"
   },
   "builtins/type_check/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported call: type"
   },
   "builtins/type_check/pybuild": {
    "verdict": "REJECT",
@@ -190,8 +178,8 @@
    "why": "loud: NotImplementedError: call to unknown function 'type'"
   },
   "builtins/zip/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported call: zip"
   },
   "builtins/zip/pybuild": {
    "verdict": "REJECT",
@@ -214,8 +202,8 @@
    "why": "loud: Runtime Error: class 'C': fields must be annotated (class variables are not supported)"
   },
   "class/class_attrs/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported attribute access: .kind"
   },
   "class/class_attrs/pybuild": {
    "verdict": "REJECT",
@@ -238,8 +226,8 @@
    "why": "loud: Runtime Error: class 'V': __init__ is not supported; construction assigns fields in declaration order"
   },
   "class/dunder/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported attribute access: .x"
   },
   "class/dunder/pybuild": {
    "verdict": "REJECT",
@@ -358,16 +346,12 @@
    "why": "loud: silu-conv: unsupported in R2 milestone: method base type"
   },
   "dict/comprehension/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported expression: dict_comp"
   },
   "dict/comprehension/rust": {
    "verdict": "REJECT",
    "why": "loud: silu-conv: unsupported in R2 milestone: eval expr: List([Str(\"dict_comp\"), List([List([Str(\"name\"), Str(\"k\")]), List([Str(\"*\"), List([Str(\"name\"), Str(\"k\")]), List([Str(\"name\"), Str(\"k\")])])]), List(["
-  },
-  "dict/comprehension_unpack/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
   },
   "dict/delete/ir2c": {
    "verdict": "REJECT",
@@ -414,16 +398,16 @@
    "why": "OPEN BUG (oracle): silu-conv emits IR that clang refuses instead of bailing"
   },
   "dict/int_keys/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported call: list"
   },
   "dict/int_keys/rust": {
    "verdict": "REJECT",
    "why": "loud: silu-conv: unsupported in R2 milestone: method base type"
   },
   "dict/items_values/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported call: list"
   },
   "dict/items_values/pybuild": {
    "verdict": "REJECT",
@@ -442,8 +426,8 @@
    "why": "loud: NotImplementedError: call to unknown function '_builtin_sorted'"
   },
   "dict/iteration_order/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported call: list"
   },
   "dict/iteration_order/rust": {
    "verdict": "REJECT",
@@ -454,8 +438,8 @@
    "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
   },
   "dict/methods/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported method: .update"
   },
   "dict/methods/rust": {
    "verdict": "REJECT",
@@ -498,8 +482,8 @@
    "why": "loud: silu-conv: unsupported in R2 milestone: float op"
   },
   "float/comparison_and_bool/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported call: bool"
   },
   "float/comparison_and_bool/pybuild": {
    "verdict": "REJECT",
@@ -522,8 +506,8 @@
    "why": "documented boundary: round() is not part of Silu (docs/python_differences.md §1, NameError at run time)"
   },
   "float/int_mix/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported call: round"
   },
   "float/int_mix/pybuild": {
    "verdict": "REJECT",
@@ -632,10 +616,6 @@
   "flow/if_elif_else/rust": {
    "verdict": "BADCODE",
    "why": "OPEN BUG (oracle): silu-conv emits IR that clang refuses instead of bailing"
-  },
-  "flow/import_statement/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
   },
   "flow/match_int/pybuild": {
    "verdict": "REJECT",
@@ -754,8 +734,8 @@
    "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
   },
   "func/function_as_value/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported call: fn"
   },
   "func/function_as_value/rust": {
    "verdict": "BADCODE",
@@ -786,8 +766,8 @@
    "why": "loud: silu-conv: unsupported in R2 milestone: keyword arguments on a call to 'sub'"
   },
   "func/list_params/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported call: list"
   },
   "func/list_params/rust": {
    "verdict": "REJECT",
@@ -798,8 +778,8 @@
    "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
   },
   "func/recursive_local_containers/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported call: max"
   },
   "func/recursive_local_containers/pybuild": {
    "verdict": "REJECT",
@@ -846,8 +826,8 @@
    "why": "documented boundary: divmod() is not part of Silu (docs/python_differences.md §1, NameError at run time)"
   },
   "int/arithmetic/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported call: abs"
   },
   "int/arithmetic/pybuild": {
    "verdict": "REJECT",
@@ -866,16 +846,16 @@
    "why": "loud: NotImplementedError: call to unknown function 'abs'"
   },
   "int/bitwise/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported expression: &"
   },
   "int/bitwise/rust": {
    "verdict": "REJECT",
    "why": "loud: silu-conv: unsupported in R2 milestone: eval expr: List([Str(\"&\"), List([Str(\"const\"), Int(5)]), List([Str(\"const\"), Int(3)])])"
   },
   "int/bool_as_int/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported expression: &"
   },
   "int/bool_as_int/pybuild": {
    "verdict": "REJECT",
@@ -894,8 +874,8 @@
    "why": "loud: NotImplementedError: call to unknown function '_builtin_bool'"
   },
   "int/comparisons/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported expression: chained_compare"
   },
   "int/comparisons/rust": {
    "verdict": "REJECT",
@@ -962,16 +942,16 @@
    "why": "loud: silu-conv: unsupported in R2 milestone: keyword arguments on a call to 'print'"
   },
   "list/aliasing/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported call: list"
   },
   "list/aliasing/rust": {
    "verdict": "REJECT",
    "why": "loud: silu-conv: unsupported in R2 milestone: eval expr: List([Str(\"slice\"), Null, Null, Null])"
   },
   "list/basic/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported call: bool"
   },
   "list/basic/pybuild": {
    "verdict": "REJECT",
@@ -994,8 +974,8 @@
    "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
   },
   "list/comprehension/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported expression: list_comp"
   },
   "list/comprehension/pybuild": {
    "verdict": "REJECT",
@@ -1026,8 +1006,8 @@
    "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
   },
   "list/methods/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported method: .insert"
   },
   "list/methods/pybuild": {
    "verdict": "REJECT",
@@ -1066,8 +1046,8 @@
    "why": "loud: Runtime Error: list indices must be integers"
   },
   "list/slice_assignment/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported expression: slice"
   },
   "list/slice_assignment/pybuild": {
    "verdict": "REJECT",
@@ -1086,8 +1066,8 @@
    "why": "loud: NotImplementedError: unsupported IR node: 'slice' (the IR generator emits nodes every backend must handle)"
   },
   "list/slices/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported call: list"
   },
   "list/slices/rust": {
    "verdict": "REJECT",
@@ -1254,8 +1234,8 @@
    "why": "loud: silu-conv: unsupported in R2 milestone: attribute assign class"
   },
   "pin/interp/typed_list_count_index/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported method: .count"
   },
   "pin/interp/typed_list_count_index/rust": {
    "verdict": "REJECT",
@@ -1270,16 +1250,16 @@
    "why": "loud: silu-conv: unsupported in R2 milestone: expr_i64 type"
   },
   "pin/match/comprehension_restores_shadowed_name/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported expression: list_comp"
   },
   "pin/match/comprehension_restores_shadowed_name/rust": {
    "verdict": "BADCODE",
    "why": "OPEN BUG (oracle): silu-conv emits IR that clang refuses instead of bailing"
   },
   "pin/match/comprehension_tuple_targets/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported expression: list_comp"
   },
   "pin/match/comprehension_tuple_targets/rust": {
    "verdict": "REJECT",
@@ -1310,8 +1290,8 @@
    "why": "loud: silu-conv: unsupported in R2 milestone: cond types: List([Str(\"==\"), List([Str(\"dict\"), List([])]), List([Str(\"dict\"), List([])])])"
   },
   "pin/match/dict_keyword_constructor/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported call: dict"
   },
   "pin/match/dict_keyword_constructor/rust": {
    "verdict": "REJECT",
@@ -1326,16 +1306,16 @@
    "why": "loud: silu-conv: unsupported in R2 milestone: method base type"
   },
   "pin/match/find_index_codepoint_positions/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported method: .rfind"
   },
   "pin/match/find_index_codepoint_positions/rust": {
    "verdict": "REJECT",
    "why": "loud: silu-conv: unsupported in R2 milestone: method base type"
   },
   "pin/match/find_positions_untyped_and_boxed/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported method: .rfind"
   },
   "pin/match/find_positions_untyped_and_boxed/rust": {
    "verdict": "REJECT",
@@ -1346,8 +1326,8 @@
    "why": "loud: silu-conv: unsupported in R2 milestone: pow exponent"
   },
   "pin/match/float_repr_shortest_and_thresholds/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): ir2c has no repr() arm yet, degrades repr(x) to 0 (x and str(x) match)"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported call: repr"
   },
   "pin/match/float_repr_shortest_and_thresholds/rust": {
    "verdict": "BADCODE",
@@ -1370,8 +1350,8 @@
    "why": "loud: silu-conv: unsupported in R2 milestone: keyword arguments on a call to 'g'"
   },
   "pin/match/list_count_untyped_unchanged/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported method: .count"
   },
   "pin/match/list_count_untyped_unchanged/rust": {
    "verdict": "REJECT",
@@ -1382,8 +1362,8 @@
    "why": "loud: silu-conv: unsupported in R2 milestone: expr_i64 type"
   },
   "pin/match/mutating_methods_return_none/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported method: .update"
   },
   "pin/match/mutating_methods_return_none/rust": {
    "verdict": "REJECT",
@@ -1442,8 +1422,8 @@
    "why": "loud: silu-conv: unsupported in R2 milestone: list elem type"
   },
   "pin/match/range_as_value_folded/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported call: list"
   },
   "pin/match/range_as_value_folded/rust": {
    "verdict": "REJECT",
@@ -1474,28 +1454,28 @@
    "why": "loud: silu-conv: unsupported in R2 milestone: range for target"
   },
   "pin/match/repr_values_and_escapes/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): ir2c has no repr() arm, call_expr fallback degrades repr(...) to 0"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported call: repr"
   },
   "pin/match/set_print_and_repr/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): ir2c has no set/repr() arm, degrades to clang-rejected C"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported expression: set"
   },
   "pin/match/set_print_and_repr/rust": {
    "verdict": "REJECT",
    "why": "loud: silu-conv: unsupported in R2 milestone: eval expr: List([Str(\"set\"), List([List([Str(\"const\"), Int(1)]), List([Str(\"const\"), Int(2)]), List([Str(\"const\"), Int(3)])])])"
   },
   "pin/match/str_count/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported method: .count"
   },
   "pin/match/str_count/rust": {
    "verdict": "REJECT",
    "why": "loud: silu-conv: unsupported in R2 milestone: method base type"
   },
   "pin/match/str_count_dynamic_receiver/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported method: .count"
   },
   "pin/match/str_count_dynamic_receiver/rust": {
    "verdict": "REJECT",
@@ -1506,8 +1486,8 @@
    "why": "loud: ir2c: ValueError: ir2c: multi-arg find needs a typed str receiver"
   },
   "pin/match/str_find_single_arg_forms/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported method: .rfind"
   },
   "pin/match/str_find_single_arg_forms/rust": {
    "verdict": "REJECT",
@@ -1522,8 +1502,8 @@
    "why": "loud: silu-conv: unsupported in R2 milestone: expr_i64 type"
   },
   "pin/match/str_of_containers_and_fstrings/ir2c": {
-   "verdict": "CRASH",
-   "why": "OPEN BUG (C backend): ir2c lacks container str()/repr() and set, degrades to invalid C / SIGSEGV"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported call: set"
   },
   "pin/match/str_of_containers_and_fstrings/rust": {
    "verdict": "REJECT",
@@ -1638,8 +1618,8 @@
    "why": "loud: silu-conv: unsupported in R2 milestone: for iter type in : List([Str(\"for\"), List([Str(\"name\"), Str(\"k\")]), List([Str(\"name\"), Str(\"d\")]), List([List([Str(\"line\"), Int(7)]), List([Str(\"subscript_assig"
   },
   "pin/match/typed_list_count_index/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported method: .count"
   },
   "pin/match/typed_list_count_index/rust": {
    "verdict": "REJECT",
@@ -1654,8 +1634,8 @@
    "why": "loud: Runtime Error: 'int' object has no attribute 'count'"
   },
   "pin/panic/count_on_a_non_container/ir2c": {
-   "verdict": "SILENT",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported method: .count"
   },
   "pin/panic/count_on_a_non_container/rust": {
    "verdict": "REJECT",
@@ -1746,24 +1726,24 @@
    "why": "loud: Runtime Error: Set changed size during iteration"
   },
   "pin/panic/set_insert_under_loop/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported expression: set"
   },
   "pin/panic/set_insert_under_loop/rust": {
    "verdict": "REJECT",
    "why": "loud: silu-conv: unsupported in R2 milestone: eval expr: List([Str(\"set\"), List([List([Str(\"const\"), Int(1)]), List([Str(\"const\"), Int(2)]), List([Str(\"const\"), Int(3)])])])"
   },
   "pin/panic/shift_count_negative/ir2c": {
-   "verdict": "SILENT",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported expression: >>"
   },
   "pin/panic/shift_count_negative/rust": {
    "verdict": "REJECT",
    "why": "loud: silu-conv: unsupported in R2 milestone: eval expr: List([Str(\">>\"), List([Str(\"const\"), Int(1)]), List([Str(\"name\"), Str(\"n\")])])"
   },
   "pin/panic/shift_count_out_of_range/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported expression: <<"
   },
   "pin/panic/shift_count_out_of_range/rust": {
    "verdict": "REJECT",
@@ -1809,10 +1789,6 @@
    "verdict": "BADCODE",
    "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
   },
-  "pin/reject/bare_range_object/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
-  },
   "pin/reject/bare_range_object/rust": {
    "verdict": "BADCODE",
    "why": "OPEN BUG (oracle): silu-conv emits IR that clang refuses instead of bailing"
@@ -1821,17 +1797,9 @@
    "verdict": "BADCODE",
    "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
   },
-  "pin/reject/comprehension_shadows_typed_variable/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
-  },
   "pin/reject/comprehension_shadows_typed_variable/rust": {
    "verdict": "BADCODE",
    "why": "OPEN BUG (oracle): silu-conv emits IR that clang refuses instead of bailing"
-  },
-  "pin/reject/comprehension_typed_slot_from_dynamic_elements/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
   },
   "pin/reject/container_method_on_str_append/ir2c": {
    "verdict": "BADCODE",
@@ -1869,16 +1837,8 @@
    "verdict": "DIFF",
    "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
   },
-  "pin/reject/range_as_value_non_literal/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
-  },
   "pin/reject/range_four_args/ir2c": {
    "verdict": "SILENT",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
-  },
-  "pin/reject/range_membership/ir2c": {
-   "verdict": "BADCODE",
    "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
   },
   "pin/reject/range_zero_step_literal/ir2c": {
@@ -1901,13 +1861,9 @@
    "verdict": "BADCODE",
    "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
   },
-  "pin/reject/str_count_arity/ir2c": {
-   "verdict": "SILENT",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
-  },
   "set/basic/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported expression: set"
   },
   "set/basic/pybuild": {
    "verdict": "REJECT",
@@ -1926,8 +1882,8 @@
    "why": "loud: NotImplementedError: call to unknown function '_builtin_sorted'"
   },
   "set/methods/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported expression: set"
   },
   "set/methods/pybuild": {
    "verdict": "REJECT",
@@ -1946,8 +1902,8 @@
    "why": "loud: NotImplementedError: method 'remove' is not supported on dynamic values"
   },
   "set/operations/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported expression: set"
   },
   "set/operations/pybuild": {
    "verdict": "REJECT",
@@ -1966,16 +1922,16 @@
    "why": "loud: NotImplementedError: call to unknown function '_builtin_sorted'"
   },
   "set/repr/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported expression: set"
   },
   "set/repr/rust": {
    "verdict": "REJECT",
    "why": "loud: silu-conv: unsupported in R2 milestone: eval expr: List([Str(\"set\"), List([List([Str(\"const\"), Int(1)]), List([Str(\"const\"), Int(2)]), List([Str(\"const\"), Int(3)])])])"
   },
   "set/strings/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported call: set"
   },
   "set/strings/pybuild": {
    "verdict": "REJECT",
@@ -1994,8 +1950,8 @@
    "why": "loud: NotImplementedError: call to unknown function '_builtin_sorted'"
   },
   "str/case_methods/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported method: .title"
   },
   "str/case_methods/pybuild": {
    "verdict": "REJECT",
@@ -2014,8 +1970,8 @@
    "why": "loud: NotImplementedError: method 'title' is not supported on dynamic values"
   },
   "str/comparison/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported call: max"
   },
   "str/comparison/pybuild": {
    "verdict": "REJECT",
@@ -2041,17 +1997,9 @@
    "verdict": "BADCODE",
    "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
   },
-  "str/encode/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
-  },
-  "str/escapes/rust": {
-   "verdict": "REJECT",
-   "why": "loud: silu-conv: unsupported in R2 milestone: len arg"
-  },
   "str/expandtabs/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported method: .expandtabs"
   },
   "str/expandtabs/pybuild": {
    "verdict": "REJECT",
@@ -2069,10 +2017,6 @@
    "verdict": "REJECT",
    "why": "loud: NotImplementedError: method 'expandtabs' is not supported on dynamic values"
   },
-  "str/format_method/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
-  },
   "str/fstring_basic/rust": {
    "verdict": "REJECT",
    "why": "loud: silu-conv: unsupported in R2 milestone: call arg type"
@@ -2080,10 +2024,6 @@
   "str/in_and_iteration/rust": {
    "verdict": "BADCODE",
    "why": "OPEN BUG (oracle): silu-conv emits IR that clang refuses instead of bailing"
-  },
-  "str/maketrans/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
   },
   "str/multibyte_index_slice/ir2c": {
    "verdict": "DIFF",
@@ -2094,16 +2034,12 @@
    "why": "loud: silu-conv: unsupported in R2 milestone: eval expr: Null"
   },
   "str/of_containers/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
-  },
-  "str/of_containers/rust": {
    "verdict": "REJECT",
-   "why": "loud: silu-conv: unsupported in R2 milestone: len arg"
+   "why": "loud: ir2c: ValueError: ir2c: unsupported call: repr"
   },
   "str/padding/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported method: .zfill"
   },
   "str/padding/pybuild": {
    "verdict": "REJECT",
@@ -2126,8 +2062,8 @@
    "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
   },
   "str/predicates/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported method: .isalnum"
   },
   "str/predicates/pybuild": {
    "verdict": "REJECT",
@@ -2146,8 +2082,8 @@
    "why": "loud: NotImplementedError: method 'isalnum' is not supported on dynamic values"
   },
   "str/removeprefix/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported method: .removeprefix"
   },
   "str/removeprefix/pybuild": {
    "verdict": "REJECT",
@@ -2166,8 +2102,8 @@
    "why": "loud: NotImplementedError: method 'removeprefix' is not supported on dynamic values"
   },
   "str/replace/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported method: .replace"
   },
   "str/replace/pybuild": {
    "verdict": "REJECT",
@@ -2186,8 +2122,8 @@
    "why": "loud: NotImplementedError: method 'replace' is not supported on dynamic values"
   },
   "str/search_family/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported method: .count"
   },
   "str/search_family/rust": {
    "verdict": "REJECT",
@@ -2202,8 +2138,8 @@
    "why": "loud: silu-conv: unsupported in R2 milestone: eval expr: Null"
   },
   "str/split_more/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported method: .rsplit"
   },
   "str/split_more/pybuild": {
    "verdict": "REJECT",
@@ -2222,8 +2158,8 @@
    "why": "loud: NotImplementedError: method 'rsplit' is not supported on dynamic values"
   },
   "str/strip_split_join/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: ir2c: ValueError: ir2c: unsupported method: .strip"
   },
   "str/strip_split_join/pybuild": {
    "verdict": "REJECT",
