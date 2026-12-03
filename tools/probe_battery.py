@@ -1,0 +1,1543 @@
+#!/usr/bin/env python3
+"""Probe battery: real Python programs on every Silu plane.
+
+The byte gates (ir/ll parity) prove the planes agree with each other, not
+that any of them is right. This tool runs each probe on CPython first and
+takes that run as the only source of the expected output, then on every
+Silu plane, and reports each (probe, plane) cell as one of:
+
+    MATCH    same exit code and stdout as the reference
+    REJECT   the plane refused the program before running it (compile error)
+    PANIC    ran, failed loudly after printing what the reference printed
+    SILENT   the reference raised, the plane exited 0
+    DIFF     ran, different bytes (or failed somewhere else)
+    BADCODE  the backend emitted code the system compiler refused
+    CRASH    killed by a signal
+    TIMEOUT  still running after RUN_TIMEOUT seconds
+
+A probe declares what its planes may do:
+
+    match    MATCH only
+    panic    MATCH or PANIC (documented divergences: CPython raises too)
+    reject   REJECT - a construct the compiled language does not support;
+             the interpreter may also answer like CPython or fail at run time
+    interp   the interpreter's output is the reference (Silu-only constructs)
+
+Everything outside that contract must be listed in
+tools/probe_battery_baseline.json, or it is a finding:
+
+  * a refusal (REJECT) explains itself - --update-baseline records the
+    compiler's message as the reason, which is the known-gap list;
+  * any other verdict (DIFF, SILENT, CRASH, ...) is a wrong byte or a
+    silent fallback: the entry needs a reason written by hand, and the
+    gate stays red on an entry that has none.
+
+A cell that got better shows up as STALE and its entry goes.
+
+The pinned programs come straight from the semantics gate
+(tests/test_semantics_vs_cpython.py), which runs them on two planes only;
+here they run on all six.
+
+    python3 tools/probe_battery.py                    # gate: exit 1 on findings
+    python3 tools/probe_battery.py -k str -p siluc1   # subset while debugging
+    python3 tools/probe_battery.py --update-baseline  # after a fix; annotate
+"""
+import argparse
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import textwrap
+from collections import Counter, namedtuple
+from concurrent.futures import ThreadPoolExecutor
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PY = sys.executable
+DEBUG = os.path.join(REPO, "reference", "rust", "target", "debug")
+BASELINE = os.path.join(REPO, "tools", "probe_battery_baseline.json")
+RUN_TIMEOUT = 30
+
+VERDICTS = ("MATCH", "REJECT", "PANIC", "SILENT", "DIFF", "BADCODE", "CRASH",
+            "TIMEOUT")
+ACCEPTED = {
+    "match": {"MATCH"},
+    "panic": {"MATCH", "PANIC"},
+    "reject": {"REJECT", "PANIC", "MATCH"},
+    "interp": {"MATCH"},
+}
+
+# key, kind, source, stdin
+Probe = namedtuple("Probe", "key kind src stdin")
+# verdict, one line of explanation
+Cell = namedtuple("Cell", "verdict detail")
+
+
+# ---------------------------------------------------------------- planes
+
+def _run(cmd, timeout, **kw):
+    """subprocess.run with capture, or None when it did not exit in time."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=timeout, **kw)
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def _last(text):
+    lines = [ln for ln in text.strip().split("\n") if ln.strip()]
+    return lines[-1][:200] if lines else ""
+
+
+def _diff(got, want):
+    gl, wl = got.split("\n"), want.split("\n")
+    for i in range(max(len(gl), len(wl))):
+        g = gl[i] if i < len(gl) else "<eof>"
+        w = wl[i] if i < len(wl) else "<eof>"
+        if g != w:
+            return f"line {i + 1}: got {g[:80]!r} want {w[:80]!r}"
+    return "same stdout, different exit code"
+
+
+def _executed(run, ref_rc, ref_out):
+    """Verdict of a program the plane did run."""
+    if run is None:
+        return Cell("TIMEOUT", f"no exit within {RUN_TIMEOUT}s")
+    if run.returncode < 0:
+        return Cell("CRASH", f"signal {-run.returncode} "
+                             f"after {len(run.stdout)} bytes of stdout; "
+                             + _last(run.stderr))
+    out, rc = run.stdout, run.returncode
+    if rc == ref_rc and out == ref_out:
+        return Cell("MATCH", "")
+    if rc == 0 and ref_rc == 0:
+        return Cell("MATCH", "") if out == ref_out else Cell("DIFF", _diff(out, ref_out))
+    if rc == 0:
+        return Cell("SILENT", "reference raised, plane exited 0; " + _last(run.stderr))
+    # Loud only in one shape: every line before the last equals the
+    # reference's output so far, and the last line is the explanation.
+    got, want = out.splitlines(keepends=True), ref_out.splitlines(keepends=True)
+    n = 0
+    while n < len(got) and n < len(want) and got[n] == want[n] and got[n].endswith("\n"):
+        n += 1
+    if got and n == len(got) - 1 and got[-1].strip():
+        return Cell("PANIC", got[-1].strip()[:200])
+    return Cell("DIFF", _diff(out, ref_out) + f"; exit {rc}")
+
+
+def _run_interp(path, stdin):
+    return _run([PY, "-m", "silu", "interpret", path], RUN_TIMEOUT + 120,
+                cwd=REPO, input=stdin)
+
+
+def plane_interpret(path, wd, stdin, ref_rc, ref_out):
+    run = _run_interp(path, stdin)
+    if (run is not None and run.returncode != 0
+            and not run.stdout.strip() and run.stderr.strip()):
+        return Cell("REJECT", _last(run.stderr))
+    return _executed(run, ref_rc, ref_out)
+
+
+def _compiled(build, run_cmd, stdin, ref_rc, ref_out):
+    """build() -> (status, detail): ok | REJECT | BADCODE."""
+    status, detail = build()
+    if status != "ok":
+        return Cell(status, detail)
+    return _executed(_run(run_cmd, RUN_TIMEOUT, input=stdin), ref_rc, ref_out)
+
+
+def _refused(run):
+    return run is None or run.returncode != 0
+
+
+def _reject_detail(run):
+    if run is None:
+        return "compiler did not exit"
+    return _last(run.stderr + "\n" + run.stdout)
+
+
+def _via_llvm(ll_text, wd, stdin, ref_rc, ref_out):
+    ll = os.path.join(wd, "p.ll")
+    bin_ = os.path.join(wd, "p")
+
+    def build():
+        with open(ll, "w") as h:
+            h.write(ll_text)
+        c = _run(["clang", "-O1", ll, "-lm", "-o", bin_], 300)
+        if _refused(c):
+            return "BADCODE", "clang: " + _reject_detail(c)
+        return "ok", ""
+
+    return _compiled(build, [bin_], stdin, ref_rc, ref_out)
+
+
+def plane_siluc(path, wd, stdin, ref_rc, ref_out):
+    bin_ = os.path.join(wd, "p")
+
+    def build():
+        r = _run([os.path.join(REPO, "siluc"), path, "-o", bin_], 600, cwd=REPO)
+        if _refused(r) or not os.path.exists(bin_):
+            return "REJECT", _reject_detail(r)
+        return "ok", ""
+
+    return _compiled(build, [bin_], stdin, ref_rc, ref_out)
+
+
+def plane_pybuild(path, wd, stdin, ref_rc, ref_out):
+    bin_ = os.path.join(wd, "p")
+
+    def build():
+        r = _run([PY, "-m", "silu", "build", path, "-o", bin_], 600, cwd=REPO)
+        if _refused(r) or not os.path.exists(bin_):
+            return "REJECT", _reject_detail(r)
+        return "ok", ""
+
+    return _compiled(build, [bin_], stdin, ref_rc, ref_out)
+
+
+def plane_siluc1(path, wd, stdin, ref_rc, ref_out):
+    src = open(path).read()
+    r = _run([os.path.join(REPO, "siluc1")], 600, input=src, cwd=REPO)
+    if _refused(r):
+        return Cell("REJECT", _reject_detail(r))
+    return _via_llvm(r.stdout, wd, stdin, ref_rc, ref_out)
+
+
+def plane_rust(path, wd, stdin, ref_rc, ref_out):
+    r = _run([os.path.join(DEBUG, "silu-conv"), path], 600, cwd=REPO)
+    if _refused(r):
+        return Cell("REJECT", _reject_detail(r))
+    return _via_llvm(r.stdout, wd, stdin, ref_rc, ref_out)
+
+
+IR2C_BIN = None
+
+
+def plane_ir2c(path, wd, stdin, ref_rc, ref_out):
+    ir_json = os.path.join(wd, "p.ir.json")
+    c_file = os.path.join(wd, "p.c")
+    bin_ = os.path.join(wd, "p")
+
+    def build():
+        gen = _run([PY, "-m", "silu", "ir", path, "--output", ir_json,
+                    "--format", "json"], 600, cwd=REPO)
+        if _refused(gen):
+            return "REJECT", _reject_detail(gen)
+        with open(ir_json) as h:
+            to_c = _run([IR2C_BIN], 300, input=h.read())
+        if _refused(to_c):
+            return "REJECT", "ir2c: " + _reject_detail(to_c)
+        with open(c_file, "w") as h:
+            h.write(to_c.stdout)
+        cc = _run(["clang", c_file, "-lm", "-o", bin_], 300)
+        if _refused(cc) or not os.path.exists(bin_):
+            return "BADCODE", "clang on ir2c output: " + _reject_detail(cc)
+        return "ok", ""
+
+    return _compiled(build, [bin_], stdin, ref_rc, ref_out)
+
+
+PLANES = {
+    "interpret": plane_interpret,
+    "siluc": plane_siluc,
+    "pybuild": plane_pybuild,
+    "siluc1": plane_siluc1,
+    "rust": plane_rust,
+    "ir2c": plane_ir2c,
+}
+
+
+# ---------------------------------------------------------------- probes
+
+def _probe(key, kind, src, stdin=None):
+    return Probe(key, kind, textwrap.dedent(src).lstrip("\n"), stdin)
+
+
+def _pinned():
+    """The semantics gate's programs, verbatim."""
+    path = os.path.join(REPO, "tests", "test_semantics_vs_cpython.py")
+    spec = importlib.util.spec_from_file_location("semantics_gate", path)
+    gate = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate)
+    # a program can be pinned twice (match AND interpreter) - the group is
+    # part of the key so both cells exist
+    return ([Probe(f"pin/match/{name}", "match", src, None)
+             for name, src in gate.MATCH_CPYTHON]
+            + [Probe(f"pin/panic/{name}", "panic", src, None)
+               for name, src, _before, _text in gate.MUST_PANIC]
+            + [Probe(f"pin/reject/{name}", "reject", src, None)
+               for name, src, _text in gate.MUST_REJECT]
+            + [Probe(f"pin/interp/{name}", "interp", src, None)
+               for name, src in gate.MATCH_INTERPRETER])
+
+
+EXPLORATORY = [
+    # --- strings
+    _probe("str/slice_and_index", "match", r'''
+        s = "hello world"
+        print(s[0], s[-1], s[0:5], s[6:], s[::-1], s[::2])
+        print(len(s), s[4:4], s[-100:100])
+    '''),
+    _probe("str/multibyte_index_slice", "match", r'''
+        s = "aé中"
+        print(len(s), s[1], s[2], s[-1], s[0:2], s[::-1])
+        for ch in s:
+            print(ch)
+    '''),
+    _probe("str/strip_split_join", "match", r'''
+        print("  hi  ".strip(), "xxhixx".strip("x"), "  a  ".lstrip(), "b  ".rstrip())
+        print("a,b,c".split(","), "a b  c".split(), "a,b,,c".split(","), "".split(","))
+        print("-".join(["x", "y", "z"]), "".join(["a", "b"]), ",".join([]))
+    '''),
+    _probe("str/case_methods", "match", r'''
+        print("aBc".upper(), "aBc".lower(), "hello world".title(), "hello".capitalize())
+        print("aB".swapcase(), "AbC".casefold())
+    '''),
+    _probe("str/predicates", "match", r'''
+        print("abc".isalpha(), "123".isdigit(), "abc123".isalnum(), "  ".isspace())
+        print("a b".islower(), "A".isupper(), "Abc".istitle(), "".isalpha(), "1.5".isdigit())
+        print("abc".startswith("ab"), "abc".endswith("bc"), "abc".startswith("B"), "".startswith(""))
+    '''),
+    _probe("str/search_family", "match", r'''
+        s = "abcabcabc"
+        print(s.count("abc"), s.count("bc"), s.count("zz"), s.find("cab"), s.find("zz"))
+        print(s.rfind("bc"), s.index("b", 2), s.find("b", 5), s.rfind("b", 0, 4))
+        print(s.startswith("abc", 3), s.endswith("abc", 0, 6), s.find("", 3), s.rfind("", 3, 5))
+    '''),
+    _probe("str/replace", "match", r'''
+        print("aaa".replace("a", "b"), "aaa".replace("a", "b", 2), "hello".replace("l", "L"))
+        print("abc".replace("zz", "y"), "abc".replace("", "-"), "ab".replace("a", ""))
+    '''),
+    _probe("str/padding", "match", r'''
+        print("7".zfill(3), "42".zfill(5), "-7".zfill(3), "hi".center(6, "*"))
+        print("hi".ljust(5, "."), "hi".rjust(5, "."), "hi".ljust(2), "x".center(4))
+    '''),
+    _probe("str/split_more", "match", r'''
+        print("a b c".rsplit(" ", 1), "a b c".split(" ", 1), "a,b,c".split(",", 1))
+        print("a\nb\nc".splitlines(), "a=b".partition("="), "a=b".rpartition("="))
+        print("a b".split(maxsplit=1), "aXbXc".split("X", -1))
+    '''),
+    _probe("str/removeprefix", "match", r'''
+        print("pre_x".removeprefix("pre_"), "x_suf".removesuffix("_suf"), "abc".removeprefix("zz"))
+    '''),
+    _probe("str/expandtabs", "match", r'''
+        print("a\tb".expandtabs(4), "a\tb".expandtabs(), "ab\tc".expandtabs(2))
+    '''),
+    _probe("str/comparison", "match", r'''
+        print("a" < "b", "abc" < "abd", "Z" < "a", "abc" == "abc", "" < "a", "ab" < "b")
+        print(max(["a", "b"]), min(["a", "b"]), "abc" <= "abc", "z" >= "a")
+    '''),
+    _probe("str/concat_repeat", "match", r'''
+        print("-" * 3, "ab" * 2, 3 * "ab", len("" * 5), "" * 3 == "")
+        s = "a" + "b" + "c"
+        s += "d"
+        s = s + "e"
+        print(s, len(s))
+    '''),
+    _probe("str/escapes", "match", r'''
+        print("a\tb", "a\nb", "q\"q", 'q\'q', "back\\slash", "cr\r")
+        print(len("\n"), ord("\n"), "\x41\101", "\u00e9")
+    '''),
+    _probe("str/ord_chr", "match", r'''
+        print(ord("a"), chr(98), ord("中"), chr(20013), chr(65) + "b")
+    '''),
+    _probe("str/format_method", "reject", r'''
+        print("{}-{}".format(1, "a"), "{1}{0}".format("a", "b"), "{:>5}".format("x"))
+    '''),
+    _probe("str/percent_format", "reject", r'''
+        print("%d %s" % (1, "a"), "%.2f" % 3.14159, "%05d" % 42)
+    '''),
+    _probe("str/fstring_basic", "match", r'''
+        x = 3
+        name = "ann"
+        print(f"x={x} twice={x * 2} name={name} expr={'a' + 'b'} bool={x > 2}")
+        print(f"nested {name.upper()} and {x + 1}")
+    '''),
+    _probe("str/fstring_repr_spec", "reject", r'''
+        x = "a"
+        print(f"{x!r}", f"{3.14159:.2f}", f"{x=}", f"{7:03d}")
+    '''),
+    _probe("str/in_and_iteration", "match", r'''
+        s = "banana"
+        print("an" in s, "zz" in s, "zz" not in s, "" in s)
+        total = 0
+        for ch in s:
+            if ch == "a":
+                total += 1
+        print(total)
+    '''),
+    _probe("str/encode", "reject", r'''
+        print("A".encode(), "é".encode("utf-8"), len("é".encode()))
+    '''),
+    _probe("str/maketrans", "reject", r'''
+        print("abc".translate(str.maketrans("abc", "xyz")), "abc".translate({97: "1"}))
+    '''),
+    _probe("str/conversions", "match", r'''
+        print(str(3), str(3.5), str(True), str(None), str(7) + str(8))
+        print(int("42"), int("-7"), int("  12 "), float("2.5"), float("-1e3"), int("3") + 1)
+    '''),
+    _probe("str/of_containers", "match", r'''
+        xs = [1, 2]
+        t = (1,)
+        d = {"a": 1}
+        print(str(xs), str(t), str(d), len(str(d)), str(xs) == "[1, 2]")
+        print(repr(xs), repr(t), repr(d), repr("a"), repr(1.5), repr(None))
+    '''),
+    _probe("str/unicode_case", "match", r'''
+        print("é".isalpha(), "ß".lower(), "ß".upper(), "É".lower(), "中".isdigit(), "٣".isdigit())
+    '''),
+    # --- numbers
+    _probe("int/arithmetic", "match", r'''
+        print(7 + 3, 7 - 3, 7 * 3, 7 // 3, 7 % 3, 2 ** 10, 2 ** 0, 0 ** 0)
+        print(-7 // 2, -7 % 2, 7 // -2, 7 % -2, -7 // -2, -7 % -2)
+        print(abs(-9), divmod(7, 3), divmod(-7, 3), 10 - 4 - 3, 2 + 3 * 4, (2 + 3) * 4)
+    '''),
+    _probe("int/unary_and_pow_precedence", "match", r'''
+        print(-2 ** 2, (-2) ** 2, 2 ** 3 ** 2, -3 // 2, -(3 // 2), 5 - -3, not 1 == 2)
+        print(-(2 ** 2), - - -1, +7, 2 ** 62)
+    '''),
+    _probe("int/i64_edges", "match", r'''
+        big = 9223372036854775807
+        small = -9223372036854775808
+        print(big, big - 1, small, big // 2, big % 7, 1 << 62)
+    '''),
+    _probe("int/bitwise", "match", r'''
+        print(5 & 3, 5 | 3, 5 ^ 3, 1 << 10, 1024 >> 3, -1 >> 1, -8 >> 2, -1 & 0xFF)
+        print(-1 >> 62, 1 << 7, 3 ^ 5 ^ 3, 0xFF & 0x0F, -5 & 3)
+    '''),
+    _probe("int/literals", "match", r'''
+        print(0x1F, 0o17, 0b101, 1_000_000, 0xFF, 0X10, 0B11, 0O17, 1_2_3)
+    '''),
+    _probe("int/comparisons", "match", r'''
+        x = 5
+        print(1 < x < 10, 10 < x < 20, x == 5, x != 5, 3 <= 3, 4 >= 5, 1 == 1.0)
+        print(0 == False, 1 == True, 2 > 1 > 0 > -1, "a" == "a" == "a")
+    '''),
+    _probe("int/bool_as_int", "match", r'''
+        print(True + True, True * 3, False * 7, int(True), int(False), True - 1)
+        print(True & True, True | False, True ^ True, bool(0), bool(1), bool(-1))
+    '''),
+    _probe("float/arithmetic", "match", r'''
+        print(1.5 + 2.25, 1.5 * 2, 7 / 2, 7.0 // 2, 7.5 % 2, 2 ** 0.5, 1e3, 2.5e-2)
+        print(1.0 / 3.0, 10.0 / 4, 3.0 ** 2, 8.0 ** (1.0 / 3), 0.0 / 5, 4.0 ** 0.5)
+    '''),
+    _probe("float/repr", "match", r'''
+        print(0.1 + 0.2, 1 / 3, 100.0, 1e20, 1e-5, -0.0, 1.0, 2.0 ** 53, 0.1 * 3)
+        print(1e16, 1e15, 123456789.123, 0.5, 2.5, 1 / 7, 1e308 * 10)
+    '''),
+    _probe("float/int_mix", "match", r'''
+        print(1 + 2.0, 3 * 0.5, 7 / 2 == 3.5, 2.0 == 2, 1.5 // 1, int(2.9), int(-2.9))
+        print(round(2.5), round(3.5), round(2.675, 2), round(7 / 2), round(2.5, 0), float(7))
+    '''),
+    _probe("float/comparison_and_bool", "match", r'''
+        print(0.1 + 0.2 == 0.3, 1.0 <= 1, 2.5 > 2, 0.0 == -0.0, 1e-9 < 1e-8, 3.0 != 3)
+        print(bool(0.0), bool(0.5), bool(""), bool([1]), bool([]), bool("a"), bool(None))
+    '''),
+    _probe("float/special_values", "match", r'''
+        print(1.0 / 3 * 3, 1e-320, float("inf"), float("-inf"), 1e308 * 10, -1.0 / 3.0)
+    '''),
+    _probe("float/pow_overflow", "panic", r'''
+        print("before")
+        print(2.0 ** 1024)
+    '''),
+    # --- builtins
+    _probe("builtins/min_max_abs", "match", r'''
+        print(min(3, 1, 2), max(3, 1, 2), abs(-5), abs(5), abs(-2.5), min([4, 2, 9]))
+        print(max([4, 2, 9]), min(2.5, 2), max("a", "b"), min(1, 2, 3, -4))
+    '''),
+    _probe("builtins/sum", "match", r'''
+        print(sum([1, 2, 3]), sum([1, 2], 10), sum([]), sum((1, 2)), sum([1.5, 2.5]))
+        print(sum(range(5)), sum([True, True, False]), sum([1], 2.5))
+    '''),
+    _probe("builtins/sorted", "match", r'''
+        xs = [3, 1, 2]
+        print(sorted(xs), sorted(xs, reverse=True), xs, sorted([]))
+        print(sorted(["b", "a"]), sorted([2.5, 1]), sorted([3, 1, 2], reverse=True))
+    '''),
+    _probe("builtins/sorted_key", "reject", r'''
+        ws = ["bb", "a", "ccc"]
+        print(sorted(ws, key=len), sorted(ws, key=len, reverse=True))
+    '''),
+    _probe("builtins/enumerate", "match", r'''
+        names = ["a", "b", "c"]
+        for i, n in enumerate(names):
+            print(i, n)
+        for i, n in enumerate(names, 10):
+            print(i, n)
+        print(list(enumerate(names)))
+    '''),
+    _probe("builtins/zip", "match", r'''
+        for a, b in zip([1, 2, 3], ["x", "y"]):
+            print(a, b)
+        print(list(zip([1, 2], "ab")))
+    '''),
+    _probe("builtins/map_filter", "reject", r'''
+        def double(x):
+            return x * 2
+        print(list(map(double, [1, 2, 3])), list(filter(lambda x: x > 1, [1, 2, 3])))
+    '''),
+    _probe("builtins/reversed", "reject", r'''
+        for x in reversed([1, 2, 3]):
+            print(x)
+    '''),
+    _probe("builtins/range_family", "match", r'''
+        print(list(range(5, 0, -1)), list(range(0, 10, 3)), list(range(-3, 3)), len(range(3)))
+        print(list(range(3)), list(range(0)), list(range(7, 7)), sum(range(1, 101)))
+    '''),
+    _probe("builtins/type_check", "match", r'''
+        print(isinstance(1, int), isinstance("a", str), isinstance([1], list), isinstance((1,), tuple))
+        print(isinstance(1.5, float), isinstance(True, bool), isinstance(True, int))
+        print(type(1) == int, type("a") == str, type([]) == list, type(()) == tuple)
+    '''),
+    _probe("builtins/any_all", "match", r'''
+        print(any([0, 0, 1]), all([1, 1, 0]), any([]), all([]), any(""), all([True, 1]))
+    '''),
+    _probe("builtins/hex_oct_bin", "match", r'''
+        print(hex(255), oct(8), bin(5), hex(-16), pow(2, 10), pow(2, 10, 100))
+    '''),
+    _probe("builtins/len_family", "match", r'''
+        print(len("abc"), len([1, 2]), len((1,)), len({"a": 1}), len({1, 2}), len(""))
+    '''),
+    # --- lists
+    _probe("list/basic", "match", r'''
+        xs = [1, 2, 3]
+        print(xs, len(xs), xs[0], xs[-1], xs[1] + xs[2], xs[-3])
+        ys = []
+        print(ys, len(ys), bool(ys))
+        zs = [0] * 4
+        print(zs)
+    '''),
+    _probe("list/methods", "match", r'''
+        xs = [3, 1]
+        xs.append(4)
+        xs.insert(0, 9)
+        xs.remove(1)
+        xs.sort()
+        print(xs, xs.index(4), xs.count(3))
+        xs.reverse()
+        print(xs, xs.index(9), xs.count(100))
+        xs.extend([7, 8])
+        print(xs)
+    '''),
+    _probe("list/pop_del_clear", "match", r'''
+        xs = [1, 2, 3, 4]
+        print(xs.pop(), xs.pop(0), xs)
+        del xs[1]
+        print(xs)
+        xs.clear()
+        print(xs, len(xs))
+    '''),
+    _probe("list/slices", "match", r'''
+        xs = list(range(8))
+        print(xs[1:4], xs[:3], xs[5:], xs[-3:], xs[::2], xs[::-1], xs[6:2:-1])
+        print(xs[-2:-5:-1], xs[100:], xs[:100], xs[-100:2], xs[3:3])
+    '''),
+    _probe("list/slice_assignment", "match", r'''
+        xs = [1, 2, 3, 4, 5]
+        xs[1:3] = [9]
+        print(xs)
+        xs[:] = [7, 7]
+        print(xs)
+        xs[0:0] = [0]
+        print(xs)
+    '''),
+    _probe("list/concat_repeat_extend", "match", r'''
+        a = [1, 2]
+        b = [3]
+        c = a + b
+        d = a * 2
+        print(a, b, c, d, a + [], [0] + a)
+        e = [1]
+        e += [2, 3]
+        print(e)
+    '''),
+    _probe("list/nested", "match", r'''
+        m = [[1, 2], [3, 4]]
+        print(m, m[1][0], len(m), len(m[0]), m[0][1] + m[1][1])
+        m[1].append(5)
+        print(m)
+    '''),
+    _probe("list/comprehension", "match", r'''
+        xs = [x * x for x in range(5)]
+        ys = [x for x in xs if x % 2 == 0]
+        zs = [x + y for x in [1, 2] for y in [10, 20]]
+        print(xs, ys, zs, [c for c in "abc"], [i for i in range(10) if i % 3 == 0])
+    '''),
+    _probe("list/unpack", "match", r'''
+        a, b, c = [1, 2, 3]
+        a, b = b, a
+        print(a, b, c)
+        (x, y) = (3, 4)
+        p, q = "hi"
+        print(x, y, p, q)
+    '''),
+    _probe("list/star_unpack", "reject", r'''
+        a, *rest = [1, 2, 3]
+        first, *middle, last = range(5)
+        print(a, rest, first, middle, last)
+    '''),
+    _probe("list/membership", "match", r'''
+        xs = [1, 2, 3]
+        print(2 in xs, 5 in xs, 5 not in xs, [1] in [[1], 2], 1.0 in xs, True in xs)
+    '''),
+    _probe("list/comparison", "match", r'''
+        print([1, 2] == [1, 2], [1, 2] < [1, 3], [1, 2] < [1, 2, 0], [2] > [1, 9])
+        print([1, 2] != [1, 2], [] < [0], [1, 2] <= [1, 2], ["a"] < ["b"])
+    '''),
+    _probe("list/aliasing", "match", r'''
+        a = [1, 2]
+        b = a
+        b.append(3)
+        print(a, b)
+        c = a[:]
+        c.append(4)
+        print(a, c)
+        d = list(a)
+        d.append(5)
+        print(a, d, len(d))
+    '''),
+    _probe("list/typed_int", "match", r'''
+        xs: list[int] = [3, 1, 2]
+        xs.append(4)
+        xs[0] = 9
+        total = 0
+        for x in xs:
+            total += x
+        print(xs, total, len(xs), xs[1:])
+    '''),
+    _probe("list/typed_str", "match", r'''
+        names: list[str] = ["b", "a"]
+        names.append("c")
+        print(names, len(names), names[1], "a" in names)
+        for n in names:
+            print(n, len(n))
+        print(",".join(names))
+    '''),
+    _probe("list/typed_float", "match", r'''
+        xs: list[float] = [1.5, 2.5]
+        xs.append(0.5)
+        t = 0.0
+        for x in xs:
+            t += x
+        print(xs, t)
+    '''),
+    # --- dicts
+    _probe("dict/basic", "match", r'''
+        d = {"a": 1, "b": 2}
+        print(d["a"], d.get("b"), d.get("z"), len(d))
+        d["c"] = 3
+        d["a"] = 10
+        print(d, d["a"], len(d), "b" in d, "z" in d, "z" not in d)
+    '''),
+    _probe("dict/iteration_order", "match", r'''
+        d = {"b": 2, "a": 1, "c": 3}
+        for k in d:
+            print(k, d[k])
+        d["a"] = 9
+        for k in d:
+            print(k, d[k])
+        print(list(d), list(d.keys()))
+    '''),
+    _probe("dict/items_values", "match", r'''
+        d = {"a": 1, "b": 2}
+        for k, v in d.items():
+            print(k, v)
+        print(list(d.values()), sorted(d.keys()))
+    '''),
+    _probe("dict/int_keys", "match", r'''
+        d = {1: "a", 2: "b"}
+        d[3] = "c"
+        print(d[1], d[2], d.get(4), 2 in d, 9 in d, d.get(2), len(d))
+        print(list(d), d)
+    '''),
+    _probe("dict/nested", "match", r'''
+        d = {"a": {"b": 1}}
+        print(d["a"]["b"], len(d), len(d["a"]))
+        d["a"]["c"] = 2
+        print(d["a"])
+    '''),
+    _probe("dict/delete", "match", r'''
+        d = {"a": 1, "b": 2}
+        del d["a"]
+        print(len(d), "a" in d, "b" in d, d)
+        d = {}
+        print(d, len(d), bool(d))
+    '''),
+    _probe("dict/methods", "match", r'''
+        d = {"a": 1, "b": 2}
+        print(d.pop("a"), d.pop("zz", 9), d.setdefault("c", 3), d.setdefault("b", 7))
+        print(d)
+        d.update({"d": 4, "e": 5})
+        print(d, len(d))
+        d.clear()
+        print(d, len(d))
+    '''),
+    _probe("dict/comprehension", "match", r'''
+        d = {k: k * k for k in range(4)}
+        print(d, len(d), d[3])
+    '''),
+    _probe("dict/comprehension_unpack", "reject", r'''
+        e = {v: k for k, v in {"a": 1, "b": 2}.items()}
+        print(e)
+    '''),
+    _probe("dict/equality", "match", r'''
+        print({"a": 1} == {"a": 1}, {"a": 1} == {"a": 2}, {} == {}, {"a": 1} == {"b": 1})
+        print({"a": 1, "b": 2} == {"b": 2, "a": 1}, {"a": [1]} == {"a": [1]}, {"a": 1} == [1])
+    '''),
+    _probe("dict/list_values", "match", r'''
+        d = {"a": [1, 2]}
+        d["a"].append(3)
+        print(d["a"], d)
+        d["b"] = []
+        d["b"].append(0)
+        print(d)
+    '''),
+    _probe("dict/typed_str_int", "match", r'''
+        d: dict[str, int] = {"a": 1}
+        d["b"] = 2
+        d["a"] += 10
+        print(d["a"], d["b"], len(d), "a" in d)
+        total = 0
+        for k in d:
+            total += d[k]
+        print(total, d.get("a", 0), d.get("zz", 7))
+    '''),
+    _probe("dict/typed_int_str", "match", r'''
+        d: dict[int, str] = {1: "a"}
+        d[2] = "b"
+        for k in d:
+            print(k, d[k])
+        print(d[1] + d[2], len(d), d.get(3, "none"))
+    '''),
+    _probe("dict/typed_get_one_arg", "match", r'''
+        d: dict[str, int] = {"a": 1}
+        print(d.get("a"), d.get("z"))
+    '''),
+    _probe("dict/delete_during_iteration", "panic", r'''
+        d = {"a": 1, "b": 2, "c": 3}
+        print("start")
+        for k in d:
+            del d[k]
+    '''),
+    _probe("dict/insert_during_iteration", "panic", r'''
+        d = {"a": 1, "b": 2}
+        print("start")
+        for k in d:
+            d[k + "x"] = 1
+        print("done", len(d))
+    '''),
+    _probe("dict/tuple_key", "reject", r'''
+        d = {(1, 2): "p"}
+        d[(3, 4)] = "q"
+        print(d[(1, 2)], d[(3, 4)], (1, 2) in d)
+    '''),
+    # --- sets
+    _probe("set/basic", "match", r'''
+        s = {3, 1, 2, 1}
+        print(len(s), sorted(s), 1 in s, 9 in s, 9 not in s)
+        t = set()
+        t.add(5)
+        t.add(5)
+        print(len(t), sorted(t), bool(t), bool(set()))
+    '''),
+    _probe("set/operations", "match", r'''
+        a = {1, 2, 3}
+        b = {2, 3, 4}
+        print(sorted(a | b), sorted(a & b), sorted(a - b), sorted(a ^ b), sorted(b - a))
+        print(a == {3, 2, 1}, a == b, {1} < a, a <= a, {1, 5} > a)
+    '''),
+    _probe("set/methods", "match", r'''
+        s = {1, 2}
+        s.add(2)
+        s.add(3)
+        s.discard(9)
+        s.remove(1)
+        print(len(s), sorted(s))
+        s.update([4, 5])
+        print(sorted(s))
+        s.clear()
+        print(s, len(s))
+    '''),
+    _probe("set/strings", "match", r'''
+        s = set("banana")
+        print(sorted(s), len(s), "a" in s, "z" in s)
+        print(sorted(set(["b", "a"]) | set(["c"])), sorted(set("abc") & set("bcd")))
+    '''),
+    _probe("set/repr", "match", r'''
+        print({1, 2, 3}, {"a"}, set())
+    '''),
+    # --- tuples
+    _probe("tuple/basic", "match", r'''
+        t = (1, "a", 3.0)
+        print(t, len(t), t[1], t[-1], t[0:2], t[::-1])
+        print((), (1,), (1, 2) + (3,), (1,) * 3, 2 * (1, 2))
+        print((1, 2) == (1, 2), (1,) == (1, 2), (1, 2) == [1, 2], (1,) < (2,))
+    '''),
+    _probe("tuple/packing_unpacking", "match", r'''
+        a, b = 1, 2
+        a, b = b, a
+        print(a, b)
+        t = 1, 2
+        x, y = t
+        print(t, x, y, (x, y) == (1, 2))
+    '''),
+    _probe("tuple/function_returns", "match", r'''
+        def minmax(xs):
+            lo = xs[0]
+            hi = xs[0]
+            for x in xs:
+                if x < lo:
+                    lo = x
+                if x > hi:
+                    hi = x
+            return lo, hi
+        lo, hi = minmax([4, 1, 9, 3])
+        print(lo, hi, minmax([2]))
+    '''),
+    _probe("tuple/nested_containers", "match", r'''
+        pairs = [(1, "a"), (2, "b")]
+        print(pairs[0][1], pairs[1], len(pairs))
+        for n, s in pairs:
+            print(n, s)
+    '''),
+    # --- control flow
+    _probe("flow/while_break_continue", "match", r'''
+        i = 0
+        while True:
+            i += 1
+            if i % 2 == 0:
+                continue
+            if i > 7:
+                break
+            print(i)
+        print("after", i)
+    '''),
+    _probe("flow/for_else", "match", r'''
+        for i in range(5):
+            if i == 9:
+                break
+        else:
+            print("no break")
+        for i in range(5):
+            if i == 2:
+                print("break at", i)
+                break
+        else:
+            print("unreachable")
+        print("end")
+    '''),
+    _probe("flow/while_else", "match", r'''
+        i = 0
+        while i < 3:
+            i += 1
+        else:
+            print("loop finished", i)
+        while True:
+            break
+        else:
+            print("unreachable")
+    '''),
+    _probe("flow/nested_loops_break", "match", r'''
+        found = 0
+        for i in range(4):
+            for j in range(4):
+                if i * j == 6:
+                    found = i * 10 + j
+                    break
+            if found:
+                break
+        print(found)
+    '''),
+    _probe("flow/if_elif_else", "match", r'''
+        for x in [-1, 0, 1, 5, 100]:
+            if x < 0:
+                print("neg", x)
+            elif x == 0:
+                print("zero")
+            elif x < 10:
+                if x % 2 == 0:
+                    print("small even", x)
+                else:
+                    print("small odd", x)
+            else:
+                print("big", x)
+    '''),
+    _probe("flow/ternary", "match", r'''
+        x = 5
+        y = "big" if x > 3 else "small"
+        z = 1 if x == 1 else 2 if x == 2 else 3
+        print(y, z, "a" if [] else "b", 0 or 1 if True else 2)
+    '''),
+    _probe("flow/match_int", "match", r'''
+        for x in [0, 1, 2, 9]:
+            match x:
+                case 0:
+                    print("zero")
+                case 1:
+                    print("one")
+                case 2:
+                    print("two")
+                case _:
+                    print("many", x)
+    '''),
+    _probe("flow/match_or_pattern", "reject", r'''
+        for x in [1, 2, 3]:
+            match x:
+                case 1 | 2:
+                    print("small")
+                case _:
+                    print("big")
+    '''),
+    _probe("flow/pass_and_none_function", "match", r'''
+        def nothing():
+            pass
+        x = 1
+        if x == 2:
+            pass
+        else:
+            print("else")
+        print(nothing())
+    '''),
+    _probe("flow/raise_valueerror", "panic", r'''
+        print("before")
+        raise ValueError("boom")
+    '''),
+    _probe("flow/raise_systemexit", "panic", r'''
+        print("bye")
+        raise SystemExit(3)
+    '''),
+    _probe("flow/try_except", "reject", r'''
+        try:
+            x = 1 / 0
+        except ZeroDivisionError:
+            print("caught")
+        finally:
+            print("finally")
+    '''),
+    _probe("flow/assert", "reject", r'''
+        assert 1 == 1, "math broke"
+        print("ok")
+    '''),
+    _probe("flow/walrus", "reject", r'''
+        n = 10
+        while (m := n - 1) > 5:
+            n = m
+        print(n)
+    '''),
+    _probe("flow/global_stmt", "reject", r'''
+        g = 1
+        def bump():
+            global g
+            g += 1
+        bump()
+        print(g)
+    '''),
+    _probe("flow/nonlocal_stmt", "reject", r'''
+        def outer():
+            n = 0
+            def inner():
+                nonlocal n
+                n += 1
+            inner()
+            return n
+        print(outer())
+    '''),
+    _probe("flow/with_statement", "reject", r'''
+        with open("/dev/null") as f:
+            print("opened")
+    '''),
+    _probe("flow/import_statement", "reject", r'''
+        import math
+        print(math.sqrt(16.0), math.floor(2.7), math.pi)
+    '''),
+    _probe("flow/docstring", "reject", r'''
+        """Module docstring."""
+        def f():
+            """Function docstring."""
+            return 1
+        print(f())
+    '''),
+    _probe("flow/semicolons", "reject", r'''
+        a = 1; b = 2; print(a + b)
+    '''),
+    _probe("flow/chained_assignment", "match", r'''
+        a = b = 7
+        print(a, b)
+    '''),
+    _probe("flow/chained_unpack", "reject", r'''
+        x, y = z = (1, 2)
+        print(x, y, z)
+    '''),
+    _probe("flow/short_circuit_calls", "match", r'''
+        def yes():
+            print("yes")
+            return True
+        def no():
+            print("no")
+            return False
+        print(yes() or no())
+        print(no() and yes())
+        print(no() or yes())
+        print(yes() and no())
+    '''),
+    # --- functions
+    _probe("func/default_args", "match", r'''
+        def f(a, b=2, c=3):
+            return a + b + c
+        print(f(1), f(1, 9), f(1, c=9), f(1, 2, 3), f(c=1, a=1))
+    '''),
+    _probe("func/keyword_call", "match", r'''
+        def sub(a, b):
+            return a - b
+        print(sub(5, 2), sub(b=2, a=5), sub(a=5, b=2))
+    '''),
+    _probe("func/varargs", "reject", r'''
+        def f(*args, **kw):
+            return len(args) + len(kw)
+        print(f(1, 2, x=3))
+    '''),
+    _probe("func/lambda", "reject", r'''
+        sq = lambda x: x * x
+        print(sq(4), (lambda a, b=1: a + b)(2))
+    '''),
+    _probe("func/positional_only", "reject", r'''
+        def f(a, /, b):
+            return a - b
+        print(f(5, b=2))
+    '''),
+    _probe("func/nested_no_capture", "match", r'''
+        def outer(n):
+            def double(x):
+                return x * 2
+            def triple(x):
+                return x * 3
+            return double(n) + triple(n)
+        print(outer(4))
+    '''),
+    _probe("func/closure_capture", "reject", r'''
+        def counter():
+            n = 0
+            def inc():
+                return n + 1
+            return inc()
+        print(counter())
+    '''),
+    _probe("func/annotations", "match", r'''
+        def f(a: int, b: int) -> int:
+            return a + b
+        def g(s: str, n: int) -> str:
+            return s * n
+        print(f(2, 3), g("ab", 2))
+    '''),
+    _probe("func/recursion", "match", r'''
+        def fib(n):
+            if n < 2:
+                return n
+            return fib(n - 1) + fib(n - 2)
+        def is_even(n):
+            if n == 0:
+                return True
+            return is_odd(n - 1)
+        def is_odd(n):
+            if n == 0:
+                return False
+            return is_even(n - 1)
+        print(fib(15), is_even(10), is_odd(7))
+    '''),
+    _probe("func/generator", "reject", r'''
+        def g():
+            yield 1
+            yield 2
+        for x in g():
+            print(x)
+    '''),
+    _probe("func/decorator", "reject", r'''
+        def shout(fn):
+            def w():
+                return fn().upper()
+            return w
+        @shout
+        def hi():
+            return "hi"
+        print(hi())
+    '''),
+    _probe("func/early_return", "match", r'''
+        def classify(n):
+            if n < 0:
+                return "neg"
+            if n == 0:
+                return "zero"
+            return "pos"
+        def find(xs, target):
+            for i in range(len(xs)):
+                if xs[i] == target:
+                    return i
+            return -1
+        print(classify(-5), classify(0), classify(9), find([1, 2, 3], 9))
+    '''),
+    _probe("func/function_as_value", "match", r'''
+        def sq(x):
+            return x * x
+        def apply(fn, v):
+            return fn(v)
+        f = sq
+        print(f(4), apply(sq, 5))
+    '''),
+    _probe("func/implicit_none", "match", r'''
+        def maybe(x):
+            if x:
+                return 1
+        print(maybe(1), maybe(0))
+    '''),
+    _probe("func/string_params", "match", r'''
+        def shout(s):
+            return s + "!"
+        def twice(s):
+            return s + s
+        def greet(name):
+            return "hi " + name
+        print(shout("a"), twice("ab"), greet("bo"))
+        print(shout(twice("x")), greet(shout("y")))
+    '''),
+    _probe("func/list_params", "match", r'''
+        def total(xs):
+            s = 0
+            for x in xs:
+                s += x
+            return s
+        def with_item(xs, v):
+            ys = list(xs)
+            ys.append(v)
+            return ys
+        a = [1, 2, 3]
+        print(total(a), with_item(a, 4), a)
+    '''),
+    _probe("func/typed_container_params", "match", r'''
+        def total(xs: list[int]) -> int:
+            s = 0
+            for x in xs:
+                s += x
+            return s
+        def lookup(d: dict[str, int], k: str) -> int:
+            return d[k]
+        print(total([1, 2, 3]), total([]), lookup({"a": 1}, "a"))
+    '''),
+    _probe("func/recursive_local_containers", "match", r'''
+        def depth(xs):
+            d = 0
+            for x in xs:
+                if isinstance(x, list):
+                    d = max(d, depth(x) + 1)
+            return d
+        print(depth([1, [2, [3, [4]]], 5]), depth([]))
+    '''),
+    # --- classes
+    _probe("class/init_and_methods", "match", r'''
+        class P:
+            def __init__(self, x, name):
+                self.x = x
+                self.name = name
+            def bump(self):
+                self.x += 1
+                return self.x
+            def greet(self):
+                return "hi " + self.name
+        p = P(1, "a")
+        print(p.x, p.name, p.bump(), p.greet())
+        q = P(5, "b")
+        print(q.bump(), p.x, q.x)
+    '''),
+    _probe("class/class_attrs", "match", r'''
+        class C:
+            kind = "c"
+            count = 0
+        print(C.kind, C.count, C().kind)
+    '''),
+    _probe("class/inheritance", "match", r'''
+        class A:
+            def __init__(self, x):
+                self.x = x
+            def name(self):
+                return "A"
+        class B(A):
+            def name(self):
+                return "B"
+        b = B(1)
+        print(b.x, b.name(), isinstance(b, A), isinstance(b, B))
+    '''),
+    _probe("class/staticmethod_classmethod", "match", r'''
+        class M:
+            @staticmethod
+            def add(a, b):
+                return a + b
+            @classmethod
+            def make(cls):
+                return cls()
+        print(M.add(2, 3), type(M.make()).__name__)
+    '''),
+    _probe("class/dunder", "match", r'''
+        class V:
+            def __init__(self, x):
+                self.x = x
+            def __add__(self, o):
+                return V(self.x + o.x)
+            def __repr__(self):
+                return "V(" + str(self.x) + ")"
+        print(V(1) + V(2), V(3))
+    '''),
+    _probe("class/record_typed_lists", "interp", r'''
+        class Rec:
+            name: str
+            ret: str
+        xs: list[Rec] = []
+        xs.append(Rec("a", "x"))
+        xs.append(Rec("b", "y"))
+        for r in xs:
+            print(r.name, r.ret)
+        xs[0].name = "z"
+        print(xs[0].name)
+    '''),
+    _probe("class/record_methods", "interp", r'''
+        class C:
+            x: int
+            def get(self) -> int:
+                return self.x * 2
+        c = C(3)
+        print(c.get(), c.x)
+        c.x = 5
+        print(c.get())
+    '''),
+    _probe("class/record_ctor_keywords", "interp", r'''
+        class P:
+            x: int = 0
+            y: int = 0
+        print(P(y=5).x, P(y=5).y, P(7).x, P(7).y)
+    '''),
+    # --- I/O
+    _probe("io/print_sep_end", "match", r'''
+        print("a", "b", sep="-")
+        print("x", end="")
+        print("y", end="!\n")
+        print(1, 2.5, "s", [1], None, sep=" | ")
+        print()
+        print("empty line above")
+    '''),
+    _probe("io/print_reprs", "match", r'''
+        print([1, "a", 2.5, True, None], {"k": [1, (2,)]}, [(1, 2), ("a",)])
+        print("", "a b", 'q"q', "q'q", "b'th", "ta\tb", "nl\nnl", "back\\slash")
+        print(-0.0, 1e100, 1.5e-7, 123456789012345678.0, 0.1 + 0.2, 3.0)
+    '''),
+    _probe("io/print_args_evaluated_first", "match", r'''
+        xs = [1]
+        print(xs, xs.append(2), xs)
+        d = {}
+        print(d, d.setdefault("a", 1), d)
+    '''),
+    _probe("io/input", "match", r'''
+        name = input()
+        n = int(input())
+        print("hello", name, n * 2)
+    ''', stdin="ann\n21\n"),
+    _probe("io/input_split", "match", r'''
+        line = input()
+        parts = line.split()
+        print(len(parts), parts[0], int(parts[1]) + 1)
+    ''', stdin="a 41\n"),
+    # --- misc
+    _probe("misc/typed_locals", "match", r'''
+        x: int = 5
+        y: float = 2.5
+        s: str = "a"
+        xs: list[int] = [1]
+        d: dict[str, int] = {"a": 1}
+        print(x, y, s, xs, d)
+        x += 1
+        s += "b"
+        xs.append(2)
+        d["b"] = 2
+        print(x, s, xs, d)
+    '''),
+    _probe("misc/global_read_from_function", "match", r'''
+        g = 5
+        def f():
+            return g + 1
+        print(f())
+        g = 10
+        print(f())
+    '''),
+    _probe("misc/reassign_types", "match", r'''
+        x = 1
+        x = "a"
+        x = [1, 2]
+        x = 3.5
+        print(x)
+        y = [1]
+        y = "s"
+        print(y, len(y))
+    '''),
+    _probe("misc/identity_is", "match", r'''
+        a = [1]
+        b = a
+        n = 1
+        m = 1
+        o = 2
+        print(a is b, a is [1], None is None, n is m, n is o)
+    '''),
+    _probe("flow/del_local_name", "match", r'''
+        x = 1
+        y = 2
+        del x
+        print(y)
+    '''),
+    _probe("flow/del_name_then_use", "panic", r'''
+        x = 1
+        del x
+        print("before")
+        print(x)
+    '''),
+    _probe("func/annotated_str_repeat", "match", r'''
+        def rep(s: str, n: int) -> str:
+            return s * n
+        print(rep("ab", 3), rep("x", 2))
+    '''),
+    _probe("func/annotated_int_params", "match", r'''
+        def add(a: int, b: int) -> int:
+            return a + b
+        print(add(2, 3), add(a=1, b=2))
+    '''),
+    _probe("misc/del_statement", "match", r'''
+        x = 1
+        y = 2
+        del x
+        print(y)
+    '''),
+    _probe("misc/name_error", "panic", r'''
+        print("before")
+        print(nope)
+    '''),
+    _probe("misc/zero_division_float", "panic", r'''
+        a = 1
+        b = 0
+        print("before")
+        print(a / b)
+    '''),
+    _probe("misc/zero_division_int", "panic", r'''
+        a = 1
+        b = 0
+        print("before")
+        print(a // b)
+    '''),
+    _probe("misc/index_error", "panic", r'''
+        xs = [1]
+        print("before")
+        print(xs[5])
+    '''),
+    _probe("misc/type_error_concat", "panic", r'''
+        print("before")
+        print("a" + 1)
+    '''),
+    _probe("misc/key_error", "panic", r'''
+        d = {"a": 1}
+        print("before", d["a"])
+        print(d["zz"])
+    '''),
+]
+
+
+# ---------------------------------------------------------------- runner
+
+def _ensure():
+    """Never measure a stale plane: rebuild what is older than its sources."""
+    sys.path.insert(0, os.path.join(REPO, "tools"))
+    import selfhost_build as sb
+    sb.ensure_siluc()
+    env = dict(os.environ)
+    cargo = os.path.expanduser("~/.cargo/bin")
+    env["PATH"] = cargo + os.pathsep + env.get("PATH", "")
+    r = subprocess.run(["cargo", "build", "-q"],
+                       cwd=os.path.join(REPO, "reference", "rust"),
+                       env=env, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise SystemExit("probe battery: cargo build failed:\n" + r.stderr[-2000:])
+
+
+def _build_ir2c(workdir):
+    out = os.path.join(workdir, "ir2c")
+    r = subprocess.run([PY, "-m", "silu", "build",
+                        os.path.join(REPO, "selfhost", "ir2c.si"), "-o", out],
+                       cwd=REPO, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise SystemExit("probe battery: cannot build ir2c:\n"
+                         + (r.stderr + r.stdout)[-2000:])
+    return out
+
+
+def run_probe(probe, planes):
+    """(probe, reference (rc, stdout) or None, {plane: Cell}). The reference
+    is None for a probe that is not a valid program of its kind."""
+    with tempfile.TemporaryDirectory() as td:
+        py = os.path.join(td, "p.py")
+        si = os.path.join(td, "p.si")
+        for path in (py, si):
+            with open(path, "w") as h:
+                h.write(probe.src)
+        stdin = probe.stdin or ""
+        raw = (_run_interp(si, stdin) if probe.kind == "interp"
+               else _run([PY, py], RUN_TIMEOUT, input=stdin))
+        if raw is None or (raw.returncode != 0
+                           and probe.kind in ("match", "interp")):
+            return probe, None, {}
+        cells = {name: PLANES[name](si, td, stdin, raw.returncode, raw.stdout)
+                 for name in planes}
+        return probe, (raw.returncode, raw.stdout), cells
+
+
+def judge(results, baseline, full):
+    """Findings = cells outside their kind's contract that the baseline
+    does not explain, and baseline entries that no longer apply. Entries
+    are only presumed gone when every probe ran on every plane (full)."""
+    counters = {plane: Counter() for plane in PLANES}
+    findings = []
+    seen = set()
+    for probe, ref, cells in results:
+        if ref is None:
+            findings.append(("INVALID", probe.key, "",
+                             "the reference does not run this probe cleanly", ""))
+            continue
+        for plane, cell in cells.items():
+            counters[plane][cell.verdict] += 1
+            key = f"{probe.key}/{plane}"
+            if cell.verdict in ACCEPTED[probe.kind]:
+                if key in baseline:
+                    findings.append(("STALE", key, cell.verdict,
+                                     "now acceptable, drop the entry", ""))
+                continue
+            seen.add(key)
+            entry = baseline.get(key)
+            if entry is None:
+                findings.append(("NEW", key, cell.verdict, "not in baseline", cell.detail))
+            elif entry["verdict"] != cell.verdict:
+                findings.append(("CHANGED", key, cell.verdict,
+                                 f"baseline says {entry['verdict']}", cell.detail))
+            elif not entry.get("why"):
+                findings.append(("UNANNOTATED", key, cell.verdict,
+                                 "baseline entry has no reason", cell.detail))
+    if full:
+        for key in sorted(set(baseline) - seen):
+            findings.append(("STALE", key, "",
+                             "probe or plane no longer reports it", ""))
+    return counters, findings
+
+
+def report(results, counters, findings, planes, quiet):
+    width = max(len(p) for p in planes)
+    head = "plane".ljust(width) + "".join(v.rjust(9) for v in VERDICTS)
+    print(head)
+    for plane in planes:
+        print(plane.ljust(width)
+              + "".join(str(counters[plane][v]).rjust(9) for v in VERDICTS))
+    print(f"{len(results)} probes x {len(planes)} planes; "
+          f"{sum(sum(c.values()) for c in counters.values())} cells; "
+          f"{len(findings)} findings")
+    if findings and not quiet:
+        print()
+        for what, key, verdict, why, detail in findings:
+            line = f"{what:<12} {key}"
+            if verdict:
+                line += f"  {verdict}"
+            print(line + f"  [{why}]")
+            if detail:
+                print(f"{'':<14}{detail}")
+
+
+def main():
+    global IR2C_BIN
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("-k", "--grep", default="", help="probe key substring")
+    ap.add_argument("-p", "--planes", default=",".join(PLANES),
+                    help="comma separated subset of: " + ",".join(PLANES))
+    ap.add_argument("-j", "--jobs", type=int, default=8)
+    ap.add_argument("--no-ensure", action="store_true",
+                    help="skip rebuilding the plane binaries")
+    ap.add_argument("--update-baseline", action="store_true",
+                    help="rewrite the baseline from this run")
+    ap.add_argument("-q", "--quiet", action="store_true",
+                    help="summary only (no per-finding detail)")
+    args = ap.parse_args()
+
+    planes = [p for p in args.planes.split(",") if p]
+    unknown = [p for p in planes if p not in PLANES]
+    if unknown:
+        raise SystemExit(f"probe battery: unknown plane(s) {unknown}")
+    probes = _pinned() + EXPLORATORY
+    keys = Counter(p.key for p in probes)
+    dupes = [k for k, n in keys.items() if n > 1]
+    if dupes:
+        raise SystemExit(f"probe battery: duplicate probe keys {dupes}")
+    if args.grep:
+        probes = [p for p in probes if args.grep in p.key]
+
+    if not args.no_ensure:
+        _ensure()
+    with tempfile.TemporaryDirectory() as workdir:
+        IR2C_BIN = _build_ir2c(workdir) if "ir2c" in planes else None
+        try:
+            with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+                results = list(pool.map(lambda p: run_probe(p, planes), probes))
+        finally:
+            IR2C_BIN = None
+
+    baseline = load_baseline()
+    full = not args.grep and set(planes) == set(PLANES)
+    counters, findings = judge(results, baseline, full)
+    report(results, counters, findings, planes, args.quiet)
+
+    if args.update_baseline:
+        # A refusal explains itself (the compiler's own message is the
+        # reason); any other accepted cell must get a reason by hand.
+        new, covered = {}, set()
+        for probe, _ref, cells in results:
+            for plane, cell in cells.items():
+                key = f"{probe.key}/{plane}"
+                covered.add(key)
+                if cell.verdict in ACCEPTED[probe.kind]:
+                    continue
+                old = baseline.get(key)
+                same = old is not None and old["verdict"] == cell.verdict
+                why = old["why"] if same else ""
+                if not why and cell.verdict == "REJECT":
+                    why = "loud: " + cell.detail
+                new[key] = {"verdict": cell.verdict, "why": why}
+        new.update({k: v for k, v in baseline.items() if k not in covered})
+        write_baseline(new)
+        todo = sum(1 for v in new.values() if not v.get("why"))
+        print(f"baseline rewritten: {len(new)} entries, {todo} without a reason")
+    return 1 if findings else 0
+
+
+BASELINE_NOTE = (
+    "Known, accepted non-MATCH cells of tools/probe_battery.py, one entry per "
+    "(probe/plane) with the reason it is accepted. A gate run is clean when "
+    "every cell is MATCH, is allowed by its probe's kind, or is listed here "
+    "with the same verdict. Edit with --update-baseline, then annotate every "
+    "entry that lost its reason."
+)
+
+
+def load_baseline():
+    if not os.path.exists(BASELINE):
+        return {}
+    with open(BASELINE) as h:
+        return json.load(h)["cells"]
+
+
+def write_baseline(cells):
+    with open(BASELINE, "w") as h:
+        json.dump({"note": BASELINE_NOTE, "cells": dict(sorted(cells.items()))},
+                  h, indent=1, ensure_ascii=False)
+        h.write("\n")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

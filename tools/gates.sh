@@ -1,8 +1,9 @@
 #!/bin/sh
 # One command = every gate, in CI order, with a single verdict line.
 #
-#   tools/gates.sh            ruff + IR planes + .ll planes + full pytest
-#   tools/gates.sh --no-pytest  the planes only (seconds..minutes)
+#   tools/gates.sh            ruff + IR planes + .ll planes + probe battery
+#                             + full pytest
+#   tools/gates.sh --no-pytest  the planes and the battery only (minutes)
 #
 # "All gates green" means this script exited 0 AND the CI run for the
 # pushed HEAD is green (it prints that run's conclusion at the end).
@@ -69,6 +70,10 @@ step "ir  fe vs pyir"           "$PY" reference/diff_harness.py ir fe pyir
 step "ll  conv vs rustconv"     "$PY" reference/diff_harness.py ll conv rustconv
 step "ll  conv vs pyll"         "$PY" reference/diff_harness.py ll conv pyll
 step "rust prefix snapshot"     "$PY" tools/regen_rust_prefix.py --check
+# the byte gates above prove the planes agree with each other; this one
+# runs 265 real Python programs on all six planes against CPython itself
+# (about 3 minutes; findings outside tools/probe_battery_baseline.json)
+step "probe battery (6 planes)" "$PY" tools/probe_battery.py
 if [ "$RUN_PYTEST" = 1 ]; then
     step "pytest (full)"        "$PY" -m pytest tests/ -q -p no:cacheprovider
 fi

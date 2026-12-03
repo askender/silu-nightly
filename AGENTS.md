@@ -67,6 +67,9 @@ $PY312 reference/diff_harness.py ll conv rustconv # 完整 .ll 平面，32/32
 $PY312 reference/diff_harness.py ll conv pyll     # 自举转换器 vs Python 转换器，32/32
 $PY312 -m pytest tests/test_asan_runtime.py -q   # 内存安全门禁（真 ASan，约 1 分钟）
 $PY312 -m pytest tests/test_asan_compiler.py -q  # 编译器自身跑真 ASan（慢层，约 3 分钟）
+$PY312 tools/probe_battery.py                 # 探针电池：265 个真 Python 程序 × 6 平面对拍
+                                             #   CPython（约 3 分钟；-k/-p 取子集；偏离
+                                             #   tools/probe_battery_baseline.json 即红）
 ./siluc1 < benchmarks/fib.si > /tmp/ref.ll                  # Python 平面参考输出
 reference/rust/target/debug/silu-conv benchmarks/fib.si > /tmp/rust.ll
 cmp /tmp/ref.ll /tmp/rust.ll                # 前缀恒定，可整文件比
@@ -89,9 +92,13 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   `wat2wasm` 空标识符回归（wasm_backend.si 声明扫描对属性 store 目标
   elem_str 得 "" → 无名全局；`emit_expr` 兜底静默求 0 → 全部改响亮
   unreachable，七 wasm 门禁绿，修复提交 7ed974c 在 main、**尚未随
-  新 tag 发布**——main 领先 v1.25.0 十余个提交，含 10 个代码修复）。**四平面探针电池**
-  （130+ 探针 × 5 平面，含 pybuild；**其 /tmp/silu_night/battery.py
-  副本已随系统清理丢失，仓库内无副本——续跑前须重建并入仓**）扫出
+  新 tag 发布**——main 领先 v1.25.0 十余个提交，含 10 个代码修复）。
+  **探针电池已重建入仓（2026-12-03）：`tools/probe_battery.py`**——
+  265 个真 Python 程序 × 6 平面（interpret/siluc/pybuild/siluc1/
+  rust/ir2c）对拍真 CPython，接进 gates.sh；已知差异与未修 bug 都
+  记在 `tools/probe_battery_baseline.json`（标 OPEN BUG 的条目 =
+  待修清单，明细见 STATUS §四 首条：`int(str)` 是 strtol、函数落空
+  返回 0、set 打印成 list、浮点打印边界、ir2c 兜底 0 等）。扫出
   编译平面静默错误字节一批——已修：`-2**2` 优先级、f-string spec
   响亮化、tuple 独立 tag-9（repr/eq/isinstance 对齐 CPython，**1.25.1
   重钉**）、解释器 global/nonlocal/walrus 响亮拒绝、ir2c 两处 str

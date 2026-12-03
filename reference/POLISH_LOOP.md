@@ -50,7 +50,8 @@
    （期望值真 CPython 现场生成），多字节/边界形状同时给 ASan 门禁
    当靶子。
 6. **门禁**：`tools/gates.sh --no-pytest` 全绿（ir 33/33 ×2、ll 32/32
-   ×2、前缀最新、ruff）+ 全量 `pytest tests/ -q`（约 15 分钟，后台跑）。
+   ×2、前缀最新、ruff、探针电池零新发现——约 3 分钟）+ 全量
+   `pytest tests/ -q`（约 15 分钟，后台跑）。
    **注意**：平面门禁必须整套跑——只跑"受影响子集"曾放过 f-string
    回归（6444a95 教训）。
 7. **提交推送**（§3）+ STATUS/AGENTS 进展回写 + 必要时重钉版本。
@@ -99,12 +100,15 @@
    "瞬态失败"的证伪证据；`siluc1` 段错误先看这里，别重跑放行。
 9. **期望值唯一来源是真 CPython**：手写/记忆的期望值三次被证伪
    （sorted(key=)、m4 isinstance、先删后插的 CPython 行为）。
-10. **battery 电池**：原在 `/tmp/silu_night/battery.py`（130+ 探针 ×
-    五平面，含 pybuild；`regression` 参数只跑回归探针）。**2026-12-03
-    核实已丢失**——/tmp 被系统清理，而仓库内从来没有副本（旧文
-    "随轮次归档"并未做到）。重建时**入仓**（不要再放 /tmp），探针按
-    tests/test_semantics_vs_cpython.py 的钉板 + STATUS §3.38 的清单
-    恢复。
+10. **battery 电池**：`tools/probe_battery.py`（2026-12-03 入仓，接进
+    tools/gates.sh）——265 探针 × 6 平面对拍真 CPython，已知差异在
+    `tools/probe_battery_baseline.json`（标 OPEN BUG 的条目 =
+    待修清单）。`-k str -p siluc1` 做子集调试；修完一个 bug 跑
+    `--update-baseline`（消失的条目自动剔除、REJECT 的理由自动取
+    编译器消息，其余判定必须手写理由，否则门禁保持红）。**探针源码
+    用 `r'''` 原始字符串；一个探针只放一个语言点**——不支持的构造会
+    遮住同一 print 里的其余项。旧的 /tmp/silu_night/battery.py 已随
+    /tmp 清理丢失，不再是任何东西的参照。
 
 ## 5. 当前轮次状态速查（compact 后从这里续）
 

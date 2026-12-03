@@ -1655,7 +1655,74 @@ ll 32/32 ×2 全绿。
   自身——"只改了运行时"不等于"编译器无关"；③WIP 不留树上：run
   gates 的树必须是干净 HEAD 或完整修复，调试插桩必须随手摘。
 
+## 三点三十九、探针电池入仓 + 首轮甄别（2026-12-03）
+
+**工具 `tools/probe_battery.py`**（替代随 /tmp 清理丢失的
+silu_night/battery.py，现入仓并接进 `tools/gates.sh`）：265 个真 Python
+程序 × 6 平面（interpret / siluc / pybuild / siluc1 / rust / ir2c），
+期望值永远来自真 CPython 现场运行。程序来源两路：语义门禁
+`tests/test_semantics_vs_cpython.py` 的全部钉板原样复用（那里只跑 2 个
+平面，这里跑 6 个）+ 161 个探索探针（按 str/int/float/builtins/list/
+dict/set/tuple/flow/func/class/io/misc 分组）。判定八种：MATCH /
+REJECT（编译期拒绝）/ PANIC（打印了与参考一致的完整行后响亮失败）/
+SILENT（参考抛异常、平面退出 0）/ DIFF / BADCODE（后端产出的代码被
+clang 拒绝）/ CRASH / TIMEOUT。探针声明契约：match 只许 MATCH；panic
+许 MATCH/PANIC；reject 许 REJECT（解释器另可 MATCH/PANIC）；interp 以
+解释器输出为参照。契约之外的格子必须在 `tools/probe_battery_baseline.json`
+里有同判定的条目，否则算发现（NEW/CHANGED/STALE/UNANNOTATED），退出码 1。
+**基线纪律**：REJECT 的理由由 `--update-baseline` 自动取编译器自己的
+消息（= 已知缺口清单）；其余任何判定都必须手写理由，没有理由的条目
+让门禁保持红——错误字节不能被模糊地"接受"。本地 8 并发约 2 分 45 秒，
+两次全量结果逐格一致。
+
+**首轮账本（基线 588 条）**：REJECT 360（语言未支持的内建/方法/语法，
+响亮）；已文档化差异 7（`print` 逐参即时输出、upper/lower 只映射
+ASCII）；**OPEN BUG 221 格** = ir2c 179（表达式级兜底 0）、rust 17、
+siluc 8、siluc1 8、pybuild 6、interpret 3——明细与根因见 §四 首条。
+四个产品平面全部零 CRASH、零 BADCODE。
+
+**教训**：①探针源码必须写成原始字符串（`r'''`）——普通三引号里
+`\n` 被工具先转义，探针在 CPython 下就 IndentationError；②"症状在前
+端、根因在运行时"：自举前端的 `0o17`=0 看着像词法 bug，实为编译后的
+`int(text, 8)`（strtol）不认前缀——探针要分层（前端 IR / 运行时内建）
+才能定位；③一个探针只放一个语言点：`~` 不支持会把同一 print 里的
+其余位运算一起遮住；④ir2c 的"表达式级 0 降级为设计线"旧注记与硬
+约束 3 冲突，本轮改判为待修 bug。
+
 ## 四、其余 TODO（优先级序）
+
+- [ ] **电池二轮 P1（2026-12-03；基线里标 OPEN BUG 的格子 = 本清单）**：
+  ①**`int(str)` 是 libc strtol**（三个编译平面）：遇 `_` 即停
+  （`int("1_000")`=1）、不认 `0b`/`0o` 前缀、尾部垃圾不报错
+  （`int("12abc")`=12）、溢出静默饱和到 i64 最大值。自举前端的字面量
+  解析错（`0o17`=0、`1_000_000`=1，仅 siluc/siluc1）只是它的表现——
+  前端自己调 `int(text, 8)`。根治 = Python 语义的解析运行时，四侧同步。
+  ②**函数一条路径 return、另一条落空得 0**（三个编译平面；CPython 得
+  None）。
+  ③**set 打印成 list**（`{1, 2, 3}` 得 `[1, 2, 3]`，空集得 `[]`）。
+  ④**浮点打印**：`1e15` 得 `1e+15`（CPython `1000000000000000.0`——
+  科学计数法阈值早一个数量级）；次正规数不是最短表示（`1e-320` 得
+  `9.99988867182683e-321`）。
+  ⑤**`2.0 ** 1024` 静默得 `inf`**（CPython OverflowError）。
+  ⑥**`del 局部名` 在自举平面被静默丢弃**：siluc/siluc1 接受并继续跑；
+  silu_fe 照常发出 delete 节点，转换器对"目标是名字"的 delete 不
+  响亮；其余四平面都拒绝。
+  ⑦**`str(容器)` panic**（"str() of this type is not supported"）——
+  repr 值形式已实现的平面应让 str() 走 repr。
+  ⑧**类型化 str × int 无臂**：`_typed_binop` 只有 `+` 的 RAWSTR 分支，
+  `s: str` 的 `s * n` 掉进整数乘法报内部错 "cannot coerce rawstr to
+  i64"（动态 str 走 pyobj_mul 是对的——表示层选择不得改变行为）。
+  ⑨**解释器**：缺 `round`/`divmod` 内建（运行期 NameError）、`~`；
+  装饰器结果错误（`hi` 而非 `HI`）。
+  ⑩**ir2c 表达式级兜底 0**（179 格）：`call_expr` 末尾
+  `return te("0", "int")`——未知内建/方法静默变 0（`sorted(xs)` 得 0、
+  `d["zz"]` 未命中得 0）或生成 clang 拒绝的 C，运行期 SIGSEGV 11 格。
+  与"宁报 ERROR"冲突，旧注记"设计线"作废；根治 = 兜底改响亮 + 补齐
+  自举链真正需要的臂（m3/m4/m5 会点名）。repr 在 ir2c 的"坏 C"是它
+  的特例。
+  ⑪**rs 神谕**：14 个形状产出 clang 拒绝的 IR（应 bail）；
+  `read_before_local_assignment` 被编译通过；`input()` 行的
+  `split()` 运行期 IndexError。详见基线。
 
 - [ ] **电池轮 P1 静默错误字节清单（2026-11-28 凌晨，按优先级）**：
   ✅①`-2 ** 2` 优先级（6444a95）；✅⑥f-string spec 响亮化（6444a95）；
