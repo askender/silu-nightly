@@ -1208,6 +1208,14 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: class default ctor: non-strbuf field"
     },
+    "pin/interp/instance_slot_rebound_from_list_element/ir2c": {
+      "verdict": "CRASH",
+      "why": "OPEN BUG (C backend): ir2c list[Class] literal/element subscript crashes (SIGSEGV)"
+    },
+    "pin/interp/instance_slot_rebound_from_list_element/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: elem type"
+    },
     "pin/interp/instance_word_local_field_store/ir2c": {
       "verdict": "BADCODE",
       "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"

@@ -1833,9 +1833,15 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   **打磨循环操作手册：reference/POLISH_LOOP.md**（唤醒判定树/轮次
   结构/提交纪律/已验证的坑/本轮续点——compact 或换客户端后按它续跑；
   **定时器已于 11-28 按用户要求删除，现为手动续跑**）。
-  新形状分歧：**同名二次 ann_assign**（同函数两处 `st: T = ...`）
-  py 平面另开槽 st.1、rs 复用一槽——触发条件与块嵌套相关（最小复现
-  复现不出，silu_fe.si 曾踩中，已用改名绕开）——待深究定语义。
+  ✅**同名二次 ann_assign 槽语义分歧已根治（2026-12-04）**：真根因是
+  `st: Token = next_token()` 声明 `i8*` 实例槽后，`st: Token = sub_toks[ti]`
+  从 `list[Token]`（`RAWLIST_I`）读出裸 `i64` 字时——Python 平面直接
+  `_declare_var("st", I64)` 删旧另开 `%"st.1" = alloca i64`，而 Rust
+  平面在 `conv_assign` 里虽复用一槽却漏写 `(Typed::I64, "i8*")` 的
+  `inttoptr` 臂，发出无效的 `store i64` 到 `i8**`。现两平面同步在
+  同类实例槽上做 `inttoptr` + `store i8*` 复用唯一槽，`silu_fe.si`
+  撤掉 `scan_tok` 改名绕行并新增 `instance_slot_rebound_from_list_element`
+  语义与 ASan 钉板（ll 32/32 含 verifier 全绿）。
   证据与明细见 §3.38。**电池脚本已丢失**（12-03 核实：
   /tmp/silu_night/battery.py 与 /tmp 下的 *.si 探针随系统清理消失，
   仓库内无副本）——续跑前须按语义门禁钉板重建，并**入仓保存**

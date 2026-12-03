@@ -12263,6 +12263,24 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             ):
                 elem_tv = self._convert_node(value_node)
                 if elem_tv[0] == I64:
+                    cur_kind = self.var_kinds.get(target)
+                    if (
+                        cur_kind is not None
+                        and _kind_cls(cur_kind) == inst_cls
+                        and target in self.variables
+                    ):
+                        # the name already holds an instance of this
+                        # class: the element word IS such a pointer, so
+                        # it goes back into the SAME slot. Re-declaring
+                        # it as a raw i64 opened a second slot (st.1)
+                        # where the Rust converter reuses one - and a
+                        # read between the two bindings then saw the
+                        # uninitialized word instead of the instance
+                        ptr = self.current_builder.inttoptr(
+                            elem_tv[1], LLVM_KIND_TYPES[INSTANCE]
+                        )
+                        self.current_builder.store(ptr, self.variables[target])
+                        return (cur_kind, ptr)
                     # instance-list elements ride as i64 words;
                     # keep the word, record the CLASS so every use
                     # (field read, method call) converts exactly

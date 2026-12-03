@@ -5,6 +5,16 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Rebinding an existing class-instance local from a `list[Class]` element now
+reuses the same `i8*` slot via `inttoptr` on both converters. Previously
+`silu/typed_codegen.py` re-declared the name as a raw `i64` (minting a
+second alloca `st.1`), while `reference/rust/src/bin/silu-conv.rs` reused
+the `i8*` slot but lacked the `(Typed::I64, "i8*")` `inttoptr` arm (emitting
+an invalid `store i64` into an `i8**` slot). Both planes now emit valid
+byte-identical IR; `selfhost/silu_fe.si` restores the natural `st` name
+(removing the `scan_tok` workaround) and `instance_slot_rebound_from_list_element`
+pins the shape.
+
 Unannotated functions that return on one path and fall off the end on
 another now return `None` instead of `0` / `""`, closing the last open bug
 on all product planes (`interpret`, `siluc`, `pybuild`, `siluc1`) across the

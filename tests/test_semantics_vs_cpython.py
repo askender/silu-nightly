@@ -467,6 +467,19 @@ MATCH_INTERPRETER = [
      "xs: list[Rec] = []\nxs.append(Rec('a', ''))\n"
      "xs.append(Rec('', 'x'))\nxs.append(Rec('c', ''))\n"
      "print(update(xs))\nfor r in xs:\n    print(r.name, r.ret)\n"),
+    # a name that already holds an instance of the class, rebound from a
+    # list[Class] element, keeps its ONE instance slot: the element word
+    # goes back in as the pointer. Re-declaring it as a raw i64 opened a
+    # second slot (st.1) where the Rust converter reuses one
+    ("instance_slot_rebound_from_list_element",
+     "class Tok:\n    kind: int\n    text: str\n\n"
+     "def scan(toks: list[Tok], n: int) -> int:\n    st: Tok = Tok(1, 'seed')\n"
+     "    total: int = st.kind\n    i: int = 0\n    while i < n:\n"
+     "        st: Tok = toks[i]\n        total += st.kind\n"
+     '        if st.text == "hit":\n            total += 100\n'
+     "        i += 1\n    return total + st.kind\n\n"
+     "ts: list[Tok] = [Tok(2, 'hit'), Tok(3, 'miss')]\n"
+     "print(scan(ts, 2), scan(ts, 0))\n"),
 ]
 
 # (id, source, stdout before the failure, message fragment). CPython

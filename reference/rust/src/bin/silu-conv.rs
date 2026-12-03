@@ -2795,6 +2795,13 @@ fn conv_assign(b: &mut FnB, st: &Val) {
                 b.silent();
                 b.line(format!("  store i64 %\"{}\", i64* %\"{}\"", pt, name));
             }
+            (Typed::I64(r), "i8*") => {
+                let pt = b.nx();
+                b.line(format!(
+                    "  %\"{}\" = inttoptr i64 {} to i8*", pt, r));
+                b.silent();
+                b.line(format!("  store i8* %\"{}\", i8** %\"{}\"", pt, name));
+            }
             (Typed::I64(r), _) => {
                 b.silent();
                 b.line(format!("  store i64 {}, i64* %\"{}\"", r, name));
