@@ -88,40 +88,39 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
 ——门禁不会再跑在陈旧二进制上。**lint 属于门禁**：`tests/test_lint.py`
 跑的就是 CI 的那条 ruff 命令，pytest 全绿即蕴含 ruff 干净。
 
-## 当前状态锚点（2026-12-03 核对）
+## 当前状态锚点（2026-12-04 核对）
 
-- **打磨轮（2026-11-27 起，STATUS §3.38，手动续跑）**：v1.25.0 已打
-  tag 发布（release + CI gates 作业 success）；tag 的 wasm 作业暴露
-  `wat2wasm` 空标识符回归（wasm_backend.si 声明扫描对属性 store 目标
-  elem_str 得 "" → 无名全局；`emit_expr` 兜底静默求 0 → 全部改响亮
-  unreachable，七 wasm 门禁绿，修复提交 7ed974c 在 main、**尚未随
-  新 tag 发布**——main 领先 v1.25.0 十余个提交，含 10 个代码修复）。
-  **探针电池已重建入仓（2026-12-03）：`tools/probe_battery.py`**——
-  265 个真 Python 程序 × 6 平面（interpret/siluc/pybuild/siluc1/
-  rust/ir2c）对拍真 CPython，接进 gates.sh；已知差异与未修 bug 都
-  记在 `tools/probe_battery_baseline.json`（标 OPEN BUG 的条目 =
-  待修清单，明细见 STATUS §四 首条：函数落空返回 0、set 打印成
-  list、浮点打印边界、ir2c 兜底 0 等；首条 `int(str)` strtol 已于
-  2026-12-03 根治，见 STATUS §3.39 ①）。扫出
-  编译平面静默错误字节一批——已修：`-2**2` 优先级、f-string spec
-  响亮化、tuple 独立 tag-9（repr/eq/isinstance 对齐 CPython，**1.25.1
-  重钉**）、解释器 global/nonlocal/walrus 响亮拒绝、ir2c 两处 str
-  store 别名、find/rfind/index/startswith/endswith 的 start/end 参数
-  （237bf0b）、replace 空针交错（bafe227）、`repr(x)` 值形式的
-  pybuild/siluc1/rs 三平面（ebc53f9）。**根因教训**：tuple 臂改 tag 后
-  `_ISINSTANCE_TAGS` 没跟上——孪生自己的内部二元组也是 tuple 字面量，
-  isinstance 恒假令自举编译器的语句丢弃 free 静默失效；改表示层常量
-  必须全库 grep 全部消费者。未修：repr 轮余项（ir2c 的 repr、
-  `len(repr(x))` 的 rs 组合、repr 探针钉板）——见 STATUS §四 首条。
-  **循环状态**：定时器已于 2026-11-28 按用户要求删除，打磨循环改为
-  手动续跑（手册 reference/POLISH_LOOP.md）。**新文档
-  docs/python_differences.md**
-  （全部已知差异 + 支持矩阵，每条探针背书）；semantics.md §3 的
-  "先删后插 CPython 继续迭代"旧断言已修正（CPython 3.12 实测同样
-  raise，Silu 行为一致仅消息不同，设计保留）。**教训**：node 层 wasm
-  门禁不在本地 gates.sh，本地全绿 + CI wasm 红的组合已出现两次；
-  IR 里 assign 纯名字目标是字符串、属性目标是列表节点，对字符串
-  JValue 调 tag() 段错误——判形状用 `.kind == JKind.STR`。
+- **打磨轮全清单收口（2026-12-04，STATUS §3.39 / §四）**：v1.25.0 是
+  最新已发 tag；main 领先 v1.25.0（是否发新 tag 由用户裁决）。
+  **电池二轮 P1 清单 ①–⑪ + 同名二次 ann_assign + `dict[str,str].get(k)`
+  一参响亮拒绝 + 矩阵探针扩充全部完成**：
+  - **探针电池 `tools/probe_battery.py`**：已扩充至 **301 个真 Python
+    程序 × 6 平面（1,806 格）**接进 `tools/gates.sh`；**interpret /
+    siluc / pybuild / siluc1 / rust 五个平面全部 0 OPEN BUG / 0 BADCODE /
+    0 SILENT / 0 CRASH**（仅余已文档化的边界与 ir2c 已知差异，记在
+    `tools/probe_battery_baseline.json`）。
+  - 本批收口：①`int(s)`/`float(s)` Python 字面量语法四侧根治（cfe6ddf）+
+    `test_float_literal_range` 遗留二进制修复（10bbb89）；④+⑤浮点最短往返
+    repr（1e15 阈值与次正规数，87,058 double 对拍 0 差）+ `float **` 溢出/
+    零负次幂/负数非整次幂响亮 panic + `llvmlite_text.py`/`llvmlite.si`
+    谓词兜底 `ge` 根治（b3da9c6）；③+⑦set 打 `{...}`/`set()`、`str(容器)`
+    与 `f"{容器}"` 走 repr + `rawstr_repr_escape` 三连 bug 根治（a45a722）；
+    ⑥+⑧`del 局部名` 全平面响亮拒绝 + 类型化 `str * int`（101cd65）；
+    ⑨共享解析关卡拒绝非 `@export` 装饰器（d73eda2）+ `siluc_main.c`
+    驱动缓存原子写入消并发竞争（cb2c32f）；⑩ir2c 5 处表达式/调用兜底 0
+    改响亮（83 格升级，连修 `silu_fe.si:1123` list_comp 与 `gen_for`）+
+    rs `len(repr/str)`（ef8a67c）；`dict[str,str].get(k)` 一参四侧响亮
+    拒绝（819509a）；②无注解函数落空返回 `None`（`definitely_returns`
+    门控，0922557）；同名二次 `ann_assign` 实例槽 `inttoptr` 复用（撤掉
+    `silu_fe.si` `scan_tok` 绕行，d263fae）；⑪rs 神谕 17 格 OPEN BUG
+    全清零（67f11a7）；11 枚矩阵探针 + `_coerce(I1, F64)`（`float(False)`）。
+  - 前缀快照 485,652 B（tagged 8,881 B）；**循环状态**：定时器已于
+    2026-11-28 按用户要求删除，打磨循环改为手动续跑（手册
+    `reference/POLISH_LOOP.md`）。**新文档 `docs/python_differences.md`**
+    已同步全部最新语义与边界。**教训**：node 层 wasm 门禁不在本地
+    gates.sh，本地全绿 + CI wasm 红的组合已出现两次；IR 里 assign 纯名字
+    目标是字符串、属性目标是列表节点，对字符串 JValue 调 tag() 段错误——
+    判形状用 `.kind == JKind.STR`。
 - **内存安全轮（2026-11-26 续，STATUS §3.37）**：追查
   `gates-last-failure.log` 里一条被我当成"门禁竞态"的瞬态失败，
   发现 macOS 崩溃报告目录里有 **5 份 `siluc1` 段错误**。真 ASan

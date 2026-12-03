@@ -5,6 +5,12 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Expanded `tools/probe_battery.py` from 290 to 301 probes (1,806 cells across
+six planes) with receiver-type string-method matrices, separated builtin
+matrices, and typed container matrices, catching and fixing `_coerce(I1, F64)`
+so `float(True)` / `float(False)` work natively instead of failing with
+"cannot coerce i1 to f64".
+
 Closed all 17 open bugs on the Rust oracle (`reference/rust/src/bin/silu-conv.rs`)
 across the 290-probe battery (`0 BADCODE`, `0 SILENT`, `0 CRASH`, `0 TIMEOUT`):
 unknown function calls and undeclared names now bail loudly instead of emitting

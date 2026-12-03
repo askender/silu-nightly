@@ -1357,6 +1357,105 @@ EXPLORATORY = [
         print("before", d["a"])
         print(d["zz"])
     '''),
+    # --- matrix expansion: string methods by receiver representation
+    _probe("str/matrix_typed_methods", "match", r'''
+        s: str = "  a,b,c  "
+        u: str = "你好世界你好"
+        dg: str = "123"
+        al: str = "abc"
+        sp: str = " \t"
+        up: str = "AB"
+        lo: str = "ab"
+        print(s.strip(), s.strip().split(","), "  x  y\tz ".split())
+        print("-".join(["a", "b", "c"]), u.replace("你", "我"), lo.replace("", "."))
+        print("AbC".lower(), "AbC".upper())
+        print(u.find("世"), u.find("你", 1), u.rfind("你"), u.rfind("你", 0, 4), u.index("界", 1, 5))
+        print(u.startswith("你好"), u.startswith("世界", 2), u.endswith("你好"), u.endswith("世界", 0, 4))
+        print(u.count("你"), dg.isdigit(), al.isalpha(), sp.isspace(), up.isupper(), lo.islower())
+    '''),
+    _probe("str/matrix_dynamic_methods", "match", r'''
+        bag = ["  a,b,c  ", "你好世界你好", "AbC", "ab", 1]
+        s = bag[0]
+        u = bag[1]
+        c = bag[2]
+        ab = bag[3]
+        print(s.strip(), s.strip().split(","), c.lower(), c.upper())
+        print(u.replace("你", "我"), ab.replace("", "."))
+        print(u.find("世"), u.find("你", 1), u.rfind("你"), u.rfind("你", 0, 4), u.index("界", 1, 5))
+        print(u.startswith("你好"), u.startswith("世界", 2), u.endswith("你好"), u.endswith("世界", 0, 4))
+        print(u.count("你"), c.isalpha(), ab.islower())
+    '''),
+    _probe("str/matrix_literal_methods", "match", r'''
+        print("  hi  ".strip(), ",".join(["a", "b"]), "ab".replace("", "-"))
+        print("你好世界".find("世", 1, 4), "你好世界".endswith("世界", 0, 4))
+        print("a b  c".split(), "a,b,".split(","))
+    '''),
+    _probe("str/matrix_charview_ops", "match", r'''
+        s: str = "héllo"
+        print(s[1] + s[0], s[1] * 3, s[0].upper(), s[1] == "é", ord(s[1]))
+    '''),
+    # --- matrix expansion: builtins separated by family
+    _probe("builtins/matrix_int_float_str_repr", "match", r'''
+        print(int("42"), int("0x_10", 0), int(3.9), int(True))
+        print(float("1_0.5"), float(".25"), float(7), float(False))
+        print(str(42), str(1.5), str(True), str(None), str([1, 2]), str((1,)), str({"a": 1}), str(set()))
+        print(repr("a'b"), repr("a'\"b"), repr("\x00\n"), repr("中"), repr([1, (2,)]), repr(set()))
+    '''),
+    _probe("builtins/matrix_len_ord_chr_sum", "match", r'''
+        ts: str = "你好"
+        tl: list[int] = [1, 2, 3]
+        td: dict[str, int] = {"a": 1, "b": 2}
+        print(len(ts), len(tl), len(td), len((1, 2)), len({1, 2, 3}))
+        print(ord("A"), ord("你"), chr(65), chr(20320))
+        print(sum([1, 2, 3, 4]), sum([]))
+    '''),
+    _probe("builtins/matrix_isinstance", "match", r'''
+        xs = [1, 1.5, "a", True, [1], (1,), {"a": 1}, {1}]
+        for x in xs:
+            print(isinstance(x, int), isinstance(x, float), isinstance(x, str),
+                  isinstance(x, bool), isinstance(x, list), isinstance(x, tuple),
+                  isinstance(x, dict))
+    '''),
+    _probe("builtins/matrix_container_ctors", "match", r'''
+        print(list(), list((1, 2)), dict(), dict(a=1, b=2), set(), len(set([1, 1, 2])))
+    '''),
+    # --- matrix expansion: typed containers
+    _probe("dict/matrix_typed_dss_2arg", "match", r'''
+        d: dict[str, str] = {"a": "alpha", "b": "beta"}
+        print(d.get("a", "x"), d.get("z", "x"), "a" in d, "z" in d)
+        print(d.setdefault("b", "new"), d.setdefault("c", "gamma"), d.pop("a", "none"), d.pop("z", "none"))
+        d["b"] += "!"
+        print(len(d), d["b"], d["c"])
+        del d["c"]
+        print(len(d))
+        d.clear()
+        print(len(d))
+    '''),
+    _probe("dict/matrix_typed_dsi_dsf_dii", "match", r'''
+        dsi: dict[str, int] = {"a": 1}
+        dsf: dict[str, float] = {"x": 1.5}
+        dii: dict[int, int] = {10: 20}
+        dsi["a"] += 4
+        dsf["x"] += 0.5
+        dii[10] += 5
+        print(dsi.get("a"), dsi.get("z"), dsi.get("z", 9), dsi.pop("a", 0))
+        print(dsf.get("x"), dsf.get("z"), dsf.get("z", 2.5))
+        print(dii.get(10), dii.get(99), dii.get(99, -1), dii.pop(10, 0))
+    '''),
+    _probe("list/matrix_typed_int_float_str", "match", r'''
+        li: list[int] = [10, 20, 30]
+        lf: list[float] = [1.5, 2.5]
+        ls: list[str] = ["a", "你"]
+        li.append(40)
+        lf.append(3.5)
+        ls.append("好")
+        print(len(li), li[-1], 20 in li, li.pop(), li[1:3])
+        print(len(lf), lf[-1], 2.5 in lf, lf[0:2])
+        print(len(ls), ls[-1], "你" in ls, ls.pop(), ls[0:2])
+        del li[0]
+        del ls[0]
+        print(li, ls)
+    '''),
 ]
 
 

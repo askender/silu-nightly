@@ -7632,6 +7632,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             )
         if kind == I64 and target == F64:
             return (F64, self.current_builder.sitofp(value, ir.DoubleType()))
+        if kind == I1 and target == F64:
+            wide = self.current_builder.zext(value, ir.IntType(64))
+            return (F64, self.current_builder.sitofp(wide, ir.DoubleType()))
         if kind == F64 and target == I64:
             # fptosi only inside the i64 range: LLVM makes it poison
             # for NaN / infinity / out-of-range values (see
