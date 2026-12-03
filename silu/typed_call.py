@@ -924,8 +924,8 @@ class TypedCallMixin:
             return (OBJ, acc)
 
         if func_name == "float" and len(args_node) == 1:
-            # float(x): numbers coerce directly; strings parse
-            # through strtod (Python float())
+            # float(x): numbers coerce directly; strings parse with
+            # Python's literal grammar (rawstr_parse_float)
             arg_tv = self._convert_node(args_node[0])
             if arg_tv[0] == F64:
                 return (F64, arg_tv[1])
@@ -935,28 +935,7 @@ class TypedCallMixin:
                 return self._convert_obj_number(arg_tv, True)
             if arg_tv[0] in (RAWSTR, RAWCHAR_VIEW):
                 raw_ptr, temp = self._rawstr_operand(arg_tv)
-                cstr = self.current_builder.call(
-                    self.rawstr_to_cstr, [raw_ptr]
-                )
-                end_ptr = self.current_builder.alloca(
-                    ir.PointerType(ir.IntType(8)), None, 'fend'
-                )
-                parsed = self.current_builder.call(
-                    self.strtod, [cstr, end_ptr]
-                )
-                end_val = self.current_builder.load(end_ptr)
-                moved = self.current_builder.icmp_signed(
-                    "!=", end_val, cstr
-                )
-                if self.checks:
-                    self._panic_if(
-                        self.current_builder.not_(moved),
-                        "ValueError: invalid literal for float()",
-                    )
-                self.current_builder.call(self.free, [cstr])
-                if temp is not None:
-                    self.current_builder.call(self.rawstr_free, [temp])
-                return (F64, parsed)
+                return (F64, self._rawstr_float_value(raw_ptr, temp))
             return (F64, ir.const_(ir.DoubleType(), 0.0))
 
         if func_name == "int" and len(args_node) == 1:
@@ -976,59 +955,17 @@ class TypedCallMixin:
                 return self._convert_obj_number(arg_tv, False)
             if arg_tv[0] in (RAWSTR, RAWCHAR_VIEW):
                 raw_ptr, temp = self._rawstr_operand(arg_tv)
-                cstr = self.current_builder.call(
-                    self.rawstr_to_cstr, [raw_ptr]
-                )
-                end_ptr = self.current_builder.alloca(
-                    ir.PointerType(ir.IntType(8)), None, 'iend'
-                )
-                parsed = self.current_builder.call(
-                    self.strtol,
-                    [
-                        cstr,
-                        end_ptr,
-                        ir.const_(ir.IntType(32), 10),
-                    ],
-                )
-                end_val = self.current_builder.load(end_ptr)
-                moved = self.current_builder.icmp_signed(
-                    "!=", end_val, cstr
-                )
-                if self.checks:
-                    self._panic_if(
-                        self.current_builder.not_(moved),
-                        "ValueError: invalid literal for int()",
-                    )
-                self.current_builder.call(self.free, [cstr])
-                if temp is not None:
-                    self.current_builder.call(self.rawstr_free, [temp])
-                return (I64, parsed)
+                return (I64, self._rawstr_int_value(
+                    raw_ptr, temp, ir.const_(ir.IntType(64), 10)))
             return (I64, ir.const_(ir.IntType(64), 0))
 
         if func_name == "int" and len(args_node) == 2:
-            # int(text, base): strtol with an explicit radix
+            # int(text, base): the same grammar, radix included
+            # (0b/0o/0x prefixes, base 0, underscores between digits)
             arg_tv = self._convert_node(args_node[0])
             base_tv = self._coerce(self._convert_node(args_node[1]), I64)
             raw_ptr, temp = self._rawstr_operand(arg_tv)
-            cstr = self.current_builder.call(self.rawstr_to_cstr, [raw_ptr])
-            end_ptr = self.current_builder.alloca(
-                ir.PointerType(ir.IntType(8)), None, 'iend2'
-            )
-            base_i32 = self.current_builder.trunc(base_tv[1], ir.IntType(32))
-            parsed = self.current_builder.call(
-                self.strtol, [cstr, end_ptr, base_i32]
-            )
-            end_val = self.current_builder.load(end_ptr)
-            moved = self.current_builder.icmp_signed("!=", end_val, cstr)
-            if self.checks:
-                self._panic_if(
-                    self.current_builder.not_(moved),
-                    "ValueError: invalid literal for int()",
-                )
-            self.current_builder.call(self.free, [cstr])
-            if temp is not None:
-                self.current_builder.call(self.rawstr_free, [temp])
-            return (I64, parsed)
+            return (I64, self._rawstr_int_value(raw_ptr, temp, base_tv[1]))
 
         if func_name == "len":
             if args_node:

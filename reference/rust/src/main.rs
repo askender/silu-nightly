@@ -178,7 +178,10 @@ impl Lexer {
             let kind = if KW.contains(&text.as_str()) { TokKind::Kw } else { TokKind::Name };
             return Token { kind, text, line, col };
         }
-        if (48..=57).contains(&c) {
+        // a digit, or a '.' with a digit behind it (".5" is Python's
+        // float literal; the dot alone is the attribute operator)
+        let after_dot = c == 46 && (48..=57).contains(&self.peek2_cp());
+        if (48..=57).contains(&c) || after_dot {
             let start = self.pos;
             let nxt = self.peek2_cp();
             if c == 48 && (nxt == 120 || nxt == 88) {
@@ -186,7 +189,9 @@ impl Lexer {
                 self.advance();
                 while self.pos < self.src.len() {
                     let d = self.peek_cp();
-                    if (48..=57).contains(&d) || (97..=102).contains(&d) || (65..=70).contains(&d) {
+                    // '_' between digits (int("0x_1F", 16) decides which
+                    // placements are legal)
+                    if (48..=57).contains(&d) || (97..=102).contains(&d) || (65..=70).contains(&d) || d == 95 {
                         self.advance();
                     } else { break; }
                 }
@@ -402,20 +407,15 @@ fn strip_uscores(t: &str) -> String {
 
 fn to_float(text: &str) -> f64 {
     let t = strip_uscores(text);
-    // the spec's float() is the C strtod underneath silu's runtime,
-    // which ACCEPTS hex ("0xE0" -> 224.0); rust's parse does not
-    if t.len() > 2 {
-        let b = t.as_bytes();
-        if b[0] == b'0' && (b[1] == b'x' || b[1] == b'X') {
-            if let Ok(v) = i64::from_str_radix(&t[2..], 16) {
-                return v as f64;
-            }
-        }
-    }
     if let Ok(v) = t.parse::<f64>() { return v; }
-    // python accepts "1." / "1.e5"; rust's parser does not always
+    // python accepts "1." / "1.e5" / ".5" / ".5e3"; rust's parser does
+    // not always - and answering 0.0 for a literal would be a wrong
+    // constant, silently
     if let Some(stripped) = t.strip_suffix('.') {
         if let Ok(v) = format!("{}0", stripped).parse::<f64>() { return v; }
+    }
+    if let Some(fixed) = t.strip_prefix('.') {
+        if let Ok(v) = format!("0{}", fixed).parse::<f64>() { return v; }
     }
     if let Some(pos) = t.rfind('.') {
         // "1.e5" -> "1.0e5"
@@ -427,9 +427,8 @@ fn to_float(text: &str) -> f64 {
 
 fn to_int(text: &str) -> i64 {
     let t = strip_uscores(text);
-    if t.contains('.') || t.contains('e') || t.contains('E') {
-        return to_float(&t) as i64;
-    }
+    // the radix prefix decides first: "0xFE" holds an 'e' but is not a
+    // float (to_float once carried a hex special case for this ordering)
     if t.len() > 1 && t.starts_with('0') {
         let c = t.as_bytes()[1] as char;
         if c == 'x' || c == 'X' {
@@ -441,6 +440,9 @@ fn to_int(text: &str) -> i64 {
         if c == 'o' || c == 'O' {
             return i64::from_str_radix(&t[2..], 8).unwrap_or(0);
         }
+    }
+    if t.contains('.') || t.contains('e') || t.contains('E') {
+        return to_float(&t) as i64;
     }
     t.parse::<i64>().unwrap_or(0)
 }

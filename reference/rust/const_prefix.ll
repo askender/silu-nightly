@@ -8610,6 +8610,653 @@ sr_no:
   ret i1 0
 }
 
+define i64 @"rawstr_digit_val"(i8 %".1")
+{
+entry:
+  %".3" = zext i8 %".1" to i64
+  %".4" = icmp sle i64 %".3", 57
+  br i1 %".4", label %"dv_dec", label %"dv_low"
+dv_dec:
+  %".6" = icmp sge i64 %".3", 48
+  %".7" = sub i64 %".3", 48
+  %".8" = select  i1 %".6", i64 %".7", i64 -1
+  ret i64 %".8"
+dv_low:
+  %".10" = icmp sge i64 %".3", 97
+  br i1 %".10", label %"dv_az", label %"dv_up"
+dv_az:
+  %".12" = icmp sle i64 %".3", 122
+  %".13" = sub i64 %".3", 87
+  %".14" = select  i1 %".12", i64 %".13", i64 -1
+  ret i64 %".14"
+dv_up:
+  %".16" = icmp sge i64 %".3", 65
+  %".17" = sub i64 %".3", 55
+  %".18" = select  i1 %".16", i64 %".17", i64 -1
+  ret i64 %".18"
+}
+
+define i1 @"rawstr_byte_is_space"(i8 %".1")
+{
+entry:
+  %".3" = icmp sle i8 9, %".1"
+  %".4" = icmp sle i8 %".1", 13
+  %".5" = and i1 %".3", %".4"
+  %".6" = icmp eq i8 %".1", 32
+  %".7" = or i1 %".6", %".5"
+  ret i1 %".7"
+}
+
+define i32 @"rawstr_parse_int"(i8* %".1", i64 %".2", i64* %".3")
+{
+entry:
+  %".5" = bitcast i8* %".1" to {i64, i64, i8*, i64}*
+  %".6" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".5", i32 0, i32 0
+  %".7" = load i64, i64* %".6"
+  %".8" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".5", i32 0, i32 2
+  %".9" = load i8*, i8** %".8"
+  %"pi_i" = alloca i64
+  %"pi_v" = alloca i64
+  %"pi_d" = alloca i64
+  %"pi_b" = alloca i64
+  %"pi_ob" = alloca i64
+  %"pi_pv" = alloca i1
+  %"pi_ov" = alloca i1
+  %"pi_ng" = alloca i1
+  %"pi_z0" = alloca i1
+  %"pi_px" = alloca i1
+  store i64 0, i64* %"pi_i"
+  store i64 0, i64* %"pi_v"
+  store i64 0, i64* %"pi_d"
+  store i64 %".2", i64* %"pi_b"
+  store i64 %".2", i64* %"pi_ob"
+  store i1 0, i1* %"pi_pv"
+  store i1 0, i1* %"pi_ov"
+  store i1 0, i1* %"pi_ng"
+  store i1 0, i1* %"pi_z0"
+  store i1 0, i1* %"pi_px"
+  br label %"pi_ws1"
+pi_bad:
+  ret i32 1
+pi_bad_base:
+  ret i32 2
+pi_too_big:
+  ret i32 3
+pi_ws1:
+  %".21" = load i64, i64* %"pi_i"
+  %".22" = icmp slt i64 %".21", %".7"
+  br i1 %".22", label %"pi_ws1_chk", label %"pi_sign_chk"
+pi_ws1_chk:
+  %".24" = load i64, i64* %"pi_i"
+  %".25" = getelementptr i8, i8* %".9", i64 %".24"
+  %".26" = load i8, i8* %".25"
+  %".27" = call i1 @"rawstr_byte_is_space"(i8 %".26")
+  br i1 %".27", label %"pi_ws1_body", label %"pi_sign_chk"
+pi_ws1_body:
+  %".29" = load i64, i64* %"pi_i"
+  %".30" = add i64 %".29", 1
+  store i64 %".30", i64* %"pi_i"
+  br label %"pi_ws1"
+pi_sign_chk:
+  %".33" = load i64, i64* %"pi_i"
+  %".34" = icmp slt i64 %".33", %".7"
+  br i1 %".34", label %"pi_sign_l", label %"pi_pre_chk"
+pi_sign_l:
+  %".36" = load i64, i64* %"pi_i"
+  %".37" = getelementptr i8, i8* %".9", i64 %".36"
+  %".38" = load i8, i8* %".37"
+  %".39" = icmp eq i8 %".38", 45
+  %".40" = icmp eq i8 %".38", 43
+  %".41" = or i1 %".39", %".40"
+  br i1 %".41", label %"pi_sign_l2", label %"pi_pre_chk"
+pi_sign_l2:
+  br i1 %".39", label %"pi_sign_neg", label %"pi_sign_pos"
+pi_sign_neg:
+  store i1 1, i1* %"pi_ng"
+  br label %"pi_sign_pos"
+pi_sign_pos:
+  %".46" = load i64, i64* %"pi_i"
+  %".47" = add i64 %".46", 1
+  store i64 %".47", i64* %"pi_i"
+  br label %"pi_pre_chk"
+pi_pre_chk:
+  %".50" = load i64, i64* %"pi_i"
+  %".51" = icmp slt i64 %".50", %".7"
+  br i1 %".51", label %"pi_pre_l1", label %"pi_pre_none"
+pi_pre_l1:
+  %".53" = load i64, i64* %"pi_i"
+  %".54" = getelementptr i8, i8* %".9", i64 %".53"
+  %".55" = load i8, i8* %".54"
+  %".56" = icmp eq i8 %".55", 48
+  br i1 %".56", label %"pi_pre_l2", label %"pi_pre_none"
+pi_pre_l2:
+  %".58" = load i64, i64* %"pi_i"
+  %".59" = add i64 %".58", 1
+  %".60" = icmp slt i64 %".59", %".7"
+  br i1 %".60", label %"pi_pre_l3", label %"pi_pre_none"
+pi_pre_l3:
+  %".62" = getelementptr i8, i8* %".9", i64 %".59"
+  %".63" = load i8, i8* %".62"
+  %".64" = or i8 %".63", 32
+  %".65" = icmp eq i8 %".64", 120
+  %".66" = icmp eq i8 %".64", 111
+  %".67" = icmp eq i8 %".64", 98
+  %".68" = select  i1 %".67", i64 2, i64 0
+  %".69" = select  i1 %".66", i64 8, i64 %".68"
+  %".70" = select  i1 %".65", i64 16, i64 %".69"
+  %".71" = icmp ne i64 %".70", 0
+  store i1 %".71", i1* %"pi_px"
+  %".73" = load i1, i1* %"pi_px"
+  br i1 %".73", label %"pi_pre_has", label %"pi_pre_none"
+pi_pre_has:
+  %".75" = load i64, i64* %"pi_b"
+  %".76" = icmp eq i64 %".75", 0
+  br i1 %".76", label %"pi_pre_set", label %"pi_pre_cmp"
+pi_pre_set:
+  store i64 %".70", i64* %"pi_b"
+  br label %"pi_pre_skip"
+pi_pre_cmp:
+  %".80" = icmp eq i64 %".75", %".70"
+  br i1 %".80", label %"pi_pre_skip", label %"pi_bad"
+pi_pre_skip:
+  %".82" = load i64, i64* %"pi_i"
+  %".83" = add i64 %".82", 2
+  store i64 %".83", i64* %"pi_i"
+  store i1 1, i1* %"pi_pv"
+  br label %"pi_base_chk"
+pi_pre_none:
+  br label %"pi_base_chk"
+pi_base_chk:
+  %".88" = load i64, i64* %"pi_b"
+  %".89" = icmp eq i64 %".88", 0
+  %".90" = load i64, i64* %"pi_b"
+  %".91" = select  i1 %".89", i64 10, i64 %".90"
+  store i64 %".91", i64* %"pi_b"
+  %".93" = icmp slt i64 %".91", 2
+  %".94" = icmp sgt i64 %".91", 36
+  %".95" = or i1 %".93", %".94"
+  br i1 %".95", label %"pi_bad_base", label %"pi_zero_chk"
+pi_zero_chk:
+  %".97" = load i64, i64* %"pi_ob"
+  %".98" = icmp eq i64 %".97", 0
+  %".99" = load i1, i1* %"pi_px"
+  %".100" = xor i1 %".99", -1
+  %".101" = and i1 %".98", %".100"
+  br i1 %".101", label %"pi_zero_l1", label %"pi_dig_head"
+pi_zero_l1:
+  %".103" = load i64, i64* %"pi_i"
+  %".104" = icmp slt i64 %".103", %".7"
+  br i1 %".104", label %"pi_zero_l2", label %"pi_dig_head"
+pi_zero_l2:
+  %".106" = load i64, i64* %"pi_i"
+  %".107" = getelementptr i8, i8* %".9", i64 %".106"
+  %".108" = load i8, i8* %".107"
+  %".109" = icmp eq i8 %".108", 48
+  store i1 %".109", i1* %"pi_z0"
+  br label %"pi_dig_head"
+pi_dig_head:
+  %".112" = load i64, i64* %"pi_i"
+  %".113" = icmp slt i64 %".112", %".7"
+  br i1 %".113", label %"pi_dig_body", label %"pi_end_chk"
+pi_dig_body:
+  %".115" = load i64, i64* %"pi_i"
+  %".116" = getelementptr i8, i8* %".9", i64 %".115"
+  %".117" = load i8, i8* %".116"
+  %".118" = icmp eq i8 %".117", 95
+  br i1 %".118", label %"pi_dig_und", label %"pi_dig_val"
+pi_dig_und:
+  %".120" = load i1, i1* %"pi_pv"
+  br i1 %".120", label %"pi_dig_und_ok", label %"pi_bad"
+pi_dig_und_ok:
+  store i1 0, i1* %"pi_pv"
+  %".123" = load i64, i64* %"pi_i"
+  %".124" = add i64 %".123", 1
+  store i64 %".124", i64* %"pi_i"
+  br label %"pi_dig_head"
+pi_dig_val:
+  %".127" = call i64 @"rawstr_digit_val"(i8 %".117")
+  %".128" = icmp sge i64 %".127", 0
+  %".129" = load i64, i64* %"pi_b"
+  %".130" = icmp slt i64 %".127", %".129"
+  %".131" = and i1 %".128", %".130"
+  br i1 %".131", label %"pi_dig_acc", label %"pi_end_chk"
+pi_dig_acc:
+  store i1 1, i1* %"pi_pv"
+  %".134" = load i64, i64* %"pi_d"
+  %".135" = add i64 %".134", 1
+  store i64 %".135", i64* %"pi_d"
+  %".137" = load i1, i1* %"pi_z0"
+  %".138" = icmp ne i64 %".127", 0
+  %".139" = and i1 %".137", %".138"
+  br i1 %".139", label %"pi_bad", label %"pi_dig_ov"
+pi_dig_ov:
+  %".141" = load i1, i1* %"pi_ov"
+  br i1 %".141", label %"pi_dig_adv", label %"pi_dig_lim"
+pi_dig_lim:
+  %".143" = load i1, i1* %"pi_ng"
+  %".144" = select  i1 %".143", i64 -9223372036854775808, i64 9223372036854775807
+  %".145" = sub i64 %".144", %".127"
+  %".146" = load i64, i64* %"pi_b"
+  %".147" = udiv i64 %".145", %".146"
+  %".148" = load i64, i64* %"pi_v"
+  %".149" = icmp ugt i64 %".148", %".147"
+  br i1 %".149", label %"pi_dig_setov", label %"pi_dig_sto"
+pi_dig_setov:
+  store i1 1, i1* %"pi_ov"
+  br label %"pi_dig_adv"
+pi_dig_sto:
+  %".153" = load i64, i64* %"pi_v"
+  %".154" = load i64, i64* %"pi_b"
+  %".155" = mul i64 %".153", %".154"
+  %".156" = add i64 %".155", %".127"
+  store i64 %".156", i64* %"pi_v"
+  br label %"pi_dig_adv"
+pi_dig_adv:
+  %".159" = load i64, i64* %"pi_i"
+  %".160" = add i64 %".159", 1
+  store i64 %".160", i64* %"pi_i"
+  br label %"pi_dig_head"
+pi_end_chk:
+  %".163" = load i64, i64* %"pi_d"
+  %".164" = icmp eq i64 %".163", 0
+  %".165" = load i1, i1* %"pi_pv"
+  %".166" = xor i1 %".165", -1
+  %".167" = or i1 %".164", %".166"
+  br i1 %".167", label %"pi_bad", label %"pi_ws2"
+pi_ws2:
+  %".169" = load i64, i64* %"pi_i"
+  %".170" = icmp slt i64 %".169", %".7"
+  br i1 %".170", label %"pi_ws2_chk", label %"pi_tail"
+pi_ws2_chk:
+  %".172" = load i64, i64* %"pi_i"
+  %".173" = getelementptr i8, i8* %".9", i64 %".172"
+  %".174" = load i8, i8* %".173"
+  %".175" = call i1 @"rawstr_byte_is_space"(i8 %".174")
+  br i1 %".175", label %"pi_ws2_body", label %"pi_tail"
+pi_ws2_body:
+  %".177" = load i64, i64* %"pi_i"
+  %".178" = add i64 %".177", 1
+  store i64 %".178", i64* %"pi_i"
+  br label %"pi_ws2"
+pi_tail:
+  %".181" = load i64, i64* %"pi_i"
+  %".182" = icmp eq i64 %".181", %".7"
+  br i1 %".182", label %"pi_fin_ov", label %"pi_bad"
+pi_fin_ov:
+  %".184" = load i1, i1* %"pi_ov"
+  br i1 %".184", label %"pi_too_big", label %"pi_fin_sel"
+pi_fin_sel:
+  %".186" = load i1, i1* %"pi_ng"
+  br i1 %".186", label %"pi_fin_neg", label %"pi_fin_ok"
+pi_fin_neg:
+  %".188" = load i64, i64* %"pi_v"
+  %".189" = sub i64 0, %".188"
+  store i64 %".189", i64* %".3"
+  ret i32 0
+pi_fin_ok:
+  %".192" = load i64, i64* %"pi_v"
+  store i64 %".192", i64* %".3"
+  ret i32 0
+}
+
+define i64 @"rawstr_copy_digits"(i8* %".1", i64 %".2", i64* %".3", i8* %".4", i64* %".5")
+{
+entry:
+  %"cd_c" = alloca i64
+  store i64 0, i64* %"cd_c"
+  br label %"cd_head"
+cd_head:
+  %".9" = load i64, i64* %".3"
+  %".10" = icmp slt i64 %".9", %".2"
+  br i1 %".10", label %"cd_body", label %"cd_done"
+cd_body:
+  %".12" = load i64, i64* %".3"
+  %".13" = getelementptr i8, i8* %".1", i64 %".12"
+  %".14" = load i8, i8* %".13"
+  %".15" = icmp sle i8 48, %".14"
+  %".16" = icmp sle i8 %".14", 57
+  %".17" = and i1 %".15", %".16"
+  br i1 %".17", label %"cd_digit", label %"cd_und"
+cd_digit:
+  %".19" = load i64, i64* %".5"
+  %".20" = getelementptr i8, i8* %".4", i64 %".19"
+  store i8 %".14", i8* %".20"
+  %".22" = add i64 %".19", 1
+  store i64 %".22", i64* %".5"
+  %".24" = load i64, i64* %".3"
+  %".25" = add i64 %".24", 1
+  store i64 %".25", i64* %".3"
+  %".27" = load i64, i64* %"cd_c"
+  %".28" = add i64 %".27", 1
+  store i64 %".28", i64* %"cd_c"
+  br label %"cd_head"
+cd_und:
+  %".31" = load i64, i64* %"cd_c"
+  %".32" = icmp sgt i64 %".31", 0
+  %".33" = icmp eq i8 %".14", 95
+  %".34" = and i1 %".33", %".32"
+  br i1 %".34", label %"cd_und_p", label %"cd_done"
+cd_und_p:
+  %".36" = load i64, i64* %".3"
+  %".37" = add i64 %".36", 1
+  %".38" = icmp slt i64 %".37", %".2"
+  br i1 %".38", label %"cd_und_n", label %"cd_done"
+cd_und_n:
+  %".40" = load i64, i64* %".3"
+  %".41" = add i64 %".40", 1
+  %".42" = getelementptr i8, i8* %".1", i64 %".41"
+  %".43" = load i8, i8* %".42"
+  %".44" = icmp sle i8 48, %".43"
+  %".45" = icmp sle i8 %".43", 57
+  %".46" = and i1 %".44", %".45"
+  br i1 %".46", label %"cd_skip", label %"cd_done"
+cd_skip:
+  %".48" = load i64, i64* %".3"
+  %".49" = add i64 %".48", 1
+  store i64 %".49", i64* %".3"
+  br label %"cd_head"
+cd_done:
+  %".52" = load i64, i64* %"cd_c"
+  ret i64 %".52"
+}
+
+define i32 @"rawstr_parse_float"(i8* %".1", double* %".2")
+{
+entry:
+  %".4" = bitcast i8* %".1" to {i64, i64, i8*, i64}*
+  %".5" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".4", i32 0, i32 0
+  %".6" = load i64, i64* %".5"
+  %".7" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".4", i32 0, i32 2
+  %".8" = load i8*, i8** %".7"
+  %"pf_i" = alloca i64
+  %"pf_o" = alloca i64
+  %"pf_r1" = alloca i64
+  %"pf_r2" = alloca i64
+  %"pf_r3" = alloca i64
+  store i64 0, i64* %"pf_i"
+  store i64 0, i64* %"pf_o"
+  store i64 0, i64* %"pf_r1"
+  store i64 0, i64* %"pf_r2"
+  store i64 0, i64* %"pf_r3"
+  %".14" = add i64 %".6", 1
+  %".15" = call i8* @"malloc"(i64 %".14")
+  br label %"pf_ws1"
+pf_bad:
+  call void @"free"(i8* %".15")
+  ret i32 1
+pf_ws1:
+  %".17" = load i64, i64* %"pf_i"
+  %".18" = icmp slt i64 %".17", %".6"
+  br i1 %".18", label %"pf_ws1_chk", label %"pf_sg_chk"
+pf_ws1_chk:
+  %".20" = load i64, i64* %"pf_i"
+  %".21" = getelementptr i8, i8* %".8", i64 %".20"
+  %".22" = load i8, i8* %".21"
+  %".23" = call i1 @"rawstr_byte_is_space"(i8 %".22")
+  br i1 %".23", label %"pf_ws1_body", label %"pf_sg_chk"
+pf_ws1_body:
+  %".25" = load i64, i64* %"pf_i"
+  %".26" = add i64 %".25", 1
+  store i64 %".26", i64* %"pf_i"
+  br label %"pf_ws1"
+pf_sg_chk:
+  %".29" = load i64, i64* %"pf_i"
+  %".30" = icmp slt i64 %".29", %".6"
+  br i1 %".30", label %"pf_sg_l", label %"pf_sp_chk"
+pf_sg_l:
+  %".32" = load i64, i64* %"pf_i"
+  %".33" = getelementptr i8, i8* %".8", i64 %".32"
+  %".34" = load i8, i8* %".33"
+  %".35" = icmp eq i8 %".34", 43
+  %".36" = icmp eq i8 %".34", 45
+  %".37" = or i1 %".35", %".36"
+  br i1 %".37", label %"pf_sg_st", label %"pf_sp_chk"
+pf_sg_st:
+  %".39" = load i64, i64* %"pf_o"
+  %".40" = getelementptr i8, i8* %".15", i64 %".39"
+  store i8 %".34", i8* %".40"
+  %".42" = add i64 %".39", 1
+  store i64 %".42", i64* %"pf_o"
+  %".44" = load i64, i64* %"pf_i"
+  %".45" = add i64 %".44", 1
+  store i64 %".45", i64* %"pf_i"
+  br label %"pf_sp_chk"
+pf_sp_chk:
+  %".48" = load i64, i64* %"pf_i"
+  %".49" = icmp slt i64 %".48", %".6"
+  br i1 %".49", label %"pf_sp_l1", label %"pf_int"
+pf_sp_l1:
+  %".51" = load i64, i64* %"pf_i"
+  %".52" = getelementptr i8, i8* %".8", i64 %".51"
+  %".53" = load i8, i8* %".52"
+  %".54" = or i8 %".53", 32
+  %".55" = icmp eq i8 %".54", 105
+  %".56" = icmp eq i8 %".54", 110
+  %".57" = or i1 %".55", %".56"
+  br i1 %".57", label %"pf_sp_l2", label %"pf_int"
+pf_sp_l2:
+  %".59" = load i64, i64* %"pf_i"
+  %".60" = add i64 %".59", 2
+  %".61" = icmp slt i64 %".60", %".6"
+  br i1 %".61", label %"pf_sp_l3", label %"pf_int"
+pf_sp_l3:
+  %".63" = load i64, i64* %"pf_i"
+  %".64" = add i64 %".63", 1
+  %".65" = getelementptr i8, i8* %".8", i64 %".64"
+  %".66" = load i8, i8* %".65"
+  %".67" = or i8 %".66", 32
+  %".68" = load i64, i64* %"pf_i"
+  %".69" = add i64 %".68", 2
+  %".70" = getelementptr i8, i8* %".8", i64 %".69"
+  %".71" = load i8, i8* %".70"
+  %".72" = or i8 %".71", 32
+  %".73" = icmp eq i8 %".54", 105
+  %".74" = icmp eq i8 %".67", 110
+  %".75" = and i1 %".73", %".74"
+  %".76" = icmp eq i8 %".72", 102
+  %".77" = and i1 %".75", %".76"
+  %".78" = icmp eq i8 %".54", 110
+  %".79" = icmp eq i8 %".67", 97
+  %".80" = and i1 %".78", %".79"
+  %".81" = icmp eq i8 %".72", 110
+  %".82" = and i1 %".80", %".81"
+  br i1 %".77", label %"pf_do_inf", label %"pf_nan_chk"
+pf_nan_chk:
+  br i1 %".82", label %"pf_do_nan", label %"pf_int"
+pf_do_inf:
+  %".85" = load i64, i64* %"pf_o"
+  %".86" = getelementptr i8, i8* %".15", i64 %".85"
+  %".87" = load i64, i64* %"pf_i"
+  %".88" = getelementptr i8, i8* %".8", i64 %".87"
+  call void @"llvm.memcpy.p0i8.p0i8.i64"(i8* %".86", i8* %".88", i64 3, i1 0)
+  %".90" = load i64, i64* %"pf_o"
+  %".91" = add i64 %".90", 3
+  store i64 %".91", i64* %"pf_o"
+  %".93" = load i64, i64* %"pf_i"
+  %".94" = add i64 %".93", 3
+  store i64 %".94", i64* %"pf_i"
+  br label %"pf_in_chk"
+pf_do_nan:
+  %".97" = load i64, i64* %"pf_o"
+  %".98" = getelementptr i8, i8* %".15", i64 %".97"
+  %".99" = load i64, i64* %"pf_i"
+  %".100" = getelementptr i8, i8* %".8", i64 %".99"
+  call void @"llvm.memcpy.p0i8.p0i8.i64"(i8* %".98", i8* %".100", i64 3, i1 0)
+  %".102" = load i64, i64* %"pf_o"
+  %".103" = add i64 %".102", 3
+  store i64 %".103", i64* %"pf_o"
+  %".105" = load i64, i64* %"pf_i"
+  %".106" = add i64 %".105", 3
+  store i64 %".106", i64* %"pf_i"
+  br label %"pf_ws2"
+pf_in_chk:
+  %".109" = load i64, i64* %"pf_i"
+  %".110" = add i64 %".109", 4
+  %".111" = icmp slt i64 %".110", %".6"
+  br i1 %".111", label %"pf_in_1", label %"pf_ws2"
+pf_in_1:
+  %".113" = load i64, i64* %"pf_i"
+  %".114" = add i64 %".113", 0
+  %".115" = getelementptr i8, i8* %".8", i64 %".114"
+  %".116" = load i8, i8* %".115"
+  %".117" = or i8 %".116", 32
+  %".118" = icmp eq i8 %".117", 105
+  br i1 %".118", label %"pf_in_2", label %"pf_ws2"
+pf_in_2:
+  %".120" = load i64, i64* %"pf_i"
+  %".121" = add i64 %".120", 1
+  %".122" = getelementptr i8, i8* %".8", i64 %".121"
+  %".123" = load i8, i8* %".122"
+  %".124" = or i8 %".123", 32
+  %".125" = icmp eq i8 %".124", 110
+  br i1 %".125", label %"pf_in_3", label %"pf_ws2"
+pf_in_3:
+  %".127" = load i64, i64* %"pf_i"
+  %".128" = add i64 %".127", 2
+  %".129" = getelementptr i8, i8* %".8", i64 %".128"
+  %".130" = load i8, i8* %".129"
+  %".131" = or i8 %".130", 32
+  %".132" = icmp eq i8 %".131", 105
+  br i1 %".132", label %"pf_in_4", label %"pf_ws2"
+pf_in_4:
+  %".134" = load i64, i64* %"pf_i"
+  %".135" = add i64 %".134", 3
+  %".136" = getelementptr i8, i8* %".8", i64 %".135"
+  %".137" = load i8, i8* %".136"
+  %".138" = or i8 %".137", 32
+  %".139" = icmp eq i8 %".138", 116
+  br i1 %".139", label %"pf_in_5", label %"pf_ws2"
+pf_in_5:
+  %".141" = load i64, i64* %"pf_i"
+  %".142" = add i64 %".141", 4
+  %".143" = getelementptr i8, i8* %".8", i64 %".142"
+  %".144" = load i8, i8* %".143"
+  %".145" = or i8 %".144", 32
+  %".146" = icmp eq i8 %".145", 121
+  br i1 %".146", label %"pf_in_yes", label %"pf_ws2"
+pf_in_yes:
+  %".148" = load i64, i64* %"pf_o"
+  %".149" = getelementptr i8, i8* %".15", i64 %".148"
+  %".150" = load i64, i64* %"pf_i"
+  %".151" = getelementptr i8, i8* %".8", i64 %".150"
+  call void @"llvm.memcpy.p0i8.p0i8.i64"(i8* %".149", i8* %".151", i64 5, i1 0)
+  %".153" = load i64, i64* %"pf_o"
+  %".154" = add i64 %".153", 5
+  store i64 %".154", i64* %"pf_o"
+  %".156" = load i64, i64* %"pf_i"
+  %".157" = add i64 %".156", 5
+  store i64 %".157", i64* %"pf_i"
+  br label %"pf_ws2"
+pf_int:
+  %".160" = call i64 @"rawstr_copy_digits"(i8* %".8", i64 %".6", i64* %"pf_i", i8* %".15", i64* %"pf_o")
+  store i64 %".160", i64* %"pf_r1"
+  br label %"pf_dot_chk"
+pf_dot_chk:
+  %".163" = load i64, i64* %"pf_i"
+  %".164" = icmp slt i64 %".163", %".6"
+  br i1 %".164", label %"pf_dot_l", label %"pf_man_chk"
+pf_dot_l:
+  %".166" = load i64, i64* %"pf_i"
+  %".167" = getelementptr i8, i8* %".8", i64 %".166"
+  %".168" = load i8, i8* %".167"
+  %".169" = icmp eq i8 %".168", 46
+  br i1 %".169", label %"pf_dot_st", label %"pf_man_chk"
+pf_dot_st:
+  %".171" = load i64, i64* %"pf_o"
+  %".172" = getelementptr i8, i8* %".15", i64 %".171"
+  store i8 46, i8* %".172"
+  %".174" = add i64 %".171", 1
+  store i64 %".174", i64* %"pf_o"
+  %".176" = load i64, i64* %"pf_i"
+  %".177" = add i64 %".176", 1
+  store i64 %".177", i64* %"pf_i"
+  %".179" = call i64 @"rawstr_copy_digits"(i8* %".8", i64 %".6", i64* %"pf_i", i8* %".15", i64* %"pf_o")
+  store i64 %".179", i64* %"pf_r2"
+  br label %"pf_man_chk"
+pf_man_chk:
+  %".182" = load i64, i64* %"pf_r1"
+  %".183" = load i64, i64* %"pf_r2"
+  %".184" = add i64 %".182", %".183"
+  %".185" = icmp eq i64 %".184", 0
+  br i1 %".185", label %"pf_bad", label %"pf_exp_chk"
+pf_exp_chk:
+  %".187" = load i64, i64* %"pf_i"
+  %".188" = icmp slt i64 %".187", %".6"
+  br i1 %".188", label %"pf_exp_l", label %"pf_ws2"
+pf_exp_l:
+  %".190" = load i64, i64* %"pf_i"
+  %".191" = getelementptr i8, i8* %".8", i64 %".190"
+  %".192" = load i8, i8* %".191"
+  %".193" = or i8 %".192", 32
+  %".194" = icmp eq i8 %".193", 101
+  br i1 %".194", label %"pf_exp_st", label %"pf_ws2"
+pf_exp_st:
+  %".196" = load i64, i64* %"pf_o"
+  %".197" = getelementptr i8, i8* %".15", i64 %".196"
+  store i8 %".192", i8* %".197"
+  %".199" = add i64 %".196", 1
+  store i64 %".199", i64* %"pf_o"
+  %".201" = load i64, i64* %"pf_i"
+  %".202" = add i64 %".201", 1
+  store i64 %".202", i64* %"pf_i"
+  br label %"pf_exp_sg"
+pf_exp_sg:
+  %".205" = load i64, i64* %"pf_i"
+  %".206" = icmp slt i64 %".205", %".6"
+  br i1 %".206", label %"pf_exp_sg_l", label %"pf_exp_run"
+pf_exp_sg_l:
+  %".208" = load i64, i64* %"pf_i"
+  %".209" = getelementptr i8, i8* %".8", i64 %".208"
+  %".210" = load i8, i8* %".209"
+  %".211" = icmp eq i8 %".210", 43
+  %".212" = icmp eq i8 %".210", 45
+  %".213" = or i1 %".211", %".212"
+  br i1 %".213", label %"pf_exp_sg_st", label %"pf_exp_run"
+pf_exp_sg_st:
+  %".215" = load i64, i64* %"pf_o"
+  %".216" = getelementptr i8, i8* %".15", i64 %".215"
+  store i8 %".210", i8* %".216"
+  %".218" = add i64 %".215", 1
+  store i64 %".218", i64* %"pf_o"
+  %".220" = load i64, i64* %"pf_i"
+  %".221" = add i64 %".220", 1
+  store i64 %".221", i64* %"pf_i"
+  br label %"pf_exp_run"
+pf_exp_run:
+  %".224" = call i64 @"rawstr_copy_digits"(i8* %".8", i64 %".6", i64* %"pf_i", i8* %".15", i64* %"pf_o")
+  store i64 %".224", i64* %"pf_r3"
+  %".226" = load i64, i64* %"pf_r3"
+  %".227" = icmp eq i64 %".226", 0
+  br i1 %".227", label %"pf_bad", label %"pf_ws2"
+pf_ws2:
+  %".229" = load i64, i64* %"pf_i"
+  %".230" = icmp slt i64 %".229", %".6"
+  br i1 %".230", label %"pf_ws2_chk", label %"pf_tail"
+pf_ws2_chk:
+  %".232" = load i64, i64* %"pf_i"
+  %".233" = getelementptr i8, i8* %".8", i64 %".232"
+  %".234" = load i8, i8* %".233"
+  %".235" = call i1 @"rawstr_byte_is_space"(i8 %".234")
+  br i1 %".235", label %"pf_ws2_body", label %"pf_tail"
+pf_ws2_body:
+  %".237" = load i64, i64* %"pf_i"
+  %".238" = add i64 %".237", 1
+  store i64 %".238", i64* %"pf_i"
+  br label %"pf_ws2"
+pf_tail:
+  %".241" = load i64, i64* %"pf_i"
+  %".242" = icmp eq i64 %".241", %".6"
+  br i1 %".242", label %"pf_fin", label %"pf_bad"
+pf_fin:
+  %".244" = load i64, i64* %"pf_o"
+  %".245" = getelementptr i8, i8* %".15", i64 %".244"
+  store i8 0, i8* %".245"
+  %".247" = call double @"strtod"(i8* %".15", i8** null)
+  call void @"free"(i8* %".15")
+  store double %".247", double* %".2"
+  ret i32 0
+}
+
 define i1 @"str_starts_with"({i32, i8*}* %".1", {i32, i8*}* %".2")
 {
 entry:
@@ -9968,8 +10615,6 @@ entry:
   store i8 0, i8* %".11"
   ret i8* %".9"
 }
-
-declare i64 @"strtol"(i8* %".1", i8** %".2", i32 %".3")
 
 define i64 @"rawstr_fnv"(i8* %".1")
 {

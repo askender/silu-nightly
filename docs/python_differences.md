@@ -23,17 +23,37 @@
 | 整数 | 任意精度 bigint | 有符号 i64 | 与 CPython 一致（bigint） |
 | 超范围运算 | 正确结果 | panic（默认）/回绕（`SILU_CHECKS=0`） | 正确的 bigint 结果 |
 | `2 ** -1` | `0.5` | panic `int pow with negative exponent` | `0.5` |
-| `round` / `divmod` | 有 | 无（响亮拒绝） | 有 |
+| `round` / `divmod` | 有 | 无（响亮拒绝） | 无（运行期 `NameError`） |
 | `abs` / `min` / `max` / `any` / `all` | 有 | 无（响亮拒绝） | 有 |
 | `sum` | 有 | 有 | 有 |
 | `map` / `filter` / `enumerate` / `zip` / `reversed` | 有 | 无（响亮拒绝） | map/enumerate/zip 有，filter/reversed 无 |
 | 布尔算术 | `True + True == 2` | 一致 | 一致 |
 | 浮点格式 | 最短往返表示 | 一致（C 库半偶舍入，已对拍） | 一致 |
+| `int(s)` / `int(s, base)` / `float(s)` | Python 字面量语法 | 一致（仅 ASCII，见下） | 一致 |
+| 数字字面量 | 含下划线、`0o`/`0b`/`0x`、`.5` | 一致（2026-12-03 起） | 一致 |
 | 链式比较 / 三元 | 有 | 一致 | 一致 |
 
 解释器与编译平面在整数溢出上的分歧是**有意保留**的：解释器是参考
 语义（Python 精确），编译平面按硬件整数 panic/回绕。`silu verify`
 对这类程序会报告差异。
+
+`int()` / `float()` 解析字符串与 Python 的字面量语法一致：两侧空白、
+正负号、数字间的单个下划线、`0x`/`0o`/`0b` 前缀（进制 0 自动识别，
+其余进制必须与前缀匹配）、`inf`/`infinity`/`nan`（大小写不敏感）。
+非法字面量是 panic `ValueError`，进制越界是 panic `ValueError: int()
+base must be >= 2 and <= 36, or 0`。**两条已文档化的边界**：只认
+ASCII——Python 还认 Unicode 空白与 Unicode 数字（`int("٣")`），这里
+是 `ValueError`；整数仍是 i64——`int("9223372036854775808")` 是 panic
+`OverflowError: int() out of i64 range`。
+
+```python
+print(int("1_000"), int("0o17", 8), int("0x_1F", 16), int("0b1_0", 0))
+print(float("1_000.5"), float("1e1_0"), float(".5_5"), float("-Infinity"))
+# 1000 15 31 2
+# 1000.5 10000000000.0 0.55 -inf
+print(int("12abc"))        # ValueError: invalid literal for int()
+print(int("0x1F", 10))     # ValueError: invalid literal for int()
+```
 
 ## 2. 字符串
 

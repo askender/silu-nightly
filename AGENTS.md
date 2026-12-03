@@ -33,7 +33,10 @@
 
 **是什么**：`reference/rust/` 下的独立 Rust 实现（前端 `src/main.rs`
 2,509 行 + 转换器 `src/bin/silu-conv.rs` ~7,950 行），钉住
-**silu 1.25.1（tuple 独立 tag-9：repr 打 (...)、跨类型相等对齐 CPython、isinstance(t, tuple) 真 semantics；find/rfind/index/startswith/endswith 的 start/end 参数四平面实现（含负索引钳制与码点坐标系）；replace 空针每码点边界交错（返回接收者的悬空 bug）；1.25.0=语义轮重钉：容器边迭代边改、推导式作用域、dss 借用语义 + ll 门禁 verifier；同版追加内存安全轮——码点偏移越界读、`s = s + s` 用后释放、`str.find` 字节偏移、自举转换器对 i64 槽实例属性赋值必崩、真 ASan 门禁；1.24.0=oracle 形状补齐/dss 2 参族，1.23.0=str 方法族，1.22.0=g-清单闭合，1.21.0=P9 concat 所有权，1.18.1=cp-offset 缓存，1.18.0=strbuf，1.17.0=P6/P2/P5，原神谕 1.16.2）** 的行为。用途：
+**silu 1.25.1（tuple 独立 tag-9：repr 打 (...)、跨类型相等对齐 CPython、isinstance(t, tuple) 真 semantics；find/rfind/index/startswith/endswith 的 start/end 参数四平面实现（含负索引钳制与码点坐标系）；replace 空针每码点边界交错（返回接收者的悬空 bug）；`repr(x)`
+值形式；`int()`/`float()` 解析字符串按 Python 字面量语法
+（rawstr_parse_int/rawstr_parse_float 四侧同步，连带补齐自举与 Rust
+前端的 `0x_1F`、`.5` 词法）；1.25.0=语义轮重钉：容器边迭代边改、推导式作用域、dss 借用语义 + ll 门禁 verifier；同版追加内存安全轮——码点偏移越界读、`s = s + s` 用后释放、`str.find` 字节偏移、自举转换器对 i64 槽实例属性赋值必崩、真 ASan 门禁；1.24.0=oracle 形状补齐/dss 2 参族，1.23.0=str 方法族，1.22.0=g-清单闭合，1.21.0=P9 concat 所有权，1.18.1=cp-offset 缓存，1.18.0=strbuf，1.17.0=P6/P2/P5，原神谕 1.16.2）** 的行为。用途：
 差分 Oracle、表达力校准、隐式规约提取。**不是产品编译器，不进自举链，
 不做同步镜像**。
 
@@ -97,8 +100,9 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   265 个真 Python 程序 × 6 平面（interpret/siluc/pybuild/siluc1/
   rust/ir2c）对拍真 CPython，接进 gates.sh；已知差异与未修 bug 都
   记在 `tools/probe_battery_baseline.json`（标 OPEN BUG 的条目 =
-  待修清单，明细见 STATUS §四 首条：`int(str)` 是 strtol、函数落空
-  返回 0、set 打印成 list、浮点打印边界、ir2c 兜底 0 等）。扫出
+  待修清单，明细见 STATUS §四 首条：函数落空返回 0、set 打印成
+  list、浮点打印边界、ir2c 兜底 0 等；首条 `int(str)` strtol 已于
+  2026-12-03 根治，见 STATUS §3.39 ①）。扫出
   编译平面静默错误字节一批——已修：`-2**2` 优先级、f-string spec
   响亮化、tuple 独立 tag-9（repr/eq/isinstance 对齐 CPython，**1.25.1
   重钉**）、解释器 global/nonlocal/walrus 响亮拒绝、ir2c 两处 str

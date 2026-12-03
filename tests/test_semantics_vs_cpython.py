@@ -371,6 +371,28 @@ MATCH_CPYTHON = [
      "      \"abc\".replace(\"\", \"\"))\n"
      "print(\"a\u00e9\u4e2d\".replace(\"\", \"+\"), \"abc\".replace(\"b\", \"\"))\n"
      "x = \"abc\".replace(\"\", \"-\")\nprint(x, len(x))\n"),
+    # int()/float() of a string follow Python's literal grammar. They were
+    # libc strtol/strtod: int("1_000") answered 1, int("0o17", 8) answered
+    # 0 (so the self-hosted front end read its own 0o17 as 0),
+    # int("12abc") answered 12, float("1_000.5") answered 1.0
+    ("int_parse_python_grammar",
+     'print(int("1_000"), int("  -42  "), int("+5"), int("0x_1F", 16),\n'
+     '      int("0X1F", 16), int("0o17", 8), int("0b1_0", 2), int("-0x10", 16),\n'
+     '      int("zz", 36), int("ZZ", 36), int("0x_1f", 0), int("0o17", 0),\n'
+     '      int("0b1_0", 0), int("00", 0), int("0_0", 0), int("017", 8))\n'
+     'n = 8\ns: str = "17"\nprint(int(s, n), int(s), int("101", n))\n'
+     'print(int("9223372036854775807"), int("-9223372036854775808"))\n'),
+    ("float_parse_python_grammar",
+     'print(float("1_000.5"), float(" 2.5 "), float("+.5"), float("-.5"),\n'
+     '      float("5."), float("5.e3"), float(".5_5"), float("1e1_0"), float("1E5"))\n'
+     'print(float("1_2_3.4_5_6e-1_0"), float("0.1"), float("1e-400"), float("1e400"))\n'
+     'print(float("inf"), float("-Infinity"), float("INFINITY"), float("-INF"))\n'
+     'print(float("nan") != float("nan"), float("+nan") != float("nan"))\n'),
+    # the self-hosted and Rust front ends refused 0x_1F and .5 outright
+    ("numeric_literals_underscores",
+     'a = 1_000_000\nb = 0o17\nc = 0b101\nd = 0x_1F\ne = 1_000.5\nf = 1e1_0\n'
+     'g = 1_0.5e-1\nh = .5\ni = .1_5\nj = 1.e1_0\nk = 0X_1f\nm = .5e-1\n'
+     'print(a, b, c, d, e, f, g, h, i, j, k, m)\n'),
 ]
 
 # CPython has no implicit record constructor, so these Silu programs are
@@ -460,6 +482,22 @@ MUST_PANIC = [
     ("int_of_huge_float",
      "x = 1e300 * 10.0\nprint('before')\nprint(int(x))\n",
      "before\n", "OverflowError"),
+    # --- int()/float() refuse what Python refuses (the same grammar)
+    ("int_invalid_literal",
+     'print("before")\nprint(int("12abc"))\n', "before\n", "ValueError"),
+    ("int_invalid_base",
+     'n = 1\nprint("before")\nprint(int("10", n))\n', "before\n", "ValueError"),
+    ("int_beyond_i64",
+     'print("before")\nprint(int("9223372036854775808"))\n',
+     "before\n", "OverflowError"),
+    ("int_prefix_under_wrong_base",
+     'print("before")\nprint(int("0x1F", 10))\n', "before\n", "ValueError"),
+    ("int_float_text",
+     'print("before")\nprint(int("1.5"))\n', "before\n", "ValueError"),
+    ("float_invalid_literal",
+     'print("before")\nprint(float("1.5x"))\n', "before\n", "ValueError"),
+    ("int_str_slot_invalid",
+     's: str = "1_"\nprint("before")\nprint(int(s))\n', "before\n", "ValueError"),
 ]
 
 # (id, source, text that must appear in the build error)

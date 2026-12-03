@@ -1689,14 +1689,41 @@ siluc 8、siluc1 8、pybuild 6、interpret 3——明细与根因见 §四 首�
 其余位运算一起遮住；④ir2c 的"表达式级 0 降级为设计线"旧注记与硬
 约束 3 冲突，本轮改判为待修 bug。
 
+**① 数值解析根治（2026-12-03 晚）**：编译平面的 `int(s)`/`int(s, base)`/
+`float(s)` 是 libc strtol/strtod，四侧全部换成 Python 字面量语法的
+运行时：`rawstr_parse_int(i8* s, i64 base, i64* out)` 与
+`rawstr_parse_float(i8* s, double* out)`（辅助 `rawstr_digit_val`、
+`rawstr_byte_is_space`、`rawstr_copy_digits`），返回状态码 0 成功 /
+1 非法字面量 / 2 进制越界 / 3 超出 i64；调用点 `_rawstr_int_value` /
+`_rawstr_float_value` 发射对应 panic，结果槽先清零（关检查时不读
+未初始化栈）。四侧同步：py 发射器（flat 孪生自动跟随）、rs 调用点
+逐字节镜像（含 void store 也占槽）、前缀 451,420→472,455B、ir2c 的 C
+孪生 `np_parse_int` / `np_parse_float`（原 64 字节缓冲 + strtoll 会
+截断长串），并让 ir2c 的动态盒子按标签分派（`obj_to_i64` /
+`obj_to_f64`，原先直接读 `->i`）、`int(浮点)` 加范围检查
+（`f64_to_i64`）。**连带挖出三个潜伏 bug**：(a) 自举前端与 Rust 前端
+的词法拒绝 `0x_1F` 与 `.5`，Rust 的 `to_float` 对 `.5` 还会静默回落
+成 0.0——两处词法同修（三个前端在 20 种字面量形式上 IR 一致）；
+(b) 自举前端 `to_int` 先判"含 e/E 即浮点"，`0xFE` 走
+`int(float("0xFE"))`，以前能对全靠 strtod 接受十六进制浮点（Rust 里
+的 "0xE0" 特判就是补丁）——新解析器一上线它立刻让 IR 门禁红（自举
+前端编不了自己的转换器）；两端改为进制前缀优先，补丁删除；(c)
+ir2c 的 `int(1e300)` 无范围检查。钉板：语义门禁 +3 枚 MATCH（int 语法 /
+float 语法 / 字面量）+ 7 枚 MUST_PANIC；169 例数值差分在 pybuild /
+siluc1 / rust / ir2c 上各 164 例与 CPython 一致（余 4 = i64 的
+OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套函数连
+模块名都不能引用（`ir.builder_` 算捕获 `llvmlite`，IR 门禁以"自举
+前端编不了 flat 源"的形式红）——builder 和常量都要当参数传；llvmlite
+的 `alloca` 不会自动提升到入口块，名为 entry 的块必须第一个创建。
+
 ## 四、其余 TODO（优先级序）
 
 - [ ] **电池二轮 P1（2026-12-03；基线里标 OPEN BUG 的格子 = 本清单）**：
-  ①**`int(str)` 是 libc strtol**（三个编译平面）：遇 `_` 即停
-  （`int("1_000")`=1）、不认 `0b`/`0o` 前缀、尾部垃圾不报错
-  （`int("12abc")`=12）、溢出静默饱和到 i64 最大值。自举前端的字面量
-  解析错（`0o17`=0、`1_000_000`=1，仅 siluc/siluc1）只是它的表现——
-  前端自己调 `int(text, 8)`。根治 = Python 语义的解析运行时，四侧同步。
+  ✅①**`int(str)`/`float(str)` 是 libc strtol/strtod**——已根治，见
+  §3.39 ①（四侧同步 + 三个连带潜伏 bug + 10 枚钉板）。**遗留（rs）**：
+  rs 对装箱值的 `int(x)` / `float(x)` 响亮 bail（原先直接当字符串读，
+  盒子若是数字即错误字节）——Python 平面在这里发射运行期标签分派
+  （`_convert_obj_number`），rs 尚未镜像，并入 ⑪。
   ②**函数一条路径 return、另一条落空得 0**（三个编译平面；CPython 得
   None）。
   ③**set 打印成 list**（`{1, 2, 3}` 得 `[1, 2, 3]`，空集得 `[]`）。

@@ -123,6 +123,10 @@ def _executed(run, ref_rc, ref_out):
         n += 1
     if got and n == len(got) - 1 and got[-1].strip():
         return Cell("PANIC", got[-1].strip()[:200])
+    # some planes explain themselves on stderr (the C backend does)
+    if run.stderr.strip() and ref_out.startswith(out) \
+            and (not out or out.endswith("\n")):
+        return Cell("PANIC", "stderr: " + _last(run.stderr))
     return Cell("DIFF", _diff(out, ref_out) + f"; exit {rc}")
 
 
@@ -1245,6 +1249,17 @@ EXPLORATORY = [
         print(len(parts), parts[0], int(parts[1]) + 1)
     ''', stdin="a 41\n"),
     # --- misc
+    _probe("num/parse_dynamic_values", "match", r'''
+        parts = ["12", "  7 ", "1_000"]
+        total = 0
+        for p in parts:
+            total += int(p)
+        xs = ["1.5", "1_0.5", "2.5e1"]
+        t = 0.0
+        for x in xs:
+            t += float(x)
+        print(total, t, int(input()), float(input()))
+    ''', stdin="42\n2.5\n"),
     _probe("misc/typed_locals", "match", r'''
         x: int = 5
         y: float = 2.5

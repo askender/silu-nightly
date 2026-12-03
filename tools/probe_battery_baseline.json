@@ -518,7 +518,7 @@
    "why": "loud: NotImplementedError: call to unknown function '_builtin_bool'"
   },
   "float/int_mix/interpret": {
-   "verdict": "DIFF",
+   "verdict": "PANIC",
    "why": "OPEN BUG: the interpreter has no `round` builtin (NameError at run time)"
   },
   "float/int_mix/ir2c": {
@@ -922,7 +922,7 @@
    "why": "loud: ValueError: cannot unbox into rawdict_si"
   },
   "int/arithmetic/interpret": {
-   "verdict": "DIFF",
+   "verdict": "PANIC",
    "why": "OPEN BUG: the interpreter has no `divmod` builtin (NameError at run time)"
   },
   "int/arithmetic/ir2c": {
@@ -988,14 +988,6 @@
   "int/i64_edges/rust": {
    "verdict": "REJECT",
    "why": "loud: silu-conv: unsupported in R2 milestone: eval expr: List([Str(\"<<\"), List([Str(\"const\"), Int(1)]), List([Str(\"const\"), Int(62)])])"
-  },
-  "int/literals/siluc": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG: compiled int(str) is libc strtol - it stops at '_' and knows no 0b/0o prefix; the self-hosted front end's own literal conversion inherits it"
-  },
-  "int/literals/siluc1": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG: compiled int(str) is libc strtol - it stops at '_' and knows no 0b/0o prefix; the self-hosted front end's own literal conversion inherits it"
   },
   "int/unary_and_pow_precedence/pybuild": {
    "verdict": "REJECT",
@@ -1308,6 +1300,10 @@
   "misc/zero_division_int/ir2c": {
    "verdict": "SILENT",
    "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+  },
+  "num/parse_dynamic_values/rust": {
+   "verdict": "REJECT",
+   "why": "loud: silu-conv: unsupported in R2 milestone: float arg type"
   },
   "pin/interp/constructor_keyword_arguments/ir2c": {
    "verdict": "BADCODE",
@@ -1740,10 +1736,6 @@
   "pin/panic/dynamic_dict_items_delete_under_loop/rust": {
    "verdict": "REJECT",
    "why": "loud: silu-conv: unsupported in R2 milestone: method base type"
-  },
-  "pin/panic/int_of_huge_float/ir2c": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
   },
   "pin/panic/pow_negative_exponent_is_an_error/ir2c": {
    "verdict": "DIFF",

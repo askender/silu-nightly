@@ -6023,89 +6023,113 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                 _ => {}
             }
         }
-        let raw = to_raw(b, v);
-        let base_value = if ia.len() == 2 {
+        // Python's grammar through rawstr_parse_int (strtol stopped at
+        // '_', knew no 0b/0o prefix and accepted trailing garbage)
+        let base = if ia.len() == 2 {
             let bv = eval_expr(b, &ia[1], slot_i, slot_f, fslots);
             let Typed::I64(r) = bv else { bail("int base type") };
-            Some(r)
-        } else { None };
-        let cs = b.nx();
-        b.line(format!("  %\"{}\" = call i8* @\"rawstr_to_cstr\"(i8* {})", cs, raw));
-        let ename = b.uniq_label(if ia.len() == 2 { "iend2" } else { "iend" });
-        b.reg_names.push(ename.clone());
-        b.line(format!("  %\"{}\" = alloca i8*", ename));
-        let base = if let Some(r) = base_value {
-            let tr = b.nx();
-            b.line(format!("  %\"{}\" = trunc i64 {} to i32", tr, r));
-            format!("%\"{}\"", tr)
+            r
         } else { "10".into() };
+        // the arguments go left to right: the base is evaluated before
+        // the first argument's pystr is unboxed
+        let (raw, owned) = match v {
+            Typed::Str(r) | Typed::Inst(r) => (r, false),
+            Typed::PStr(rp) => {
+                // a fresh rawstr, released as soon as the parser is done
+                // with it (the typed planes' temp)
+                let rr = b.nx();
+                b.line(format!(
+                    "  %\"{}\" = call i8* @\"pystr_to_rawstr\"({{i32, i8*}}* {})", rr, rp));
+                (format!("%\"{}\"", rr), true)
+            }
+            // a dynamic box may hold a number at run time: the typed
+            // planes dispatch on its tag (_convert_obj_number), which
+            // this converter does not mirror - refuse instead of
+            // reading a number box as a string
+            Typed::Pyo(_) => bail("int() of a dynamic value"),
+            other => (to_raw(b, other), false),
+        };
+        let oname = b.uniq_label("ival");
+        b.reg_names.push(oname.clone());
+        b.line(format!("  %\"{}\" = alloca i64", oname));
+        b.silent();
+        b.line(format!("  store i64 0, i64* %\"{}\"", oname));
+        let status = b.nx();
+        b.line(format!(
+            "  %\"{}\" = call i32 @\"rawstr_parse_int\"(i8* {}, i64 {}, i64* %\"{}\")",
+            status, raw, base, oname));
+        // the parser's three refusals, in its order
+        for (code, how, msg) in [
+            (2, "eq", "ValueError: int() base must be >= 2 and <= 36, or 0"),
+            (3, "eq", "OverflowError: int() out of i64 range"),
+            (0, "ne", "ValueError: invalid literal for int()")] {
+            let cnd = b.nx();
+            b.line(format!(
+                "  %\"{}\" = icmp {} i32 %\"{}\", {}", cnd, how, status, code));
+            b.silent();
+            let suffix = b.panic_suffix();
+            b.line(format!(
+                "  br i1 %\"{}\", label %\"panic_bad{}\", label %\"panic_ok{}\"",
+                cnd, suffix.clone(), suffix));
+            let bad = b.add_block(&format!("panic_bad{}", suffix));
+            b.emit_panic_body(bad, msg);
+            let ok = b.add_block(&format!("panic_ok{}", suffix));
+            b.pos(ok);
+        }
+        if owned {
+            b.silent();
+            b.line(format!("  call void @\"rawstr_free\"(i8* {})", raw));
+        }
         let parsed = b.nx();
-        b.line(format!(
-            "  %\"{}\" = call i64 @\"strtol\"(i8* %\"{}\", i8** %\"{}\", i32 {})",
-            parsed, cs, ename, base));
-        let ev = b.nx();
-        b.line(format!("  %\"{}\" = load i8*, i8** %\"{}\"", ev, ename));
-        let moved = b.nx();
-        b.line(format!("  %\"{}\" = icmp ne i8* %\"{}\", %\"{}\"", moved, ev, cs));
-        let xr = b.nx();
-        b.line(format!("  %\"{}\" = xor i1 %\"{}\", -1", xr, moved));
-        b.silent();
-        let suffix = b.panic_suffix();
-        b.line(format!(
-            "  br i1 %\"{}\", label %\"panic_bad{}\", label %\"panic_ok{}\"",
-            xr, suffix.clone(), suffix));
-        let bad = b.add_block(&format!("panic_bad{}", suffix));
-        b.emit_panic_body(bad, "ValueError: invalid literal for int()");
-        let ok = b.add_block(&format!("panic_ok{}", suffix));
-        b.pos(ok);
-        b.silent();
-        b.line(format!("  call void @\"free\"(i8* %\"{}\")", cs));
+        b.line(format!("  %\"{}\" = load i64, i64* %\"{}\"", parsed, oname));
         return Typed::I64(format!("%\"{}\"", parsed));
     }
     if e.head() == "call" && e.get(1).head() == "name"
         && e.get(1).get(1).str_of() == "float" {
-        // float(str): field read owns any required copy; convert to C string
-        // -> inline fend alloca -> strtod -> validation panic pair -> free
+        // float(str): Python's literal grammar through rawstr_parse_float
+        // (strtod on the validated text, inside the runtime)
         let ia = e.get(2).items();
         if ia.len() != 1 { bail("float arity"); }
         let v = eval_expr(b, &ia[0], slot_i, slot_f, fslots);
-        let r = match v {
-            Typed::Str(r) | Typed::Inst(r) => r,
-            Typed::PStr(_) => to_raw(b, v),
+        let (r, owned) = match v {
+            Typed::Str(r) | Typed::Inst(r) => (r, false),
+            Typed::PStr(rp) => {
+                // a fresh rawstr, released once the parser has read it
+                let rr = b.nx();
+                b.line(format!(
+                    "  %\"{}\" = call i8* @\"pystr_to_rawstr\"({{i32, i8*}}* {})", rr, rp));
+                (format!("%\"{}\"", rr), true)
+            }
             _ => bail("float arg type"),
         };
-        let cs = b.nx();
+        let fname = b.uniq_label("fval");
+        b.reg_names.push(fname.clone());
+        b.line(format!("  %\"{}\" = alloca double", fname));
+        b.silent();
+        b.line(format!("  store double              0x0, double* %\"{}\"", fname));
+        let status = b.nx();
         b.line(format!(
-            "  %\"{}\" = call i8* @\"rawstr_to_cstr\"(i8* {})", cs, r));
-        let fn_ = b.uniq_label("fend");
-        b.reg_names.push(fn_.clone());
-        b.line(format!("  %\"{}\" = alloca i8*", fn_));
-        let sd = b.nx();
+            "  %\"{}\" = call i32 @\"rawstr_parse_float\"(i8* {}, double* %\"{}\")",
+            status, r, fname));
+        let cnd = b.nx();
         b.line(format!(
-            "  %\"{}\" = call double @\"strtod\"(i8* %\"{}\", i8** %\"{}\")",
-            sd, cs, fn_));
-        let ld = b.nx();
-        b.line(format!(
-            "  %\"{}\" = load i8*, i8** %\"{}\"", ld, fn_));
-        let ne = b.nx();
-        b.line(format!(
-            "  %\"{}\" = icmp ne i8* %\"{}\", %\"{}\"", ne, ld, cs));
-        let xr = b.nx();
-        b.line(format!(
-            "  %\"{}\" = xor i1 %\"{}\", -1", xr, ne));
+            "  %\"{}\" = icmp ne i32 %\"{}\", 0", cnd, status));
         b.silent();
         let suffix = b.panic_suffix();
         b.line(format!(
             "  br i1 %\"{}\", label %\"panic_bad{}\", label %\"panic_ok{}\"",
-            xr, suffix.clone(), suffix));
+            cnd, suffix.clone(), suffix));
         let bad = b.add_block(&format!("panic_bad{}", suffix));
         b.emit_panic_body(bad,
             "ValueError: invalid literal for float()");
         let ok = b.add_block(&format!("panic_ok{}", suffix));
         b.pos(ok);
-        b.silent();
-        b.line(format!(
-            "  call void @\"free\"(i8* %\"{}\")", cs));
+        if owned {
+            b.silent();
+            b.line(format!("  call void @\"rawstr_free\"(i8* {})", r));
+        }
+        let sd = b.nx();
+        b.line(format!("  %\"{}\" = load double, double* %\"{}\"", sd, fname));
         return Typed::F64(format!("%\"{}\"", sd));
     }
     if e.head() == "call" && e.get(1).head() == "name"

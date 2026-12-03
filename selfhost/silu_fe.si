@@ -160,7 +160,9 @@ class Lexer:
             if self.is_kw(text):
                 return Token(TokKind.KW, text, line, col)
             return Token(TokKind.NAME, text, line, col)
-        if c >= 48 and c <= 57:
+        # a digit, or a '.' with a digit behind it (".5" is Python's
+        # float literal; the dot alone is the attribute operator)
+        if (c >= 48 and c <= 57) or (c == 46 and self.peek2_cp(cps) >= 48 and self.peek2_cp(cps) <= 57):
             start: int = self.pos
             # 0x hex literal (and 0b/0o) - one token, no dot/exponent
             nxt: int = self.peek2_cp(cps)
@@ -169,7 +171,9 @@ class Lexer:
                 self.advance(cps)
                 while self.pos < len(cps):
                     d: int = self.peek_cp(cps)
-                    if (d >= 48 and d <= 57) or (d >= 97 and d <= 102) or (d >= 65 and d <= 70):
+                    # '_' between digits (int("0x_1F", 16) decides which
+                    # placements are legal)
+                    if (d >= 48 and d <= 57) or (d >= 97 and d <= 102) or (d >= 65 and d <= 70) or d == 95:
                         self.advance(cps)
                     else:
                         break
@@ -412,8 +416,8 @@ def to_float(text: str) -> float:
 
 
 def to_int(text: str) -> int:
-    if "." in text or "e" in text or "E" in text:
-        return int(float(text))
+    # the radix prefix decides first: "0xFE" holds an 'e' but is not a
+    # float (it only used to parse because libc strtod takes hex floats)
     if len(text) > 1 and text[0] == "0":
         c: str = text[1]
         if c == "x" or c == "X":
@@ -422,6 +426,8 @@ def to_int(text: str) -> int:
             return int(text, 2)
         if c == "o" or c == "O":
             return int(text, 8)
+    if "." in text or "e" in text or "E" in text:
+        return int(float(text))
     return int(text)
 
 

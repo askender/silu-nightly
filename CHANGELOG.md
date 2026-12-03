@@ -5,6 +5,22 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+int() and float() of a string follow Python's literal grammar on every
+plane. The compiled planes handed the text to libc: strtol stops at the
+first underscore (int("1_000") answered 1), knows no 0b/0o prefix
+(int("0o17", 8) answered 0), accepts trailing garbage (int("12abc")
+answered 12) and saturates past i64; strtod accepts "0x1p3" and drops
+"1.5x". The self-hosted front end reads its own literals through these
+builtins, so under siluc/siluc1 the source text `0o17` compiled to 0
+and `1_000.5` to 1.0. New runtime functions rawstr_parse_int and
+rawstr_parse_float scan with Python's rules and answer a status; an
+invalid literal is a ValueError panic, a base outside 0 and 2..36 is a
+ValueError, and a value past i64 is an OverflowError. The Rust converter
+calls the same functions and the C backend carries C twins. Two front
+end bugs surfaced with it: the self-hosted and Rust lexers refused
+`0x_1F` and `.5` (and the Rust one turned `.5` into 0.0), and
+`to_int` tested "has an e" before the radix prefix, so `0xFE` went
+through float() - it only worked because strtod takes hex floats.
 Tuples became their own runtime type. They used to ride the tag-4 list
 box, so the tag was the only place "this is a tuple" survived to
 runtime and it did not: `print((1, 2))` came out as `[1, 2]`, nested

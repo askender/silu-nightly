@@ -3308,6 +3308,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self.rawstr_starts_with = self._emit_affix("rawstr_starts_with", True)
         self.rawstr_ends_with = self._emit_affix("rawstr_ends_with", False)
         self._emit_str_range_helpers()
+        self._emit_numeric_parse()
         self._create_boxed_affix()
 
         # i1 rawstr_isdigit / rawstr_isalpha / rawstr_isspace(i8* s):
@@ -4470,14 +4471,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         # del/clear), so caller-side drops never dangle a key.
 
         # i8* rawstr_to_cstr(i8* s) - NUL-terminated copy for libc
-        # (strtod/strtol); the caller frees the result
+        # (strtod); the caller frees the result
         self.rawstr_to_cstr = ir.func_(
             self.module, ir.FunctionType(i8p, [i8p], False), 'rawstr_to_cstr'
         )
-        strtol_ty = ir.FunctionType(
-            i64, [i8p, ir.PointerType(i8p), i32], False
-        )
-        self.strtol = ir.func_(self.module, strtol_ty, 'strtol')
         builder = ir.builder_(self.rawstr_to_cstr.append_basic_block("entry"))
         (cstr_arg,) = self.rawstr_to_cstr.args
         cstr_struct = builder.bitcast(
@@ -6063,6 +6060,570 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         b.ret(res)
         return func
 
+    def _emit_numeric_parse(self):
+        """int()/float() of a string with Python's grammar, not libc's.
+
+        strtol stops at the first '_' (int("1_000") answered 1), knows no
+        0b/0o prefix (so the self-hosted front end read its own 0o17 as 0:
+        its literal conversion is int(text, 8)) and accepts trailing
+        garbage (int("12abc") answered 12); strtod accepts "0x1p3" and
+        drops "1.5x". These scanners answer a status instead:
+
+            i32 rawstr_parse_int(i8* s, i64 base, i64* out)
+                0 ok | 1 invalid literal | 2 base out of range
+                | 3 beyond i64 (Python would go on with bignums)
+            i32 rawstr_parse_float(i8* s, double* out)
+                0 ok | 1 invalid literal
+
+        A validated float literal is still converted by strtod, which is
+        correctly rounded where these programs run. ASCII only: Python
+        also strips Unicode whitespace and reads Unicode digits; both are
+        refused here (documented boundary). Every byte read is guarded by
+        the length - the buffer may end at its allocation."""
+        i8 = ir.IntType(8)
+        i1 = ir.IntType(1)
+        i32 = ir.IntType(32)
+        i64 = ir.IntType(64)
+        i8p = ir.PointerType(i8)
+        i64p = ir.PointerType(i64)
+        st_ty = ir.PointerType(self.rawstr_struct_type)
+        false1 = ir.const_(i1, 0)
+        true1 = ir.const_(i1, 1)
+
+        one64 = ir.const_(i64, 1)
+        # the nested helper takes everything it uses as a parameter,
+        # the builder and the constant included: in the flattened .si a
+        # nested function may reference neither an enclosing local nor
+        # the module (Rust no-capture semantics)
+        def skip_ws(b, one, i_p, n, p, sp_fn, head, chk, body, nxt):
+            """while i < n and space(p[i]): i += 1; then nxt. The byte is
+            only read once the length check has passed."""
+            b.position_at_end(head)
+            b.cbranch(b.icmp_signed("<", b.load(i_p), n), chk, nxt)
+            b.position_at_end(chk)
+            cur = b.load(b.gep(p, [b.load(i_p)]))
+            b.cbranch(b.call(sp_fn, [cur]), body, nxt)
+            b.position_at_end(body)
+            b.store(b.add(b.load(i_p), one), i_p)
+            b.branch(head)
+
+        # i64 rawstr_digit_val(i8 c): 0..35 for [0-9a-zA-Z], else -1.
+        # zext, not sext: a continuation byte is negative as i8
+        dv = ir.func_(self.module, ir.FunctionType(i64, [i8], False),
+                      'rawstr_digit_val')
+        (dv_c,) = dv.args
+        dv_entry = dv.append_basic_block("entry")
+        dv_dec = dv.append_basic_block("dv_dec")
+        dv_low = dv.append_basic_block("dv_low")
+        dv_az = dv.append_basic_block("dv_az")
+        dv_up = dv.append_basic_block("dv_up")
+        b = ir.builder_(dv_entry)
+        u = b.zext(dv_c, i64)
+        b.cbranch(b.icmp_signed("<=", u, ir.const_(i64, 57)), dv_dec, dv_low)
+        b.position_at_end(dv_dec)
+        b.ret(b.select(b.icmp_signed(">=", u, ir.const_(i64, 48)), b.sub(u, ir.const_(i64, 48)),
+                       ir.const_(i64, -1)))
+        b.position_at_end(dv_low)
+        b.cbranch(b.icmp_signed(">=", u, ir.const_(i64, 97)), dv_az, dv_up)
+        b.position_at_end(dv_az)
+        b.ret(b.select(b.icmp_signed("<=", u, ir.const_(i64, 122)), b.sub(u, ir.const_(i64, 87)),
+                       ir.const_(i64, -1)))
+        b.position_at_end(dv_up)
+        b.ret(b.select(b.icmp_signed(">=", u, ir.const_(i64, 65)), b.sub(u, ir.const_(i64, 55)),
+                       ir.const_(i64, -1)))
+
+        # i1 rawstr_byte_is_space(i8 c): int()/float() strip the ASCII
+        # whitespace Python's str.strip() removes
+        sp_fn = ir.func_(self.module, ir.FunctionType(i1, [i8], False),
+                         'rawstr_byte_is_space')
+        (sp_c,) = sp_fn.args
+        b = ir.builder_(sp_fn.append_basic_block("entry"))
+        tab = b.and_(b.icmp_signed("<=", ir.const_(i8, 9), sp_c),
+                     b.icmp_signed("<=", sp_c, ir.const_(i8, 13)))
+        b.ret(b.or_(b.icmp_signed("==", sp_c, ir.const_(i8, 32)), tab))
+
+        # ---- i32 rawstr_parse_int(i8* s, i64 base, i64* out)
+        fn = ir.func_(self.module,
+                      ir.FunctionType(i32, [i8p, i64, i64p], False),
+                      'rawstr_parse_int')
+        s_arg, base_arg, out_arg = fn.args
+        entry = fn.append_basic_block("entry")
+        bad = fn.append_basic_block("pi_bad")
+        bad_base = fn.append_basic_block("pi_bad_base")
+        too_big = fn.append_basic_block("pi_too_big")
+        ws1 = fn.append_basic_block("pi_ws1")
+        ws1_chk = fn.append_basic_block("pi_ws1_chk")
+        ws1_body = fn.append_basic_block("pi_ws1_body")
+        sign_chk = fn.append_basic_block("pi_sign_chk")
+        sign_l = fn.append_basic_block("pi_sign_l")
+        sign_l2 = fn.append_basic_block("pi_sign_l2")
+        sign_neg = fn.append_basic_block("pi_sign_neg")
+        sign_pos = fn.append_basic_block("pi_sign_pos")
+        pre_chk = fn.append_basic_block("pi_pre_chk")
+        pre_l1 = fn.append_basic_block("pi_pre_l1")
+        pre_l2 = fn.append_basic_block("pi_pre_l2")
+        pre_l3 = fn.append_basic_block("pi_pre_l3")
+        pre_has = fn.append_basic_block("pi_pre_has")
+        pre_set = fn.append_basic_block("pi_pre_set")
+        pre_cmp = fn.append_basic_block("pi_pre_cmp")
+        pre_skip = fn.append_basic_block("pi_pre_skip")
+        pre_none = fn.append_basic_block("pi_pre_none")
+        base_chk = fn.append_basic_block("pi_base_chk")
+        zero_chk = fn.append_basic_block("pi_zero_chk")
+        zero_l1 = fn.append_basic_block("pi_zero_l1")
+        zero_l2 = fn.append_basic_block("pi_zero_l2")
+        dig_head = fn.append_basic_block("pi_dig_head")
+        dig_body = fn.append_basic_block("pi_dig_body")
+        dig_und = fn.append_basic_block("pi_dig_und")
+        dig_und_ok = fn.append_basic_block("pi_dig_und_ok")
+        dig_val = fn.append_basic_block("pi_dig_val")
+        dig_acc = fn.append_basic_block("pi_dig_acc")
+        dig_ov = fn.append_basic_block("pi_dig_ov")
+        dig_lim = fn.append_basic_block("pi_dig_lim")
+        dig_setov = fn.append_basic_block("pi_dig_setov")
+        dig_sto = fn.append_basic_block("pi_dig_sto")
+        dig_adv = fn.append_basic_block("pi_dig_adv")
+        end_chk = fn.append_basic_block("pi_end_chk")
+        ws2 = fn.append_basic_block("pi_ws2")
+        ws2_chk = fn.append_basic_block("pi_ws2_chk")
+        ws2_body = fn.append_basic_block("pi_ws2_body")
+        tail = fn.append_basic_block("pi_tail")
+        fin_ov = fn.append_basic_block("pi_fin_ov")
+        fin_sel = fn.append_basic_block("pi_fin_sel")
+        fin_neg = fn.append_basic_block("pi_fin_neg")
+        fin_ok = fn.append_basic_block("pi_fin_ok")
+
+        b = ir.builder_(entry)
+        sv = b.bitcast(s_arg, st_ty)
+        n = _rawstr_load_len(b, sv)
+        p = _rawstr_load_data(b, sv)
+        # every mutable lives in ENTRY: an alloca in a loop block
+        # re-executes on each iteration
+        i_p = b.alloca(i64, None, 'pi_i')
+        v_p = b.alloca(i64, None, 'pi_v')
+        d_p = b.alloca(i64, None, 'pi_d')
+        bs_p = b.alloca(i64, None, 'pi_b')
+        ob_p = b.alloca(i64, None, 'pi_ob')
+        pv_p = b.alloca(i1, None, 'pi_pv')
+        ov_p = b.alloca(i1, None, 'pi_ov')
+        ng_p = b.alloca(i1, None, 'pi_ng')
+        z0_p = b.alloca(i1, None, 'pi_z0')
+        px_p = b.alloca(i1, None, 'pi_px')
+        for ptr in (i_p, v_p, d_p):
+            b.store(ir.const_(i64, 0), ptr)
+        b.store(base_arg, bs_p)
+        b.store(base_arg, ob_p)
+        for ptr in (pv_p, ov_p, ng_p, z0_p, px_p):
+            b.store(false1, ptr)
+        b.branch(ws1)
+        skip_ws(b, one64, i_p, n, p, sp_fn, ws1, ws1_chk, ws1_body, sign_chk)
+
+        # optional sign
+        b.position_at_end(sign_chk)
+        b.cbranch(b.icmp_signed("<", b.load(i_p), n), sign_l, pre_chk)
+        b.position_at_end(sign_l)
+        cur = b.load(b.gep(p, [b.load(i_p)]))
+        is_neg = b.icmp_signed("==", cur, ir.const_(i8, 45))
+        is_sign = b.or_(is_neg, b.icmp_signed("==", cur, ir.const_(i8, 43)))
+        b.cbranch(is_sign, sign_l2, pre_chk)
+        b.position_at_end(sign_l2)
+        b.cbranch(is_neg, sign_neg, sign_pos)
+        b.position_at_end(sign_neg)
+        b.store(true1, ng_p)
+        b.branch(sign_pos)
+        b.position_at_end(sign_pos)
+        b.store(b.add(b.load(i_p), ir.const_(i64, 1)), i_p)
+        b.branch(pre_chk)
+
+        # 0x / 0o / 0b: selected by base 0, allowed by a matching base,
+        # a literal error under any other base ("0x1F" is not decimal)
+        b.position_at_end(pre_chk)
+        b.cbranch(b.icmp_signed("<", b.load(i_p), n), pre_l1, pre_none)
+        b.position_at_end(pre_l1)
+        is_zero = b.icmp_signed("==", b.load(b.gep(p, [b.load(i_p)])),
+                                ir.const_(i8, 48))
+        b.cbranch(is_zero, pre_l2, pre_none)
+        b.position_at_end(pre_l2)
+        after = b.add(b.load(i_p), ir.const_(i64, 1))
+        b.cbranch(b.icmp_signed("<", after, n), pre_l3, pre_none)
+        b.position_at_end(pre_l3)
+        lc = b.or_(b.load(b.gep(p, [after])), ir.const_(i8, 32))
+        pb = b.select(b.icmp_signed("==", lc, ir.const_(i8, 120)), ir.const_(i64, 16),
+                      b.select(b.icmp_signed("==", lc, ir.const_(i8, 111)), ir.const_(i64, 8),
+                               b.select(b.icmp_signed("==", lc, ir.const_(i8, 98)),
+                                        ir.const_(i64, 2), ir.const_(i64, 0))))
+        b.store(b.icmp_signed("!=", pb, ir.const_(i64, 0)), px_p)
+        b.cbranch(b.load(px_p), pre_has, pre_none)
+        b.position_at_end(pre_has)
+        b0 = b.load(bs_p)
+        b.cbranch(b.icmp_signed("==", b0, ir.const_(i64, 0)), pre_set, pre_cmp)
+        b.position_at_end(pre_set)
+        b.store(pb, bs_p)
+        b.branch(pre_skip)
+        b.position_at_end(pre_cmp)
+        b.cbranch(b.icmp_signed("==", b0, pb), pre_skip, bad)
+        b.position_at_end(pre_skip)
+        b.store(b.add(b.load(i_p), ir.const_(i64, 2)), i_p)
+        # int("0x_1f", 16): a '_' may follow the prefix as if a digit
+        # had (and "0x_" then fails for having no digit at all)
+        b.store(true1, pv_p)
+        b.branch(base_chk)
+        b.position_at_end(pre_none)
+        b.branch(base_chk)
+
+        b.position_at_end(base_chk)
+        base = b.select(b.icmp_signed("==", b.load(bs_p), ir.const_(i64, 0)),
+                        ir.const_(i64, 10), b.load(bs_p))
+        b.store(base, bs_p)
+        base_bad = b.or_(b.icmp_signed("<", base, ir.const_(i64, 2)),
+                         b.icmp_signed(">", base, ir.const_(i64, 36)))
+        b.cbranch(base_bad, bad_base, zero_chk)
+
+        # under base 0 a bare leading zero only starts zeros:
+        # int("0_0", 0) is 0, int("01", 0) is a ValueError
+        b.position_at_end(zero_chk)
+        bare0 = b.and_(b.icmp_signed("==", b.load(ob_p), ir.const_(i64, 0)),
+                       b.not_(b.load(px_p)))
+        b.cbranch(bare0, zero_l1, dig_head)
+        b.position_at_end(zero_l1)
+        b.cbranch(b.icmp_signed("<", b.load(i_p), n), zero_l2, dig_head)
+        b.position_at_end(zero_l2)
+        b.store(b.icmp_signed("==", b.load(b.gep(p, [b.load(i_p)])),
+                              ir.const_(i8, 48)), z0_p)
+        b.branch(dig_head)
+
+        # the digit run: '_' only between two digits (the "previous char
+        # was a digit" half; the next half fails as the run ends on it)
+        b.position_at_end(dig_head)
+        b.cbranch(b.icmp_signed("<", b.load(i_p), n), dig_body, end_chk)
+        b.position_at_end(dig_body)
+        cur = b.load(b.gep(p, [b.load(i_p)]))
+        b.cbranch(b.icmp_signed("==", cur, ir.const_(i8, 95)), dig_und, dig_val)
+        b.position_at_end(dig_und)
+        b.cbranch(b.load(pv_p), dig_und_ok, bad)
+        b.position_at_end(dig_und_ok)
+        b.store(false1, pv_p)
+        b.store(b.add(b.load(i_p), ir.const_(i64, 1)), i_p)
+        b.branch(dig_head)
+        b.position_at_end(dig_val)
+        d = b.call(dv, [cur])
+        in_base = b.and_(b.icmp_signed(">=", d, ir.const_(i64, 0)),
+                         b.icmp_signed("<", d, b.load(bs_p)))
+        b.cbranch(in_base, dig_acc, end_chk)
+        b.position_at_end(dig_acc)
+        b.store(true1, pv_p)
+        b.store(b.add(b.load(d_p), ir.const_(i64, 1)), d_p)
+        lead_bad = b.and_(b.load(z0_p), b.icmp_signed("!=", d, ir.const_(i64, 0)))
+        b.cbranch(lead_bad, bad, dig_ov)
+        # value * base + d > limit  <=>  value > (limit - d) / base,
+        # unsigned: the negative limit is 2**63, past the signed range
+        b.position_at_end(dig_ov)
+        b.cbranch(b.load(ov_p), dig_adv, dig_lim)
+        b.position_at_end(dig_lim)
+        lim = b.select(b.load(ng_p), ir.const_(i64, -9223372036854775807 - 1),
+                       ir.const_(i64, 9223372036854775807))
+        bound = b.udiv(b.sub(lim, d), b.load(bs_p))
+        b.cbranch(b.icmp_unsigned(">", b.load(v_p), bound),
+                  dig_setov, dig_sto)
+        b.position_at_end(dig_setov)
+        b.store(true1, ov_p)
+        b.branch(dig_adv)
+        b.position_at_end(dig_sto)
+        b.store(b.add(b.mul(b.load(v_p), b.load(bs_p)), d), v_p)
+        b.branch(dig_adv)
+        b.position_at_end(dig_adv)
+        b.store(b.add(b.load(i_p), ir.const_(i64, 1)), i_p)
+        b.branch(dig_head)
+
+        b.position_at_end(end_chk)
+        no_digits = b.or_(b.icmp_signed("==", b.load(d_p), ir.const_(i64, 0)),
+                          b.not_(b.load(pv_p)))
+        b.cbranch(no_digits, bad, ws2)
+        skip_ws(b, one64, i_p, n, p, sp_fn, ws2, ws2_chk, ws2_body, tail)
+        b.position_at_end(tail)
+        b.cbranch(b.icmp_signed("==", b.load(i_p), n), fin_ov, bad)
+        b.position_at_end(fin_ov)
+        b.cbranch(b.load(ov_p), too_big, fin_sel)
+        b.position_at_end(fin_sel)
+        b.cbranch(b.load(ng_p), fin_neg, fin_ok)
+        b.position_at_end(fin_neg)
+        b.store(b.sub(ir.const_(i64, 0), b.load(v_p)), out_arg)
+        b.ret(ir.const_(i32, 0))
+        b.position_at_end(fin_ok)
+        b.store(b.load(v_p), out_arg)
+        b.ret(ir.const_(i32, 0))
+        b.position_at_end(bad)
+        b.ret(ir.const_(i32, 1))
+        b.position_at_end(bad_base)
+        b.ret(ir.const_(i32, 2))
+        b.position_at_end(too_big)
+        b.ret(ir.const_(i32, 3))
+        self.rawstr_parse_int = fn
+
+        # ---- i64 rawstr_copy_digits(i8* p, i64 n, i64* ip, i8* buf,
+        #      i64* olp): copy the digit run at *ip into buf at *olp,
+        #      skipping a '_' that sits between two digits; answer the
+        #      digit count. The run ends on any other character.
+        cd = ir.func_(self.module,
+                      ir.FunctionType(i64, [i8p, i64, i64p, i8p, i64p],
+                                      False),
+                      'rawstr_copy_digits')
+        cd_p, cd_n, cd_ip, cd_buf, cd_ol = cd.args
+        # the entry block is whichever block is created FIRST - the
+        # verifier rejects an alloca anywhere else
+        cd_entry = cd.append_basic_block("entry")
+        cd_head = cd.append_basic_block("cd_head")
+        cd_body = cd.append_basic_block("cd_body")
+        cd_digit = cd.append_basic_block("cd_digit")
+        cd_und = cd.append_basic_block("cd_und")
+        cd_und_p = cd.append_basic_block("cd_und_p")
+        cd_und_n = cd.append_basic_block("cd_und_n")
+        cd_skip = cd.append_basic_block("cd_skip")
+        cd_done = cd.append_basic_block("cd_done")
+        b = ir.builder_(cd_entry)
+        cd_c = b.alloca(i64, None, 'cd_c')
+        b.store(ir.const_(i64, 0), cd_c)
+        b.branch(cd_head)
+        b.position_at_end(cd_head)
+        b.cbranch(b.icmp_signed("<", b.load(cd_ip), cd_n), cd_body, cd_done)
+        b.position_at_end(cd_body)
+        cur = b.load(b.gep(cd_p, [b.load(cd_ip)]))
+        is_dig = b.and_(b.icmp_signed("<=", ir.const_(i8, 48), cur),
+                        b.icmp_signed("<=", cur, ir.const_(i8, 57)))
+        b.cbranch(is_dig, cd_digit, cd_und)
+        b.position_at_end(cd_digit)
+        at = b.load(cd_ol)
+        b.store(cur, b.gep(cd_buf, [at]))
+        b.store(b.add(at, ir.const_(i64, 1)), cd_ol)
+        b.store(b.add(b.load(cd_ip), ir.const_(i64, 1)), cd_ip)
+        b.store(b.add(b.load(cd_c), ir.const_(i64, 1)), cd_c)
+        b.branch(cd_head)
+        b.position_at_end(cd_und)
+        has_prev = b.icmp_signed(">", b.load(cd_c), ir.const_(i64, 0))
+        b.cbranch(b.and_(b.icmp_signed("==", cur, ir.const_(i8, 95)), has_prev),
+                  cd_und_p, cd_done)
+        b.position_at_end(cd_und_p)
+        b.cbranch(b.icmp_signed("<", b.add(b.load(cd_ip), ir.const_(i64, 1)), cd_n),
+                  cd_und_n, cd_done)
+        b.position_at_end(cd_und_n)
+        nxt = b.load(b.gep(cd_p, [b.add(b.load(cd_ip), ir.const_(i64, 1))]))
+        next_dig = b.and_(b.icmp_signed("<=", ir.const_(i8, 48), nxt),
+                          b.icmp_signed("<=", nxt, ir.const_(i8, 57)))
+        b.cbranch(next_dig, cd_skip, cd_done)
+        b.position_at_end(cd_skip)
+        b.store(b.add(b.load(cd_ip), ir.const_(i64, 1)), cd_ip)
+        b.branch(cd_head)
+        b.position_at_end(cd_done)
+        b.ret(b.load(cd_c))
+
+        # ---- i32 rawstr_parse_float(i8* s, double* out): validate
+        # Python's literal grammar while copying its characters minus
+        # the whitespace and underscores into a scratch buffer; strtod
+        # converts the validated text.
+        fn = ir.func_(self.module,
+                      ir.FunctionType(i32, [i8p, ir.PointerType(
+                          ir.DoubleType())], False),
+                      'rawstr_parse_float')
+        s_arg, out_arg = fn.args
+        entry = fn.append_basic_block("entry")
+        bad = fn.append_basic_block("pf_bad")
+        ws1 = fn.append_basic_block("pf_ws1")
+        ws1_chk = fn.append_basic_block("pf_ws1_chk")
+        ws1_body = fn.append_basic_block("pf_ws1_body")
+        sg_chk = fn.append_basic_block("pf_sg_chk")
+        sg_l = fn.append_basic_block("pf_sg_l")
+        sg_st = fn.append_basic_block("pf_sg_st")
+        sp_chk = fn.append_basic_block("pf_sp_chk")
+        sp_l1 = fn.append_basic_block("pf_sp_l1")
+        sp_l2 = fn.append_basic_block("pf_sp_l2")
+        sp_l3 = fn.append_basic_block("pf_sp_l3")
+        nan_chk = fn.append_basic_block("pf_nan_chk")
+        do_inf = fn.append_basic_block("pf_do_inf")
+        do_nan = fn.append_basic_block("pf_do_nan")
+        in_chk = fn.append_basic_block("pf_in_chk")
+        in_1 = fn.append_basic_block("pf_in_1")
+        in_2 = fn.append_basic_block("pf_in_2")
+        in_3 = fn.append_basic_block("pf_in_3")
+        in_4 = fn.append_basic_block("pf_in_4")
+        in_5 = fn.append_basic_block("pf_in_5")
+        in_yes = fn.append_basic_block("pf_in_yes")
+        int_blk = fn.append_basic_block("pf_int")
+        dot_chk = fn.append_basic_block("pf_dot_chk")
+        dot_l = fn.append_basic_block("pf_dot_l")
+        dot_st = fn.append_basic_block("pf_dot_st")
+        man_chk = fn.append_basic_block("pf_man_chk")
+        exp_chk = fn.append_basic_block("pf_exp_chk")
+        exp_l = fn.append_basic_block("pf_exp_l")
+        exp_st = fn.append_basic_block("pf_exp_st")
+        exp_sg = fn.append_basic_block("pf_exp_sg")
+        exp_sg_l = fn.append_basic_block("pf_exp_sg_l")
+        exp_sg_st = fn.append_basic_block("pf_exp_sg_st")
+        exp_run = fn.append_basic_block("pf_exp_run")
+        ws2 = fn.append_basic_block("pf_ws2")
+        ws2_chk = fn.append_basic_block("pf_ws2_chk")
+        ws2_body = fn.append_basic_block("pf_ws2_body")
+        tail = fn.append_basic_block("pf_tail")
+        fin = fn.append_basic_block("pf_fin")
+
+        b = ir.builder_(entry)
+        sv = b.bitcast(s_arg, st_ty)
+        n = _rawstr_load_len(b, sv)
+        p = _rawstr_load_data(b, sv)
+        i_p = b.alloca(i64, None, 'pf_i')
+        o_p = b.alloca(i64, None, 'pf_o')
+        r1_p = b.alloca(i64, None, 'pf_r1')
+        r2_p = b.alloca(i64, None, 'pf_r2')
+        r3_p = b.alloca(i64, None, 'pf_r3')
+        for ptr in (i_p, o_p, r1_p, r2_p, r3_p):
+            b.store(ir.const_(i64, 0), ptr)
+        buf = b.call(self.malloc, [b.add(n, ir.const_(i64, 1))])
+        b.branch(ws1)
+        skip_ws(b, one64, i_p, n, p, sp_fn, ws1, ws1_chk, ws1_body, sg_chk)
+
+        b.position_at_end(sg_chk)
+        b.cbranch(b.icmp_signed("<", b.load(i_p), n), sg_l, sp_chk)
+        b.position_at_end(sg_l)
+        cur = b.load(b.gep(p, [b.load(i_p)]))
+        is_sign = b.or_(b.icmp_signed("==", cur, ir.const_(i8, 43)),
+                        b.icmp_signed("==", cur, ir.const_(i8, 45)))
+        b.cbranch(is_sign, sg_st, sp_chk)
+        b.position_at_end(sg_st)
+        at = b.load(o_p)
+        b.store(cur, b.gep(buf, [at]))
+        b.store(b.add(at, ir.const_(i64, 1)), o_p)
+        b.store(b.add(b.load(i_p), ir.const_(i64, 1)), i_p)
+        b.branch(sp_chk)
+
+        # inf / infinity / nan, any case, after the optional sign
+        b.position_at_end(sp_chk)
+        b.cbranch(b.icmp_signed("<", b.load(i_p), n), sp_l1, int_blk)
+        b.position_at_end(sp_l1)
+        lc = b.or_(b.load(b.gep(p, [b.load(i_p)])), ir.const_(i8, 32))
+        b.cbranch(b.or_(b.icmp_signed("==", lc, ir.const_(i8, 105)),
+                        b.icmp_signed("==", lc, ir.const_(i8, 110))),
+                  sp_l2, int_blk)
+        b.position_at_end(sp_l2)
+        b.cbranch(b.icmp_signed("<", b.add(b.load(i_p), ir.const_(i64, 2)), n),
+                  sp_l3, int_blk)
+        b.position_at_end(sp_l3)
+        c1 = b.or_(b.load(b.gep(p, [b.add(b.load(i_p), ir.const_(i64, 1))])), ir.const_(i8, 32))
+        c2 = b.or_(b.load(b.gep(p, [b.add(b.load(i_p), ir.const_(i64, 2))])), ir.const_(i8, 32))
+        inf_ok = b.and_(b.and_(b.icmp_signed("==", lc, ir.const_(i8, 105)),
+                               b.icmp_signed("==", c1, ir.const_(i8, 110))),
+                        b.icmp_signed("==", c2, ir.const_(i8, 102)))
+        nan_ok = b.and_(b.and_(b.icmp_signed("==", lc, ir.const_(i8, 110)),
+                               b.icmp_signed("==", c1, ir.const_(i8, 97))),
+                        b.icmp_signed("==", c2, ir.const_(i8, 110)))
+        b.cbranch(inf_ok, do_inf, nan_chk)
+        b.position_at_end(nan_chk)
+        b.cbranch(nan_ok, do_nan, int_blk)
+        b.position_at_end(do_inf)
+        b.call(self.memcpy, [
+            b.gep(buf, [b.load(o_p)]), b.gep(p, [b.load(i_p)]),
+            ir.const_(i64, 3), false1])
+        b.store(b.add(b.load(o_p), ir.const_(i64, 3)), o_p)
+        b.store(b.add(b.load(i_p), ir.const_(i64, 3)), i_p)
+        b.branch(in_chk)
+        b.position_at_end(do_nan)
+        b.call(self.memcpy, [
+            b.gep(buf, [b.load(o_p)]), b.gep(p, [b.load(i_p)]),
+            ir.const_(i64, 3), false1])
+        b.store(b.add(b.load(o_p), ir.const_(i64, 3)), o_p)
+        b.store(b.add(b.load(i_p), ir.const_(i64, 3)), i_p)
+        b.branch(ws2)
+
+        # "inity" may follow "inf"; any stop leaves a valid "inf"
+        b.position_at_end(in_chk)
+        b.cbranch(b.icmp_signed("<", b.add(b.load(i_p), ir.const_(i64, 4)), n),
+                  in_1, ws2)
+        # (block that checks, offset from i, expected letter | 32,
+        #  block that goes on)
+        for check_blk, offset, letter, next_blk in (
+                (in_1, 0, 105, in_2), (in_2, 1, 110, in_3),
+                (in_3, 2, 105, in_4), (in_4, 3, 116, in_5),
+                (in_5, 4, 121, in_yes)):
+            b.position_at_end(check_blk)
+            letter_ok = b.icmp_signed(
+                "==",
+                b.or_(b.load(b.gep(p, [b.add(b.load(i_p), ir.const_(i64, offset))])),
+                      ir.const_(i8, 32)),
+                ir.const_(i8, letter))
+            b.cbranch(letter_ok, next_blk, ws2)
+        b.position_at_end(in_yes)
+        b.call(self.memcpy, [
+            b.gep(buf, [b.load(o_p)]), b.gep(p, [b.load(i_p)]),
+            ir.const_(i64, 5), false1])
+        b.store(b.add(b.load(o_p), ir.const_(i64, 5)), o_p)
+        b.store(b.add(b.load(i_p), ir.const_(i64, 5)), i_p)
+        b.branch(ws2)
+
+        # mantissa: digits [. digits] | . digits
+        b.position_at_end(int_blk)
+        b.store(b.call(cd, [p, n, i_p, buf, o_p]), r1_p)
+        b.branch(dot_chk)
+        b.position_at_end(dot_chk)
+        b.cbranch(b.icmp_signed("<", b.load(i_p), n), dot_l, man_chk)
+        b.position_at_end(dot_l)
+        b.cbranch(b.icmp_signed("==", b.load(b.gep(p, [b.load(i_p)])),
+                                ir.const_(i8, 46)),
+                  dot_st, man_chk)
+        b.position_at_end(dot_st)
+        at = b.load(o_p)
+        b.store(ir.const_(i8, 46), b.gep(buf, [at]))
+        b.store(b.add(at, ir.const_(i64, 1)), o_p)
+        b.store(b.add(b.load(i_p), ir.const_(i64, 1)), i_p)
+        b.store(b.call(cd, [p, n, i_p, buf, o_p]), r2_p)
+        b.branch(man_chk)
+        b.position_at_end(man_chk)
+        b.cbranch(b.icmp_signed("==", b.add(b.load(r1_p), b.load(r2_p)),
+                                ir.const_(i64, 0)),
+                  bad, exp_chk)
+
+        # optional exponent; its sign may not be followed by nothing
+        b.position_at_end(exp_chk)
+        b.cbranch(b.icmp_signed("<", b.load(i_p), n), exp_l, ws2)
+        b.position_at_end(exp_l)
+        cur = b.load(b.gep(p, [b.load(i_p)]))
+        b.cbranch(b.icmp_signed("==", b.or_(cur, ir.const_(i8, 32)), ir.const_(i8, 101)),
+                  exp_st, ws2)
+        b.position_at_end(exp_st)
+        at = b.load(o_p)
+        b.store(cur, b.gep(buf, [at]))
+        b.store(b.add(at, ir.const_(i64, 1)), o_p)
+        b.store(b.add(b.load(i_p), ir.const_(i64, 1)), i_p)
+        b.branch(exp_sg)
+        b.position_at_end(exp_sg)
+        b.cbranch(b.icmp_signed("<", b.load(i_p), n), exp_sg_l, exp_run)
+        b.position_at_end(exp_sg_l)
+        cur = b.load(b.gep(p, [b.load(i_p)]))
+        is_sign = b.or_(b.icmp_signed("==", cur, ir.const_(i8, 43)),
+                        b.icmp_signed("==", cur, ir.const_(i8, 45)))
+        b.cbranch(is_sign, exp_sg_st, exp_run)
+        b.position_at_end(exp_sg_st)
+        at = b.load(o_p)
+        b.store(cur, b.gep(buf, [at]))
+        b.store(b.add(at, ir.const_(i64, 1)), o_p)
+        b.store(b.add(b.load(i_p), ir.const_(i64, 1)), i_p)
+        b.branch(exp_run)
+        b.position_at_end(exp_run)
+        b.store(b.call(cd, [p, n, i_p, buf, o_p]), r3_p)
+        b.cbranch(b.icmp_signed("==", b.load(r3_p), ir.const_(i64, 0)), bad, ws2)
+
+        skip_ws(b, one64, i_p, n, p, sp_fn, ws2, ws2_chk, ws2_body, tail)
+        b.position_at_end(tail)
+        b.cbranch(b.icmp_signed("==", b.load(i_p), n), fin, bad)
+        b.position_at_end(fin)
+        b.store(ir.const_(i8, 0), b.gep(buf, [b.load(o_p)]))
+        parsed = b.call(self.strtod, [
+            buf, ir.const_(ir.PointerType(i8p), None)])
+        b.call(self.free, [buf])
+        b.store(parsed, out_arg)
+        b.ret(ir.const_(i32, 0))
+        b.position_at_end(bad)
+        b.call(self.free, [buf])
+        b.ret(ir.const_(i32, 1))
+        self.rawstr_parse_float = fn
+
     def _emit_str_range_helpers(self):
         """find/rfind/index/startswith/endswith with CPython's start/end
         arguments. All byte ranges arrive CLAMPED (the converter applies
@@ -7089,6 +7650,51 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             self._owned_fresh_del(self._owned_str_fresh, raw_ptr.name)
         return raw_ptr, raw_ptr
 
+    def _rawstr_int_value(self, raw_ptr, temp, base_value):
+        """int() of a raw string with Python's grammar (rawstr_parse_int):
+        the three refusals are int()'s ValueErrors, and the i64 limit is
+        the language's loud OverflowError. temp is the caller's coerced
+        temporary, released here once the bytes have been read."""
+        b = self.current_builder
+        i32 = ir.IntType(32)
+        out = b.alloca(ir.IntType(64), None, 'ival')
+        # a refused literal never stores: zero it so the unchecked build
+        # answers 0 instead of reading the slot uninitialized
+        b.store(ir.const_(ir.IntType(64), 0), out)
+        status = b.call(self.rawstr_parse_int, [raw_ptr, base_value, out])
+        if self.checks:
+            self._panic_if(
+                b.icmp_signed("==", status, ir.const_(i32, 2)),
+                "ValueError: int() base must be >= 2 and <= 36, or 0",
+            )
+            self._panic_if(
+                b.icmp_signed("==", status, ir.const_(i32, 3)),
+                "OverflowError: int() out of i64 range",
+            )
+            self._panic_if(
+                b.icmp_signed("!=", status, ir.const_(i32, 0)),
+                "ValueError: invalid literal for int()",
+            )
+        if temp is not None:
+            b.call(self.rawstr_free, [temp])
+        return b.load(out)
+
+    def _rawstr_float_value(self, raw_ptr, temp):
+        """float() of a raw string with Python's grammar
+        (rawstr_parse_float); temp as in _rawstr_int_value."""
+        b = self.current_builder
+        out = b.alloca(ir.DoubleType(), None, 'fval')
+        b.store(ir.const_(ir.DoubleType(), 0.0), out)
+        status = b.call(self.rawstr_parse_float, [raw_ptr, out])
+        if self.checks:
+            self._panic_if(
+                b.icmp_signed("!=", status, ir.const_(ir.IntType(32), 0)),
+                "ValueError: invalid literal for float()",
+            )
+        if temp is not None:
+            b.call(self.rawstr_free, [temp])
+        return b.load(out)
+
     def _convert_obj_number(self, arg_tv, to_float):
         """float()/int() on a boxed value: numeric tags convert in place,
         everything else falls back to the string parser."""
@@ -7132,23 +7738,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
 
         b.position_at_end(str_blk)
         raw_ptr, temp = self._rawstr_operand(arg_tv)
-        cstr = b.call(self.rawstr_to_cstr, [raw_ptr])
-        end_ptr = b.alloca(ir.PointerType(ir.IntType(8)), None, "num_end")
         if to_float:
-            parsed = b.call(self.strtod, [cstr, end_ptr])
-            error = "ValueError: invalid literal for float()"
+            parsed = self._rawstr_float_value(raw_ptr, temp)
         else:
-            parsed = b.call(
-                self.strtol, [cstr, end_ptr, ir.const_(i32, 10)]
-            )
-            error = "ValueError: invalid literal for int()"
-        end_val = b.load(end_ptr)
-        moved = b.icmp_signed("!=", end_val, cstr)
-        if self.checks:
-            self._panic_if(b.not_(moved), error)
-        b.call(self.free, [cstr])
-        if temp is not None:
-            b.call(self.rawstr_free, [temp])
+            parsed = self._rawstr_int_value(
+                raw_ptr, temp, ir.const_(ir.IntType(64), 10))
         str_pred = b.block
         b.branch(merge)
 
