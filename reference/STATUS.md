@@ -1679,14 +1679,25 @@ ll 32/32 ×2 全绿。
   全对 CPython）。**余项**：①ir2c 的 repr 目前生成坏 C（clang 拒绝
   = 响亮合规）——按 typed str 接收者实现或显式 ValueError；②
   `len(repr(x))` 组合 rs 响亮 bail（len 只按静态形状分派，字母表缺口
-  非 bug）；③repr 探针钉进语义门禁；④全量 pytest 后补提交。
+  非 bug）；③repr 探针钉进语义门禁（12-03 核实：语义门禁里尚无
+  repr 值形式的钉板）；④全量 pytest——**CI 侧已绿**（12-03 核实：
+  push 触发的 fast 作业 = `pytest tests/ -q -x`，ebc53f9 与 1d788ea
+  两次 run 均 success，Linux runner）；本地 macOS 未补跑。
   **打磨循环操作手册：reference/POLISH_LOOP.md**（唤醒判定树/轮次
-  结构/提交纪律/已验证的坑/本轮续点——compact 或换客户端后按它续跑）。
+  结构/提交纪律/已验证的坑/本轮续点——compact 或换客户端后按它续跑；
+  **定时器已于 11-28 按用户要求删除，现为手动续跑**）。
   新形状分歧：**同名二次 ann_assign**（同函数两处 `st: T = ...`）
   py 平面另开槽 st.1、rs 复用一槽——触发条件与块嵌套相关（最小复现
   复现不出，silu_fe.si 曾踩中，已用改名绕开）——待深究定语义。
-  证据与明细见 §3.38 与 /tmp/silu_night/battery.py（五平面 +
-  回归探针）。
+  证据与明细见 §3.38。**电池脚本已丢失**（12-03 核实：
+  /tmp/silu_night/battery.py 与 /tmp 下的 *.si 探针随系统清理消失，
+  仓库内无副本）——续跑前须按语义门禁钉板重建，并**入仓保存**
+  （/tmp 不可作长期存放处）。
+- [ ] **发布态（12-03 核实）**：v1.25.0 是最新 tag；main 领先 12 个
+  未发布提交，其中 **7ed974c 修的正是 v1.25.0 tag 上红掉的 wasm
+  作业**（wat2wasm 空标识符），另有 pow 优先级/find 参数/tuple
+  tag-9/replace 空针/repr 值形式等语义修复。是否发 v1.26.0（或
+  1.25.1 补丁）由用户裁决——不擅自打 tag。
 
 - [ ] **`upper()` / `lower()` 的 Unicode 边界——用户裁决：暂缓**
   （2026-11-27）：维持文档化边界（只映射 ASCII 字母，非 ASCII 原样；
@@ -1703,15 +1714,20 @@ ll 32/32 ×2 全绿。
   `printf`，Python 平面装箱 `pyobj_print`——不是 bail，是未被语料钉住
   的字节分歧）。每项先拿 `silu-conv` 单跑最小探针看 bail 位置；补齐后
   把对应形状入钉板（否则这些能力只受语义门禁保护、rs 不参与）。
-- [ ] **ir2c 的 str 所有权**：`d[k] = v` 存的是 v 的指针（应拷贝）；
+- [ ] **ir2c 的 str 所有权**：✅`d[k] = v` 与 list 元素 store 的指针
+  别名已修（f4e463b，m3 钉板 8；12-03 核对旧文本后改状态）。仅余
   `str_concat` 对 `f() + "x"` 类左操作数每次新拷贝（调用结果是
-  独占的，可原地）。正确性优先于性能，前者是真别名 bug。
+  独占的，可原地）——纯性能项，不是正确性问题。
 - [ ] **一参 `d.get(k)` 在 dict[str,str] 上的未命中语义**：编译返回
   `""`、解释器返回 None、CPython 返回 None——需裁决（改编译要动
   dict_str 钉板 + rs 的 PStr 臂；改解释器则偏离 CPython）。
-- [ ] 解释器 `global` 被接受但被忽略；`sorted(key=, reverse=)` 被
-  忽略；set/tuple repr 与 CPython 不同；多生成器推导式在三个前端
-  的支持面不一致；wasm 后端 dict 循环的体内结构变化不报错。
+- [ ] 解释器残差（12-03 核对旧文本后收缩）：~~`global` 被接受但被
+  忽略~~（aea9a30 已与 nonlocal/walrus 同批语法期响亮拒绝）；
+  ~~`sorted(key=, reverse=)` 被忽略~~（论断有误——解释器的 sorted
+  就是 Python sorted，电池 interp=MATCH）；~~tuple repr~~（2a65c62
+  对齐）。**仍开放**：set 的 repr（旧记录为与 CPython 不同，repr
+  值形式轮之后未单独复测、未钉板）；多生成器推导式在三个前端的
+  支持面不一致；wasm 后端 dict 循环的体内结构变化不报错。
 
 1. ✅ **str 临时值生命周期（2026-11-14 深夜落地，追平两平面）**：
    单表达式 `SRC[0][n]` / `SRC[0][a:b]` 的内层 rawlist_str_get 拷贝

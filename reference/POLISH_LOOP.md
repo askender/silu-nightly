@@ -21,6 +21,9 @@
 
 ## 1. 唤醒后的判定树（每轮第一分钟）
 
+> 手动续跑时（现状）：第 3/4 步的"30 分钟节流"是给定时器用的，
+> 不适用——用户主动发起即按重活轮对待；第 1、2 步的状态核对照做。
+
 1. `git status` + `git log -1 --format=%cr` + `gh run list`（CI 状态）。
 2. **工作树脏** → 先 `tools/gates.sh --no-pytest` 收口；绿则把在途工作
    提交推送（见 §3 提交纪律）；红则先修。
@@ -96,10 +99,12 @@
    "瞬态失败"的证伪证据；`siluc1` 段错误先看这里，别重跑放行。
 9. **期望值唯一来源是真 CPython**：手写/记忆的期望值三次被证伪
    （sorted(key=)、m4 isinstance、先删后插的 CPython 行为）。
-10. **battery 电池**：`/tmp/silu_night/battery.py`（五平面，含
-    pybuild；`regression` 参数只跑回归探针）。/tmp 会被清——电池脚本
-    的最新副本随轮次归档在 STATUS 提及的路径；若丢失，按
-    tests/test_semantics_vs_cpython.py 的钉板重建即可。
+10. **battery 电池**：原在 `/tmp/silu_night/battery.py`（130+ 探针 ×
+    五平面，含 pybuild；`regression` 参数只跑回归探针）。**2026-12-03
+    核实已丢失**——/tmp 被系统清理，而仓库内从来没有副本（旧文
+    "随轮次归档"并未做到）。重建时**入仓**（不要再放 /tmp），探针按
+    tests/test_semantics_vs_cpython.py 的钉板 + STATUS §3.38 的清单
+    恢复。
 
 ## 5. 当前轮次状态速查（compact 后从这里续）
 
@@ -113,8 +118,11 @@
   响亮合规）——按 typed str 接收者实现或显式 ValueError；②
   `len(repr(x))` 组合在 rs 响亮 bail（len 只按静态形状分派）——字母
   表缺口，非 bug；③钉板 repr_value 探针进语义门禁；④全量 pytest。
-- 探针文件：`/tmp/reprtest.si`（八行 repr 矩阵）、`/tmp/repempty.si`
-  （replace 空针）、`/tmp/findargs.si` + `/tmp/findmb.si`（find 参数）。
+- 探针文件（`/tmp/reprtest.si` 八行 repr 矩阵、`/tmp/repempty.si`
+  replace 空针、`/tmp/findargs.si` + `/tmp/findmb.si` find 参数）
+  **已随 /tmp 清理丢失**（12-03 核实）。repr 矩阵需重写，至少覆盖：
+  `'a'` / `"a'b"`（双引号选择）/ 含 `\n`、`\t`、`\\` / C0 与 DEL
+  字符的 `\xXX` / `[1, 'a']` / `(2,)` 尾逗号 / 嵌套容器。
 - 上一轮已完成：find/startswith 的 start/end（237bf0b）、replace
   空针（bafe227）、tuple tag-9（2a65c62，1.25.1 重钉）等，见 git log
   与 STATUS §3.38 续二/续三。

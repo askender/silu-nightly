@@ -82,22 +82,29 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
 ——门禁不会再跑在陈旧二进制上。**lint 属于门禁**：`tests/test_lint.py`
 跑的就是 CI 的那条 ruff 命令，pytest 全绿即蕴含 ruff 干净。
 
-## 当前状态锚点（2026-11-27）
+## 当前状态锚点（2026-12-03 核对）
 
-- **打磨轮（2026-11-27，STATUS §3.38，进行中）**：v1.25.0 已打 tag
-  发布（release + CI gates 作业 success）；tag 的 wasm 作业暴露
+- **打磨轮（2026-11-27 起，STATUS §3.38，手动续跑）**：v1.25.0 已打
+  tag 发布（release + CI gates 作业 success）；tag 的 wasm 作业暴露
   `wat2wasm` 空标识符回归（wasm_backend.si 声明扫描对属性 store 目标
   elem_str 得 "" → 无名全局；`emit_expr` 兜底静默求 0 → 全部改响亮
-  unreachable，七 wasm 门禁绿）。**四平面探针电池**
-  （/tmp/silu_night/battery.py，130+ 探针 × 5 平面，含 pybuild）扫出
+  unreachable，七 wasm 门禁绿，修复提交 7ed974c 在 main、**尚未随
+  新 tag 发布**——main 领先 v1.25.0 共 12 个提交）。**四平面探针电池**
+  （130+ 探针 × 5 平面，含 pybuild；**其 /tmp/silu_night/battery.py
+  副本已随系统清理丢失，仓库内无副本——续跑前须重建并入仓**）扫出
   编译平面静默错误字节一批——已修：`-2**2` 优先级、f-string spec
   响亮化、tuple 独立 tag-9（repr/eq/isinstance 对齐 CPython，**1.25.1
   重钉**）、解释器 global/nonlocal/walrus 响亮拒绝、ir2c 两处 str
-  store 别名。**根因教训**：tuple 臂改 tag 后 `_ISINSTANCE_TAGS`
-  没跟上——孪生自己的内部二元组也是 tuple 字面量，isinstance 恒假
-  令自举编译器的语句丢弃 free 静默失效；改表示层常量必须全库 grep
-  全部消费者。未修：find/startswith 的 start 参数、replace 空针、
-  repr 值形式——见 STATUS §四 首条。**新文档 docs/python_differences.md**
+  store 别名、find/rfind/index/startswith/endswith 的 start/end 参数
+  （237bf0b）、replace 空针交错（bafe227）、`repr(x)` 值形式的
+  pybuild/siluc1/rs 三平面（ebc53f9）。**根因教训**：tuple 臂改 tag 后
+  `_ISINSTANCE_TAGS` 没跟上——孪生自己的内部二元组也是 tuple 字面量，
+  isinstance 恒假令自举编译器的语句丢弃 free 静默失效；改表示层常量
+  必须全库 grep 全部消费者。未修：repr 轮余项（ir2c 的 repr、
+  `len(repr(x))` 的 rs 组合、repr 探针钉板）——见 STATUS §四 首条。
+  **循环状态**：定时器已于 2026-11-28 按用户要求删除，打磨循环改为
+  手动续跑（手册 reference/POLISH_LOOP.md）。**新文档
+  docs/python_differences.md**
   （全部已知差异 + 支持矩阵，每条探针背书）；semantics.md §3 的
   "先删后插 CPython 继续迭代"旧断言已修正（CPython 3.12 实测同样
   raise，Silu 行为一致仅消息不同，设计保留）。**教训**：node 层 wasm
@@ -399,7 +406,7 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   ②/tmp 下的 native 二进制（ir_interp_native 等）是 existsSync 缓存，
   改 selfhost 源后必须删除强制重建（教训②的第三种形态）；③代理审查
   报告的"语言级 bug"必须四平面探针复核后才动手——本次为误报。
-- 其余 TODO 见 **`reference/STATUS.md`——换客户端后的第一站**。**打磨循环（定时唤醒修 bug）的操作手册：`reference/POLISH_LOOP.md`——唤醒判定树/轮次结构/提交纪律/已验证的坑，循环续跑按它执行。**
+- 其余 TODO 见 **`reference/STATUS.md`——换客户端后的第一站**。**打磨循环的操作手册：`reference/POLISH_LOOP.md`——续跑判定树/轮次结构/提交纪律/已验证的坑；定时器已于 2026-11-28 停用，现按用户指令手动续跑，续跑按它执行。**
 
 ## 环境关键（换客户端/新会话必读，2026-11-09 实证）
 
