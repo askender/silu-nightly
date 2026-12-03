@@ -1727,10 +1727,23 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   ②**函数一条路径 return、另一条落空得 0**（三个编译平面；CPython 得
   None）。
   ③**set 打印成 list**（`{1, 2, 3}` 得 `[1, 2, 3]`，空集得 `[]`）。
-  ④**浮点打印**：`1e15` 得 `1e+15`（CPython `1000000000000000.0`——
-  科学计数法阈值早一个数量级）；次正规数不是最短表示（`1e-320` 得
-  `9.99988867182683e-321`）。
-  ⑤**`2.0 ** 1024` 静默得 `inf`**（CPython OverflowError）。
+  ✅④**浮点打印**（2026-12-04）：`float_repr` 改为从 `p=1..17` 搜索
+  `%.*e` 最短往返有效数字 + CPython 阈值（`decpt <= -4` 或 `decpt > 16`
+  走科学计数法，`1e15` 保持定点 `1000000000000000.0`，次正规数最短表示，
+  `-nan` 打印 `nan`，`-0.0` 保留负号）；四侧同步（py 运行时发射器 +
+  自举孪生 + rs 前缀 481,353B + ir2c 共享 `py_float_repr`；wasm shim
+  的 `cReprDouble` 本已对齐），87,058 个 double 与 10,814 浮点语料
+  对拍 CPython 零差异。连带抓获并根治 `silu/llvmlite_text.py` +
+  `selfhost/llvmlite.si` 隐藏坑：`_fcmp_pred` 对 `"uno"` 等未知谓词
+  静默兜底返回 `ge`（让 `fcmp_unordered("uno", v, v)` 变成恒真 `uge`）
+  → 显式支持 `uno`/`ord`/`>=`，三个谓词表未知值全改响亮 `ValueError`。
+  ✅⑤**`float ** float` 溢出/零负次幂/负数非整次幂**（2026-12-04）：
+  新增 `float_pow_checked` 运行时（接入 `_typed_pow`、`pyobj_pow`、
+  `static_gate` 白名单）及 ir2c `f64_pow`；`2.0 ** 1024` 响亮
+  `OverflowError`，`0.0 ** -1.0` 响亮 `ZeroDivisionError`，`(-2.0) ** 1.5`
+  响亮 `ValueError`（保留 `** 0.5` -> `llvm.sqrt.f64` 快路以保基准
+  逐字节）。钉板入 `test_semantics_vs_cpython.py`（5 枚），探针电池
+  13 格 OPEN BUG 清零（基线 586→579）。
   ⑥**`del 局部名` 在自举平面被静默丢弃**：siluc/siluc1 接受并继续跑；
   silu_fe 照常发出 delete 节点，转换器对"目标是名字"的 delete 不
   响亮；其余四平面都拒绝。

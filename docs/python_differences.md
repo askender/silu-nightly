@@ -28,7 +28,8 @@
 | `sum` | 有 | 有 | 有 |
 | `map` / `filter` / `enumerate` / `zip` / `reversed` | 有 | 无（响亮拒绝） | map/enumerate/zip 有，filter/reversed 无 |
 | 布尔算术 | `True + True == 2` | 一致 | 一致 |
-| 浮点格式 | 最短往返表示 | 一致（C 库半偶舍入，已对拍） | 一致 |
+| 浮点格式 | 最短往返表示（阈值 `1e-4` / `1e16`） | 一致（2026-12-04 起含次正规数与 `1e15` 边界） | 一致 |
+| 浮点乘方 `**` | 溢出 `OverflowError`、`0.0**-1` `ZeroDivisionError`、负数非整次幂得复数 | 溢出与 `0.0**-1` 一致 panic；负数非整次幂响亮 `ValueError`（无复数类型） | 一致 |
 | `int(s)` / `int(s, base)` / `float(s)` | Python 字面量语法 | 一致（仅 ASCII，见下） | 一致 |
 | 数字字面量 | 含下划线、`0o`/`0b`/`0x`、`.5` | 一致（2026-12-03 起） | 一致 |
 | 链式比较 / 三元 | 有 | 一致 | 一致 |

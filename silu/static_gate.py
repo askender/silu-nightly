@@ -19,7 +19,7 @@ none of them (fib references exactly one runtime symbol: silu_panic).
 
 import re
 
-_ALLOWED_EXACT = {"silu_panic", "float_repr", "view_ord"}
+_ALLOWED_EXACT = {"silu_panic", "float_repr", "float_pow_checked", "view_ord"}
 _ALLOWED_PREFIXES = ("rawstr_", "rawlist_", "rawdict_", "rawutf8_")
 
 

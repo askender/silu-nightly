@@ -142,7 +142,7 @@ class TestSiluToLLVMConverter:
         llvm_ir = _convert("print(4.0)\n")
 
         assert 'define i8* @"float_repr"' in llvm_ir
-        assert 'c"%.15g\\00"' in llvm_ir
+        assert 'c"%.*e\\00"' in llvm_ir
 
     def test_float_comparison_uses_fcmp(self):
         """Comparisons with floats must take the fcmp path."""

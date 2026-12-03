@@ -182,6 +182,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             ir.DoubleType(), [ir.DoubleType(), ir.DoubleType()], False
         )
         self.pow_f64 = ir.func_(self.module, pow_ty, 'pow')
+        self._create_float_pow_checked_runtime()
 
         self._create_unbox_runtime()
         self._create_identity_eq_runtime()
@@ -208,7 +209,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         exp_tag = builder.load(builder.gep(exp_arg, [zero32, zero32]))
         base_f64 = self._load_number_as_f64(builder, base_arg)
         exp_f64 = self._load_number_as_f64(builder, exp_arg)
-        result = builder.call(self.pow_f64, [base_f64, exp_f64])
+        result = builder.call(self.float_pow_checked, [base_f64, exp_f64])
         # int ** int with non-negative int result stays int (Python semantics
         # for the common integer case); anything else is float
         base_is_intish = builder.or_(
@@ -230,6 +231,82 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         builder.ret(out)
 
     # ================== runtime additions ==================
+
+    def _create_float_pow_checked_runtime(self):
+        """double float_pow_checked(double base, double exp): Python float**float.
+
+        Panics loudly on 0.0 ** (negative), finite ** finite overflowing to inf,
+        or negative finite ** fractional finite (complex in Python -> NaN in C).
+        Infinite/NaN operands follow IEEE-754 / CPython rules.
+        """
+        f64 = ir.DoubleType()
+        i64 = ir.IntType(64)
+        fn = ir.func_(
+            self.module,
+            ir.FunctionType(f64, [f64, f64], False),
+            'float_pow_checked',
+        )
+        entry = fn.append_basic_block("entry")
+        zdiv_blk = fn.append_basic_block("zdiv")
+        do_pow = fn.append_basic_block("do_pow")
+        chk_res = fn.append_basic_block("chk_res")
+        ovf_blk = fn.append_basic_block("ovf")
+        chk_nan = fn.append_basic_block("chk_nan")
+        cplx_blk = fn.append_basic_block("cplx")
+        done = fn.append_basic_block("done")
+
+        b = ir.builder_(entry)
+        base, exp = fn.args
+        mask = ir.const_(i64, 0x7fffffffffffffff)
+        inf_bits = ir.const_(i64, 0x7ff0000000000000)
+        z0 = ir.const_(f64, 0.0)
+        is_zneg = b.and_(
+            b.fcmp_ordered("==", base, z0),
+            b.fcmp_ordered("<", exp, z0),
+        )
+        b.cbranch(is_zneg, zdiv_blk, do_pow)
+
+        b.position_at_end(zdiv_blk)
+        zmsg = self._create_global_string_with_builder(
+            "ZeroDivisionError: 0.0 cannot be raised to a negative power", b
+        )
+        self._emit_panic(b, zmsg)
+
+        b.position_at_end(do_pow)
+        res = b.call(self.pow_f64, [base, exp])
+        ab_b = b.and_(b.bitcast(base, i64), mask)
+        ab_e = b.and_(b.bitcast(exp, i64), mask)
+        both_fin = b.and_(
+            b.icmp_unsigned("<", ab_b, inf_bits),
+            b.icmp_unsigned("<", ab_e, inf_bits),
+        )
+        b.cbranch(both_fin, chk_res, done)
+
+        b.position_at_end(chk_res)
+        ab_r = b.and_(b.bitcast(res, i64), mask)
+        is_inf = b.icmp_signed("==", ab_r, inf_bits)
+        b.cbranch(is_inf, ovf_blk, chk_nan)
+
+        b.position_at_end(ovf_blk)
+        omsg = self._create_global_string_with_builder(
+            "OverflowError: (34, 'Result too large')", b
+        )
+        self._emit_panic(b, omsg)
+
+        b.position_at_end(chk_nan)
+        is_nan = b.fcmp_unordered("uno", res, res)
+        b.cbranch(is_nan, cplx_blk, done)
+
+        b.position_at_end(cplx_blk)
+        cmsg = self._create_global_string_with_builder(
+            "ValueError: negative number cannot be raised to a fractional power", b
+        )
+        self._emit_panic(b, cmsg)
+
+        b.position_at_end(done)
+        b.ret(res)
+
+        self.float_pow_checked = fn
 
     def _create_identity_eq_runtime(self):
         """i1 pyobj_identity_eq(PObj* a, PObj* b) - `is` semantics over

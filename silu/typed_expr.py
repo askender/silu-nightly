@@ -220,8 +220,9 @@ class TypedExprMixin:
         ) == 0.5
         if is_half:
             return (F64, self.current_builder.call(self.sqrt_f64, [lf[1]]))
-        # general pow via libc
-        return (F64, self.current_builder.call(self.pow_f64, [lf[1], rf[1]]))
+        # general pow: Python overflow / zero-negative / fractional-neg checks
+        pow_fn = self.float_pow_checked if self.checks else self.pow_f64
+        return (F64, self.current_builder.call(pow_fn, [lf[1], rf[1]]))
 
     def _int_pow_loop(self, base: Any, exponent: Any) -> Tuple:
         """int ** int with a runtime exponent: exponentiation by

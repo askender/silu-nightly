@@ -5,6 +5,26 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+float repr and float `**` match CPython's boundaries on every plane.
+`float_repr` previously ran `%.15g`/`%.16g`/`%.17g`, which switched to
+scientific notation a decade early (`1e15` printed `1e+15` instead of
+`1000000000000000.0`) and failed to print subnormals shortest (`1e-320`
+printed `9.99988867182683e-321`). It now searches `p = 1..17` with
+`%.*e` for the shortest `strtod` round-trip digits and formats with
+CPython's thresholds (`decpt <= -4` or `decpt > 16`, unsigned `nan`,
+signed `-0.0`), verified against CPython on 87,058 doubles (0 diffs),
+synced to the self-hosted twin, Rust prefix snapshot (481,353 B), and
+ir2c (`py_float_repr`, deduplicating `str_from_f64` and `silu_print_f64`).
+Building it uncovered a latent bug in `llvmlite_text.py`/`llvmlite.si`:
+`_fcmp_pred` silently fell back to `ge` for unknown predicates, turning
+`fcmp_unordered("uno", v, v)` into `fcmp uge` (always true); all three
+predicate tables now handle `uno`/`ord`/`>=` explicitly and raise
+`ValueError` loudly on unknown predicates. General `float ** float` now
+calls `float_pow_checked` (and `f64_pow` in ir2c), panicking loudly on
+finite-operand overflow (`2.0 ** 1024` -> `OverflowError`), `0.0 ** -1.0`
+(`ZeroDivisionError`), and negative-base fractional exponents (`ValueError`)
+instead of returning silent `inf`/`nan`.
+
 int() and float() of a string follow Python's literal grammar on every
 plane. The compiled planes handed the text to libc: strtol stops at the
 first underscore (int("1_000") answered 1), knows no 0b/0o prefix

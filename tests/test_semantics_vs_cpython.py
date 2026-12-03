@@ -393,6 +393,19 @@ MATCH_CPYTHON = [
      'a = 1_000_000\nb = 0o17\nc = 0b101\nd = 0x_1F\ne = 1_000.5\nf = 1e1_0\n'
      'g = 1_0.5e-1\nh = .5\ni = .1_5\nj = 1.e1_0\nk = 0X_1f\nm = .5e-1\n'
      'print(a, b, c, d, e, f, g, h, i, j, k, m)\n'),
+    # CPython float repr: shortest digits (including subnormals) and
+    # scientific threshold decpt <= -4 or decpt > 16 (1e15 stays fixed)
+    ("float_repr_shortest_and_thresholds",
+     'for x in [0.0, -0.0, 0.1 + 0.2, 1e-4, 1e-5, 9.999999999999999e-5,\n'
+     '          1e15, 1e16, 1e17, 1e15 - 1.0, 1e16 - 2.0,\n'
+     '          5e-324, 1e-320, -1e-320, 2.2250738585072014e-308,\n'
+     '          2.225073858507201e-308, 1.7976931348623157e308,\n'
+     '          float("inf"), float("-inf"), float("nan"), -float("nan")]:\n'
+     '    print(x, str(x), repr(x))\n'),
+    ("float_pow_specials",
+     'print(float("inf") ** 2.0, float("inf") ** 0.0, 0.0 ** 0.0,\n'
+     '      (-2.0) ** 3.0, 1.0 ** float("inf"), 2.0 ** float("inf"),\n'
+     '      0.5 ** float("inf"))\n'),
 ]
 
 # CPython has no implicit record constructor, so these Silu programs are
@@ -498,6 +511,12 @@ MUST_PANIC = [
      'print("before")\nprint(float("1.5x"))\n', "before\n", "ValueError"),
     ("int_str_slot_invalid",
      's: str = "1_"\nprint("before")\nprint(int(s))\n', "before\n", "ValueError"),
+    ("float_pow_overflow_panics",
+     'print("before")\nprint(2.0 ** 1024.0)\n', "before\n", "OverflowError"),
+    ("float_pow_zero_negative_panics",
+     'print("before")\nprint(0.0 ** -1.0)\n', "before\n", "ZeroDivisionError"),
+    ("float_pow_negative_fractional_panics",
+     'print("before")\nprint((-2.0) ** 1.5)\n', "before\n", "ValueError"),
 ]
 
 # (id, source, text that must appear in the build error)

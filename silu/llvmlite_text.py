@@ -890,7 +890,11 @@ def _fcmp_pred(prefix, pred):
         return prefix + "gt"
     if pred == "<=":
         return prefix + "le"
-    return prefix + "ge"
+    if pred == ">=":
+        return prefix + "ge"
+    if pred == "uno" or pred == "ord" or pred == "true" or pred == "false":
+        return pred
+    raise ValueError("llvmlite text: unknown fcmp predicate: " + pred)
 
 
 def _icmp_signed_pred(pred):
@@ -904,7 +908,9 @@ def _icmp_signed_pred(pred):
         return "sgt"
     if pred == "<=":
         return "sle"
-    return "sge"
+    if pred == ">=":
+        return "sge"
+    raise ValueError("llvmlite text: unknown icmp predicate: " + pred)
 
 
 def _icmp_unsigned_pred(pred):
@@ -918,7 +924,9 @@ def _icmp_unsigned_pred(pred):
         return "ugt"
     if pred == "<=":
         return "ule"
-    return "uge"
+    if pred == ">=":
+        return "uge"
+    raise ValueError("llvmlite text: unknown icmp predicate: " + pred)
 
 
 def _mk_instr(block, ty, opname, name, operands, style):

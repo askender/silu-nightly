@@ -1189,68 +1189,282 @@ entry:
 define i8* @"float_repr"(double %".1")
 {
 entry:
+  %"fr_ebuf" = alloca i8, i32 40
+  %"fr_digs" = alloca i8, i32 24
+  %"fr_p" = alloca i32
+  %"fr_ei" = alloca i64
+  %"fr_nd" = alloca i64
+  %"fr_exp" = alloca i64
+  %"fr_w" = alloca i64
+  %"fr_k" = alloca i64
   %".3" = call i8* @"malloc"(i64 40)
-  %".4" = getelementptr [6 x i8], [6 x i8]* @"str._25.15g", i32 0, i32 0
-  %".5" = call i32 (i8*, i64, i8*, ...) @"snprintf"(i8* %".3", i64 40, i8* %".4", double %".1")
-  %".6" = call i8* @"malloc"(i64 8)
-  %".7" = bitcast i8* %".6" to i8**
-  %".8" = call double @"strtod"(i8* %".3", i8** %".7")
-  %".9" = fcmp oeq double %".8", %".1"
-  br i1 %".9", label %"finish", label %"retry"
-retry:
-  %".11" = call i8* @"malloc"(i64 40)
-  %".12" = getelementptr [6 x i8], [6 x i8]* @"str._25.16g", i32 0, i32 0
-  %".13" = call i32 (i8*, i64, i8*, ...) @"snprintf"(i8* %".11", i64 40, i8* %".12", double %".1")
-  %".14" = call i8* @"malloc"(i64 8)
-  %".15" = bitcast i8* %".14" to i8**
-  %".16" = call double @"strtod"(i8* %".11", i8** %".15")
-  %".17" = fcmp oeq double %".16", %".1"
-  br i1 %".17", label %"finish", label %"more_digits"
-more_digits:
-  %".19" = call i8* @"malloc"(i64 40)
-  %".20" = getelementptr [6 x i8], [6 x i8]* @"str._25.17g", i32 0, i32 0
-  %".21" = call i32 (i8*, i64, i8*, ...) @"snprintf"(i8* %".19", i64 40, i8* %".20", double %".1")
-  br label %"finish"
-finish:
-  %".23" = phi  i8* [%".3", %"entry"], [%".11", %"retry"], [%".19", %"more_digits"]
-  %".24" = call i64 @"strlen"(i8* %".23")
-  %".25" = call i8* @"memchr"(i8* %".23", i32 46, i64 %".24")
-  %".26" = icmp ne i8* %".25", null
-  %".27" = xor i1 %".26", -1
-  %".28" = call i64 @"strlen"(i8* %".23")
-  %".29" = call i8* @"memchr"(i8* %".23", i32 101, i64 %".28")
-  %".30" = icmp ne i8* %".29", null
-  %".31" = xor i1 %".30", -1
-  %".32" = call i64 @"strlen"(i8* %".23")
-  %".33" = call i8* @"memchr"(i8* %".23", i32 110, i64 %".32")
-  %".34" = icmp ne i8* %".33", null
-  %".35" = xor i1 %".34", -1
-  %".36" = call i64 @"strlen"(i8* %".23")
-  %".37" = call i8* @"memchr"(i8* %".23", i32 105, i64 %".36")
-  %".38" = icmp ne i8* %".37", null
-  %".39" = xor i1 %".38", -1
-  %".40" = and i1 %".35", %".39"
-  %".41" = and i1 %".31", %".40"
-  %".42" = and i1 %".27", %".41"
-  br i1 %".42", label %"append_dot", label %"done"
-append_dot:
-  %".44" = call i64 @"strlen"(i8* %".23")
-  %".45" = getelementptr i8, i8* %".23", i64 %".44"
-  store i8 46, i8* %".45"
-  %".47" = add i64 %".44", 1
-  %".48" = getelementptr i8, i8* %".23", i64 %".47"
-  store i8 48, i8* %".48"
-  %".50" = add i64 %".44", 2
-  %".51" = getelementptr i8, i8* %".23", i64 %".50"
-  store i8 0, i8* %".51"
-  br label %"done"
-done:
-  ret i8* %".23"
+  %".4" = fcmp uno double %".1", %".1"
+  br i1 %".4", label %"nan", label %"not_nan"
+nan:
+  store i8 110, i8* %".3"
+  %".7" = getelementptr i8, i8* %".3", i64 1
+  store i8 97, i8* %".7"
+  %".9" = getelementptr i8, i8* %".3", i64 2
+  store i8 110, i8* %".9"
+  %".11" = getelementptr i8, i8* %".3", i64 3
+  store i8 0, i8* %".11"
+  ret i8* %".3"
+not_nan:
+  %".14" = bitcast double %".1" to i64
+  %".15" = icmp slt i64 %".14", 0
+  %".16" = and i64 %".14", 9223372036854775807
+  %".17" = bitcast i64 %".16" to double
+  %".18" = icmp eq i64 %".16", 9218868437227405312
+  br i1 %".18", label %"inf", label %"not_inf"
+inf:
+  store i8 45, i8* %".3"
+  %".21" = select  i1 %".15", i64 1, i64 0
+  %".22" = getelementptr i8, i8* %".3", i64 %".21"
+  store i8 105, i8* %".22"
+  %".24" = add i64 %".21", 1
+  %".25" = getelementptr i8, i8* %".3", i64 %".24"
+  store i8 110, i8* %".25"
+  %".27" = add i64 %".21", 2
+  %".28" = getelementptr i8, i8* %".3", i64 %".27"
+  store i8 102, i8* %".28"
+  %".30" = add i64 %".21", 3
+  %".31" = getelementptr i8, i8* %".3", i64 %".30"
+  store i8 0, i8* %".31"
+  ret i8* %".3"
+not_inf:
+  %".34" = icmp eq i64 %".16", 0
+  br i1 %".34", label %"zero", label %"finite"
+zero:
+  store i8 45, i8* %".3"
+  %".37" = select  i1 %".15", i64 1, i64 0
+  %".38" = getelementptr i8, i8* %".3", i64 %".37"
+  store i8 48, i8* %".38"
+  %".40" = add i64 %".37", 1
+  %".41" = getelementptr i8, i8* %".3", i64 %".40"
+  store i8 46, i8* %".41"
+  %".43" = add i64 %".37", 2
+  %".44" = getelementptr i8, i8* %".3", i64 %".43"
+  store i8 48, i8* %".44"
+  %".46" = add i64 %".37", 3
+  %".47" = getelementptr i8, i8* %".3", i64 %".46"
+  store i8 0, i8* %".47"
+  ret i8* %".3"
+finite:
+  %".50" = getelementptr [5 x i8], [5 x i8]* @"str._25._2ae", i32 0, i32 0
+  store i32 1, i32* %"fr_p"
+  br label %"try_p"
+try_p:
+  %".53" = load i32, i32* %"fr_p"
+  %".54" = sub i32 %".53", 1
+  %".55" = call i32 (i8*, i64, i8*, ...) @"snprintf"(i8* %"fr_ebuf", i64 40, i8* %".50", i32 %".54", double %".17")
+  %".56" = call double @"strtod"(i8* %"fr_ebuf", i8** null)
+  %".57" = fcmp oeq double %".56", %".17"
+  %".58" = icmp sge i32 %".53", 17
+  %".59" = or i1 %".57", %".58"
+  br i1 %".59", label %"scan_init", label %"next_p"
+next_p:
+  %".61" = add i32 %".53", 1
+  store i32 %".61", i32* %"fr_p"
+  br label %"try_p"
+scan_init:
+  store i64 0, i64* %"fr_ei"
+  store i64 0, i64* %"fr_nd"
+  br label %"scan"
+scan:
+  %".67" = load i64, i64* %"fr_ei"
+  %".68" = getelementptr i8, i8* %"fr_ebuf", i64 %".67"
+  %".69" = load i8, i8* %".68"
+  %".70" = icmp eq i8 %".69", 101
+  br i1 %".70", label %"trim", label %"scan_step"
+scan_step:
+  %".72" = icmp eq i8 %".69", 46
+  br i1 %".72", label %"scan_inc", label %"scan_copy"
+scan_copy:
+  %".74" = load i64, i64* %"fr_nd"
+  %".75" = getelementptr i8, i8* %"fr_digs", i64 %".74"
+  store i8 %".69", i8* %".75"
+  %".77" = add i64 %".74", 1
+  store i64 %".77", i64* %"fr_nd"
+  br label %"scan_inc"
+scan_inc:
+  %".80" = add i64 %".67", 1
+  store i64 %".80", i64* %"fr_ei"
+  br label %"scan"
+trim:
+  %".83" = load i64, i64* %"fr_nd"
+  %".84" = icmp sgt i64 %".83", 1
+  br i1 %".84", label %"trim_chk", label %"exp_init"
+trim_chk:
+  %".86" = sub i64 %".83", 1
+  %".87" = getelementptr i8, i8* %"fr_digs", i64 %".86"
+  %".88" = load i8, i8* %".87"
+  %".89" = icmp eq i8 %".88", 48
+  br i1 %".89", label %"trim_dec", label %"exp_init"
+trim_dec:
+  %".91" = sub i64 %".83", 1
+  store i64 %".91", i64* %"fr_nd"
+  br label %"trim"
+exp_init:
+  %".94" = load i64, i64* %"fr_ei"
+  %".95" = add i64 %".94", 1
+  %".96" = getelementptr i8, i8* %"fr_ebuf", i64 %".95"
+  %".97" = load i8, i8* %".96"
+  %".98" = icmp eq i8 %".97", 45
+  store i64 0, i64* %"fr_exp"
+  %".100" = add i64 %".94", 2
+  store i64 %".100", i64* %"fr_k"
+  br label %"exp_loop"
+exp_loop:
+  %".103" = load i64, i64* %"fr_k"
+  %".104" = getelementptr i8, i8* %"fr_ebuf", i64 %".103"
+  %".105" = load i8, i8* %".104"
+  %".106" = icmp eq i8 %".105", 0
+  br i1 %".106", label %"format", label %"exp_step"
+exp_step:
+  %".108" = load i64, i64* %"fr_exp"
+  %".109" = sub i8 %".105", 48
+  %".110" = zext i8 %".109" to i64
+  %".111" = mul i64 %".108", 10
+  %".112" = add i64 %".111", %".110"
+  store i64 %".112", i64* %"fr_exp"
+  %".114" = add i64 %".103", 1
+  store i64 %".114", i64* %"fr_k"
+  br label %"exp_loop"
+format:
+  %".117" = load i64, i64* %"fr_exp"
+  %".118" = sub i64 0, %".117"
+  %".119" = select  i1 %".98", i64 %".118", i64 %".117"
+  %".120" = add i64 %".119", 1
+  %".121" = load i64, i64* %"fr_nd"
+  store i8 45, i8* %".3"
+  %".123" = select  i1 %".15", i64 1, i64 0
+  store i64 %".123", i64* %"fr_w"
+  %".125" = icmp sle i64 %".120", -4
+  %".126" = icmp sgt i64 %".120", 16
+  %".127" = or i1 %".125", %".126"
+  br i1 %".127", label %"sci", label %"fix_chk"
+sci:
+  %".129" = load i64, i64* %"fr_w"
+  %".130" = load i8, i8* %"fr_digs"
+  %".131" = getelementptr i8, i8* %".3", i64 %".129"
+  store i8 %".130", i8* %".131"
+  %".133" = add i64 %".129", 1
+  store i64 %".133", i64* %"fr_w"
+  %".135" = icmp sgt i64 %".121", 1
+  br i1 %".135", label %"sci_frac", label %"sci_exp"
+sci_frac:
+  %".137" = load i64, i64* %"fr_w"
+  %".138" = getelementptr i8, i8* %".3", i64 %".137"
+  store i8 46, i8* %".138"
+  %".140" = sub i64 %".121", 1
+  %".141" = add i64 %".137", 1
+  %".142" = getelementptr i8, i8* %".3", i64 %".141"
+  %".143" = getelementptr i8, i8* %"fr_digs", i64 1
+  call void @"llvm.memcpy.p0i8.p0i8.i64"(i8* %".142", i8* %".143", i64 %".140", i1 0)
+  %".145" = add i64 %".137", %".121"
+  store i64 %".145", i64* %"fr_w"
+  br label %"sci_exp"
+sci_exp:
+  %".148" = load i64, i64* %"fr_w"
+  %".149" = load i64, i64* %"fr_k"
+  %".150" = sub i64 %".149", %".94"
+  %".151" = add i64 %".150", 1
+  %".152" = getelementptr i8, i8* %".3", i64 %".148"
+  %".153" = getelementptr i8, i8* %"fr_ebuf", i64 %".94"
+  call void @"llvm.memcpy.p0i8.p0i8.i64"(i8* %".152", i8* %".153", i64 %".151", i1 0)
+  ret i8* %".3"
+fix_chk:
+  %".156" = icmp sle i64 %".120", 0
+  br i1 %".156", label %"fix_small", label %"fix_big_chk"
+fix_small:
+  %".158" = load i64, i64* %"fr_w"
+  %".159" = getelementptr i8, i8* %".3", i64 %".158"
+  store i8 48, i8* %".159"
+  %".161" = add i64 %".158", 1
+  %".162" = getelementptr i8, i8* %".3", i64 %".161"
+  store i8 46, i8* %".162"
+  %".164" = add i64 %".158", 2
+  store i64 %".164", i64* %"fr_w"
+  %".166" = sub i64 0, %".120"
+  store i64 0, i64* %"fr_k"
+  br label %"fsmall_z"
+fsmall_z:
+  %".169" = load i64, i64* %"fr_k"
+  %".170" = icmp slt i64 %".169", %".166"
+  br i1 %".170", label %"fsmall_zb", label %"fsmall_end"
+fsmall_zb:
+  %".172" = load i64, i64* %"fr_w"
+  %".173" = getelementptr i8, i8* %".3", i64 %".172"
+  store i8 48, i8* %".173"
+  %".175" = add i64 %".172", 1
+  store i64 %".175", i64* %"fr_w"
+  %".177" = add i64 %".169", 1
+  store i64 %".177", i64* %"fr_k"
+  br label %"fsmall_z"
+fsmall_end:
+  %".180" = load i64, i64* %"fr_w"
+  %".181" = getelementptr i8, i8* %".3", i64 %".180"
+  call void @"llvm.memcpy.p0i8.p0i8.i64"(i8* %".181", i8* %"fr_digs", i64 %".121", i1 0)
+  %".183" = add i64 %".180", %".121"
+  %".184" = getelementptr i8, i8* %".3", i64 %".183"
+  store i8 0, i8* %".184"
+  ret i8* %".3"
+fix_big_chk:
+  %".187" = icmp sge i64 %".120", %".121"
+  br i1 %".187", label %"fix_int", label %"fix_mid"
+fix_int:
+  %".189" = load i64, i64* %"fr_w"
+  %".190" = getelementptr i8, i8* %".3", i64 %".189"
+  call void @"llvm.memcpy.p0i8.p0i8.i64"(i8* %".190", i8* %"fr_digs", i64 %".121", i1 0)
+  %".192" = add i64 %".189", %".121"
+  store i64 %".192", i64* %"fr_w"
+  %".194" = sub i64 %".120", %".121"
+  store i64 0, i64* %"fr_k"
+  br label %"fint_z"
+fint_z:
+  %".197" = load i64, i64* %"fr_k"
+  %".198" = icmp slt i64 %".197", %".194"
+  br i1 %".198", label %"fint_zb", label %"fint_end"
+fint_zb:
+  %".200" = load i64, i64* %"fr_w"
+  %".201" = getelementptr i8, i8* %".3", i64 %".200"
+  store i8 48, i8* %".201"
+  %".203" = add i64 %".200", 1
+  store i64 %".203", i64* %"fr_w"
+  %".205" = add i64 %".197", 1
+  store i64 %".205", i64* %"fr_k"
+  br label %"fint_z"
+fint_end:
+  %".208" = load i64, i64* %"fr_w"
+  %".209" = getelementptr i8, i8* %".3", i64 %".208"
+  store i8 46, i8* %".209"
+  %".211" = add i64 %".208", 1
+  %".212" = getelementptr i8, i8* %".3", i64 %".211"
+  store i8 48, i8* %".212"
+  %".214" = add i64 %".208", 2
+  %".215" = getelementptr i8, i8* %".3", i64 %".214"
+  store i8 0, i8* %".215"
+  ret i8* %".3"
+fix_mid:
+  %".218" = load i64, i64* %"fr_w"
+  %".219" = getelementptr i8, i8* %".3", i64 %".218"
+  call void @"llvm.memcpy.p0i8.p0i8.i64"(i8* %".219", i8* %"fr_digs", i64 %".120", i1 0)
+  %".221" = add i64 %".218", %".120"
+  %".222" = getelementptr i8, i8* %".3", i64 %".221"
+  store i8 46, i8* %".222"
+  %".224" = sub i64 %".121", %".120"
+  %".225" = add i64 %".221", 1
+  %".226" = getelementptr i8, i8* %".3", i64 %".225"
+  %".227" = getelementptr i8, i8* %"fr_digs", i64 %".120"
+  call void @"llvm.memcpy.p0i8.p0i8.i64"(i8* %".226", i8* %".227", i64 %".224", i1 0)
+  %".229" = add i64 %".221", 1
+  %".230" = add i64 %".229", %".224"
+  %".231" = getelementptr i8, i8* %".3", i64 %".230"
+  store i8 0, i8* %".231"
+  ret i8* %".3"
 }
 
-@"str._25.15g" = constant [6 x i8] c"%.15g\00"
-@"str._25.16g" = constant [6 x i8] c"%.16g\00"
-@"str._25.17g" = constant [6 x i8] c"%.17g\00"
+@"str._25._2ae" = constant [5 x i8] c"%.*e\00"
 define void @"pyobj_print"({i32, i8*}* %".1")
 {
 entry:
@@ -5859,6 +6073,50 @@ declare double @"llvm.sqrt.f64"(double %".1")
 
 declare double @"pow"(double %".1", double %".2")
 
+define double @"float_pow_checked"(double %".1", double %".2")
+{
+entry:
+  %".4" = fcmp oeq double %".1",              0x0
+  %".5" = fcmp olt double %".2",              0x0
+  %".6" = and i1 %".4", %".5"
+  br i1 %".6", label %"zdiv", label %"do_pow"
+zdiv:
+  %".8" = getelementptr [60 x i8], [60 x i8]* @"str.ZeroDivisionError_3a_200.0_20cannot_20be_20raised_20to_20a_20negative_20power", i32 0, i32 0
+  call void @"silu_panic"(i8* %".8")
+  unreachable
+do_pow:
+  %".11" = call double @"pow"(double %".1", double %".2")
+  %".12" = bitcast double %".1" to i64
+  %".13" = and i64 %".12", 9223372036854775807
+  %".14" = bitcast double %".2" to i64
+  %".15" = and i64 %".14", 9223372036854775807
+  %".16" = icmp ult i64 %".13", 9218868437227405312
+  %".17" = icmp ult i64 %".15", 9218868437227405312
+  %".18" = and i1 %".16", %".17"
+  br i1 %".18", label %"chk_res", label %"done"
+chk_res:
+  %".20" = bitcast double %".11" to i64
+  %".21" = and i64 %".20", 9223372036854775807
+  %".22" = icmp eq i64 %".21", 9218868437227405312
+  br i1 %".22", label %"ovf", label %"chk_nan"
+ovf:
+  %".24" = getelementptr [40 x i8], [40 x i8]* @"str.OverflowError_3a_20_2834_2c_20_27Result_20too_20large_27_29", i32 0, i32 0
+  call void @"silu_panic"(i8* %".24")
+  unreachable
+chk_nan:
+  %".27" = fcmp uno double %".11", %".11"
+  br i1 %".27", label %"cplx", label %"done"
+cplx:
+  %".29" = getelementptr [67 x i8], [67 x i8]* @"str.ValueError_3a_20negative_20number_20cannot_20be_20raised_20to_20a_20fractional_20power", i32 0, i32 0
+  call void @"silu_panic"(i8* %".29")
+  unreachable
+done:
+  ret double %".11"
+}
+
+@"str.ZeroDivisionError_3a_200.0_20cannot_20be_20raised_20to_20a_20negative_20power" = constant [60 x i8] c"ZeroDivisionError: 0.0 cannot be raised to a negative power\00"
+@"str.OverflowError_3a_20_2834_2c_20_27Result_20too_20large_27_29" = constant [40 x i8] c"OverflowError: (34, 'Result too large')\00"
+@"str.ValueError_3a_20negative_20number_20cannot_20be_20raised_20to_20a_20fractional_20power" = constant [67 x i8] c"ValueError: negative number cannot be raised to a fractional power\00"
 define i64 @"unbox_int"({i32, i8*}* %".1")
 {
 entry:
@@ -11831,7 +12089,7 @@ entry:
   %".27" = load i32, i32* %".26"
   %".28" = icmp eq i32 %".27", 1
   %".29" = select  i1 %".28", double %".22", double %".25"
-  %".30" = call double @"pow"(double %".18", double %".29")
+  %".30" = call double @"float_pow_checked"(double %".18", double %".29")
   %".31" = icmp eq i32 %".5", 0
   %".32" = icmp eq i32 %".5", 3
   %".33" = or i1 %".31", %".32"

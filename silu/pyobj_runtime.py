@@ -908,34 +908,6 @@ class PyobjRuntimeMixin:
         return b.select(b.icmp_signed(">", floored, ceil), ceil, floored)
 
 
-    def _float_emit_fmt(self, builder, value, fmt):
-        buf = builder.call(self.malloc, [ir.const_(ir.IntType(64), 40)])
-        fmt_ptr = self._create_global_string_with_builder(fmt, builder)
-        builder.call(
-            self.snprintf, [buf, ir.const_(ir.IntType(64), 40), fmt_ptr, value]
-        )
-        return buf
-
-
-    def _float_parsed_back(self, builder, value, i8p, buf):
-        endp = builder.call(self.malloc, [ir.const_(ir.IntType(64), 8)])
-        endp_i8pp = builder.bitcast(endp, ir.PointerType(i8p))
-        back = builder.call(self.strtod, [buf, endp_i8pp])
-        return builder.fcmp_ordered("==", back, value)
-
-
-    def _float_is_marker(self, builder, i8p, buf, ch):
-        hit = builder.call(
-            self.memchr,
-            [
-                buf,
-                ir.const_(ir.IntType(32), ord(ch)),
-                builder.call(self.strlen, [buf]),
-            ],
-        )
-        return builder.icmp_signed("!=", hit, ir.const_(i8p, None))
-
-
     def _tag_is_intish(self, builder, tag):
         zero = ir.const_(ir.IntType(32), 0)
         return builder.or_(
@@ -5449,77 +5421,304 @@ class PyobjRuntimeMixin:
         return builder.bitcast(data, ir.PointerType(self.list_struct_type))
 
     def _create_float_repr_runtime(self):
-        """Create i8* float_repr(double): Python-style shortest repr.
+        """Create i8* float_repr(double): CPython shortest round-trip repr.
 
-        Emits "%.15g"; if strtod of the buffer differs from the input,
-        retries with "%.16g" then "%.17g". Appends ".0" when no '.', 'e',
-        'n'(nan) or 'i'(inf) appears, so 4.0 keeps its trailing zero.
-        Returns a pointer to a heap buffer (string struct, chars field).
+        Finds the smallest p in 1..17 where snprintf("%.*e", p-1, |v|)
+        round-trips through strtod back to |v|, strips trailing zeros,
+        and formats using CPython's thresholds (scientific when decpt <= -4
+        or decpt > 16, fixed with mandatory decimal point otherwise).
+        Specials: nan (always unsigned), inf/-inf, 0.0/-0.0.
         """
         f64 = ir.DoubleType()
-        i8p = ir.PointerType(ir.IntType(8))
+        i1 = ir.IntType(1)
+        i8 = ir.IntType(8)
+        i32 = ir.IntType(32)
+        i64 = ir.IntType(64)
+        i8p = ir.PointerType(i8)
+        i8pp = ir.PointerType(i8p)
         repr_ty = ir.FunctionType(i8p, [f64], False)
         func = ir.func_(self.module, repr_ty, 'float_repr')
 
         entry = func.append_basic_block("entry")
-        retry = func.append_basic_block("retry")
-        more_digits = func.append_basic_block("more_digits")
-        finish = func.append_basic_block("finish")
+        blk_nan = func.append_basic_block("nan")
+        blk_not_nan = func.append_basic_block("not_nan")
+        blk_inf = func.append_basic_block("inf")
+        blk_not_inf = func.append_basic_block("not_inf")
+        blk_zero = func.append_basic_block("zero")
+        blk_finite = func.append_basic_block("finite")
+        blk_try = func.append_basic_block("try_p")
+        blk_next_p = func.append_basic_block("next_p")
+        blk_scan_init = func.append_basic_block("scan_init")
+        blk_scan = func.append_basic_block("scan")
+        blk_scan_step = func.append_basic_block("scan_step")
+        blk_scan_copy = func.append_basic_block("scan_copy")
+        blk_scan_inc = func.append_basic_block("scan_inc")
+        blk_trim = func.append_basic_block("trim")
+        blk_trim_chk = func.append_basic_block("trim_chk")
+        blk_trim_dec = func.append_basic_block("trim_dec")
+        blk_exp_init = func.append_basic_block("exp_init")
+        blk_exp_loop = func.append_basic_block("exp_loop")
+        blk_exp_step = func.append_basic_block("exp_step")
+        blk_format = func.append_basic_block("format")
+        blk_sci = func.append_basic_block("sci")
+        blk_sci_frac = func.append_basic_block("sci_frac")
+        blk_sci_exp = func.append_basic_block("sci_exp")
+        blk_fix_chk = func.append_basic_block("fix_chk")
+        blk_fix_small = func.append_basic_block("fix_small")
+        blk_fsmall_z = func.append_basic_block("fsmall_z")
+        blk_fsmall_zb = func.append_basic_block("fsmall_zb")
+        blk_fsmall_end = func.append_basic_block("fsmall_end")
+        blk_fix_big_chk = func.append_basic_block("fix_big_chk")
+        blk_fix_int = func.append_basic_block("fix_int")
+        blk_fint_z = func.append_basic_block("fint_z")
+        blk_fint_zb = func.append_basic_block("fint_zb")
+        blk_fint_end = func.append_basic_block("fint_end")
+        blk_fix_mid = func.append_basic_block("fix_mid")
 
-        builder = ir.builder_(entry)
+        b = ir.builder_(entry)
         value = func.args[0]
+        zero8 = ir.const_(i8, 0)
+        zero64 = ir.const_(i64, 0)
+        one32 = ir.const_(i32, 1)
+        one64 = ir.const_(i64, 1)
+        two64 = ir.const_(i64, 2)
+        three64 = ir.const_(i64, 3)
+        false1 = ir.const_(i1, 0)
 
-        # First try: 15 significant digits
-        buf1 = self._float_emit_fmt(builder, value, "%.15g")
-        ok1 = self._float_parsed_back(builder, value, i8p, buf1)
-        builder.cbranch(ok1, finish, retry)
+        ebuf = b.alloca(i8, ir.const_(i32, 40), 'fr_ebuf')
+        digs = b.alloca(i8, ir.const_(i32, 24), 'fr_digs')
+        p_ptr = b.alloca(i32, None, 'fr_p')
+        ei_ptr = b.alloca(i64, None, 'fr_ei')
+        nd_ptr = b.alloca(i64, None, 'fr_nd')
+        exp_ptr = b.alloca(i64, None, 'fr_exp')
+        w_ptr = b.alloca(i64, None, 'fr_w')
+        k_ptr = b.alloca(i64, None, 'fr_k')
 
-        # Retry with 16 digits
-        builder.position_at_end(retry)
-        buf2 = self._float_emit_fmt(builder, value, "%.16g")
-        ok2 = self._float_parsed_back(builder, value, i8p, buf2)
-        builder.cbranch(ok2, finish, more_digits)
+        out = b.call(self.malloc, [ir.const_(i64, 40)])
+        is_nan = b.fcmp_unordered("uno", value, value)
+        b.cbranch(is_nan, blk_nan, blk_not_nan)
 
-        # Retry with 17 digits
-        builder.position_at_end(more_digits)
-        buf3 = self._float_emit_fmt(builder, value, "%.17g")
-        builder.branch(finish)
+        b.position_at_end(blk_nan)
+        b.store(ir.const_(i8, ord("n")), out)
+        b.store(ir.const_(i8, ord("a")), b.gep(out, [one64]))
+        b.store(ir.const_(i8, ord("n")), b.gep(out, [two64]))
+        b.store(zero8, b.gep(out, [three64]))
+        b.ret(out)
 
-        # finish: pick the winning buffer, then append ".0" when there
-        # is no '.', 'e', 'n' (nan) or 'i' (inf) in the output
-        builder.position_at_end(finish)
-        buf = builder.phi(i8p)
-        buf.add_incoming(buf1, entry)
-        buf.add_incoming(buf2, retry)
-        buf.add_incoming(buf3, more_digits)
+        b.position_at_end(blk_not_nan)
+        bits = b.bitcast(value, i64)
+        neg = b.icmp_signed("<", bits, zero64)
+        abits = b.and_(bits, ir.const_(i64, 0x7fffffffffffffff))
+        av = b.bitcast(abits, f64)
+        is_inf = b.icmp_signed("==", abits, ir.const_(i64, 0x7ff0000000000000))
+        b.cbranch(is_inf, blk_inf, blk_not_inf)
 
-        needs_dot = builder.and_(
-            builder.not_(self._float_is_marker(builder, i8p, buf, ".")),
-            builder.and_(
-                builder.not_(self._float_is_marker(builder, i8p, buf, "e")),
-                builder.and_(
-                    builder.not_(self._float_is_marker(builder, i8p, buf, "n")),
-                    builder.not_(self._float_is_marker(builder, i8p, buf, "i")),
-                ),
-            ),
+        b.position_at_end(blk_inf)
+        b.store(ir.const_(i8, ord("-")), out)
+        wi_inf = b.select(neg, one64, zero64)
+        b.store(ir.const_(i8, ord("i")), b.gep(out, [wi_inf]))
+        b.store(ir.const_(i8, ord("n")), b.gep(out, [b.add(wi_inf, one64)]))
+        b.store(ir.const_(i8, ord("f")), b.gep(out, [b.add(wi_inf, two64)]))
+        b.store(zero8, b.gep(out, [b.add(wi_inf, three64)]))
+        b.ret(out)
+
+        b.position_at_end(blk_not_inf)
+        is_zero = b.icmp_signed("==", abits, zero64)
+        b.cbranch(is_zero, blk_zero, blk_finite)
+
+        b.position_at_end(blk_zero)
+        b.store(ir.const_(i8, ord("-")), out)
+        wi_z = b.select(neg, one64, zero64)
+        b.store(ir.const_(i8, ord("0")), b.gep(out, [wi_z]))
+        b.store(ir.const_(i8, ord(".")), b.gep(out, [b.add(wi_z, one64)]))
+        b.store(ir.const_(i8, ord("0")), b.gep(out, [b.add(wi_z, two64)]))
+        b.store(zero8, b.gep(out, [b.add(wi_z, three64)]))
+        b.ret(out)
+
+        b.position_at_end(blk_finite)
+        fmt_e = self._create_global_string_with_builder("%.*e", b)
+        b.store(one32, p_ptr)
+        b.branch(blk_try)
+
+        b.position_at_end(blk_try)
+        p = b.load(p_ptr)
+        prec = b.sub(p, one32)
+        b.call(self.snprintf, [ebuf, ir.const_(i64, 40), fmt_e, prec, av])
+        back = b.call(self.strtod, [ebuf, ir.const_(i8pp, None)])
+        done_p = b.or_(
+            b.fcmp_ordered("==", back, av),
+            b.icmp_signed(">=", p, ir.const_(i32, 17)),
         )
+        b.cbranch(done_p, blk_scan_init, blk_next_p)
 
-        append_block = func.append_basic_block("append_dot")
-        done_block = func.append_basic_block("done")
-        builder.cbranch(needs_dot, append_block, done_block)
+        b.position_at_end(blk_next_p)
+        b.store(b.add(p, one32), p_ptr)
+        b.branch(blk_try)
 
-        builder.position_at_end(append_block)
-        len1 = builder.call(self.strlen, [buf])
-        gep_dot = builder.gep(buf, [len1])
-        builder.store(ir.const_(ir.IntType(8), ord(".")), gep_dot)
-        gep_zero = builder.gep(buf, [builder.add(len1, ir.const_(ir.IntType(64), 1))])
-        builder.store(ir.const_(ir.IntType(8), ord("0")), gep_zero)
-        gep_nul = builder.gep(buf, [builder.add(len1, ir.const_(ir.IntType(64), 2))])
-        builder.store(ir.const_(ir.IntType(8), 0), gep_nul)
-        builder.branch(done_block)
+        b.position_at_end(blk_scan_init)
+        b.store(zero64, ei_ptr)
+        b.store(zero64, nd_ptr)
+        b.branch(blk_scan)
 
-        builder.position_at_end(done_block)
-        builder.ret(buf)
+        b.position_at_end(blk_scan)
+        ei = b.load(ei_ptr)
+        ch = b.load(b.gep(ebuf, [ei]))
+        b.cbranch(b.icmp_signed("==", ch, ir.const_(i8, ord("e"))), blk_trim, blk_scan_step)
+
+        b.position_at_end(blk_scan_step)
+        b.cbranch(b.icmp_signed("==", ch, ir.const_(i8, ord("."))), blk_scan_inc, blk_scan_copy)
+
+        b.position_at_end(blk_scan_copy)
+        nd_c = b.load(nd_ptr)
+        b.store(ch, b.gep(digs, [nd_c]))
+        b.store(b.add(nd_c, one64), nd_ptr)
+        b.branch(blk_scan_inc)
+
+        b.position_at_end(blk_scan_inc)
+        b.store(b.add(ei, one64), ei_ptr)
+        b.branch(blk_scan)
+
+        b.position_at_end(blk_trim)
+        nd_t = b.load(nd_ptr)
+        b.cbranch(b.icmp_signed(">", nd_t, one64), blk_trim_chk, blk_exp_init)
+
+        b.position_at_end(blk_trim_chk)
+        last_d = b.load(b.gep(digs, [b.sub(nd_t, one64)]))
+        b.cbranch(b.icmp_signed("==", last_d, ir.const_(i8, ord("0"))), blk_trim_dec, blk_exp_init)
+
+        b.position_at_end(blk_trim_dec)
+        b.store(b.sub(nd_t, one64), nd_ptr)
+        b.branch(blk_trim)
+
+        b.position_at_end(blk_exp_init)
+        ei_val = b.load(ei_ptr)
+        esgn_ch = b.load(b.gep(ebuf, [b.add(ei_val, one64)]))
+        exp_neg = b.icmp_signed("==", esgn_ch, ir.const_(i8, ord("-")))
+        b.store(zero64, exp_ptr)
+        b.store(b.add(ei_val, two64), k_ptr)
+        b.branch(blk_exp_loop)
+
+        b.position_at_end(blk_exp_loop)
+        k_e = b.load(k_ptr)
+        ec = b.load(b.gep(ebuf, [k_e]))
+        b.cbranch(b.icmp_signed("==", ec, zero8), blk_format, blk_exp_step)
+
+        b.position_at_end(blk_exp_step)
+        ev = b.load(exp_ptr)
+        ed = b.zext(b.sub(ec, ir.const_(i8, ord("0"))), i64)
+        b.store(b.add(b.mul(ev, ir.const_(i64, 10)), ed), exp_ptr)
+        b.store(b.add(k_e, one64), k_ptr)
+        b.branch(blk_exp_loop)
+
+        b.position_at_end(blk_format)
+        raw_exp = b.load(exp_ptr)
+        exp_val = b.select(exp_neg, b.sub(zero64, raw_exp), raw_exp)
+        decpt = b.add(exp_val, one64)
+        nd_val = b.load(nd_ptr)
+        b.store(ir.const_(i8, ord("-")), out)
+        b.store(b.select(neg, one64, zero64), w_ptr)
+        use_sci = b.or_(
+            b.icmp_signed("<=", decpt, ir.const_(i64, -4)),
+            b.icmp_signed(">", decpt, ir.const_(i64, 16)),
+        )
+        b.cbranch(use_sci, blk_sci, blk_fix_chk)
+
+        b.position_at_end(blk_sci)
+        ws0 = b.load(w_ptr)
+        b.store(b.load(digs), b.gep(out, [ws0]))
+        b.store(b.add(ws0, one64), w_ptr)
+        b.cbranch(b.icmp_signed(">", nd_val, one64), blk_sci_frac, blk_sci_exp)
+
+        b.position_at_end(blk_sci_frac)
+        wf = b.load(w_ptr)
+        b.store(ir.const_(i8, ord(".")), b.gep(out, [wf]))
+        rem = b.sub(nd_val, one64)
+        b.call(
+            self.memcpy,
+            [b.gep(out, [b.add(wf, one64)]), b.gep(digs, [one64]), rem, false1],
+        )
+        b.store(b.add(wf, nd_val), w_ptr)
+        b.branch(blk_sci_exp)
+
+        b.position_at_end(blk_sci_exp)
+        we = b.load(w_ptr)
+        elen = b.add(b.sub(b.load(k_ptr), ei_val), one64)
+        b.call(
+            self.memcpy,
+            [b.gep(out, [we]), b.gep(ebuf, [ei_val]), elen, false1],
+        )
+        b.ret(out)
+
+        b.position_at_end(blk_fix_chk)
+        b.cbranch(b.icmp_signed("<=", decpt, zero64), blk_fix_small, blk_fix_big_chk)
+
+        b.position_at_end(blk_fix_small)
+        ws1 = b.load(w_ptr)
+        b.store(ir.const_(i8, ord("0")), b.gep(out, [ws1]))
+        b.store(ir.const_(i8, ord(".")), b.gep(out, [b.add(ws1, one64)]))
+        b.store(b.add(ws1, two64), w_ptr)
+        nz = b.sub(zero64, decpt)
+        b.store(zero64, k_ptr)
+        b.branch(blk_fsmall_z)
+
+        b.position_at_end(blk_fsmall_z)
+        kz = b.load(k_ptr)
+        b.cbranch(b.icmp_signed("<", kz, nz), blk_fsmall_zb, blk_fsmall_end)
+
+        b.position_at_end(blk_fsmall_zb)
+        wz = b.load(w_ptr)
+        b.store(ir.const_(i8, ord("0")), b.gep(out, [wz]))
+        b.store(b.add(wz, one64), w_ptr)
+        b.store(b.add(kz, one64), k_ptr)
+        b.branch(blk_fsmall_z)
+
+        b.position_at_end(blk_fsmall_end)
+        we2 = b.load(w_ptr)
+        b.call(self.memcpy, [b.gep(out, [we2]), digs, nd_val, false1])
+        b.store(zero8, b.gep(out, [b.add(we2, nd_val)]))
+        b.ret(out)
+
+        b.position_at_end(blk_fix_big_chk)
+        b.cbranch(b.icmp_signed(">=", decpt, nd_val), blk_fix_int, blk_fix_mid)
+
+        b.position_at_end(blk_fix_int)
+        wi = b.load(w_ptr)
+        b.call(self.memcpy, [b.gep(out, [wi]), digs, nd_val, false1])
+        b.store(b.add(wi, nd_val), w_ptr)
+        tz = b.sub(decpt, nd_val)
+        b.store(zero64, k_ptr)
+        b.branch(blk_fint_z)
+
+        b.position_at_end(blk_fint_z)
+        ki = b.load(k_ptr)
+        b.cbranch(b.icmp_signed("<", ki, tz), blk_fint_zb, blk_fint_end)
+
+        b.position_at_end(blk_fint_zb)
+        wz2 = b.load(w_ptr)
+        b.store(ir.const_(i8, ord("0")), b.gep(out, [wz2]))
+        b.store(b.add(wz2, one64), w_ptr)
+        b.store(b.add(ki, one64), k_ptr)
+        b.branch(blk_fint_z)
+
+        b.position_at_end(blk_fint_end)
+        we3 = b.load(w_ptr)
+        b.store(ir.const_(i8, ord(".")), b.gep(out, [we3]))
+        b.store(ir.const_(i8, ord("0")), b.gep(out, [b.add(we3, one64)]))
+        b.store(zero8, b.gep(out, [b.add(we3, two64)]))
+        b.ret(out)
+
+        b.position_at_end(blk_fix_mid)
+        wm = b.load(w_ptr)
+        b.call(self.memcpy, [b.gep(out, [wm]), digs, decpt, false1])
+        wdot = b.add(wm, decpt)
+        b.store(ir.const_(i8, ord(".")), b.gep(out, [wdot]))
+        tail_n = b.sub(nd_val, decpt)
+        b.call(
+            self.memcpy,
+            [b.gep(out, [b.add(wdot, one64)]), b.gep(digs, [decpt]), tail_n, false1],
+        )
+        b.store(zero8, b.gep(out, [b.add(b.add(wdot, one64), tail_n)]))
+        b.ret(out)
 
         self.float_repr = func
 
