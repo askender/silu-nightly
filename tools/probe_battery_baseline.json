@@ -330,8 +330,8 @@
    "why": "loud: Runtime Error: 'SiluClass' object has no attribute 'add'"
   },
   "class/staticmethod_classmethod/ir2c": {
-   "verdict": "BADCODE",
-   "why": "OPEN BUG (C backend): a call or method ir2c does not know degrades to the constant 0, or to C that clang refuses - the expression-level fallback"
+   "verdict": "REJECT",
+   "why": "loud: Unexpected error: only @export is supported (line 3)"
   },
   "class/staticmethod_classmethod/pybuild": {
    "verdict": "REJECT",
@@ -519,7 +519,7 @@
   },
   "float/int_mix/interpret": {
    "verdict": "PANIC",
-   "why": "OPEN BUG: the interpreter has no `round` builtin (NameError at run time)"
+   "why": "documented boundary: round() is not part of Silu (docs/python_differences.md §1, NameError at run time)"
   },
   "float/int_mix/ir2c": {
    "verdict": "DIFF",
@@ -725,10 +725,6 @@
    "verdict": "REJECT",
    "why": "loud: silu-conv: unsupported in R2 milestone: mixed"
   },
-  "func/decorator/interpret": {
-   "verdict": "DIFF",
-   "why": "OPEN BUG: the interpreter applies a decorator but the nested function does not see the captured name - answers 'hi' for 'HI'"
-  },
   "func/default_args/interpret": {
    "verdict": "REJECT",
    "why": "loud: Syntax Error: default parameter values are not part of Silu (every parameter is required) (line 1)"
@@ -847,7 +843,7 @@
   },
   "int/arithmetic/interpret": {
    "verdict": "PANIC",
-   "why": "OPEN BUG: the interpreter has no `divmod` builtin (NameError at run time)"
+   "why": "documented boundary: divmod() is not part of Silu (docs/python_differences.md §1, NameError at run time)"
   },
   "int/arithmetic/ir2c": {
    "verdict": "DIFF",

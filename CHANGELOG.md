@@ -5,6 +5,13 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Non-`@export` decorators are now rejected at the shared parse gate
+(`silu/importer.py:_reject_unsupported_subset`), matching `silu_fe.si` and
+the Rust front end (`only @export is supported` / `@export must decorate a
+def`). Previously `visit_FunctionDef` only checked for `@export` and
+silently dropped all other decorators on both the interpreter and
+`pybuild`.
+
 `del` of a non-subscript target is loudly rejected on every plane, and
 typed `str * int` / `int * str` now works natively. Previously the
 self-hosted and Rust front ends emitted a 2-element `["delete", name]` node

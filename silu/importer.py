@@ -263,6 +263,22 @@ def _reject_unsupported_subset(tree: ast.AST) -> None:
             raise SyntaxError(
                 "the walrus operator ':=' is not part of Silu "
                 f"(line {getattr(node, 'lineno', '?')})")
+        elif isinstance(node, ast.ClassDef) and node.decorator_list:
+            for d in node.decorator_list:
+                if isinstance(d, ast.Name) and d.id == "export":
+                    raise SyntaxError(
+                        "@export must decorate a def "
+                        f"(line {getattr(node, 'lineno', '?')})")
+                raise SyntaxError(
+                    "only @export is supported "
+                    f"(line {getattr(node, 'lineno', '?')})")
+        if (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.decorator_list):
+            for d in node.decorator_list:
+                if not (isinstance(d, ast.Name) and d.id == "export"):
+                    raise SyntaxError(
+                        "only @export is supported "
+                        f"(line {getattr(node, 'lineno', '?')})")
 
 
 def expand_imports_tree(source: str, base_dir: str) -> ast.Module:

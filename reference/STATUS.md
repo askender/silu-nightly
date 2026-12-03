@@ -1770,8 +1770,14 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   `_resolve_kind` 推断，同步补齐 ir2c `str_repeat`；`func/annotated_str_repeat`
   与新钉板 `typed_str_repeat` 五平面（含 ir2c）全对拍 CPython（rs 前缀
   485,652B）。
-  ⑨**解释器**：缺 `round`/`divmod` 内建（运行期 NameError）、`~`；
-  装饰器结果错误（`hi` 而非 `HI`）。
+  ✅⑨**解释器装饰器与内建边界**（2026-12-04）：共享解析关卡
+  `silu/importer.py:_reject_unsupported_subset` 补齐装饰器拦截（仅允许
+  `def` 上的 `@export`，其余全部报 `only @export is supported` /
+  `@export must decorate a def`，与 `silu_fe.si` / Rust 前端措辞一致——
+  此前不仅解释器，连 `pybuild` 遇到无捕获装饰器也会静默吞掉）；
+  `round`/`divmod` 已在 `docs/python_differences.md` §1 文档化为非 Silu
+  内建（解释器运行期 NameError、编译平面编译期拒绝）。钉板
+  `decorator_non_export` 入语义门禁，`interpret` 平面 DIFF 清零（0）。
   ⑩**ir2c 表达式级兜底 0**（179 格）：`call_expr` 末尾
   `return te("0", "int")`——未知内建/方法静默变 0（`sorted(xs)` 得 0、
   `d["zz"]` 未命中得 0）或生成 clang 拒绝的 C，运行期 SIGSEGV 11 格。
