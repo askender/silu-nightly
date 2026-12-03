@@ -901,23 +901,21 @@ num_check:
   %".21" = icmp eq i32 %".7", 1
   %".22" = or i1 %".20", %".21"
   br i1 %".22", label %"error", label %"int_op"
-float_op:
-  unreachable
 int_op:
-  %".25" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 1
-  %".26" = load i8*, i8** %".25"
-  %".27" = bitcast i8* %".26" to i64*
-  %".28" = load i64, i64* %".27"
-  %".29" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 1
-  %".30" = load i8*, i8** %".29"
-  %".31" = bitcast i8* %".30" to i64*
-  %".32" = load i64, i64* %".31"
-  %".33" = or i64 %".28", %".32"
-  %".34" = call {i32, i8*}* @"create_int"(i64 %".33")
-  ret {i32, i8*}* %".34"
+  %".24" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 1
+  %".25" = load i8*, i8** %".24"
+  %".26" = bitcast i8* %".25" to i64*
+  %".27" = load i64, i64* %".26"
+  %".28" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 1
+  %".29" = load i8*, i8** %".28"
+  %".30" = bitcast i8* %".29" to i64*
+  %".31" = load i64, i64* %".30"
+  %".32" = or i64 %".27", %".31"
+  %".33" = call {i32, i8*}* @"create_int"(i64 %".32")
+  ret {i32, i8*}* %".33"
 error:
-  %".36" = getelementptr [47 x i8], [47 x i8]* @"str.TypeError_3a_20unsupported_20operand_20types_20for_20bitor", i32 0, i32 0
-  call void @"silu_panic"(i8* %".36")
+  %".35" = getelementptr [47 x i8], [47 x i8]* @"str.TypeError_3a_20unsupported_20operand_20types_20for_20bitor", i32 0, i32 0
+  call void @"silu_panic"(i8* %".35")
   unreachable
 }
 
@@ -946,23 +944,21 @@ num_check:
   %".21" = icmp eq i32 %".7", 1
   %".22" = or i1 %".20", %".21"
   br i1 %".22", label %"error", label %"int_op"
-float_op:
-  unreachable
 int_op:
-  %".25" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 1
-  %".26" = load i8*, i8** %".25"
-  %".27" = bitcast i8* %".26" to i64*
-  %".28" = load i64, i64* %".27"
-  %".29" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 1
-  %".30" = load i8*, i8** %".29"
-  %".31" = bitcast i8* %".30" to i64*
-  %".32" = load i64, i64* %".31"
-  %".33" = and i64 %".28", %".32"
-  %".34" = call {i32, i8*}* @"create_int"(i64 %".33")
-  ret {i32, i8*}* %".34"
+  %".24" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 1
+  %".25" = load i8*, i8** %".24"
+  %".26" = bitcast i8* %".25" to i64*
+  %".27" = load i64, i64* %".26"
+  %".28" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 1
+  %".29" = load i8*, i8** %".28"
+  %".30" = bitcast i8* %".29" to i64*
+  %".31" = load i64, i64* %".30"
+  %".32" = and i64 %".27", %".31"
+  %".33" = call {i32, i8*}* @"create_int"(i64 %".32")
+  ret {i32, i8*}* %".33"
 error:
-  %".36" = getelementptr [48 x i8], [48 x i8]* @"str.TypeError_3a_20unsupported_20operand_20types_20for_20bitand", i32 0, i32 0
-  call void @"silu_panic"(i8* %".36")
+  %".35" = getelementptr [48 x i8], [48 x i8]* @"str.TypeError_3a_20unsupported_20operand_20types_20for_20bitand", i32 0, i32 0
+  call void @"silu_panic"(i8* %".35")
   unreachable
 }
 
@@ -991,23 +987,21 @@ num_check:
   %".21" = icmp eq i32 %".7", 1
   %".22" = or i1 %".20", %".21"
   br i1 %".22", label %"error", label %"int_op"
-float_op:
-  unreachable
 int_op:
-  %".25" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 1
-  %".26" = load i8*, i8** %".25"
-  %".27" = bitcast i8* %".26" to i64*
-  %".28" = load i64, i64* %".27"
-  %".29" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 1
-  %".30" = load i8*, i8** %".29"
-  %".31" = bitcast i8* %".30" to i64*
-  %".32" = load i64, i64* %".31"
-  %".33" = xor i64 %".28", %".32"
-  %".34" = call {i32, i8*}* @"create_int"(i64 %".33")
-  ret {i32, i8*}* %".34"
+  %".24" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 1
+  %".25" = load i8*, i8** %".24"
+  %".26" = bitcast i8* %".25" to i64*
+  %".27" = load i64, i64* %".26"
+  %".28" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 1
+  %".29" = load i8*, i8** %".28"
+  %".30" = bitcast i8* %".29" to i64*
+  %".31" = load i64, i64* %".30"
+  %".32" = xor i64 %".27", %".31"
+  %".33" = call {i32, i8*}* @"create_int"(i64 %".32")
+  ret {i32, i8*}* %".33"
 error:
-  %".36" = getelementptr [48 x i8], [48 x i8]* @"str.TypeError_3a_20unsupported_20operand_20types_20for_20bitxor", i32 0, i32 0
-  call void @"silu_panic"(i8* %".36")
+  %".35" = getelementptr [48 x i8], [48 x i8]* @"str.TypeError_3a_20unsupported_20operand_20types_20for_20bitxor", i32 0, i32 0
+  call void @"silu_panic"(i8* %".35")
   unreachable
 }
 
@@ -1036,23 +1030,21 @@ num_check:
   %".21" = icmp eq i32 %".7", 1
   %".22" = or i1 %".20", %".21"
   br i1 %".22", label %"error", label %"int_op"
-float_op:
-  unreachable
 int_op:
-  %".25" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 1
-  %".26" = load i8*, i8** %".25"
-  %".27" = bitcast i8* %".26" to i64*
-  %".28" = load i64, i64* %".27"
-  %".29" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 1
-  %".30" = load i8*, i8** %".29"
-  %".31" = bitcast i8* %".30" to i64*
-  %".32" = load i64, i64* %".31"
-  %".33" = shl i64 %".28", %".32"
-  %".34" = call {i32, i8*}* @"create_int"(i64 %".33")
-  ret {i32, i8*}* %".34"
+  %".24" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 1
+  %".25" = load i8*, i8** %".24"
+  %".26" = bitcast i8* %".25" to i64*
+  %".27" = load i64, i64* %".26"
+  %".28" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 1
+  %".29" = load i8*, i8** %".28"
+  %".30" = bitcast i8* %".29" to i64*
+  %".31" = load i64, i64* %".30"
+  %".32" = shl i64 %".27", %".31"
+  %".33" = call {i32, i8*}* @"create_int"(i64 %".32")
+  ret {i32, i8*}* %".33"
 error:
-  %".36" = getelementptr [45 x i8], [45 x i8]* @"str.TypeError_3a_20unsupported_20operand_20types_20for_20shl", i32 0, i32 0
-  call void @"silu_panic"(i8* %".36")
+  %".35" = getelementptr [45 x i8], [45 x i8]* @"str.TypeError_3a_20unsupported_20operand_20types_20for_20shl", i32 0, i32 0
+  call void @"silu_panic"(i8* %".35")
   unreachable
 }
 
@@ -1081,23 +1073,21 @@ num_check:
   %".21" = icmp eq i32 %".7", 1
   %".22" = or i1 %".20", %".21"
   br i1 %".22", label %"error", label %"int_op"
-float_op:
-  unreachable
 int_op:
-  %".25" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 1
-  %".26" = load i8*, i8** %".25"
-  %".27" = bitcast i8* %".26" to i64*
-  %".28" = load i64, i64* %".27"
-  %".29" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 1
-  %".30" = load i8*, i8** %".29"
-  %".31" = bitcast i8* %".30" to i64*
-  %".32" = load i64, i64* %".31"
-  %".33" = ashr i64 %".28", %".32"
-  %".34" = call {i32, i8*}* @"create_int"(i64 %".33")
-  ret {i32, i8*}* %".34"
+  %".24" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 1
+  %".25" = load i8*, i8** %".24"
+  %".26" = bitcast i8* %".25" to i64*
+  %".27" = load i64, i64* %".26"
+  %".28" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 1
+  %".29" = load i8*, i8** %".28"
+  %".30" = bitcast i8* %".29" to i64*
+  %".31" = load i64, i64* %".30"
+  %".32" = ashr i64 %".27", %".31"
+  %".33" = call {i32, i8*}* @"create_int"(i64 %".32")
+  ret {i32, i8*}* %".33"
 error:
-  %".36" = getelementptr [45 x i8], [45 x i8]* @"str.TypeError_3a_20unsupported_20operand_20types_20for_20shr", i32 0, i32 0
-  call void @"silu_panic"(i8* %".36")
+  %".35" = getelementptr [45 x i8], [45 x i8]* @"str.TypeError_3a_20unsupported_20operand_20types_20for_20shr", i32 0, i32 0
+  call void @"silu_panic"(i8* %".35")
   unreachable
 }
 
@@ -4733,6 +4723,7 @@ entry:
   %".25" = bitcast i8* %".24" to [0 x {{i32, i8*}*, {i32, i8*}*}]*
   %"reh_j" = alloca i64
   %"reh_i" = alloca i64
+  %"reh_s" = alloca i64
   store i64 0, i64* %"reh_j"
   store i64 0, i64* %"reh_i"
   br label %"reh_scan_cond"
@@ -4755,7 +4746,6 @@ reh_scan_live:
   %".41" = getelementptr {{i32, i8*}*, {i32, i8*}*}, {{i32, i8*}*, {i32, i8*}*}* %".32", i32 0, i32 1
   %".42" = load {i32, i8*}*, {i32, i8*}** %".41"
   %".43" = call i64 @"pyobj_hash"({i32, i8*}* %".34")
-  %"reh_s" = alloca i64
   %".44" = and i64 %".43", %".20"
   store i64 %".44", i64* %"reh_s"
   br label %"reh_place_cond"

@@ -5,6 +5,19 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Structural root-cause hardening and permanent invariant gates: hoisted
+`dict_rehash::reh_s` out of the `reh_scan_live` loop into the entry block
+(eliminating per-entry stack growth on large dynamic dict rehashes);
+stopped emitting dead `float_op` basic blocks in the five bitwise `pyobj_*`
+runtime functions (runtime prefix 485,532 B, zero unreachable blocks);
+turned two remaining silent `null_obj` fallbacks in `silu/typed_codegen.py`
+(unknown attribute reads on typed values and `aug_assign` on undefined
+names) into loud errors; and added two permanent test gates:
+`tests/test_ir_invariants.py` (zero dead blocks, zero loop-body allocas,
+zero one-sided signed `i8` upper bounds, loud predicate tables) and
+`tests/test_repr_equivalence.py` (typed vs untyped equivalence against
+CPython across both `pybuild` and `siluc1`).
+
 Expanded `tools/probe_battery.py` from 290 to 301 probes (1,806 cells across
 six planes) with receiver-type string-method matrices, separated builtin
 matrices, and typed container matrices, catching and fixing `_coerce(I1, F64)`

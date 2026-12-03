@@ -1718,6 +1718,16 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **结构性根因加固与永久不变量门禁（2026-12-04）**：
+  ①`dict_rehash::reh_scan_live` 的循环内 `alloca 'reh_s'` 提至 `entry`
+  块（根治大动态字典扩容栈溢出）；②`_create_numeric_binary_function`
+  对位运算不再发射不可达 `float_op` 块（前缀 485,652→485,532B，全运行时
+  零死块）；③`typed_codegen.py` 清除最后两处静默 `null_obj` 兜底（typed
+  值读未知属性改 `NotImplementedError`、未定义名 `aug_assign` 改
+  `NameError`）；④两道永久结构门禁入仓：`tests/test_ir_invariants.py`
+  （零死块/零循环内 `alloca`/零单侧有符号 `i8` 上界/谓词表响亮报错）与
+  `tests/test_repr_equivalence.py`（typed vs untyped 双平面等价性对拍
+  CPython）。
 - [x] **电池二轮 P1（2026-12-03/04；①–⑪ + 矩阵扩充全收口）**：
   ✅①**`int(str)`/`float(str)` 是 libc strtol/strtod**——已根治，见
   §3.39 ①（四侧同步 + 三个连带潜伏 bug + 10 枚钉板）。**遗留（rs）**：

@@ -3743,6 +3743,7 @@ class PyobjRuntimeMixin:
         new_entries = builder.bitcast(new_entries, self.dict_entries_ptr_type)
         j_ptr = builder.alloca(i64, None, 'reh_j')
         i_ptr = builder.alloca(i64, None, 'reh_i')
+        place_ptr = builder.alloca(i64, None, 'reh_s')
         builder.store(zero64, j_ptr)
         builder.store(zero64, i_ptr)
         builder.branch(scan_cond)
@@ -3765,7 +3766,6 @@ class PyobjRuntimeMixin:
         builder.position_at_end(scan_live)
         old_value = builder.load(builder.gep(old_entry, [zero32, one32]))
         key_hash = builder.call(self.pyobj_hash, [old_key])
-        place_ptr = builder.alloca(i64, None, 'reh_s')
         builder.store(builder.and_(key_hash, new_mask), place_ptr)
         builder.branch(place_cond)
 
@@ -5850,9 +5850,11 @@ class PyobjRuntimeMixin:
 
         entry_block = func.append_basic_block("entry")
         num_check_block = func.append_basic_block("num_check")
-        float_op_block = func.append_basic_block("float_op")
-        # Only create the int block when int operations exist, otherwise
-        # it would be an empty (invalid) basic block.
+        # Only create float_op / int_op blocks when the operation uses them;
+        # leaving an unreachable block behind masks real dead-code bugs.
+        float_op_block = (
+            func.append_basic_block("float_op") if float_apply is not False else None
+        )
         int_op_block = (
             func.append_basic_block("int_op") if int_apply is not None else None
         )
@@ -5958,13 +5960,8 @@ class PyobjRuntimeMixin:
         else:
             builder.cbranch(either_float, float_op_block, int_op_block)
 
-        builder.position_at_end(float_op_block)
-        if float_apply is False:
-            # int-only op: the float_op block stays unreachable (the
-            # num_check routes floats to the error block); terminate it
-            # to keep the block well-formed
-            builder.unreachable()
-        else:
+        if float_apply is not False:
+            builder.position_at_end(float_op_block)
             left_f64 = self._load_number_as_f64(builder, left)
             right_f64 = self._load_number_as_f64(builder, right)
             if zero_check:

@@ -11496,8 +11496,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             recv_tv = self._convert_node(node[1])
             if recv_tv[0] == OBJ:
                 return self._emit_dyn_attr_read(recv_tv, node[2])
-            # dynamic attribute access stays unsupported (null)
-            return (OBJ, null_obj)
+            raise NotImplementedError(
+                "attribute '." + str(node[2]) + "' is not supported on "
+                + str(recv_tv[0])
+            )
 
         if op == "attribute_aug_assign" and len(node) >= 5:
             op_str = node[3]
@@ -12847,7 +12849,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         # plain variable target
         target_name = target_node[1]
         if target_name not in self.var_kinds and target_name not in self.variables:
-            return (OBJ, null_obj)
+            raise NameError("name '" + target_name + "' is not defined")
         if self.var_kinds.get(target_name) == RAWSTR:
             # a BORROWED slot (parameter) must not grow in place -
             # that would append into the CALLER's buffer; rebind
