@@ -1858,9 +1858,11 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   别名已修（f4e463b，m3 钉板 8；12-03 核对旧文本后改状态）。仅余
   `str_concat` 对 `f() + "x"` 类左操作数每次新拷贝（调用结果是
   独占的，可原地）——纯性能项，不是正确性问题。
-- [ ] **一参 `d.get(k)` 在 dict[str,str] 上的未命中语义**：编译返回
-  `""`、解释器返回 None、CPython 返回 None——需裁决（改编译要动
-  dict_str 钉板 + rs 的 PStr 臂；改解释器则偏离 CPython）。
+- [x] **一参 `d.get(k)` 在 `dict[str, str]` 上改响亮拒绝（2026-12-04）**：
+  此前编译平面未命中静默返回 `""`（与解释器/CPython 的 `None` 分歧）。
+  现四侧（`typed_call.py`、自举孪生、`silu-conv.rs`、`ir2c.si`）统一
+  要求显式默认值 `d.get(k, "")` 并响亮拒绝一参形式；`benchmarks/dict_str.si`
+  与语义门禁同步更新，新增 `typed_str_dict_one_arg_get` 钉板。
 - [ ] 解释器残差（12-03 核对旧文本后收缩）：~~`global` 被接受但被
   忽略~~（aea9a30 已与 nonlocal/walrus 同批语法期响亮拒绝）；
   ~~`sorted(key=, reverse=)` 被忽略~~（论断有误——解释器的 sorted

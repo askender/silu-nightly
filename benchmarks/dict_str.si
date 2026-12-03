@@ -1,7 +1,7 @@
 d: dict[str, str] = {}
 d["a"] = "alpha"
 d["b"] = "beta"
-v: str = d.get("a")
+v: str = d.get("a", "")
 print(v)
 x: str = d["b"]
 print(x)
@@ -57,9 +57,9 @@ bo: str = d["k2"]
 bo = bo + "?"
 print(bo, d["k2"])
 d.setdefault("k2", "ignored")
-d.get("k2")
+d.get("k2", "")
 bs: str = d.setdefault("k2", "never")
 bs = bs + "!"
-bg: str = d.get("k2")
+bg: str = d.get("k2", "")
 bg = bg + "."
 print(bs, bg, d["k2"])

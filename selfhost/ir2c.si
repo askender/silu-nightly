@@ -1247,9 +1247,7 @@ class Gen:
                 if recv2.ty == "dict:obj" or recv2.ty == "dict:S:obj":
                     return te("((PObj*)dict_get(" + recv2.text + ", " + kg.text + "))", "obj")
                 if recv2.ty == "dict:S:str":
-                    # the 1-arg get on a str-valued dict: a miss merges to
-                    # the empty str (the Python None via the raw boundary)
-                    return te("str_copy((Str*)(intptr_t)dict_get_or(" + recv2.text + ", " + kg.text + ", (int64_t)(intptr_t)str_of(\"\")))", "str")
+                    raise ValueError("ir2c: dict[str, str].get() requires an explicit default argument (e.g. d.get(k, ''))")
                 if recv2.ty.startswith("dict:I"):
                     return te("(dicti_has(" + recv2.text + ", " + kg.text + ") ? pint(dicti_get(" + recv2.text + ", " + kg.text + ")) : pnil())", "obj")
                 return te("(dict_has(" + recv2.text + ", " + kg.text + ") ? pint(dict_get(" + recv2.text + ", " + kg.text + ")) : pnil())", "obj")

@@ -5,6 +5,12 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+One-argument `d.get(k)` on `dict[str, str]` is now loudly rejected at
+compile time on all compiled planes (`dict[str, str].get() requires an
+explicit default argument (e.g. d.get(k, ''))`) instead of silently
+coalescing a missing key from `None` to `""`. Two-argument `d.get(k, default)`
+and one-argument `d.get(k)` on dynamic / int / float dicts are unchanged.
+
 ir2c expression and call fallbacks now fail loudly instead of silently
 degrading to `0`, and `silu-conv.rs` supports `len(repr(x))` / `len(str(x))`.
 All five `te("0", "int")` fallback returns in `selfhost/ir2c.si` (unknown

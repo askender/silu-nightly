@@ -278,7 +278,7 @@ MATCH_CPYTHON = [
     # statement freed the dict's own value
     ("str_valued_dict_reads_are_copies",
      'd: dict[str, str] = {"k": "ab"}\nx = d["k"]\nx += "cd"\nprint(d["k"], x)\n'
-     'd.setdefault("k", "new")\nd.get("k")\nd.setdefault("z", "zz")\n'
+     'd.setdefault("k", "new")\nd.get("k", "")\nd.setdefault("z", "zz")\n'
      'print(d["k"], d["z"], len(d))\nv = "ab"\nd["v"] = v\nv += "!"\n'
      'print(d["v"], v)\ny = d.pop("k")\nd["k"] = "new"\ny += "!"\n'
      'print(y, d["k"])\nprint(d)\n'),
@@ -570,6 +570,9 @@ MUST_REJECT = [
      "str.count() takes exactly one argument"),
     ("typed_list_unsupported_method", "li: list[int] = [1, 2]\nli.sort()\n",
      "is not supported on rawlist_i64"),
+    ("typed_str_dict_one_arg_get",
+     'd: dict[str, str] = {"a": "x"}\nprint(d.get("a"))\n',
+     "requires an explicit default argument"),
     # --- calls: every one of these used to compile into a different
     # program than the one written
     ("kwargs_duplicate_value",

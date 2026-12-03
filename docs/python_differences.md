@@ -128,9 +128,10 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
 - **`str(容器)` 与 `f"{容器}"`**（2026-12-04 起）：list / tuple / dict /
   set 的 `str()` 与 f-string 插值与 CPython 一致走 `repr()`；`repr(x)`
   作为值（含引号选择、`\xXX` 控制字节转义与 UTF-8 透传）与 CPython 一致。
-- **`d.get(k)` 一参在 `dict[str, str]` 未命中**：编译平面返回空串、
-  解释器返回 `None`（typed str 不能为 None）——待裁决（STATUS §四）；
-  二参形式与 CPython 一致。
+- **`d.get(k)` 一参在 `dict[str, str]` 上**：typed `str` 槽不可为 `None`，
+  编译平面自 2026-12-04 起在编译期响亮拒绝（要求显式默认值
+  `d.get(k, "")`），不再静默返回空串；二参形式及 `dict[str, int]` 等的
+  一参形式与 CPython 一致。
 - 编译平面不支持的容器方法（响亮拒绝；解释器支持）：
   list 的 `extend` / `remove` / `sort`（动态与 typed 都不支持；
   `insert` 动态可用、typed 不支持）、dict 的 `popitem`、
