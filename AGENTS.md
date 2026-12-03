@@ -89,7 +89,7 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   `wat2wasm` 空标识符回归（wasm_backend.si 声明扫描对属性 store 目标
   elem_str 得 "" → 无名全局；`emit_expr` 兜底静默求 0 → 全部改响亮
   unreachable，七 wasm 门禁绿，修复提交 7ed974c 在 main、**尚未随
-  新 tag 发布**——main 领先 v1.25.0 共 12 个提交）。**四平面探针电池**
+  新 tag 发布**——main 领先 v1.25.0 十余个提交，含 10 个代码修复）。**四平面探针电池**
   （130+ 探针 × 5 平面，含 pybuild；**其 /tmp/silu_night/battery.py
   副本已随系统清理丢失，仓库内无副本——续跑前须重建并入仓**）扫出
   编译平面静默错误字节一批——已修：`-2**2` 优先级、f-string spec
