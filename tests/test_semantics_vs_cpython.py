@@ -431,6 +431,14 @@ MATCH_CPYTHON = [
      's: str = "ab"\nu: str = "你"\n'
      'print(rep(s, 3), rrep(3, s), rep(s, 0), rep(s, -2), rep("", 5))\n'
      'print(s * True, s * False, s[1] * 4, u * 3, len(u * 3))\n'),
+    # unannotated function returning on one path and falling off on another
+    # yields None (not 0 / ""), matching CPython
+    ("implicit_none_fallthrough",
+     'def maybe_int(x):\n    if x:\n        return 1\n'
+     'def maybe_str(x: int):\n    if x > 0:\n        return "yes"\n'
+     'def always_int(x):\n    if x:\n        return 1\n    else:\n        return 2\n'
+     'print(maybe_int(1), maybe_int(0), maybe_str(1), maybe_str(0))\n'
+     'print(always_int(1), always_int(0))\n'),
 ]
 
 # CPython has no implicit record constructor, so these Silu programs are

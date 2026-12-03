@@ -10650,6 +10650,26 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 elif stmt[0] == "for" and len(stmt) >= 4:
                     find_returns(stmt[3], sink)
 
+        def definitely_returns(stmts: list) -> bool:
+            """True when every path through stmts exits via return or raise.
+            An unannotated function that can fall off the end yields None
+            on that path (like a bare `return`), so its return kind must
+            stay dynamic (PyObject*) rather than an unboxed scalar."""
+            for stmt in stmts if isinstance(stmts, list) else []:
+                if not isinstance(stmt, (list, tuple)) or not stmt:
+                    continue
+                op = stmt[0]
+                if op == "return" or op == "raise":
+                    return True
+                if op == "if" and len(stmt) >= 4:
+                    if (
+                        stmt[3]
+                        and definitely_returns(stmt[2])
+                        and definitely_returns(stmt[3])
+                    ):
+                        return True
+            return False
+
         sigs: Dict[str, Tuple[List[str], Optional[str]]] = {}
         for name, func_def in self.function_defs.items():
             params = func_def[2] if len(func_def) > 2 else []
@@ -10702,7 +10722,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 returns: list = []
                 find_returns(body, returns)
                 inferred_ret: Optional[str] = None
-                ok = len(returns) > 0
+                ok = len(returns) > 0 and definitely_returns(body)
                 for rexpr in returns:
                     if rexpr is None:
                         ok = False  # bare return yields None

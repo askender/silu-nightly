@@ -9192,7 +9192,29 @@ fn infer_ret(body: &[Val], params: &[Val],
         }
         found
     }
-    scan(body, &mut binds)
+    fn definitely_returns(stmts: &[Val]) -> bool {
+        for st in stmts {
+            if !matches!(st, Val::List(_)) { continue; }
+            match st.head() {
+                "return" | "raise" => return true,
+                "if" => {
+                    let el = st.get(3).items();
+                    if !el.is_empty()
+                        && definitely_returns(&st.get(2).items())
+                        && definitely_returns(&el) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+    let found = scan(body, &mut binds);
+    if found != "none" && !definitely_returns(body) {
+        return "pyobj".into();
+    }
+    found
 }
 
 // dynamic-class ctor: malloc + typed field stores + make_instance(CID)

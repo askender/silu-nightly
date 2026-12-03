@@ -1724,8 +1724,16 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   rs 对装箱值的 `int(x)` / `float(x)` 响亮 bail（原先直接当字符串读，
   盒子若是数字即错误字节）——Python 平面在这里发射运行期标签分派
   （`_convert_obj_number`），rs 尚未镜像，并入 ⑪。
-  ②**函数一条路径 return、另一条落空得 0**（三个编译平面；CPython 得
-  None）。
+  ✅②**函数一条路径 return、另一条落空得 None**（2026-12-04）：
+  `silu/typed_codegen.py:_infer_function_signatures` 与
+  `reference/rust/src/bin/silu-conv.rs:infer_ret` 同步补齐
+  `definitely_returns(body)` 门控——无返回注解的函数只要存在不经
+  `return`/`raise` 落空的路径，等价于隐式 `return None`，返回类型
+  保持动态 `PyObject*`（落空返回 `null` 即 `None`），不再误推为
+  未装箱 `i64`/`rawstr` 导致落空返 `0`/`""`。32 语料零受影响，
+  `func/implicit_none` 与新钉板 `implicit_none_fallthrough` 五平面
+  （含 rs）全对拍 CPython——**全部产品平面（interpret/siluc/pybuild/
+  siluc1）在 289 探针电池上 OPEN BUG 清零**（基线 555）。
   ✅③**set 打印与 repr**（2026-12-04）：`pyobj_print` 的 tag-8 臂从借用
   `list_block` 独立为 `set_block`（空集打 `set()`，非空打 `{a, b}`）；
   `pyobj_repr_append` 的 `ra_set` 同步改为 `set()` / `{...}`。

@@ -5,6 +5,15 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Unannotated functions that return on one path and fall off the end on
+another now return `None` instead of `0` / `""`, closing the last open bug
+on all product planes (`interpret`, `siluc`, `pybuild`, `siluc1`) across the
+289-probe battery. Both `silu/typed_codegen.py` (`_infer_function_signatures`)
+and `reference/rust/src/bin/silu-conv.rs` (`infer_ret`) now require
+`definitely_returns(body)` before promoting an unannotated return type to an
+unboxed scalar/str, keeping fall-through functions on the dynamic
+`PyObject*` return ABI where falling off the end returns `None`.
+
 One-argument `d.get(k)` on `dict[str, str]` is now loudly rejected at
 compile time on all compiled planes (`dict[str, str].get() requires an
 explicit default argument (e.g. d.get(k, ''))`) instead of silently
