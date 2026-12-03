@@ -188,19 +188,20 @@ static int g_nsyms = 0;
    this linker's libLTO. rt.clang stamps the builder's --version
    line; a mismatch rebuilds the cache with the current clang. */
 static void write_clang_stamp(const char *dir) {
-    char stamp[4096];
-    snprintf(stamp, sizeof stamp, "%s/rt.clang", dir);
-    FILE *f = fopen(stamp, "w");
-    if (!f) return;
     const char *argv[] = { "clang", "--version", NULL };
     char *out = NULL;
-    if (run_capture(argv, NULL, &out, NULL) == 0 && out) {
-        const char *nl = strchr(out, '\n');
-        size_t n = nl ? (size_t)(nl - out) : strlen(out);
-        fwrite(out, 1, n, f);
-        fputc('\n', f);
-    }
+    if (run_capture(argv, NULL, &out, NULL) != 0 || !out) return;
+    char stamp[4096], tmp[4096];
+    snprintf(stamp, sizeof stamp, "%s/rt.clang", dir);
+    snprintf(tmp, sizeof tmp, "%s/rt.clang.%ld.tmp", dir, (long)getpid());
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    const char *nl = strchr(out, '\n');
+    size_t n = nl ? (size_t)(nl - out) : strlen(out);
+    fwrite(out, 1, n, f);
+    fputc('\n', f);
     fclose(f);
+    rename(tmp, stamp);
 }
 
 static int clang_stamp_matches(const char *dir) {
@@ -475,7 +476,9 @@ static int run_compile(int argc, char **argv) {
     if (!rt_ll || strncmp(full_ll, rt_ll, strlen(rt_ll)) != 0) {
         /* rebuild: an empty program (`pass`) makes siluc1 emit exactly
            the runtime prefix */
-        const char *pass_path = "/tmp/.siluc_pass.si";
+        char pass_path[128];
+        snprintf(pass_path, sizeof pass_path, "/tmp/.siluc_pass.%ld.si",
+                 (long)getpid());
         FILE *f = fopen(pass_path, "w");
         if (!f) die("cannot write pass file");
         fputs("pass\n", f);
@@ -494,12 +497,16 @@ static int run_compile(int argc, char **argv) {
                 rt_ll[keep] = 0;
             }
         }
-        /* cache the RAW prefix (byte-identical to what every program
-           emits, so the prefix check stays a plain memcmp) */
-        FILE *rf = fopen(rt_ll_path, "w");
+        /* cache the RAW prefix atomically (byte-identical to what every
+           program emits, so the prefix check stays a plain memcmp) */
+        char rt_ll_tmp[4096];
+        snprintf(rt_ll_tmp, sizeof rt_ll_tmp, "%s.%ld.tmp", rt_ll_path,
+                 (long)getpid());
+        FILE *rf = fopen(rt_ll_tmp, "w");
         if (!rf) die("cannot write rt.ll cache");
         fputs(rt_ll, rf);
         fclose(rf);
+        rename(rt_ll_tmp, rt_ll_path);
         have_rt = 0; /* force rt.o rebuild */
     }
     parse_runtime_symbols(rt_ll);
@@ -509,10 +516,15 @@ static int run_compile(int argc, char **argv) {
         die("runtime prefix invariant violated");
 
     /* 3. rebuild rt.o when needed: internal globals cannot survive
-          the module boundary, so clang sees a visibility-lifted copy */
+          the module boundary, so clang sees a visibility-lifted copy.
+          Write to per-PID temp paths and rename into place so parallel
+          siluc invocations never read a half-written rt.o or rt.clang. */
     if (!have_rt) {
-        char lifted_path[4096];
-        snprintf(lifted_path, sizeof lifted_path, "%s/rt-lifted.ll", g_cache_dir);
+        char lifted_path[4096], rt_o_tmp[4096];
+        snprintf(lifted_path, sizeof lifted_path, "%s/rt-lifted.%ld.ll",
+                 g_cache_dir, (long)getpid());
+        snprintf(rt_o_tmp, sizeof rt_o_tmp, "%s.%ld.o", rt_o_path,
+                 (long)getpid());
         FILE *lf = fopen(lifted_path, "w");
         if (!lf) die("cannot write lifted rt");
         const char *a = rt_ll;
@@ -526,15 +538,16 @@ static int run_compile(int argc, char **argv) {
         }
         fclose(lf);
         if (g_no_lto) {
-            const char *c1[] = { "clang", "-O2", "-ffunction-sections", "-fdata-sections", "-c", lifted_path, "-o", rt_o_path, NULL };
-            if (run_quiet(c1) != 0) die("clang failed on the runtime");
+            const char *c1[] = { "clang", "-O2", "-ffunction-sections", "-fdata-sections", "-c", lifted_path, "-o", rt_o_tmp, NULL };
+            if (run_quiet(c1) != 0) { unlink(lifted_path); unlink(rt_o_tmp); die("clang failed on the runtime"); }
         } else {
-            const char *c1[] = { "clang", "-O2", "-flto", "-ffunction-sections", "-fdata-sections", "-c", lifted_path, "-o", rt_o_path, NULL };
-            if (run_quiet(c1) != 0) die("clang failed on the runtime");
+            const char *c1[] = { "clang", "-O2", "-flto", "-ffunction-sections", "-fdata-sections", "-c", lifted_path, "-o", rt_o_tmp, NULL };
+            if (run_quiet(c1) != 0) { unlink(lifted_path); unlink(rt_o_tmp); die("clang failed on the runtime"); }
         }
+        unlink(lifted_path);
+        rename(rt_o_tmp, rt_o_path);
+        write_clang_stamp(g_cache_dir);
     }
-
-    write_clang_stamp(g_cache_dir);
 
     /* 4. split user body (skip header lines before the first
           define/declare/@) and collect header declares */
