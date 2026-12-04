@@ -1504,6 +1504,11 @@ def run_probe(probe, planes):
             return probe, None, {}
         cells = {name: PLANES[name](si, td, stdin, raw.returncode, raw.stdout)
                  for name in planes}
+        # a compiler's refusal quotes the path it was given, and that
+        # path holds this run's temporary directory: masked, so the same
+        # refusal reads the same in the baseline on every run
+        cells = {name: cell._replace(detail=cell.detail.replace(td, "<tmp>"))
+                 for name, cell in cells.items()}
         return probe, (raw.returncode, raw.stdout), cells
 
 
@@ -1618,10 +1623,11 @@ def main():
                 if cell.verdict in ACCEPTED[probe.kind]:
                     continue
                 old = baseline.get(key)
-                same = old is not None and old["verdict"] == cell.verdict
-                why = old["why"] if same else ""
-                if not why and cell.verdict == "REJECT":
-                    why = "loud: " + cell.detail
+                if cell.verdict == "REJECT":
+                    why = REJECT_REASON.get(plane, "loud: ") + cell.detail
+                else:
+                    same = old is not None and old["verdict"] == cell.verdict
+                    why = old["why"] if same else ""
                 new[key] = {"verdict": cell.verdict, "why": why}
         new.update({k: v for k, v in baseline.items() if k not in covered})
         write_baseline(new)
@@ -1629,6 +1635,13 @@ def main():
         print(f"baseline rewritten: {len(new)} entries, {todo} without a reason")
     return 1 if findings else 0
 
+
+# how a recorded refusal reads: the compiler's own message, introduced
+# per plane. The C backend refuses whole families of the language, so its
+# entries say so rather than repeat "unsupported ..." hundreds of times.
+REJECT_REASON = {
+    "ir2c": "ir2c subset boundary (loud reject): ",
+}
 
 BASELINE_NOTE = (
     "Known, accepted non-MATCH cells of tools/probe_battery.py, one entry per "
@@ -1648,8 +1661,8 @@ def load_baseline():
 
 def write_baseline(cells):
     with open(BASELINE, "w") as h:
-        json.dump({"note": BASELINE_NOTE, "cells": dict(sorted(cells.items()))},
-                  h, indent=1, ensure_ascii=False)
+        json.dump({"cells": dict(sorted(cells.items())), "note": BASELINE_NOTE},
+                  h, indent=2, ensure_ascii=False)
         h.write("\n")
 
 

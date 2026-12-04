@@ -4608,6 +4608,8 @@ fn conv_str_for(b: &mut FnB, st: &Val, loops: &mut Vec<String>) {
     let cond_b = b.add_block(&cond_lbl);
     let body_lbl = b.uniq_label("siter_body");
     let body_b = b.add_block(&body_lbl);
+    let incr_lbl = b.uniq_label("siter_incr");
+    let incr_b = b.add_block(&incr_lbl);
     let end_lbl = b.uniq_label("siter_end");
     let end_b = b.add_block(&end_lbl);
     let offn = entry_alloca(b, "siter_off", "int");
@@ -4711,7 +4713,9 @@ fn conv_str_for(b: &mut FnB, st: &Val, loops: &mut Vec<String>) {
     b.silent();
     b.line(format!("  store i8* %\"{}\", i8** %\"{}\"", cv, target));
     loops.push(end_lbl.clone());
-    CONTINUE_TO.with(|c| c.borrow_mut().push(cond_lbl.clone()));
+    // `continue` goes to the increment like in every other loop (it used
+    // to jump to the condition and reread the same character forever)
+    CONTINUE_TO.with(|c| c.borrow_mut().push(incr_lbl.clone()));
     LOOP_DEPTH.with(|d| *d.borrow_mut() += 1);
     conv_block(b, &st.get(3).items(), loops);
     LOOP_DEPTH.with(|d| *d.borrow_mut() -= 1);
@@ -4722,17 +4726,20 @@ fn conv_str_for(b: &mut FnB, st: &Val, loops: &mut Vec<String>) {
         l.starts_with("br ") || l.starts_with("ret ") || l == "unreachable"
     }).unwrap_or(false);
     if !term {
-        let lo = b.nx();
-        b.line(format!("  %\"{}\" = load i64, i64* %\"{}\"", lo, offn));
-        let ls = b.nx();
-        b.line(format!("  %\"{}\" = load i64, i64* %\"{}\"", ls, seqn));
-        let next = b.nx();
-        b.line(format!("  %\"{}\" = add i64 %\"{}\", %\"{}\"", next, lo, ls));
         b.silent();
-        b.line(format!("  store i64 %\"{}\", i64* %\"{}\"", next, offn));
-        b.silent();
-        b.line(format!("  br label %\"{}\"", cond_lbl));
+        b.line(format!("  br label %\"{}\"", incr_lbl));
     }
+    b.pos(incr_b);
+    let lo = b.nx();
+    b.line(format!("  %\"{}\" = load i64, i64* %\"{}\"", lo, offn));
+    let ls = b.nx();
+    b.line(format!("  %\"{}\" = load i64, i64* %\"{}\"", ls, seqn));
+    let next = b.nx();
+    b.line(format!("  %\"{}\" = add i64 %\"{}\", %\"{}\"", next, lo, ls));
+    b.silent();
+    b.line(format!("  store i64 %\"{}\", i64* %\"{}\"", next, offn));
+    b.silent();
+    b.line(format!("  br label %\"{}\"", cond_lbl));
     b.pos(end_b);
 }
 
@@ -8454,23 +8461,44 @@ fn eval_list_comp(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
             && iter_node.get(1).head() == "name"
             && iter_node.get(1).get(1).str_of() == "range";
         let idxn = entry_alloca(b, "lc_i", "int");
-        b.silent();
-        b.line(format!("  store i64 0, i64* %\"{}\"", idxn));
+        // a range walks its own counter: the constant step it advances
+        // by (None = the implicit +1). The old copy read only the last
+        // argument ([q for q in range(2, 10)] started at 0)
+        let mut range_step: Option<i64> = None;
         // (keys ref, fixed bound, dict shape, iterated object). A range
         // iterates a fixed bound; anything else walks a key list whose
         // length is read every iteration under the dict shape watch
         // (mirror of _capture_dict_shape / _watch_dict_shape).
         let (keys, fixed_total, dc, du, de, src) = if is_range {
             let rargs = iter_node.get(2).items();
-            let stop = rargs.last().cloned().unwrap_or_else(|| Val::List(vec![
-                Val::Str("const".into()), Val::Int(0)]));
-            let sv = eval_expr(b, &stop, slot_i, slot_f, fslots);
-            let Typed::I64(total) = sv else { bail("list comp range") };
+            if rargs.is_empty() || rargs.len() > 3 { bail("list comp range arity"); }
+            let mut vals = Vec::new();
+            for a in &rargs {
+                let sv = eval_expr(b, a, slot_i, slot_f, fslots);
+                let Typed::I64(v) = sv else { bail("list comp range") };
+                vals.push(v);
+            }
+            let (start, total) = match vals.len() {
+                1 => ("0".to_string(), vals[0].clone()),
+                _ => (vals[0].clone(), vals[1].clone()),
+            };
+            if vals.len() == 3 {
+                match vals[2].trim().parse::<i64>() {
+                    Ok(0) => bail("range() arg 3 must not be zero"),
+                    Ok(1) => {}
+                    Ok(c) => range_step = Some(c),
+                    Err(_) => bail("list comp range: run-time step"),
+                }
+            }
+            b.silent();
+            b.line(format!("  store i64 {}, i64* %\"{}\"", start, idxn));
             (String::new(), total, String::new(), String::new(), String::new(),
              String::new())
         } else {
+            b.silent();
+            b.line(format!("  store i64 0, i64* %\"{}\"", idxn));
             let iv = eval_expr(b, &iter_node, slot_i, slot_f, fslots);
-            let iter = to_pyobj(b, iv);
+            let iter = to_pyobj_expr(b, &iter_node, iv);
             let keys = b.nx();
             b.line(format!(
                 "  %\"{}\" = call {{i32, i8*}}* @\"pyobj_iter_keys\"({{i32, i8*}}* {})",
@@ -8516,7 +8544,9 @@ fn eval_list_comp(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
         let cur = b.nx();
         b.line(format!("  %\"{}\" = load i64, i64* %\"{}\"", cur, idxn));
         let more = b.nx();
-        b.line(format!("  %\"{}\" = icmp slt i64 %\"{}\", {}", more, cur, total));
+        // a negative constant step counts down (counter > stop)
+        let cmp = if range_step.map(|c| c < 0).unwrap_or(false) { "sgt" } else { "slt" };
+        b.line(format!("  %\"{}\" = icmp {} i64 %\"{}\", {}", more, cmp, cur, total));
         b.silent();
         b.line(format!(
             "  br i1 %\"{}\", label %\"{}\", label %\"{}\"", more, body_lbl, done_lbl));
@@ -8566,11 +8596,25 @@ fn eval_list_comp(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
         let skip_b = b.add_block(&skip_lbl);
         let emit_lbl = b.uniq_label("lc_emit");
         let emit_b = b.add_block(&emit_lbl);
-        for cond in conds {
-            let c = emit_cond(b, &cond);
+        // each condition is evaluated in the block the previous one fell
+        // through to (a second `if` is `if c1 and c2`, in order). The next
+        // test's block is registered before the condition: the Python twin
+        // appends it after converting the condition and before its
+        // truthiness blocks.
+        for (n, cond) in conds.iter().enumerate() {
+            let last = n + 1 == conds.len();
+            // the true edge goes on to the next test, or to the append
+            let (next_lbl, next_b) = if last {
+                (emit_lbl.clone(), None)
+            } else {
+                let l = b.uniq_label("lc_test");
+                (l.clone(), Some(b.add_block(&l)))
+            };
+            let c = emit_cond(b, cond);
             b.silent();
             b.line(format!(
-                "  br i1 {}, label %\"{}\", label %\"{}\"", c, emit_lbl, skip_lbl));
+                "  br i1 {}, label %\"{}\", label %\"{}\"", c, next_lbl, skip_lbl));
+            if let Some(nb) = next_b { b.pos(nb); }
         }
         if b.cur == keep_b {
             let term = b.blocks[b.cur].1.last().map(|l| {
@@ -8595,7 +8639,8 @@ fn eval_list_comp(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
         let il = b.nx();
         b.line(format!("  %\"{}\" = load i64, i64* %\"{}\"", il, idxn));
         let next = b.nx();
-        b.line(format!("  %\"{}\" = add i64 %\"{}\", 1", next, il));
+        let step_txt = range_step.map(|c| c.to_string()).unwrap_or_else(|| "1".to_string());
+        b.line(format!("  %\"{}\" = add i64 %\"{}\", {}", next, il, step_txt));
         b.silent();
         b.line(format!("  store i64 %\"{}\", i64* %\"{}\"", next, idxn));
         b.silent();
@@ -8645,6 +8690,13 @@ fn eval_isinstance(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
     }
     if tags.is_empty() && classes.is_empty() { bail("isinstance type names"); }
     let vv = eval_expr(b, &args[0], slot_i, slot_f, fslots);
+    // an Inst ref is a typed instance or a raw container (dict, Json).
+    // The twin answers for those statically; boxing the raw pointer here
+    // read a builtin tag (or a class id) out of the object's first field
+    // and answered False for every user class.
+    if matches!(vv, Typed::Inst(_)) {
+        bail("isinstance on a typed instance or a raw container");
+    }
     let value = to_pyobj(b, vv);
     let pred = b.blocks[b.cur].0.clone();
     let nonnull = b.nx();
@@ -8763,6 +8815,21 @@ fn emit_raw_str_list_via_pylist(b: &mut FnB, e: &Val) -> String {
     format!("%\"{}\"", r)
 }
 
+// A typed list that is not a str list (those are raw_str_list_expr):
+// the name holds one, so boxing it goes through the list converters like
+// the Python twin's _box. Without this the raw pointer fell through to
+// the rawstr converter and the list was read as a string.
+fn raw_other_list_expr(e: &Val) -> Option<String> {
+    if e.head() != "name" { return None; }
+    let n = e.get(1).str_of();
+    if raw_str_list_expr(e) { return None; }
+    let local = FN_L.with(|f| f.borrow().iter()
+        .find(|(k, _)| k == &n).map(|(_, t)| t.clone()));
+    let module = LST_SLOTS.with(|s| s.borrow().iter().any(|k| k == &n))
+        .then(|| lst_elem_ty(&n));
+    local.or(module)
+}
+
 fn to_pyobj_expr(b: &mut FnB, e: &Val, v: Typed) -> String {
     if raw_str_list_expr(e) {
         let r = match v {
@@ -8776,6 +8843,22 @@ fn to_pyobj_expr(b: &mut FnB, e: &Val, v: Typed) -> String {
         b.line(format!(
             "  %\"{}\" = call {{i32, i8*}}* @\"rawlist_str_to_pylist\"(i8* {}, i64 %\"{}\")",
             c, r, l));
+        return format!("%\"{}\"", c);
+    }
+    if let Some(elem) = raw_other_list_expr(e) {
+        let r = match v {
+            Typed::Inst(r) | Typed::Str(r) => r,
+            other => bail(&format!("typed list object conversion in {}: {:?} / {:?}",
+                CUR_FN.with(|f| f.borrow().clone()), e, other)),
+        };
+        let l = b.nx();
+        b.line(format!("  %\"{}\" = call i64 @\"rawlist_len\"(i8* {})", l, r));
+        // float elements ride as bits: their own converter (as in _box)
+        let conv = if elem == "float" { "rawlist_to_pylist_f64" } else { "rawlist_to_pylist" };
+        let c = b.nx();
+        b.line(format!(
+            "  %\"{}\" = call {{i32, i8*}}* @\"{}\"(i8* {}, i64 %\"{}\")",
+            c, conv, r, l));
         return format!("%\"{}\"", c);
     }
     to_pyobj(b, v)

@@ -10897,16 +10897,21 @@ miss:
 define {i32, i8*}* @"rawstr_to_pystr"(i8* %".1")
 {
 entry:
-  %".3" = bitcast i8* %".1" to {i64, i64, i8*, i64}*
-  %".4" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".3", i32 0, i32 0
-  %".5" = load i64, i64* %".4"
-  %".6" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".3", i32 0, i32 2
-  %".7" = load i8*, i8** %".6"
-  %".8" = call i8* @"malloc"(i64 %".5")
-  call void @"llvm.memcpy.p0i8.p0i8.i64"(i8* %".8", i8* %".7", i64 %".5", i1 0)
-  %".10" = trunc i64 %".5" to i32
-  %".11" = call {i32, i8*}* @"create_str"(i8* %".8", i32 %".10")
-  ret {i32, i8*}* %".11"
+  %".3" = icmp eq i8* %".1", null
+  br i1 %".3", label %"is_none", label %"ok"
+is_none:
+  ret {i32, i8*}* null
+ok:
+  %".6" = bitcast i8* %".1" to {i64, i64, i8*, i64}*
+  %".7" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".6", i32 0, i32 0
+  %".8" = load i64, i64* %".7"
+  %".9" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".6", i32 0, i32 2
+  %".10" = load i8*, i8** %".9"
+  %".11" = call i8* @"malloc"(i64 %".8")
+  call void @"llvm.memcpy.p0i8.p0i8.i64"(i8* %".11", i8* %".10", i64 %".8", i1 0)
+  %".13" = trunc i64 %".8" to i32
+  %".14" = call {i32, i8*}* @"create_str"(i8* %".11", i32 %".13")
+  ret {i32, i8*}* %".14"
 }
 
 define i8* @"pystr_to_rawstr"({i32, i8*}* %".1")

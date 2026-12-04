@@ -58,6 +58,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         # capture the ir module or LLVM_KIND_TYPES (Rust no-capture
         # semantics in the flattened .si)
         self._inst_null = ir.const_(LLVM_KIND_TYPES[INSTANCE], None)
+        # None in a typed pointer slot (str, typed list or dict)
+        self._raw_null = ir.const_(ir.PointerType(ir.IntType(8)), None)
         self._pyobj_null = ir.const_(
             ir.PointerType(self.pyobj.pyobj_type), None
         )
@@ -4511,7 +4513,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         one32b = ir.const_(ir.IntType(32), 1)
 
 
-        # PyObject* rawstr_to_pystr(i8* s) - boundary box (data copied)
+        # PyObject* rawstr_to_pystr(i8* s) - boundary box (data copied).
+        # A null rawstr is None in a typed str slot (`x: str = None`
+        # stores a null pointer), so it crosses as the None box - the
+        # mirror of pystr_to_rawstr's null arm below. It used to read the
+        # length through the null pointer: print(x) died with SIGTRAP.
         self.rawstr_to_pystr = ir.func_(
             self.module,
             ir.FunctionType(pyobj_ptr, [i8p], False), 'rawstr_to_pystr',
@@ -4519,6 +4525,16 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         )
         builder = ir.builder_(self.rawstr_to_pystr.append_basic_block("entry"))
         (s_arg,) = self.rawstr_to_pystr.args
+        null_block = self.rawstr_to_pystr.append_basic_block("is_none")
+        ok_block = self.rawstr_to_pystr.append_basic_block("ok")
+        builder.cbranch(
+            builder.icmp_signed("==", s_arg, ir.const_(i8p, None)),
+            null_block,
+            ok_block,
+        )
+        builder.position_at_end(null_block)
+        builder.ret(ir.const_(pyobj_ptr, None))
+        builder.position_at_end(ok_block)
         s_struct = builder.bitcast(s_arg, ir.PointerType(self.rawstr_struct_type))
         s_len = _rawstr_load_len(builder, s_struct)
         s_data = _rawstr_load_data(builder, s_struct)
@@ -7987,6 +8003,14 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             return ir.const_(ir.IntType(1), int(tags == {4}))
         if kind[0] in RAWDICT_KINDS:
             return ir.const_(ir.IntType(1), int(tags == {5}))
+        if _is_inst(kind[0]):
+            # a typed instance has exactly one class, known here. This
+            # used to fall through to the tag loop, which compared the
+            # builtin tags against the instance's first field and
+            # answered False for every user class.
+            return ir.const_(
+                ir.IntType(1), int(_kind_cls(kind[0]) in class_names)
+            )
 
         boxed = self._box(kind)
         builder = self.current_builder
@@ -11678,9 +11702,21 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             right = self._convert_node(node[2])
 
             def is_null(tv):
+                # a typed pointer slot holds None as a null pointer
+                # (`x: str = None` stores null): test the pointer itself.
+                # Boxing first handed the null to rawstr_to_pystr and
+                # crashed on `x is None`.
                 if _is_inst(tv[0]):
                     return self.current_builder.icmp_signed(
                         "==", tv[1], self._inst_null
+                    )
+                if (
+                    tv[0] == RAWSTR
+                    or tv[0] in RAWLIST_KINDS
+                    or tv[0] in RAWDICT_KINDS
+                ):
+                    return self.current_builder.icmp_signed(
+                        "==", tv[1], self._raw_null
                     )
                 boxed = self._box(tv)
                 return self.current_builder.icmp_signed(
@@ -13376,20 +13412,25 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 and iter_node[1][1] == "range"
             )
             idx_ptr = self._entry_alloca(ir.IntType(64), "lc_i")
-            b.store(ir.const_(ir.IntType(64), 0), idx_ptr)
+            step_ptr = None
             if is_range:
-                # range boxes as a plain int (its count): iterate
-                # the index directly, the element IS the index
+                # the element IS the index (an int, known statically), so
+                # the counter walks the range itself under the same rules
+                # as the `for` statement. This copy used to read only the
+                # last argument: [q for q in range(2, 10)] started at 0
+                # and range(0, 10, 2) stopped after 0 and 1. The range is
+                # evaluated first and the counter seeded from its start
+                # (the seed used to precede the bound for every range).
                 rargs = iter_node[2] if len(iter_node) > 2 else []
-                stop_tv = self._convert_node(
-                    rargs[-1] if rargs else ["const", 0]
-                )
-                total = self._coerce(stop_tv, I64)[1]
+                _start, total, step = self._range_args(rargs)
+                b.store(_start, idx_ptr)
+                step_ptr = self._range_runtime_step(step)
                 keys = None
                 dict_shape = None
-                # the element IS the index: an int, known statically
                 elem_kind = I64
             else:
+                b.store(ir.const_(ir.IntType(64), 0), idx_ptr)
+                step = None
                 src_tv = self._convert_node(iter_node)
                 src_obj = self._box(src_tv)
                 keys = b.call(self.pyobj_iter_keys, [src_obj])
@@ -13420,9 +13461,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 total = b.call(self.list_length, [keys])
             # else: a range - its bound is fixed, computed above
             cur = b.load(idx_ptr)
-            b.cbranch(
-                b.icmp_signed("<", cur, total), body_blk, done_blk
-            )
+            if is_range:
+                more = self._range_has_more(b, cur, total, step, step_ptr)
+            else:
+                more = b.icmp_signed("<", cur, total)
+            b.cbranch(more, body_blk, done_blk)
             b.position_at_end(body_blk)
             if keys is not None:
                 elem = b.call(
@@ -13432,15 +13475,22 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             else:
                 elem = b.call(self.create_int, [cur])
             self._bind_comprehension_target(target, elem, scope, elem_kind)
-            # evaluate conditions; any False skips the append
+            # evaluate the conditions in order, each in the block the
+            # previous one fell through to; any False skips the append.
+            # A second `if` used to be emitted after the first one's
+            # terminator (the builder refused, so it never compiled)
             keep_blk = b.block
             skip_blk = func.append_basic_block("lc_skip")
             ok_blk = func.append_basic_block("lc_emit")
-            for cond_node in conds:
+            for n, cond_node in enumerate(conds):
                 cblk = self._convert_node(cond_node)
+                last = n == len(conds) - 1
+                nxt = ok_blk if last else func.append_basic_block("lc_test")
                 self.current_builder.cbranch(
-                    self._to_i1_cond(cblk), ok_blk, skip_blk
+                    self._to_i1_cond(cblk), nxt, skip_blk
                 )
+                if not last:
+                    self.current_builder.position_at_end(nxt)
             if not keep_blk.is_terminated and self.current_builder.block is keep_blk:
                 self.current_builder.branch(ok_blk)
             b.position_at_end(ok_blk)
@@ -13462,7 +13512,13 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 b.call(self.list_append, [out, self._box(elem_val)])
             b.branch(skip_blk)
             b.position_at_end(skip_blk)
-            b.store(b.add(b.load(idx_ptr), ir.const_(ir.IntType(64), 1)), idx_ptr)
+            if is_range:
+                self._range_advance(b, idx_ptr, step, step_ptr)
+            else:
+                b.store(
+                    b.add(b.load(idx_ptr), ir.const_(ir.IntType(64), 1)),
+                    idx_ptr,
+                )
             b.branch(cond_blk)
             b.position_at_end(done_blk)
         self._pop_comprehension_scope(scope)
@@ -13733,45 +13789,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         if not is_range_iter:
             return self._convert_list_for_loop(target_node, iter_node, body_stmts)
 
-        # step is None for the implicit +1: those loops keep their exact
-        # historical instruction sequence. The third argument used to be
-        # dropped silently - range(0, 10, 3) stepped by 1, a negative
-        # step never ran the body - and range() with no arguments
-        # iterated 0..9 out of a magic default.
-        args_node = iter_node[2] if len(iter_node) > 2 else []
-        step = None
-        if len(args_node) == 1:
-            start = ir.const_(ir.IntType(64), 0)
-            stop = self._coerce(self._convert_node(args_node[0]), I64)[1]
-        elif len(args_node) == 2:
-            start = self._coerce(self._convert_node(args_node[0]), I64)[1]
-            stop = self._coerce(self._convert_node(args_node[1]), I64)[1]
-        elif len(args_node) == 3:
-            start = self._coerce(self._convert_node(args_node[0]), I64)[1]
-            stop = self._coerce(self._convert_node(args_node[1]), I64)[1]
-            step = self._coerce(self._convert_node(args_node[2]), I64)[1]
-        else:
-            raise NotImplementedError(
-                f"range() takes 1 to 3 arguments, got {len(args_node)}")
-        step_const = _extract_i64_const(step)
-        if step_const == 0:
-            raise ValueError("range() arg 3 must not be zero")
-        if step_const == 1:
-            step = None
-
+        start, stop, step = self._range_args(
+            iter_node[2] if len(iter_node) > 2 else [])
+        step_ptr = self._range_runtime_step(step)
         i64 = ir.IntType(64)
-        step_ptr = None
-        runtime_step = step is not None and step_const is None
-        if runtime_step:
-            self._panic_if(
-                self.current_builder.icmp_signed(
-                    "==", step, ir.const_(i64, 0)),
-                "ValueError: range() arg 3 must not be zero",
-            )
-            step_ptr = self._entry_alloca(i64, 'range_step')
-            self.current_builder.store(step, step_ptr)
-        downward = step is not None and (
-            runtime_step or step_const < 0)
 
         loop_init = self.current_function.append_basic_block("loop_init")
         loop_cond = self.current_function.append_basic_block("loop_cond")
@@ -13788,18 +13809,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
 
         self.current_builder.position_at_end(loop_cond)
         counter = self.current_builder.load(counter_ptr)
-        if not downward:
-            cond = self.current_builder.icmp_signed("<", counter, stop)
-        elif step_const is not None:
-            cond = self.current_builder.icmp_signed(">", counter, stop)
-        else:
-            # sign only known at run time: up while counter < stop,
-            # down while counter > stop
-            up = self.current_builder.icmp_signed(
-                ">", self.current_builder.load(step_ptr), ir.const_(i64, 0))
-            below = self.current_builder.icmp_signed("<", counter, stop)
-            above = self.current_builder.icmp_signed(">", counter, stop)
-            cond = self.current_builder.select(up, below, above)
+        cond = self._range_has_more(self.current_builder, counter, stop, step,
+                                    step_ptr)
         self.current_builder.cbranch(cond, loop_body, loop_end)
 
         self.loop_break_blocks.append(loop_end)
@@ -13835,29 +13846,80 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self.loop_continue_blocks.pop()
 
         self.current_builder.position_at_end(incr_block)
-        if step is None:
-            # the historical shape: counter += 1
-            self.current_builder.store(
-                self.current_builder.add(
-                    self.current_builder.load(counter_ptr), ir.const_(i64, 1)
-                ),
-                counter_ptr,
-            )
-        else:
-            if step_const is not None:
-                incr = ir.const_(i64, step_const)
-            else:
-                incr = self.current_builder.load(step_ptr)
-            self.current_builder.store(
-                self.current_builder.add(
-                    self.current_builder.load(counter_ptr), incr
-                ),
-                counter_ptr,
-            )
+        self._range_advance(self.current_builder, counter_ptr, step, step_ptr)
         self.current_builder.branch(loop_cond)
 
         self.current_builder.position_at_end(loop_end)
         return (OBJ, ir.const_(ir.PointerType(self.pyobj.pyobj_type), None))
+
+    def _range_args(self, args_node):
+        """(start, stop, step) as i64 values for range(args), each argument
+        evaluated once, in order. `step` is None for the implicit +1 so
+        ordinary loops keep their historical instruction sequence. Both
+        range walkers (the `for` statement and a comprehension) start
+        here: the comprehension copy used to read only the last argument,
+        so `range(2, 10)` started at 0 and `range(0, 10, 2)` stopped at 2.
+        """
+        step = None
+        if len(args_node) == 1:
+            start = ir.const_(ir.IntType(64), 0)
+            stop = self._coerce(self._convert_node(args_node[0]), I64)[1]
+        elif len(args_node) == 2:
+            start = self._coerce(self._convert_node(args_node[0]), I64)[1]
+            stop = self._coerce(self._convert_node(args_node[1]), I64)[1]
+        elif len(args_node) == 3:
+            start = self._coerce(self._convert_node(args_node[0]), I64)[1]
+            stop = self._coerce(self._convert_node(args_node[1]), I64)[1]
+            step = self._coerce(self._convert_node(args_node[2]), I64)[1]
+            step_const = _extract_i64_const(step)
+            if step_const == 0:
+                raise ValueError("range() arg 3 must not be zero")
+            if step_const == 1:
+                step = None
+        else:
+            raise NotImplementedError(
+                f"range() takes 1 to 3 arguments, got {len(args_node)}")
+        return start, stop, step
+
+    def _range_runtime_step(self, step):
+        """Slot holding a step whose sign is only known at run time, after
+        refusing a zero one; None for an implicit or constant step."""
+        step_const = _extract_i64_const(step)
+        if step is None or step_const is not None:
+            return None
+        self._panic_if(
+            self.current_builder.icmp_signed(
+                "==", step, ir.const_(ir.IntType(64), 0)),
+            "ValueError: range() arg 3 must not be zero",
+        )
+        step_ptr = self._entry_alloca(ir.IntType(64), 'range_step')
+        self.current_builder.store(step, step_ptr)
+        return step_ptr
+
+    def _range_has_more(self, builder, counter, stop, step, step_ptr):
+        """i1: the counter has not passed `stop` yet. Up while counter <
+        stop, down while counter > stop; a run-time step picks its own
+        sign."""
+        step_const = _extract_i64_const(step)
+        if step is None or step_const is not None and step_const > 0:
+            return builder.icmp_signed("<", counter, stop)
+        if step_const is not None:
+            return builder.icmp_signed(">", counter, stop)
+        up = builder.icmp_signed(
+            ">", builder.load(step_ptr), ir.const_(ir.IntType(64), 0))
+        below = builder.icmp_signed("<", counter, stop)
+        above = builder.icmp_signed(">", counter, stop)
+        return builder.select(up, below, above)
+
+    def _range_advance(self, builder, counter_ptr, step, step_ptr):
+        """counter += step (the implicit step is +1)."""
+        if step is None:
+            incr = ir.const_(ir.IntType(64), 1)
+        else:
+            step_const = _extract_i64_const(step)
+            incr = (ir.const_(ir.IntType(64), step_const)
+                    if step_const is not None else builder.load(step_ptr))
+        builder.store(builder.add(builder.load(counter_ptr), incr), counter_ptr)
 
     def _loop_target_class(
         self, target_node: Any, list_tv: Tuple[str, Any]
@@ -14024,6 +14086,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
 
         cond_block = self.current_function.append_basic_block("siter_cond")
         body_block = self.current_function.append_basic_block("siter_body")
+        incr_block = self.current_function.append_basic_block("siter_incr")
         end_block = self.current_function.append_basic_block("siter_end")
 
         offset_ptr = self._entry_alloca(i64, 'siter_off')
@@ -14052,7 +14115,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self.current_builder.cbranch(more, body_block, end_block)
 
         self.loop_break_blocks.append(end_block)
-        self.loop_continue_blocks.append(cond_block)
+        # `continue` goes to the increment like in every other loop. It
+        # used to jump to the condition directly, and `for c in s: ...
+        # continue` read the same character forever.
+        self.loop_continue_blocks.append(incr_block)
         if snapshot:
             self.loop_str_cleanups.append((self.current_function, str_ptr))
 
@@ -14122,18 +14188,21 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 break
 
         if not self.current_builder.block.is_terminated:
-            self.current_builder.store(
-                self.current_builder.add(
-                    self.current_builder.load(offset_ptr),
-                    self.current_builder.load(seq_ptr),
-                ),
-                offset_ptr,
-            )
-            self.current_builder.branch(cond_block)
+            self.current_builder.branch(incr_block)
         self.loop_break_blocks.pop()
         self.loop_continue_blocks.pop()
         if snapshot:
             self.loop_str_cleanups.pop()
+
+        self.current_builder.position_at_end(incr_block)
+        self.current_builder.store(
+            self.current_builder.add(
+                self.current_builder.load(offset_ptr),
+                self.current_builder.load(seq_ptr),
+            ),
+            offset_ptr,
+        )
+        self.current_builder.branch(cond_block)
 
         self.current_builder.position_at_end(end_block)
         if snapshot:

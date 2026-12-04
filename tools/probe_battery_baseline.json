@@ -6,11 +6,11 @@
     },
     "builtins/any_all/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpws4cob0t/p.si: call to unknown function 'any'"
+      "why": "loud: Error building <tmp>/p.si: call to unknown function 'any'"
     },
     "builtins/any_all/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: call arg type"
+      "why": "loud: silu-conv: unsupported in R2 milestone: unknown function: any"
     },
     "builtins/any_all/siluc": {
       "verdict": "REJECT",
@@ -26,11 +26,11 @@
     },
     "builtins/enumerate/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpsd_tpkpu/p.si: call to unknown function 'enumerate'"
+      "why": "loud: Error building <tmp>/p.si: call to unknown function 'enumerate'"
     },
     "builtins/enumerate/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: call arg type"
+      "why": "loud: silu-conv: unsupported in R2 milestone: unknown function: list"
     },
     "builtins/enumerate/siluc": {
       "verdict": "REJECT",
@@ -50,7 +50,7 @@
     },
     "builtins/hex_oct_bin/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmp33k433px/p.si: call to unknown function 'hex'"
+      "why": "loud: Error building <tmp>/p.si: call to unknown function 'hex'"
     },
     "builtins/hex_oct_bin/rust": {
       "verdict": "REJECT",
@@ -70,7 +70,7 @@
     },
     "builtins/len_family/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: len arg"
+      "why": "loud: silu-conv: unsupported in R2 milestone: eval expr: List([Str(\"set\"), List([List([Str(\"const\"), Int(1)]), List([Str(\"const\"), Int(2)])])])"
     },
     "builtins/matrix_container_ctors/ir2c": {
       "verdict": "REJECT",
@@ -110,11 +110,11 @@
     },
     "builtins/min_max_abs/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpuv4cdw95/p.si: call to unknown function 'min'"
+      "why": "loud: Error building <tmp>/p.si: call to unknown function 'min'"
     },
     "builtins/min_max_abs/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: call arg type"
+      "why": "loud: silu-conv: unsupported in R2 milestone: unknown function: min"
     },
     "builtins/min_max_abs/siluc": {
       "verdict": "REJECT",
@@ -130,11 +130,11 @@
     },
     "builtins/range_family/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpo8fzo_ip/p.si: range(...) as a value is only supported with literal arguments, as len(range(...)) or list(range(...)); use range(...)"
+      "why": "loud: Error building <tmp>/p.si: range(...) as a value is only supported with literal arguments, as len(range(...)) or list(range(...)); use range(...)"
     },
     "builtins/range_family/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: len arg"
+      "why": "loud: silu-conv: unsupported in R2 milestone: unknown function: list"
     },
     "builtins/range_family/siluc": {
       "verdict": "REJECT",
@@ -150,7 +150,7 @@
     },
     "builtins/sorted/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpxlulcld5/p.si: call to unknown function '_builtin_sorted'"
+      "why": "loud: Error building <tmp>/p.si: call to unknown function '_builtin_sorted'"
     },
     "builtins/sorted/rust": {
       "verdict": "REJECT",
@@ -170,11 +170,11 @@
     },
     "builtins/sum/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmp6gswm9pq/p.si: range(...) as a value is only supported with literal arguments, as len(range(...)) or list(range(...)); use range(...)"
+      "why": "loud: Error building <tmp>/p.si: range(...) as a value is only supported with literal arguments, as len(range(...)) or list(range(...)); use range(...)"
     },
     "builtins/sum/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: call arg type"
+      "why": "loud: silu-conv: unsupported in R2 milestone: unknown function: sum"
     },
     "builtins/sum/siluc": {
       "verdict": "REJECT",
@@ -190,11 +190,11 @@
     },
     "builtins/type_check/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpgnf05tm4/p.si: call to unknown function 'type'"
+      "why": "loud: Error building <tmp>/p.si: call to unknown function 'type'"
     },
     "builtins/type_check/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: call arg type"
+      "why": "loud: silu-conv: unsupported in R2 milestone: unknown function: type"
     },
     "builtins/type_check/siluc": {
       "verdict": "REJECT",
@@ -210,11 +210,11 @@
     },
     "builtins/zip/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpapimf8cb/p.si: call to unknown function '_builtin_zip'"
+      "why": "loud: Error building <tmp>/p.si: call to unknown function '_builtin_zip'"
     },
     "builtins/zip/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: call arg type"
+      "why": "loud: silu-conv: unsupported in R2 milestone: unknown function: zip"
     },
     "builtins/zip/siluc": {
       "verdict": "REJECT",
@@ -234,7 +234,7 @@
     },
     "class/class_attrs/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpqugjnta8/p.si: class 'C': fields must be annotated (class variables are not supported)"
+      "why": "loud: Error building <tmp>/p.si: class 'C': fields must be annotated (class variables are not supported)"
     },
     "class/class_attrs/rust": {
       "verdict": "REJECT",
@@ -258,7 +258,7 @@
     },
     "class/dunder/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmp0b4juwl8/p.si: class 'V': __init__ is not supported; construction assigns fields in declaration order"
+      "why": "loud: Error building <tmp>/p.si: class 'V': __init__ is not supported; construction assigns fields in declaration order"
     },
     "class/dunder/rust": {
       "verdict": "REJECT",
@@ -282,7 +282,7 @@
     },
     "class/inheritance/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmp0lonjdbn/p.si: class inheritance is not supported (Silu class has dataclass/struct semantics)"
+      "why": "loud: Error building <tmp>/p.si: class inheritance is not supported (Silu class has dataclass/struct semantics)"
     },
     "class/inheritance/rust": {
       "verdict": "REJECT",
@@ -306,7 +306,7 @@
     },
     "class/init_and_methods/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmptsls4z_x/p.si: class 'P': __init__ is not supported; construction assigns fields in declaration order"
+      "why": "loud: Error building <tmp>/p.si: class 'P': __init__ is not supported; construction assigns fields in declaration order"
     },
     "class/init_and_methods/rust": {
       "verdict": "REJECT",
@@ -338,7 +338,7 @@
     },
     "class/staticmethod_classmethod/interpret": {
       "verdict": "REJECT",
-      "why": "loud: Runtime Error: 'SiluClass' object has no attribute 'add'"
+      "why": "loud: Syntax Error: only @export is supported (line 3)"
     },
     "class/staticmethod_classmethod/ir2c": {
       "verdict": "REJECT",
@@ -346,7 +346,7 @@
     },
     "class/staticmethod_classmethod/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpplk80dh5/p.si: 'M' used as a value (call it or access a member)"
+      "why": "loud: Error building <tmp>/p.si: only @export is supported (line 3)"
     },
     "class/staticmethod_classmethod/rust": {
       "verdict": "REJECT",
@@ -382,7 +382,7 @@
     },
     "dict/delete/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpocdb6evh/p.si: call to unknown function '_builtin_bool'"
+      "why": "loud: Error building <tmp>/p.si: call to unknown function '_builtin_bool'"
     },
     "dict/delete/rust": {
       "verdict": "REJECT",
@@ -422,7 +422,7 @@
     },
     "dict/items_values/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpd0d4d7r6/p.si: call to unknown function '_builtin_sorted'"
+      "why": "loud: Error building <tmp>/p.si: call to unknown function '_builtin_sorted'"
     },
     "dict/items_values/rust": {
       "verdict": "REJECT",
@@ -442,7 +442,7 @@
     },
     "dict/iteration_order/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: method base type"
+      "why": "loud: silu-conv: unsupported in R2 milestone: unknown function: list"
     },
     "dict/list_values/ir2c": {
       "verdict": "REJECT",
@@ -494,11 +494,11 @@
     },
     "float/comparison_and_bool/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmp8c26akih/p.si: call to unknown function '_builtin_bool'"
+      "why": "loud: Error building <tmp>/p.si: call to unknown function '_builtin_bool'"
     },
     "float/comparison_and_bool/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: call arg type"
+      "why": "loud: silu-conv: unsupported in R2 milestone: unknown function: bool"
     },
     "float/comparison_and_bool/siluc": {
       "verdict": "REJECT",
@@ -518,7 +518,7 @@
     },
     "float/int_mix/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpppw42zzs/p.si: call to unknown function 'round'"
+      "why": "loud: Error building <tmp>/p.si: call to unknown function 'round'"
     },
     "float/int_mix/rust": {
       "verdict": "REJECT",
@@ -558,11 +558,11 @@
     },
     "flow/del_local_name/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpklayksto/p.si: Delete of Name not supported"
+      "why": "loud: Error building <tmp>/p.si: Delete of Name not supported"
     },
     "flow/del_local_name/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: delete"
+      "why": "loud: silu-fe error line 3: Delete of Name not supported"
     },
     "flow/del_local_name/siluc": {
       "verdict": "REJECT",
@@ -582,11 +582,11 @@
     },
     "flow/del_name_then_use/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpbzn9az57/p.si: Delete of Name not supported"
+      "why": "loud: Error building <tmp>/p.si: Delete of Name not supported"
     },
     "flow/del_name_then_use/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: delete"
+      "why": "loud: silu-fe error line 2: Delete of Name not supported"
     },
     "flow/del_name_then_use/siluc": {
       "verdict": "REJECT",
@@ -606,7 +606,7 @@
     },
     "flow/for_else/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmp2fp5owzd/p.si: 'else' on a for loop is not part of Silu (line 1)"
+      "why": "loud: Error building <tmp>/p.si: 'else' on a for loop is not part of Silu (line 1)"
     },
     "flow/for_else/rust": {
       "verdict": "REJECT",
@@ -622,7 +622,7 @@
     },
     "flow/match_int/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpr3k8f9yf/p.si: a dynamic (untyped) match subject supports class patterns and captures/wildcards only - annotate the subject to match "
+      "why": "loud: Error building <tmp>/p.si: a dynamic (untyped) match subject supports class patterns and captures/wildcards only - annotate the subject to match "
     },
     "flow/match_int/rust": {
       "verdict": "REJECT",
@@ -666,7 +666,7 @@
     },
     "flow/while_else/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpoazoieuj/p.si: 'else' on a while loop is not part of Silu (line 2)"
+      "why": "loud: Error building <tmp>/p.si: 'else' on a while loop is not part of Silu (line 2)"
     },
     "flow/while_else/rust": {
       "verdict": "REJECT",
@@ -702,7 +702,7 @@
     },
     "func/default_args/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpr_5lwgc6/p.si: default parameter values are not part of Silu (every parameter is required) (line 1)"
+      "why": "loud: Error building <tmp>/p.si: default parameter values are not part of Silu (every parameter is required) (line 1)"
     },
     "func/default_args/rust": {
       "verdict": "REJECT",
@@ -746,7 +746,7 @@
     },
     "func/recursive_local_containers/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmp7zp8gik7/p.si: in function 'depth': call to unknown function 'max'"
+      "why": "loud: Error building <tmp>/p.si: in function 'depth': call to unknown function 'max'"
     },
     "func/recursive_local_containers/rust": {
       "verdict": "REJECT",
@@ -766,7 +766,7 @@
     },
     "func/typed_container_params/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpx3xtdk41/p.si: cannot unbox into rawdict_si"
+      "why": "loud: Error building <tmp>/p.si: cannot unbox into rawdict_si"
     },
     "func/typed_container_params/rust": {
       "verdict": "REJECT",
@@ -790,7 +790,7 @@
     },
     "int/arithmetic/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmp_5o4c3fq/p.si: call to unknown function 'abs'"
+      "why": "loud: Error building <tmp>/p.si: call to unknown function 'abs'"
     },
     "int/arithmetic/rust": {
       "verdict": "REJECT",
@@ -818,7 +818,7 @@
     },
     "int/bool_as_int/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpzp2ndweo/p.si: call to unknown function '_builtin_bool'"
+      "why": "loud: Error building <tmp>/p.si: call to unknown function '_builtin_bool'"
     },
     "int/bool_as_int/rust": {
       "verdict": "REJECT",
@@ -850,7 +850,7 @@
     },
     "int/unary_and_pow_precedence/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpfssh8q4w/p.si: unsupported IR node: '+' (the IR generator emits nodes every backend must handle)"
+      "why": "loud: Error building <tmp>/p.si: unsupported IR node: '+' (the IR generator emits nodes every backend must handle)"
     },
     "int/unary_and_pow_precedence/rust": {
       "verdict": "REJECT",
@@ -906,7 +906,7 @@
     },
     "list/basic/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmp9tp72ed6/p.si: call to unknown function '_builtin_bool'"
+      "why": "loud: Error building <tmp>/p.si: call to unknown function '_builtin_bool'"
     },
     "list/basic/rust": {
       "verdict": "REJECT",
@@ -926,7 +926,7 @@
     },
     "list/comprehension/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpu8jb8jok/p.si: name 'y' is not defined"
+      "why": "loud: Error building <tmp>/p.si: name 'y' is not defined"
     },
     "list/comprehension/rust": {
       "verdict": "REJECT",
@@ -962,7 +962,7 @@
     },
     "list/methods/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmp1vz51bao/p.si: method 'remove' is not supported on dynamic values"
+      "why": "loud: Error building <tmp>/p.si: method 'remove' is not supported on dynamic values"
     },
     "list/methods/rust": {
       "verdict": "REJECT",
@@ -998,7 +998,7 @@
     },
     "list/slice_assignment/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpn_nu6c3_/p.si: unsupported IR node: 'slice' (the IR generator emits nodes every backend must handle)"
+      "why": "loud: Error building <tmp>/p.si: unsupported IR node: 'slice' (the IR generator emits nodes every backend must handle)"
     },
     "list/slice_assignment/rust": {
       "verdict": "REJECT",
@@ -1018,7 +1018,7 @@
     },
     "list/slices/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: subscript read type"
+      "why": "loud: silu-conv: unsupported in R2 milestone: unknown function: list"
     },
     "list/typed_float/rust": {
       "verdict": "REJECT",
@@ -1054,11 +1054,11 @@
     },
     "misc/del_statement/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpyb56tfbt/p.si: Delete of Name not supported"
+      "why": "loud: Error building <tmp>/p.si: Delete of Name not supported"
     },
     "misc/del_statement/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: delete"
+      "why": "loud: silu-fe error line 3: Delete of Name not supported"
     },
     "misc/del_statement/siluc": {
       "verdict": "REJECT",
@@ -1078,7 +1078,7 @@
     },
     "misc/name_error/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpqgoupcrn/p.si: name 'nope' is not defined"
+      "why": "loud: Error building <tmp>/p.si: name 'nope' is not defined"
     },
     "misc/name_error/rust": {
       "verdict": "REJECT",
@@ -1106,7 +1106,7 @@
     },
     "misc/type_error_concat/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmp4vq8bvs1/p.si: cannot coerce i64 to rawstr"
+      "why": "loud: Error building <tmp>/p.si: cannot coerce i64 to rawstr"
     },
     "misc/type_error_concat/rust": {
       "verdict": "REJECT",
@@ -1168,6 +1168,22 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: expr_i64 type"
     },
+    "pin/match/comprehension_range_down/ir2c": {
+      "verdict": "REJECT",
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported expression: list_comp"
+    },
+    "pin/match/comprehension_range_start/ir2c": {
+      "verdict": "REJECT",
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported expression: list_comp"
+    },
+    "pin/match/comprehension_range_start_step_cond/ir2c": {
+      "verdict": "REJECT",
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported expression: list_comp"
+    },
+    "pin/match/comprehension_range_step/ir2c": {
+      "verdict": "REJECT",
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported expression: list_comp"
+    },
     "pin/match/comprehension_restores_shadowed_name/ir2c": {
       "verdict": "REJECT",
       "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported expression: list_comp"
@@ -1176,6 +1192,10 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: comprehension target n shadows a typed variable"
     },
+    "pin/match/comprehension_three_conditions/ir2c": {
+      "verdict": "REJECT",
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported expression: list_comp"
+    },
     "pin/match/comprehension_tuple_targets/ir2c": {
       "verdict": "REJECT",
       "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported expression: list_comp"
@@ -1183,6 +1203,10 @@
     "pin/match/comprehension_tuple_targets/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: pass"
+    },
+    "pin/match/comprehension_two_conditions/ir2c": {
+      "verdict": "REJECT",
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported expression: list_comp"
     },
     "pin/match/delete_list_elements/ir2c": {
       "verdict": "REJECT",
@@ -1210,7 +1234,7 @@
     },
     "pin/match/dict_keyword_constructor/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: subscript read type"
+      "why": "loud: silu-conv: unsupported in R2 milestone: unknown function: dict"
     },
     "pin/match/dynamic_dict_iteration/ir2c": {
       "verdict": "REJECT",
@@ -1326,7 +1350,7 @@
     },
     "pin/match/range_as_value_folded/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: len target in : List([Str(\"call\"), List([Str(\"name\"), Str(\"len\")]), List([List([Str(\"name\"), Str(\"a\")])]), List([])])"
+      "why": "loud: silu-conv: unsupported in R2 milestone: unknown function: list"
     },
     "pin/match/range_one_and_two_args_unchanged/rust": {
       "verdict": "REJECT",
@@ -1382,7 +1406,7 @@
     },
     "pin/match/str_loop_body_rebinds_iterated_name/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: expr_i64 type"
+      "why": "loud: silu-conv: unsupported in R2 milestone: module-level str for target"
     },
     "pin/match/str_of_containers_and_fstrings/ir2c": {
       "verdict": "REJECT",
@@ -1390,7 +1414,7 @@
     },
     "pin/match/str_of_containers_and_fstrings/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: call arg type"
+      "why": "loud: silu-conv: unsupported in R2 milestone: unknown function: set"
     },
     "pin/match/str_valued_dict_as_parameter/rust": {
       "verdict": "REJECT",
@@ -1416,6 +1440,14 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: range for target"
     },
+    "pin/match/sum_with_start/ir2c": {
+      "verdict": "REJECT",
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported call: sum"
+    },
+    "pin/match/sum_with_start/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: unknown function: sum"
+    },
     "pin/match/tuple_assign_mixed_kinds/ir2c": {
       "verdict": "REJECT",
       "why": "ir2c subset boundary (loud reject): ir2c: "
@@ -1423,6 +1455,14 @@
     "pin/match/tuple_assign_mixed_kinds/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: tuple_assign"
+    },
+    "pin/match/tuple_constructor/ir2c": {
+      "verdict": "REJECT",
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported call: tuple"
+    },
+    "pin/match/tuple_constructor/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: unknown function: tuple"
     },
     "pin/match/tuple_repr_and_construction/ir2c": {
       "verdict": "REJECT",
@@ -1499,6 +1539,14 @@
     "pin/match/typed_str_repeat/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: mixed"
+    },
+    "pin/panic/comprehension_range_zero_step_panics/ir2c": {
+      "verdict": "REJECT",
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported expression: list_comp"
+    },
+    "pin/panic/comprehension_range_zero_step_panics/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: list comp range: run-time step"
     },
     "pin/panic/count_on_a_non_container/interpret": {
       "verdict": "REJECT",
@@ -1638,7 +1686,7 @@
     },
     "set/basic/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpf2y2fr01/p.si: call to unknown function '_builtin_sorted'"
+      "why": "loud: Error building <tmp>/p.si: call to unknown function '_builtin_sorted'"
     },
     "set/basic/rust": {
       "verdict": "REJECT",
@@ -1658,7 +1706,7 @@
     },
     "set/methods/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmp9i5v9s69/p.si: method 'remove' is not supported on dynamic values"
+      "why": "loud: Error building <tmp>/p.si: method 'remove' is not supported on dynamic values"
     },
     "set/methods/rust": {
       "verdict": "REJECT",
@@ -1678,7 +1726,7 @@
     },
     "set/operations/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmp0xsiyu_t/p.si: call to unknown function '_builtin_sorted'"
+      "why": "loud: Error building <tmp>/p.si: call to unknown function '_builtin_sorted'"
     },
     "set/operations/rust": {
       "verdict": "REJECT",
@@ -1706,11 +1754,11 @@
     },
     "set/strings/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpkuwkbdr8/p.si: call to unknown function '_builtin_sorted'"
+      "why": "loud: Error building <tmp>/p.si: call to unknown function '_builtin_sorted'"
     },
     "set/strings/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: call arg type"
+      "why": "loud: silu-conv: unsupported in R2 milestone: unknown function: set"
     },
     "set/strings/siluc": {
       "verdict": "REJECT",
@@ -1726,7 +1774,7 @@
     },
     "str/case_methods/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpasbyi2__/p.si: method 'title' is not supported on dynamic values"
+      "why": "loud: Error building <tmp>/p.si: method 'title' is not supported on dynamic values"
     },
     "str/case_methods/rust": {
       "verdict": "REJECT",
@@ -1746,7 +1794,7 @@
     },
     "str/comparison/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpfwgehjyg/p.si: call to unknown function 'max'"
+      "why": "loud: Error building <tmp>/p.si: call to unknown function 'max'"
     },
     "str/comparison/rust": {
       "verdict": "REJECT",
@@ -1762,7 +1810,7 @@
     },
     "str/concat_repeat/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: len arg"
+      "why": "loud: silu-conv: unsupported in R2 milestone: expr_i64 type"
     },
     "str/expandtabs/ir2c": {
       "verdict": "REJECT",
@@ -1770,7 +1818,7 @@
     },
     "str/expandtabs/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpby43uhno/p.si: method 'expandtabs' is not supported on dynamic values"
+      "why": "loud: Error building <tmp>/p.si: method 'expandtabs' is not supported on dynamic values"
     },
     "str/expandtabs/rust": {
       "verdict": "REJECT",
@@ -1786,7 +1834,7 @@
     },
     "str/fstring_basic/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: call arg type"
+      "why": "loud: silu-conv: unsupported in R2 milestone: unknown function: fmt"
     },
     "str/in_and_iteration/rust": {
       "verdict": "REJECT",
@@ -1802,7 +1850,7 @@
     },
     "str/matrix_dynamic_methods/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmp42df_zc1/p.si: method 'strip' is not supported on dynamic values"
+      "why": "loud: Error building <tmp>/p.si: method 'strip' is not supported on dynamic values"
     },
     "str/matrix_dynamic_methods/rust": {
       "verdict": "REJECT",
@@ -1826,7 +1874,7 @@
     },
     "str/matrix_typed_methods/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpub38nj3b/p.si: method 'isupper' is not supported on dynamic values"
+      "why": "loud: Error building <tmp>/p.si: method 'isupper' is not supported on dynamic values"
     },
     "str/matrix_typed_methods/rust": {
       "verdict": "REJECT",
@@ -1854,7 +1902,7 @@
     },
     "str/padding/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpkeq1qifn/p.si: method 'zfill' is not supported on dynamic values"
+      "why": "loud: Error building <tmp>/p.si: method 'zfill' is not supported on dynamic values"
     },
     "str/padding/rust": {
       "verdict": "REJECT",
@@ -1874,7 +1922,7 @@
     },
     "str/predicates/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmp482qtahp/p.si: method 'isalnum' is not supported on dynamic values"
+      "why": "loud: Error building <tmp>/p.si: method 'isalnum' is not supported on dynamic values"
     },
     "str/predicates/rust": {
       "verdict": "REJECT",
@@ -1894,7 +1942,7 @@
     },
     "str/removeprefix/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpszg1vp0w/p.si: method 'removeprefix' is not supported on dynamic values"
+      "why": "loud: Error building <tmp>/p.si: method 'removeprefix' is not supported on dynamic values"
     },
     "str/removeprefix/rust": {
       "verdict": "REJECT",
@@ -1914,7 +1962,7 @@
     },
     "str/replace/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmpi1kx23v5/p.si: method 'replace' is not supported on dynamic values"
+      "why": "loud: Error building <tmp>/p.si: method 'replace' is not supported on dynamic values"
     },
     "str/replace/rust": {
       "verdict": "REJECT",
@@ -1946,7 +1994,7 @@
     },
     "str/split_more/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmp2_zono7h/p.si: method 'rsplit' is not supported on dynamic values"
+      "why": "loud: Error building <tmp>/p.si: method 'rsplit' is not supported on dynamic values"
     },
     "str/split_more/rust": {
       "verdict": "REJECT",
@@ -1966,7 +2014,7 @@
     },
     "str/strip_split_join/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building /var/folders/fc/_jnmn5f93pq82v58s9h5gkvh0000gn/T/tmp9jfl0gfx/p.si: method 'strip' is not supported on dynamic values"
+      "why": "loud: Error building <tmp>/p.si: method 'strip' is not supported on dynamic values"
     },
     "str/strip_split_join/rust": {
       "verdict": "REJECT",

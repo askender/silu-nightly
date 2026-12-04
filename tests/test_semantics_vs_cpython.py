@@ -458,6 +458,33 @@ MATCH_CPYTHON = [
      'li: list[int] = [1, 2, 3]\nlf: list[float] = [1.5, 2.5]\n'
      'li[-1] += 10\nli[-3] *= 2\nlf[-2] += 0.25\n'
      'print(li[0], li[1], li[2], lf[0], lf[1])\n'),
+    # `continue` in a str loop jumped straight back to the condition and
+    # read the same character forever
+    ("str_loop_continue",
+     "def count_others(s: str, skip: str) -> int:\n"
+     "    n: int = 0\n"
+     "    for c in s:\n"
+     "        if c == skip:\n"
+     "            continue\n"
+     "        n += 1\n"
+     "    return n\n"
+     "print(count_others('abcaba', 'a'))\n"),
+    # a comprehension over a range read only its last argument
+    ("comprehension_range_start", "print([q for q in range(2, 10)])\n"),
+    ("comprehension_range_step", "print([q for q in range(0, 10, 2)])\n"),
+    ("comprehension_range_down", "print([q for q in range(10, 0, -3)])\n"),
+    ("comprehension_range_start_step_cond",
+     "print([q for q in range(3, 12, 4) if q > 5])\n"),
+    # a second `if` was emitted after the first one's terminator
+    ("comprehension_two_conditions",
+     "print([x for x in [1, 2, 3, 4] if x > 1 if x < 4])\n"),
+    ("comprehension_three_conditions",
+     "print([x for x in [1, 2, 3, 4, 5] if x > 1 if x != 3 if x < 5])\n"),
+    # sum(xs, start) accepted the start and dropped it
+    ("sum_with_start", "print(sum([1, 2], 10), sum([], 5), sum([1.5], 0.5))\n"),
+    # tuple(xs) built a list box and printed as one
+    ("tuple_constructor",
+     "t = tuple([1, 2])\nprint(t, len(t), t[0], tuple())\n"),
 ]
 
 # CPython has no implicit record constructor, so these Silu programs are
@@ -601,6 +628,9 @@ MUST_PANIC = [
     ("typed_list_aug_assign_out_of_range_panics",
      "li: list[int] = [1, 2]\nprint('before')\nli[-3] += 1\nprint('after')\n",
      "before\n", "IndexError"),
+    ("comprehension_range_zero_step_panics",
+     "s = 0\nprint('before')\nprint([q for q in range(1, 10, s)])\n",
+     "before\n", "ValueError"),
 ]
 
 # (id, source, text that must appear in the build error)

@@ -5,6 +5,42 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Fixed eight more wrong answers in the typed codegen, each reproduced
+against CPython before the change:
+- `for c in s: ... continue` never advanced: the string loop had no
+  increment block and `continue` jumped straight back to the condition.
+  It now has `siter_incr`, like every other loop kind.
+- `[q for q in range(2, 10)]` started at 0 and `range(0, 10, 2)` stopped
+  after 0 and 1. The comprehension kept a second copy of the range walk
+  that read only the last argument; both walkers now share `_range_args`,
+  `_range_runtime_step`, `_range_has_more` and `_range_advance`, and a
+  run-time zero step in a comprehension panics like the statement does.
+- `[x for x in xs if a if b]` did not compile (the second condition was
+  emitted after the first one's terminator); conditions are now chained
+  through `lc_test` blocks.
+- `isinstance(p, P)` on a typed instance was always False.
+- `sum(xs, start)` accepted `start` and dropped it.
+- `tuple(xs)` built a list box and printed as one.
+- `x: str = None; x is None` segfaulted: typed pointer slots (str, typed
+  list, typed dict) now test the pointer itself instead of boxing it.
+- `rawstr_to_pystr(null)` read through the null pointer. It returns the
+  None box now (the mirror of `pystr_to_rawstr`'s null arm), so `str(x)`
+  and f-strings on such a slot print `None`.
+The Rust oracle mirrors the comprehension changes, boxes non-string typed
+lists through the list converters (they were read as strings), and bails
+on `isinstance` over a typed instance or raw container instead of emitting
+a wrong answer. Runtime prefix 485,853 B. `tests/test_semantics_vs_
+cpython.py` pins the string-loop `continue`, four range comprehensions,
+two multi-condition comprehensions, `sum` with a start and `tuple(xs)`
+(364 tests); `tools/probe_battery.py` writes a deterministic baseline now
+(run temporary paths masked, refusal reasons prefixed per plane), so
+regenerating it changed 194 lines here against 4,110 before.
+Known and unchanged after this round: a typed str slot that holds `None`
+still crashes when used as a str (`len(x)`, `x + "a"`, `x.upper()`); set
+iteration order is insertion order on the compiled planes and hash-table
+order on CPython and the interpreter; `isinstance(x, bytes)` is True for
+every str value (the bootstrap relies on it).
+
 Typed lists now check both index bounds, on every access path. In
 `silu/typed_codegen.py` eight list-index checks were hand-written; three
 tested both sides and five only `adj < len` (`rawlist_get`, `rawlist_set`,

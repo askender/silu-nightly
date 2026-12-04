@@ -1105,10 +1105,18 @@ class TypedCallMixin:
             if args_node:
                 boxed = self._box(self._convert_node(args_node[0]))
                 if boxed is not None:
-                    return (
-                        OBJ,
-                        self.current_builder.call(self.list_sum, [boxed]),
-                    )
+                    # sum(xs, start): both arguments in order, then the
+                    # start on top of the total. The start used to be
+                    # accepted by the arity table and dropped.
+                    start = None
+                    if len(args_node) > 1:
+                        start = self._box(self._convert_node(args_node[1]))
+                    total = self.current_builder.call(self.list_sum, [boxed])
+                    if start is not None:
+                        total = self.current_builder.call(
+                            self.pyobj_add, [start, total]
+                        )
+                    return (OBJ, total)
             return (OBJ, ir.const_(ir.PointerType(self.pyobj.pyobj_type), None))
 
         if func_name == "dict":
@@ -1265,9 +1273,14 @@ class TypedCallMixin:
         if args_node:
             src = self._box(self._convert_node(args_node[0]))
             is_set_ctor = func_node[1] == "set"
+            is_tuple_ctor = func_node[1] == "tuple"
+            # a tuple gets its own tag-9 box: it used to be built as a
+            # list, so tuple([1, 2]) printed as [1, 2]
             out = (
                 b.call(self.create_set, [])
                 if is_set_ctor
+                else b.call(self.create_tuple, [])
+                if is_tuple_ctor
                 else b.call(self.create_list, [])
             )
             keys = b.call(self.pyobj_iter_keys, [src])
@@ -1304,4 +1317,6 @@ class TypedCallMixin:
             return self._convert_node(["dict", []])
         if func_node[1] == "set":
             return (OBJ, self.current_builder.call(self.create_set, []))
+        if func_node[1] == "tuple":
+            return self._convert_node(["tuple", []])
         return self._convert_node(["list", []])

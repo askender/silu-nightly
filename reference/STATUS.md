@@ -1718,6 +1718,49 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **主编译器错答案第二批（2026-12-04，八项，全部先对拍 CPython
+  复现再修）**：①`for c in s: … continue` 死循环——字符串循环没有
+  增量块，`continue` 直接跳回条件块；补 `siter_incr`（py + rs 同步）。
+  ②`[q for q in range(2, 10)]` 从 0 开始、`range(0, 10, 2)` 只走 0、1
+  ——推导式里是语句级 range 循环的第二份手写拷贝，只读最后一个实参
+  （语句级那份的注释还写着"曾静默丢掉第三个参数"，修的时候没同步
+  这里）；四个辅助函数 `_range_args` / `_range_runtime_step` /
+  `_range_has_more` / `_range_advance` 抽出，两处共用；运行期零步长
+  同样 panic。③`[x for x in xs if a if b]` 编不过（第二个条件发射在
+  第一个条件的终结指令之后）→ `lc_test` 块链式短路。④`isinstance(p,
+  P)` 对有类型实例恒 False（装箱后拿内建 tag 比实例首字段）→ 静态按
+  类回答。⑤`sum(xs, start)` 丢 start（arity 表却允许 2 参）。⑥
+  `tuple(xs)` 建的是 list 盒子。⑦`x: str = None; x is None` 段错误
+  → 有类型指针槽直接判指针。⑧`rawstr_to_pystr(null)` 解引用空指针 →
+  返回 None 盒子（对称于 `pystr_to_rawstr` 的 null 臂），`str(x)` /
+  f-string 打印 `None`。**rs 神谕同批**：镜像推导式改动；非 str 的
+  有类型列表装箱走列表转换器（原先被当字符串读，`[x for x in xs]
+  if x % 2 == 0` 在 rs 上运行时 TypeError）；`isinstance` 遇有类型实例
+  / 裸容器一律 bail（原先恒 False、把实例当 int）。前缀 485,733→
+  485,853B。钉板：语义门禁 +9（364 项），电池 319×6=1,914 格 0
+  findings。**电池工具根治**：`--update-baseline` 重生成是确定性的了
+  （临时目录路径打码成 `<tmp>`、拒绝理由按平面加前缀、2 空格缩进）
+  ——之前每次重生成改写上千行（pybuild 拒绝信息里嵌着每次不同的
+  临时路径），这次 194 行且全是新格子。
+- [ ] **带类型的指针槽位装 None 后再当该类型用——需要设计裁决
+  （2026-12-04 实测）**：`x: str = None` 之后 `print(x)` 在编译平面是
+  SIGTRAP、`len(x)` / `x + 'a'` / `x.upper()` / `x[0]` / `for c in x` /
+  `x == 'a'` 是 SIGSEGV / SIGTRAP / 空输出（CPython：打印 `None`、其余
+  TypeError）。ir2c 全部 SIG11。本轮只修了 `is None` 与装箱边界两条。
+  候选：(a) 静态"可能为 None"追踪 + 使用点运行期检查（响亮
+  TypeError）；(b) 所有接收 str 指针的运行时函数入口加空检查（前缀
+  大改）；(c) 编译期拒绝向有类型槽赋 None（解释器接受，会造成平面
+  分歧）。`x: int = None` 编译平面响亮 panic（`TypeError: expected
+  an int value`），CPython/解释器接受——属文档化边界。
+- [ ] **集合的迭代/打印顺序**：解释器与 CPython 一致（哈希表序，
+  `{5, 3, 8, 1}` 打印 `{8, 1, 3, 5}`），编译平面是插入序（`{5, 3, 8,
+  1}`）。int 集合在 CPython 里顺序确定，属真实输出差异；需要对齐
+  CPython 的集合表算法（str 集合因哈希随机化本就不可复现）。电池里
+  现有 set 探针恰好没打到。
+- [ ] **其余已实测的边界**：`isinstance(x, bytes)` 对任何 str 值为
+  True（bytes 字面量共用 str tag；自举的 `llvmlite.si` 依赖这一点）；
+  多重 `for` 子句的推导式 `[a + b for a in r1 for b in r2]` 各平面
+  响亮拒绝（silu_fe 语法错误、pybuild `name 'b' is not defined`）。
 - [ ] **读取"可能未赋值"的局部变量——主编译器整类静默错误
   （2026-12-04 实测，最高优先）**：`def f(c: bool) -> int:`
   `    if c:` `        x = 1` `    return x` 这类程序，interpret 平面与
