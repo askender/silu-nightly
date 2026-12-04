@@ -10498,30 +10498,32 @@ negative:
   br label %"bounds"
 bounds:
   %".12" = phi  i64 [%".2", %"entry"], [%".10", %"negative"]
-  %".13" = icmp slt i64 %".12", %".7"
-  br i1 %".13", label %"ok", label %"index_error"
+  %".13" = icmp sge i64 %".12", 0
+  %".14" = icmp slt i64 %".12", %".7"
+  %".15" = and i1 %".13", %".14"
+  br i1 %".15", label %"ok", label %"index_error"
 ok:
-  %".18" = getelementptr {i64, i64, i8*}, {i64, i64, i8*}* %".5", i32 0, i32 2
-  %".19" = load i8*, i8** %".18"
-  %".20" = bitcast i8* %".19" to i64*
-  %".21" = getelementptr i64, i64* %".20", i64 %".12"
-  %".22" = load i64, i64* %".21"
-  %".23" = icmp eq i64 %".22", 0
-  br i1 %".23", label %"set_dead", label %"set_live"
+  %".20" = getelementptr {i64, i64, i8*}, {i64, i64, i8*}* %".5", i32 0, i32 2
+  %".21" = load i8*, i8** %".20"
+  %".22" = bitcast i8* %".21" to i64*
+  %".23" = getelementptr i64, i64* %".22", i64 %".12"
+  %".24" = load i64, i64* %".23"
+  %".25" = icmp eq i64 %".24", 0
+  br i1 %".25", label %"set_dead", label %"set_live"
 index_error:
-  %".15" = getelementptr [47 x i8], [47 x i8]* @"str.IndexError_3a_20list_20assignment_20index_20out_20of_20range", i32 0, i32 0
-  call void @"silu_panic"(i8* %".15")
+  %".17" = getelementptr [47 x i8], [47 x i8]* @"str.IndexError_3a_20list_20assignment_20index_20out_20of_20range", i32 0, i32 0
+  call void @"silu_panic"(i8* %".17")
   unreachable
 set_dead:
   br label %"set_store"
 set_live:
-  %".26" = inttoptr i64 %".22" to i8*
-  call void @"rawstr_free"(i8* %".26")
+  %".28" = inttoptr i64 %".24" to i8*
+  call void @"rawstr_free"(i8* %".28")
   br label %"set_store"
 set_store:
-  %".29" = call i8* @"rawstr_copy"(i8* %".3")
-  %".30" = ptrtoint i8* %".29" to i64
-  store i64 %".30", i64* %".21"
+  %".31" = call i8* @"rawstr_copy"(i8* %".3")
+  %".32" = ptrtoint i8* %".31" to i64
+  store i64 %".32", i64* %".23"
   ret void
 }
 
@@ -11899,23 +11901,25 @@ entry:
   br i1 %".9", label %"negative", label %"bounds"
 bounds:
   %".13" = phi  i64 [%".2", %"entry"], [%".11", %"negative"]
-  %".14" = icmp slt i64 %".13", %".8"
-  br i1 %".14", label %"ok", label %"index_error"
+  %".14" = icmp sge i64 %".13", 0
+  %".15" = icmp slt i64 %".13", %".8"
+  %".16" = and i1 %".14", %".15"
+  br i1 %".16", label %"ok", label %"index_error"
 negative:
   %".11" = add i64 %".2", %".8"
   br label %"bounds"
 ok:
-  %".19" = getelementptr {i64, i64, i8*}, {i64, i64, i8*}* %".6", i32 0, i32 2
-  %".20" = load i8*, i8** %".19"
-  %".21" = bitcast i8* %".20" to i64*
-  %".22" = getelementptr i64, i64* %".21", i64 %".13"
-  %".23" = load i64, i64* %".22"
-  %".24" = bitcast i8* %".3" to i64*
-  store i64 %".23", i64* %".24"
+  %".21" = getelementptr {i64, i64, i8*}, {i64, i64, i8*}* %".6", i32 0, i32 2
+  %".22" = load i8*, i8** %".21"
+  %".23" = bitcast i8* %".22" to i64*
+  %".24" = getelementptr i64, i64* %".23", i64 %".13"
+  %".25" = load i64, i64* %".24"
+  %".26" = bitcast i8* %".3" to i64*
+  store i64 %".25", i64* %".26"
   ret void
 index_error:
-  %".16" = getelementptr [36 x i8], [36 x i8]* @"str.IndexError_3a_20list_20index_20out_20of_20range", i32 0, i32 0
-  call void @"silu_panic"(i8* %".16")
+  %".18" = getelementptr [36 x i8], [36 x i8]* @"str.IndexError_3a_20list_20index_20out_20of_20range", i32 0, i32 0
+  call void @"silu_panic"(i8* %".18")
   unreachable
 }
 
@@ -11932,20 +11936,22 @@ negative:
   br label %"bounds"
 bounds:
   %".13" = phi  i64 [%".2", %"entry"], [%".11", %"negative"]
-  %".14" = icmp slt i64 %".13", %".8"
-  br i1 %".14", label %"ok", label %"index_error"
+  %".14" = icmp sge i64 %".13", 0
+  %".15" = icmp slt i64 %".13", %".8"
+  %".16" = and i1 %".14", %".15"
+  br i1 %".16", label %"ok", label %"index_error"
 ok:
-  %".19" = getelementptr {i64, i64, i8*}, {i64, i64, i8*}* %".6", i32 0, i32 2
-  %".20" = load i8*, i8** %".19"
-  %".21" = bitcast i8* %".20" to i64*
-  %".22" = getelementptr i64, i64* %".21", i64 %".13"
-  %".23" = bitcast i8* %".3" to i64*
-  %".24" = load i64, i64* %".23"
-  store i64 %".24", i64* %".22"
+  %".21" = getelementptr {i64, i64, i8*}, {i64, i64, i8*}* %".6", i32 0, i32 2
+  %".22" = load i8*, i8** %".21"
+  %".23" = bitcast i8* %".22" to i64*
+  %".24" = getelementptr i64, i64* %".23", i64 %".13"
+  %".25" = bitcast i8* %".3" to i64*
+  %".26" = load i64, i64* %".25"
+  store i64 %".26", i64* %".24"
   ret void
 index_error:
-  %".16" = getelementptr [47 x i8], [47 x i8]* @"str.IndexError_3a_20list_20assignment_20index_20out_20of_20range", i32 0, i32 0
-  call void @"silu_panic"(i8* %".16")
+  %".18" = getelementptr [47 x i8], [47 x i8]* @"str.IndexError_3a_20list_20assignment_20index_20out_20of_20range", i32 0, i32 0
+  call void @"silu_panic"(i8* %".18")
   unreachable
 }
 

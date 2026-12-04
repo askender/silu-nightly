@@ -400,6 +400,18 @@ impl FnB {
             eprintln!("SLOT silent {} anon={}", self.cur_tag(), self.anon);
         }
     }
+    // both list bounds, `0 <= idx < len` (the py twin's _index_in_range):
+    // idx is already adjusted for negatives, so one below -len arrives
+    // negative here and must fail. Returns the `and` register.
+    fn index_in_range(&mut self, idx: &str, len: &str) -> String {
+        let ge = self.nx();
+        self.line(format!("  %\"{}\" = icmp sge i64 {}, 0", ge, idx));
+        let lt = self.nx();
+        self.line(format!("  %\"{}\" = icmp slt i64 {}, {}", lt, idx, len));
+        let both = self.nx();
+        self.line(format!("  %\"{}\" = and i1 %\"{}\", %\"{}\"", both, ge, lt));
+        format!("%\"{}\"", both)
+    }
     fn cur_tag(&self) -> String {
         let f = CUR_FN.with(|f| f.borrow().clone());
         format!("{}#{}", f, self.anon)
@@ -569,11 +581,13 @@ impl FnB {
         self.line(format!("  %\"{}\" = add i64 {}, %\"{}\"", n7, r, n6));
         format!("%\"{}\"", n7)
     }
-    // list element READ with bounds check + Python negative indexing.
-    // objref/idx are ready refs; cursor continues in get_ok. Returns the
-    // loaded i64 ref. Every read creates its own IndexError string.
-    fn list_get(&mut self, objref: &str, idx: &str,
-                elem: &str) -> String {
+    // inline element access shared by the read, the write and the
+    // read-modify-write: length, items, Python negative-index
+    // normalisation, BOTH bounds. objref/idx are ready refs; the cursor
+    // continues in `{tag}_ok`. Returns (items as i64*, effective index).
+    // Every access creates its own IndexError string.
+    fn list_slot(&mut self, objref: &str, idx: &str, tag: &str,
+                 msg: &str) -> (String, String) {
         let bc = self.nx();
         self.line(format!(
             "  %\"{}\" = bitcast i8* {} to {{i64, i64, i8*}}*", bc, objref));
@@ -597,22 +611,32 @@ impl FnB {
         self.line(format!(
             "  %\"{}\" = select  i1 %\"{}\", i64 %\"{}\", i64 {}",
             sel, neg, sum, idx));
-        let lt = self.nx();
-        self.line(format!("  %\"{}\" = icmp slt i64 %\"{}\", %\"{}\"", lt, sel, len));
-        let ok_lbl = self.uniq_label("get_ok");
-        let err_lbl = self.uniq_label("get_err");
+        let inr = self.index_in_range(
+            &format!("%\"{}\"", sel), &format!("%\"{}\"", len));
+        let ok_lbl = self.uniq_label(&format!("{}_ok", tag));
+        let err_lbl = self.uniq_label(&format!("{}_err", tag));
         self.silent();
         self.line(format!(
-            "  br i1 %\"{}\", label %\"{}\", label %\"{}\"", lt, ok_lbl, err_lbl));
+            "  br i1 {}, label %\"{}\", label %\"{}\"", inr, ok_lbl, err_lbl));
         let ob = self.add_block(&ok_lbl);
         self.pos(ob);
         let eb = self.add_block(&err_lbl);
-        self.emit_panic_body(eb, "IndexError: list index out of range");
+        self.emit_panic_body(eb, msg);
         let dbc = self.nx();
-        self.line(format!("  %\"{}\" = bitcast i8* %\"{}\" to i64*", dbc, data));
+        self.line(format!(
+            "  %\"{}\" = bitcast i8* %\"{}\" to i64*", dbc, data));
+        (format!("%\"{}\"", dbc), format!("%\"{}\"", sel))
+    }
+
+    // list element READ: the shared checked slot, then the load. Returns
+    // the loaded i64 ref.
+    fn list_get(&mut self, objref: &str, idx: &str,
+                elem: &str) -> String {
+        let (dbc, sel) = self.list_slot(objref, idx, "get",
+            "IndexError: list index out of range");
         let gep = self.nx();
         self.line(format!(
-            "  %\"{}\" = getelementptr i64, i64* %\"{}\", i64 %\"{}\"", gep, dbc, sel));
+            "  %\"{}\" = getelementptr i64, i64* {}, i64 {}", gep, dbc, sel));
         let ld = self.nx();
         self.line(format!("  %\"{}\" = load i64, i64* %\"{}\"", ld, gep));
         if elem == "float" {
@@ -657,48 +681,12 @@ impl FnB {
         format!("%\"{}\"", vbc)
     }
 
-    // list element WRITE: bounds-check chain + store. objref/keyref/valref
-    // are ready (caller ordered: obj, key, value); cursor continues in
-    // set_ok. Fresh IndexError string per write (47B variant).
+    // list element WRITE: the shared checked slot, then the store.
+    // objref/keyref/valref are ready (caller ordered: obj, key, value).
     fn list_set(&mut self, objref: &str, key: &str, val: &str,
                 elem: &str) {
-        let bc = self.nx();
-        self.line(format!(
-            "  %\"{}\" = bitcast i8* {} to {{i64, i64, i8*}}*", bc, objref));
-        let gl = self.nx();
-        self.line(format!(
-            "  %\"{}\" = getelementptr {{i64, i64, i8*}}, {{i64, i64, i8*}}* %\"{}\", i32 0, i32 0",
-            gl, bc));
-        let len = self.nx();
-        self.line(format!("  %\"{}\" = load i64, i64* %\"{}\"", len, gl));
-        let gd = self.nx();
-        self.line(format!(
-            "  %\"{}\" = getelementptr {{i64, i64, i8*}}, {{i64, i64, i8*}}* %\"{}\", i32 0, i32 2",
-            gd, bc));
-        let data = self.nx();
-        self.line(format!("  %\"{}\" = load i8*, i8** %\"{}\"", data, gd));
-        let neg = self.nx();
-        self.line(format!("  %\"{}\" = icmp slt i64 {}, 0", neg, key));
-        let sum = self.nx();
-        self.line(format!("  %\"{}\" = add i64 {}, %\"{}\"", sum, key, len));
-        let sel = self.nx();
-        self.line(format!(
-            "  %\"{}\" = select  i1 %\"{}\", i64 %\"{}\", i64 {}",
-            sel, neg, sum, key));
-        let lt = self.nx();
-        self.line(format!("  %\"{}\" = icmp slt i64 %\"{}\", %\"{}\"", lt, sel, len));
-        let ok_lbl = self.uniq_label("set_ok");
-        let err_lbl = self.uniq_label("set_err");
-        self.silent();
-        self.line(format!(
-            "  br i1 %\"{}\", label %\"{}\", label %\"{}\"", lt, ok_lbl, err_lbl));
-        let ob = self.add_block(&ok_lbl);
-        self.pos(ob);
-        let eb = self.add_block(&err_lbl);
-        self.emit_panic_body(eb,
+        let (dbc, sel) = self.list_slot(objref, key, "set",
             "IndexError: list assignment index out of range");
-        let dbc = self.nx();
-        self.line(format!("  %\"{}\" = bitcast i8* %\"{}\" to i64*", dbc, data));
         // float values bitcast BEFORE the gep (nbody set_ok evidence)
         let vref = if elem == "float" {
             let fb = self.nx();
@@ -708,7 +696,7 @@ impl FnB {
         } else { val.to_string() };
         let gep = self.nx();
         self.line(format!(
-            "  %\"{}\" = getelementptr i64, i64* %\"{}\", i64 %\"{}\"", gep, dbc, sel));
+            "  %\"{}\" = getelementptr i64, i64* {}, i64 {}", gep, dbc, sel));
         self.silent();
         self.line(format!("  store i64 {}, i64* %\"{}\"", vref, gep));
     }
@@ -954,7 +942,7 @@ fn global_slot(n: &str) -> String { format!("@\"{}\"", n) }
 // ---------- statement converters ----------
 
 // aug_assign: name targets (int checked / float unchecked) and
-// subscript targets (unchecked read-modify-write on the raw data slot)
+// subscript targets (typed lists go through the checked inline slot)
 fn conv_aug_assign(b: &mut FnB, st: &Val,
                    slot_ref: &dyn Fn(&str) -> String) {
     let op = st.get(2).str_of();
@@ -1024,7 +1012,7 @@ fn conv_aug_assign(b: &mut FnB, st: &Val,
         return;
     }
     if st.get(1).head() == "subscript" {
-        // l[k] op= v: rhs first, then obj/key, direct data gep (no checks)
+        // l[k] op= v: rhs first, then obj/key, checked slot, gep
         let base = st.get(1).get(1);
         if base.head() != "name" { bail("aug subscript base"); }
         let n = base.get(1).str_of();
@@ -1182,20 +1170,13 @@ fn conv_aug_assign(b: &mut FnB, st: &Val,
         let l = b.nx();
         b.line(format!("  %\"{}\" = load i8*, i8** {}", l, lst_slot(&n)));
         let k = b.expr_i64_raw(&st.get(1).get(2), slot_ref);
-        let bc = b.nx();
-        b.line(format!(
-            "  %\"{}\" = bitcast i8* %\"{}\" to {{i64, i64, i8*}}*", bc, l));
-        let gd = b.nx();
-        b.line(format!(
-            "  %\"{}\" = getelementptr {{i64, i64, i8*}}, {{i64, i64, i8*}}* %\"{}\", i32 0, i32 2",
-            gd, bc));
-        let data = b.nx();
-        b.line(format!("  %\"{}\" = load i8*, i8** %\"{}\"", data, gd));
-        let dbc = b.nx();
-        b.line(format!("  %\"{}\" = bitcast i8* %\"{}\" to i64*", dbc, data));
+        // the read is what Python does first: an out-of-range index
+        // reports "list index out of range", not the assignment variant
+        let (dbc, sel) = b.list_slot(&format!("%\"{}\"", l), &k, "aug",
+            "IndexError: list index out of range");
         let gep = b.nx();
         b.line(format!(
-            "  %\"{}\" = getelementptr i64, i64* %\"{}\", i64 {}", gep, dbc, k));
+            "  %\"{}\" = getelementptr i64, i64* {}, i64 {}", gep, dbc, sel));
         let ld = b.nx();
         b.line(format!("  %\"{}\" = load i64, i64* %\"{}\"", ld, gep));
         if elem == "float" {
@@ -1219,9 +1200,14 @@ fn conv_aug_assign(b: &mut FnB, st: &Val,
         } else {
             let Typed::I64(r) = rhs_v else { bail("aug int rhs") };
             let which = match op.as_str() {
-                "+=" => "+", "-=" => "-", _ => bail("aug int op"),
+                "+=" => "+", "-=" => "-", "*=" => "*",
+                _ => bail("aug int op"),
             };
-            let res = b.checked_raw(&format!("%\"{}\"", ld), &r, which);
+            let res = if which == "*" {
+                b.checked_mul(&format!("%\"{}\"", ld), &r)
+            } else {
+                b.checked_raw(&format!("%\"{}\"", ld), &r, which)
+            };
             b.silent();
             b.line(format!(
                 "  store i64 {}, i64* %\"{}\"", res, gep));

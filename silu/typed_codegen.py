@@ -3970,7 +3970,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         adj_phi = builder.phi(i64)
         adj_phi.add_incoming(index_arg, entry)
         adj_phi.add_incoming(adjusted, neg_block)
-        in_range = builder.icmp_signed("<", adj_phi, length)
+        in_range = self._index_in_range(builder, adj_phi, length)
         if self.checks:
             builder.cbranch(in_range, ok_block, error_block)
         else:
@@ -4035,12 +4035,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         adj_phi = builder.phi(i64)
         adj_phi.add_incoming(index_arg, entry)
         adj_phi.add_incoming(adjusted, neg_block)
-        # BOTH bounds: a negative index below -len adjusts to a
-        # negative effective index - that must panic, not wrap the
-        # signed compare (the int-list inline path always had this)
-        above0 = builder.icmp_signed(">=", adj_phi, zero64)
-        below = builder.icmp_signed("<", adj_phi, length)
-        in_range = builder.and_(above0, below)
+        # BOTH bounds (_index_in_range): a negative index below -len
+        # adjusts to a negative effective index - that must panic, not
+        # wrap the signed compare
+        in_range = self._index_in_range(builder, adj_phi, length)
         if self.checks:
             builder.cbranch(in_range, ok_block, error_block)
         else:
@@ -4100,10 +4098,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         adj_phi = builder.phi(i64)
         adj_phi.add_incoming(index_arg, entry)
         adj_phi.add_incoming(adjusted, neg_block)
-        above0 = builder.icmp_signed(">=", adj_phi, zero64)
-        below = builder.icmp_signed("<", adj_phi, length)
         builder.cbranch(
-            builder.and_(above0, below), ok_block, error_block
+            self._index_in_range(builder, adj_phi, length), ok_block, error_block
         )
 
         builder.position_at_end(error_block)
@@ -5265,7 +5261,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         adj_phi = builder.phi(i64)
         adj_phi.add_incoming(index_arg, entry)
         adj_phi.add_incoming(adjusted, negative_block)
-        in_range = builder.icmp_signed("<", adj_phi, length)
+        in_range = self._index_in_range(builder, adj_phi, length)
         if self.checks:
             builder.cbranch(in_range, ok_block, error_block)
         else:
@@ -5313,7 +5309,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         adj_phi = builder.phi(i64)
         adj_phi.add_incoming(index_arg, entry)
         adj_phi.add_incoming(adjusted, neg_block)
-        in_range = builder.icmp_signed("<", adj_phi, length)
+        in_range = self._index_in_range(builder, adj_phi, length)
         if self.checks:
             builder.cbranch(in_range, ok_block, error_block)
         else:
@@ -5375,11 +5371,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             d_adj = b.phi(i64)
             d_adj.add_incoming(d_index, d_entry)
             d_adj.add_incoming(d_wrapped, d_neg)
-            d_in_range = b.and_(
-                b.icmp_signed(">=", d_adj, ir.const_(i64, 0)),
-                b.icmp_signed("<", d_adj, d_len),
-            )
-            b.cbranch(d_in_range, d_ok, d_error)
+            b.cbranch(self._index_in_range(b, d_adj, d_len), d_ok, d_error)
 
             b.position_at_end(d_error)
             d_msg = self._create_global_string_with_builder(
@@ -8311,6 +8303,50 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         slot = self.current_builder.alloca(ty, None, name)
         self.current_builder.position_at_end(saved_block)
         return slot
+
+    def _inline_list_slot(self, obj, index, tag, message):
+        """One inline element access to a typed list: normalise `index` (a
+        negative index counts from the end), check BOTH bounds, and return
+        (items as i64*, effective index). The builder continues in the
+        `<tag>_ok` block. Inline rather than a runtime call so a loop
+        around the access stays vectorizable. Every inline element read,
+        write and read-modify-write goes through here: `l[i] += v` once
+        gep'd the raw index, so `l[-1] += v` wrote in front of the array.
+        tests/test_ir_invariants.py holds both rules."""
+        builder = self.current_builder
+        struct_ptr = builder.bitcast(
+            obj, ir.PointerType(self.raw_list_struct_type)
+        )
+        length = builder.load(
+            builder.gep(
+                struct_ptr,
+                [ir.const_(ir.IntType(32), 0), ir.const_(ir.IntType(32), 0)],
+            )
+        )
+        items = builder.load(
+            builder.gep(
+                struct_ptr,
+                [ir.const_(ir.IntType(32), 0), ir.const_(ir.IntType(32), 2)],
+            )
+        )
+        is_negative = builder.icmp_signed("<", index, ir.const_(ir.IntType(64), 0))
+        adjusted = builder.add(index, length)
+        index_eff = builder.select(is_negative, adjusted, index)
+        if self.checks:
+            ok_block = self.current_function.append_basic_block(tag + "_ok")
+            err_block = self.current_function.append_basic_block(tag + "_err")
+            builder.cbranch(
+                self._index_in_range(builder, index_eff, length),
+                ok_block,
+                err_block,
+            )
+
+            builder.position_at_end(err_block)
+            msg = self._create_global_string_with_builder(message, builder)
+            self._emit_panic(builder, msg)
+
+            builder.position_at_end(ok_block)
+        return builder.bitcast(items, ir.PointerType(ir.IntType(64))), index_eff
 
     def _store_rawstr(self, name: str, new_ptr: Any):
         """Drop the slot's previous buffer (Rust drop on overwrite), then
@@ -12753,21 +12789,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             if obj_tv[0] in RAWLIST_KINDS:
                 elem_kind = RAWLIST_KINDS[obj_tv[0]]
                 index = self._coerce(key_tv, I64)[1]
-                # read-modify-write on the raw element
-                items = self.current_builder.load(
-                    self.current_builder.gep(
-                        self.current_builder.bitcast(
-                            obj_tv[1],
-                            ir.PointerType(self.raw_list_struct_type),
-                        ),
-                        [
-                            ir.const_(ir.IntType(32), 0),
-                            ir.const_(ir.IntType(32), 2),
-                        ],
-                    )
-                )
-                items_i64 = self.current_builder.bitcast(
-                    items, ir.PointerType(ir.IntType(64))
+                # read-modify-write on the raw element; the read is what
+                # Python does first, so an out-of-range index reports one
+                items_i64, index = self._inline_list_slot(
+                    obj_tv[1], index, "aug",
+                    "IndexError: list index out of range",
                 )
                 slot = self.current_builder.gep(items_i64, [index])
                 current = (elem_kind, self.current_builder.load(slot))
@@ -13054,56 +13080,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             if obj_tv[0] in RAWLIST_KINDS:
                 elem_kind = RAWLIST_KINDS[obj_tv[0]]
                 index = self._coerce(key_tv, I64)[1]
-                # inline load: negative indices adjust by +length
-                # (Python semantics), out-of-range still panics via
-                # the bounds branch below. No function call keeps the
-                # surrounding loop vectorizable.
-                struct_ptr = self.current_builder.bitcast(
-                    obj_tv[1], ir.PointerType(self.raw_list_struct_type)
-                )
-                length = self.current_builder.load(
-                    self.current_builder.gep(
-                        struct_ptr,
-                        [
-                            ir.const_(ir.IntType(32), 0),
-                            ir.const_(ir.IntType(32), 0),
-                        ],
-                    )
-                )
-                items = self.current_builder.load(
-                    self.current_builder.gep(
-                        struct_ptr,
-                        [
-                            ir.const_(ir.IntType(32), 0),
-                            ir.const_(ir.IntType(32), 2),
-                        ],
-                    )
-                )
-                is_negative = self.current_builder.icmp_signed(
-                    "<", index, ir.const_(ir.IntType(64), 0)
-                )
-                adjusted = self.current_builder.add(index, length)
-                index_eff = self.current_builder.select(
-                    is_negative, adjusted, index
-                )
-                in_range = self.current_builder.icmp_signed(
-                    "<", index_eff, length
-                )
-                if self.checks:
-                    ok_block = self.current_function.append_basic_block("get_ok")
-                    err_block = self.current_function.append_basic_block("get_err")
-                    self.current_builder.cbranch(in_range, ok_block, err_block)
-
-                    self.current_builder.position_at_end(err_block)
-                    msg = self._create_global_string_with_builder(
-                        "IndexError: list index out of range",
-                        self.current_builder,
-                    )
-                    self._emit_panic(self.current_builder, msg)
-
-                    self.current_builder.position_at_end(ok_block)
-                items_i64 = self.current_builder.bitcast(
-                    items, ir.PointerType(ir.IntType(64))
+                items_i64, index_eff = self._inline_list_slot(
+                    obj_tv[1], index, "get",
+                    "IndexError: list index out of range",
                 )
                 element = self.current_builder.load(
                     self.current_builder.gep(items_i64, [index_eff])
@@ -13268,57 +13247,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 value = self._convert_node_to_kind(
                     node[3], self._convert_node(node[3]), elem_kind
                 )
-                # inline store: negative indices adjust by +length
-                # (Python semantics); the bounds branch is emitted
-                # only under SILU_CHECKS. No call keeps the
-                # surrounding loop vectorizable (spectral-norm
-                # writes out[i] in its inner loop).
-                struct_ptr = self.current_builder.bitcast(
-                    obj_tv[1], ir.PointerType(self.raw_list_struct_type)
-                )
-                length = self.current_builder.load(
-                    self.current_builder.gep(
-                        struct_ptr,
-                        [
-                            ir.const_(ir.IntType(32), 0),
-                            ir.const_(ir.IntType(32), 0),
-                        ],
-                    )
-                )
-                items = self.current_builder.load(
-                    self.current_builder.gep(
-                        struct_ptr,
-                        [
-                            ir.const_(ir.IntType(32), 0),
-                            ir.const_(ir.IntType(32), 2),
-                        ],
-                    )
-                )
-                is_negative = self.current_builder.icmp_signed(
-                    "<", index, ir.const_(ir.IntType(64), 0)
-                )
-                adjusted = self.current_builder.add(index, length)
-                index_eff = self.current_builder.select(
-                    is_negative, adjusted, index
-                )
-                if self.checks:
-                    in_range = self.current_builder.icmp_signed(
-                        "<", index_eff, length
-                    )
-                    ok_block = self.current_function.append_basic_block("set_ok")
-                    err_block = self.current_function.append_basic_block("set_err")
-                    self.current_builder.cbranch(in_range, ok_block, err_block)
-
-                    self.current_builder.position_at_end(err_block)
-                    msg = self._create_global_string_with_builder(
-                        "IndexError: list assignment index out of range",
-                        self.current_builder,
-                    )
-                    self._emit_panic(self.current_builder, msg)
-
-                    self.current_builder.position_at_end(ok_block)
-                items_i64 = self.current_builder.bitcast(
-                    items, ir.PointerType(ir.IntType(64))
+                items_i64, index_eff = self._inline_list_slot(
+                    obj_tv[1], index, "set",
+                    "IndexError: list assignment index out of range",
                 )
                 elem_bits = value[1]
                 if elem_kind == F64:

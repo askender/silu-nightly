@@ -6621,6 +6621,18 @@ class PyobjRuntimeMixin:
         builder.call(self.silu_panic, [msg_ptr])
         builder.unreachable()
 
+    def _index_in_range(self, builder: ir.IRBuilder, adj: ir.Value,
+                        length: ir.Value) -> ir.Value:
+        """i1: an index already adjusted for negatives is inside
+        `0 <= adj < length`. BOTH sides, always: an index below -length
+        adjusts to a negative effective index, and a one-sided `adj <
+        length` check let it read or write before the list's items
+        (list[int] and list[float] only checked the upper bound)."""
+        zero = ir.const_(ir.IntType(64), 0)
+        above = builder.icmp_signed(">=", adj, zero)
+        below = builder.icmp_signed("<", adj, length)
+        return builder.and_(above, below)
+
     def _create_global_string_with_builder(
         self, string_content: str, builder: ir.IRBuilder
     ) -> ir.Value:

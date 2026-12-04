@@ -488,6 +488,12 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
 - **`rawstr_append` 对任意参数正确**：源字节可以落在目标自己的缓冲
   里（`s = s + s`），此时不 realloc 而是分配-拷贝，旧缓冲在追加拷贝
   完成之后才释放。调用方不需要再为自追加绕道 concat。
+- **列表下标只走两个共享入口**：判界只写 `_index_in_range`
+  （`0 <= adj < len`，双侧——负下标先加长度，只测上界会放过
+  `-97 < 3`）；内联读 / 写 / `l[i] += v` 只经 `_inline_list_slot`
+  （rs：`FnB::index_in_range` / `FnB::list_slot`）。新增对 items 数组的
+  `gep` 要过 `tests/test_ir_invariants.py` 的源码级守卫，别处不要再
+  手写一份检查（`l[i] += v` 就是因为单独手写而漏掉了检查与归一化）。
 - **SSA 值的类型判断用缓存类型比较**：`x.type == ir.IntType(64)`。
   **不要** `str(x.type)`（孪生的类型记录没有 `__str__`，恒为
   `"None"`），**不要** `x.type.kind`（真实 llvmlite 的 PointerType

@@ -5,12 +5,41 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
-Closed all 95 open bugs on the C backend (`selfhost/ir2c.si`): `ir2c` went
-from 1 TIMEOUT / 12 CRASH / 11 SILENT / 13 DIFF / 59 BADCODE to zero on every
-one of those categories across the 302-probe battery (the single remaining
-`DIFF` is the documented ASCII-only `upper()`/`lower()` boundary shared by all
-planes). Root-cause fixes: `pstr_of` dereferenced a null `s` for list boxes
-and `box_te` wrapped raw `list:int]`/`list[float]` words as `PObj*` pointers
+Typed lists now check both index bounds, on every access path. In
+`silu/typed_codegen.py` eight list-index checks were hand-written; three
+tested both sides and five only `adj < len` (`rawlist_get`, `rawlist_set`,
+`rawlist_str_set`, and the inline element read and write). A negative index
+is adjusted by adding the length first, so `xs: list[int] = [1, 2, 3]` with
+`print(xs[-100])` turned into `-97 < 3` and read a word in front of the
+array on `pybuild`, `siluc1`, and the Rust oracle, and `xs[-100] = 7` stored
+outside the list. A ninth path, `l[i] += v`, had no check and no
+normalisation at all: `l[-1] += 10` on valid code wrote in front of the
+array and left the list unchanged, on `siluc`, `pybuild`, `siluc1`, and the
+Rust oracle. The eight checks share one helper,
+`PyobjRuntimeMixin._index_in_range` (`0 <= adj < len`), and the three inline
+accesses (read, write, read-modify-write) share one guarded slot,
+`TypedCodegen._inline_list_slot`; both are mirrored in
+`reference/rust/src/bin/silu-conv.rs` (`FnB::index_in_range`,
+`FnB::list_slot`; runtime prefix 485,733 B). `tests/test_ir_invariants.py`
+reads the corpus `.ll` and requires a lower and an upper bound on every
+branch into a list-index panic block, checks that `l[i] += v` adds exactly
+the checks of a read plus a write, and holds at the source level that user
+codegen touches a list's items only through the shared slot (80 tests; each
+new rule was mutation-tested red). `tests/test_semantics_vs_cpython.py`
+pins in-range negative reads, writes, and augmented assignments plus five
+out-of-range panics against CPython, accepted on all six planes.
+
+Closed all 96 open bug cells on the C backend (`selfhost/ir2c.si`): 67 now
+behave like CPython, 28 became loud compile-time rejections, and 1 remains
+the documented ASCII-only `upper()`/`lower()` boundary shared by all planes.
+`ir2c` went from 1 TIMEOUT / 12 CRASH / 11 SILENT / 13 DIFF / 59 BADCODE to
+0 / 0 / 0 / 1 / 0 across the 302-probe battery. That makes it safe on the
+battery, not complete: it still refuses 134 of the 245 valid battery
+programs, and the battery is the only evidence, so a construct no probe
+covers is not guaranteed to be rejected.
+
+Root-cause fixes on the C backend: `pstr_of` dereferenced a null `s` for
+list boxes and `box_te` wrapped raw `list[int]`/`list[float]` words as `PObj*` pointers
 (SIGSEGV); the runtime prelude stripper deleted the `PObj` family whenever a
 program only used `plist(` (`call to undeclared function 'plist'`);
 `DDICT`/`DLIT` helper names were minted before recursing into nested literals
@@ -25,13 +54,14 @@ instead of the deciding operand; `if_expr` with unlike branch types produced
 invalid C; `isinstance(x, (T1, T2))` only tested the second tuple element;
 tuples shared the list tag; `match` or-patterns were silently treated as
 wildcards; unannotated functions that fell off the end returned garbage
-instead of `None`. Everything ir2c does not support is now a loud
-`ValueError("ir2c: ...")` (kwargs binding with duplicate/missing/unexpected
-checks, call arity, undeclared names, read-before-assignment, type-changing
-rebinds, loop-variable type conflicts, method receiver types, nested dict
-literals, wrong-typed arguments) instead of `te("0", "int")` or C that fails
-to compile. `tools/probe_battery_baseline.json` now records 134 ir2c loud
-rejects with reasons and no open bugs on any of the six planes.
+instead of `None`. The paths behind the 28 rejections now fail at compile
+time with `ValueError("ir2c: ...")` (kwargs binding with
+duplicate/missing/unexpected checks, call arity, undeclared names,
+read-before-assignment, type-changing rebinds, loop-variable type conflicts,
+method receiver types, nested dict literals, wrong-typed arguments) instead
+of emitting `te("0", "int")` or C that fails to compile.
+`tools/probe_battery_baseline.json` records those 134 ir2c rejects with
+their reasons; no plane has an open bug cell in the battery.
 
 Hoisted all 17 user-codegen mid-block `alloca` sites across
 `silu/typed_codegen.py`, `silu/typed_expr.py`, and `silu/typed_call.py`

@@ -1718,19 +1718,102 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
-- [x] **ir2c（C 后端）OPEN BUG 全清零（2026-12-04）**：302 探针电池上
-  `ir2c` 由 1 TIMEOUT / 12 CRASH / 11 SILENT / 13 DIFF / 59 BADCODE 清至
-  这五类全 0（仅余五平面共有的文档化 ASCII 大小写边界 1 格 DIFF），
-  **六平面全部 0 OPEN BUG**。根因级修复：`pstr_of` 对 list 盒子解引用空
-  `s`、`box_te` 把 `list:int`/`list:float` 裸字当 `PObj*`；运行时裁剪
-  漏探针导致 `plist` 被删；`DDICT`/`DLIT` 取号早于递归（嵌套重定义）；
-  `list_get/set`、`dict_get`、`silu_fdiv`、`ipow_i` 缺边界/缺键/除零/幂
-  检查；`str_slice` 忽略 step；`for c in s` 未快照；`range` 无 arity/
-  step；字典边迭代边改无检测；`dict[K,float]` 读回裸位；`and`/`or` 恒
-  返回 bool；`isinstance` 元组只测第二个；tuple 与 list 共用 tag；无注解
-  函数落空返回垃圾。**不支持的构造现在全部响亮 `ValueError("ir2c: ...")`**
-  （kwargs 绑定校验、调用实参个数、未声明名、先读后写、异类重绑、循环
-  变量类型冲突、方法接收者类型），`te("0", "int")` 兜底清零。
+- [ ] **读取"可能未赋值"的局部变量——主编译器整类静默错误
+  （2026-12-04 实测，最高优先）**：`def f(c: bool) -> int:`
+  `    if c:` `        x = 1` `    return x` 这类程序，interpret 平面与
+  CPython 一致（UnboundLocalError），而 **siluc / pybuild / siluc1 /
+  rust / ir2c 五个编译平面：int/float 局部打印垃圾值且退出码 0
+  （SILENT），str 局部直接 SIGTRAP/SIGSEGV（CRASH）**；"for 可能不进
+  循环"、"break 跳出后才赋值"、"while 不进入"、"带注解再条件赋值"
+  四个变体同样错。这是"五平面彼此一致、集体偏离 CPython"的典型：根因
+  = 局部槽是未初始化 alloca，语言没有定值分析。候选根治：定值分析
+  （definite assignment，IR 语句树上做数据流）+ 对"可能未绑定"的局部
+  发 i1 绑定标志（入口块 alloca），不可证明已赋值的读取点先查标志再
+  panic `UnboundLocalError`；定值完整的程序输出字节不变。四个实现
+  同步：py 发射器、flat 孪生（自动）、rs（逐字节镜像）、ir2c。
+  **先量再做**：统计 selfhost/ 与 benchmarks/ 源码里此类读取的数量，
+  决定能否用编译期拒绝替代运行期检查。
+- [ ] **ir2c 电池外缺口（2026-12-04 实测，30 个电池外形状一次性探针）**：
+  ①`for i, v in enumerate(动态列表)` **打印错答案**（DIFF：应为 `0 a`
+  实得空行）——静默错误，先修；②`a = [1]; a += [2]` 与
+  `d.setdefault('k', s)` **生成编不过的 C**（BADCODE）；③条件赋值后读取
+  → BADCODE（随上一条定值分析一并解决，至少先响亮）；④响亮拒绝但属
+  常见写法的：`list + list`、`list * n`、链式比较 `1 < x < 10`、
+  `'a' < 'b' < 'c'`、typed list 切片、嵌套 dict 值——按根治优先度排。
+  **子代理只读审计报告、尚未复核**：ir2c 类字段默认值/`__init__` 未
+  拒绝/未知字段静默按 int、参数类型推断靠 `name[...]` 启发式、
+  `box_te` 对类类型值静默返回 `pnil()`、kwargs 实参按形参序而非源码序
+  求值；`tools/siluc_main.c` `try_forward` 1 字节堆越界写 + 两个无界
+  栈缓冲 + `read_all` 负长度；`selfhost/ir_vm.si` and/or/not/print 栈
+  失衡；`selfhost/wasm_backend.si` 负数解析、`$str_slice4`、for 内
+  `continue`；`silu_fe.si` 分隔符缺 `TokKind.OP` 检查、菱形导入栈污染、
+  `import as` 别名丢弃；`silu/importer.py` `_reject_unsupported_subset`
+  黑名单式（try/with/starred 被静默执行）；解释器 starred 实参取值错、
+  `"abc".upper` 崩、导入覆盖顶层名；`silu/silu_ir_to_llvm.py` 7 处块中
+  alloca + 未知 op 静默丢弃；`silu/typed_call.py:479` 实参静默截断、
+  `int(xs)`/`float(xs)`/`len(None)` 静默 0。**处置原则**：逐条用六平面
+  探针复现后再动手（AGENTS.md 已有先例：审计报告的"语言级 bug"有误报）。
+- [x] **类型化列表下标：全部访问路径双侧边界检查（2026-12-04）**：
+  ①`silu/typed_codegen.py` 八处手写列表下标检查，三处双侧、五处只测
+  `adj < len`（`rawlist_get`、`rawlist_set`、`rawlist_str_set`、内联元素
+  读、内联元素写）。负下标先加长度再判界，`xs: list[int] = [1, 2, 3]`
+  上 `print(xs[-100])` 变成 `-97 < 3` 成立，pybuild / siluc1 / rust 读到
+  数组前的一个字（pybuild 实测打印 `6816471072`，退出码 0），
+  `xs[-100] = 7` 写到列表之外。②**第九条路径 `l[i] += v` 完全没有检查
+  也没有负下标归一化**（子代理 4 审计发现，探针复现）：
+  `li[-1] += 10; li[-3] *= 2` 在 siluc / pybuild / siluc1 / rust 上**合法
+  代码写坏数组之前的堆内存**、列表原样不变（DIFF），越界时 SILENT。
+  根治：八处检查统一走 `PyobjRuntimeMixin._index_in_range`
+  （`0 <= adj < len`），三处内联访问（读/写/读改写）统一走
+  `TypedCodegen._inline_list_slot`（归一化 + 双侧检查 + panic 块，
+  `<tag>_ok`/`<tag>_err`）；rs 镜像 `FnB::index_in_range` +
+  `FnB::list_slot`，并补上 int 列表 `*=`（`checked_mul`，对齐 py 平面）；
+  前缀 485,532→485,733B。重构本身对语料字节中性：32 个语料文件里只有
+  含 `l[i] += v` 的 jsonparse×2 + nbody 变了，其余 29 个逐字节不变。
+  门禁（`tests/test_ir_invariants.py` 80 项，每条新规则都做了变异验证
+  ——把旧的无检查路径与"共享入口之外再手写一份检查"两种变异分别放
+  回去，各自变红）：(a) 读语料 `.ll`，要求每个进入列表下标 panic 块的
+  分支同时有下界与上界；(b) `l[i] += v` 相对不含它的同一函数恰好多
+  3 处检查（右值读 + 自身槽；多一处说明绕过了共享入口）；(c) 源码级
+  AST 守卫——`TypedCodegen` 里对 items 数组的 `gep` 只允许出现在调用
+  `_inline_list_slot` 的函数里，白名单仅 `_convert_rawlist_for_loop`
+  （循环计数器受 cond 块约束）。`tests/test_semantics_vs_cpython.py`
+  钉 2 枚在界内（负下标读写 / 增强赋值）+ 5 枚越界 panic，六平面全部
+  接受（电池 309×6=1,854 格 0 findings）。**提交前完整 `tools/gates.sh`
+  全绿**：ruff、ir 33/33×2、ll 32/32×2（含 verifier）、前缀快照、电池、
+  pytest **2,049 通过 / 2 跳过**（18 分 21 秒，含 `test_repr_equivalence`
+  与两层真 ASan）、CI——同时补上了 c4c7ada 缺的全量验证。门禁期间
+  `~/Library/Logs/DiagnosticReports/` 新增 4 份报告，逐份核对：3 份是
+  我同时跑的审计复核探针（`rawstr_to_pystr` 空指针 / `rawlist_len`
+  空指针 / SIGTRAP，见下方未勾项），1 份是 ASan 门禁的故意对照，无
+  不明崩溃。**检测器的坑**：按"分支所在
+  块名"找 `aug_` 会漏——guard 分支总是落在**前一个**块里；数量要按
+  "加了语句之后多出几处"来量，不能按块名。**清理项**：运行时
+  `rawlist_str_ptr`（无检查的裸元素访问）全仓无调用者，是前缀里的死
+  函数，待删（改前缀需重钉，另起提交）。
+- [x] **ir2c（C 后端）电池内 OPEN BUG 格清零（2026-12-04，c4c7ada）**：
+  302 探针电池上原 96 个 bug 格的去向——**67 格修到与 CPython 一致，
+  28 格改为编译期响亮拒绝 `ValueError("ir2c: ...")`（程序仍不能跑，
+  但说明原因），1 格留作文档化 ASCII 大小写边界**；`ir2c` 由 1 TIMEOUT /
+  12 CRASH / 11 SILENT / 13 DIFF / 59 BADCODE 到 0/0/0/1/0，电池内六平面
+  0 OPEN BUG。**"电池内安全"不等于"完备"**：245 个合法电池程序里 ir2c
+  仍拒绝 134 个；电池是唯一证据，电池之外当天即实测到反例（见上方
+  未勾项），"不支持的构造全部响亮"的说法**不成立，已从 CHANGELOG 撤回**。
+  根因级修复：`pstr_of` 对 list 盒子解引用空 `s`、`box_te` 把
+  `list:int`/`list:float` 裸字当 `PObj*`；运行时裁剪漏探针导致 `plist`
+  被删；`DDICT`/`DLIT` 取号早于递归（嵌套重定义）；`list_get/set`、
+  `dict_get`、`silu_fdiv`、`ipow_i` 缺边界/缺键/除零/幂检查；
+  `str_slice` 忽略 step；`for c in s` 未快照；`range` 无 arity/step；
+  字典边迭代边改无检测；`dict[K,float]` 读回裸位；`and`/`or` 恒返回
+  bool；`isinstance` 元组只测第二个；tuple 与 list 共用 tag；无注解
+  函数落空返回垃圾。**该提交只跑了 `--no-pytest` + 334 项定向 pytest，
+  没跑 `test_repr_equivalence.py` / `test_asan_runtime.py` / 全量
+  pytest**——由下一个提交的完整 `tools/gates.sh` 补上（结果见
+  "类型化列表下标"条的下一行）。**教训**：①"0 OPEN BUG"只对电池
+  覆盖的形状成立，写结论时必须带上限定词；②一次性的 30 个电池外探针
+  就打出 1 个错答案 + 3 个坏 C——每轮修完都要拿没进电池的常见写法
+  再探一遍，并把打中的形状补进电池；③基线重写顺带改写了 106 条既有
+  REJECT 的 `why` 前缀（内容未变，纯噪音 diff）。
 - [x] **用户函数循环内 `alloca` 全面清零（2026-12-04）**：
   实证 `while` 循环体内 1e6 次 `int("42")` 因 `ival` 出参逃逸进调用、
   优化器无法消除而在 `silu build`（`-O2`）与 `siluc1`（`-O0`/`-O1`/`-O2`）

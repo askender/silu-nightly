@@ -239,13 +239,19 @@ def _non_entry_allocas(ll_text, runtime_names):
     return out
 
 
+@pytest.fixture(scope="module")
+def corpus_ll():
+    """The whole .ll corpus through the Python converter, converted once
+    for every structural gate below."""
+    return {rel: _user_ll(open(os.path.join(REPO, rel)).read())
+            for rel in dh.CORPUS_LL}
+
+
 @pytest.mark.parametrize("rel", dh.CORPUS_LL, ids=dh.CORPUS_LL)
-def test_corpus_user_functions_keep_allocas_in_entry(runtime_names, rel):
+def test_corpus_user_functions_keep_allocas_in_entry(runtime_names, corpus_ll, rel):
     """The whole .ll corpus: no alloca outside an entry block. 123 sat in
     loop bodies before the hoist (100 sc_result, 22 iter_idx, 1 riter_idx)."""
-    with open(os.path.join(REPO, rel)) as h:
-        ll = _user_ll(h.read())
-    assert not _non_entry_allocas(ll, runtime_names)
+    assert not _non_entry_allocas(corpus_ll[rel], runtime_names)
 
 
 # every construct that owns a loop slot, nested inside another loop (where
@@ -362,3 +368,170 @@ def test_user_codegen_allocates_only_in_entry_block(rel, allowed):
     assert not stray, (
         f"{rel}: {stray} allocate mid-block; inside a loop that grows "
         "the stack per iteration - allocate through _entry_alloca")
+
+
+# --- every list-index check tests BOTH bounds -----------------------------
+# The same bounds check was hand-written eight times; three tested
+# `0 <= adj < len`, five tested only `adj < len`. An index below -len adjusts
+# to a negative effective index, passed the one-sided check, and read or
+# wrote memory before the list's items (list[int] printed heap words; the
+# write was silent). A ninth path, `l[i] += v`, had no check and no
+# negative-index normalisation at all: `l[-1] += v` wrote in front of the
+# array on valid code. One helper (_index_in_range) owns the rule and one
+# (_inline_list_slot) every inline access. This gate reads the IR itself: a
+# branch into a list IndexError panic block must test a lower AND an upper
+# bound of the same register. The source-level gate below keeps the next
+# inline access from bypassing the shared slot.
+
+def _list_index_guards(ll_text):
+    """[(fn::block, tests_both_bounds)] for every conditional branch
+    whose true or false edge leads to a list IndexError panic block."""
+    out = []
+    for fname, blocks in _parse_functions(ll_text):
+        defs, body = {}, {}
+        for lbl, lines in blocks:
+            body[lbl] = [ln.strip() for ln in lines if ln.strip()]
+            for ln in body[lbl]:
+                m = re.match(r'%"([^"]+)" = (.+)$', ln)
+                if m:
+                    defs[m.group(1)] = m.group(2)
+        # the panic block, and pass-through blocks that only branch to it
+        # (string globals are content-addressed: ":" is _3a_, " " is _20)
+        panic = {lbl for lbl, lines in body.items()
+                 if any(re.search(r'@"silu_panic"\(', ln) for ln in lines)
+                 and any(re.search(r'@"str\.IndexError_3a_20list_(20assignment_)?'
+                                   r'20index_20out_20of_20range"', ln)
+                         for ln in lines)}
+        grew = True
+        while grew:
+            grew = False
+            for lbl, lines in body.items():
+                m = (re.fullmatch(r'br label %"([^"]+)"', lines[-1])
+                     if lbl not in panic and lines else None)
+                if m and m.group(1) in panic:
+                    panic.add(lbl)
+                    grew = True
+        for lbl, lines in body.items():
+            m = (re.fullmatch(
+                r'br i1 %"([^"]+)", label %"([^"]+)", label %"([^"]+)"',
+                lines[-1]) if lines else None)
+            if not m or not (m.group(2) in panic or m.group(3) in panic):
+                continue
+            parts = [defs.get(m.group(1), "")]
+            both = re.fullmatch(r'and i1 %"([^"]+)", %"([^"]+)"', parts[0])
+            if both:
+                parts = [defs.get(both.group(1), ""), defs.get(both.group(2), "")]
+            low = any(re.match(r'icmp (sge|uge) i64 %"[^"]+", 0$', p)
+                      or re.match(r'icmp ult i64 %"[^"]+", ', p) for p in parts)
+            high = any(re.match(r'icmp slt i64 %"[^"]+", ', p) for p in parts)
+            out.append((f"{fname}::{lbl}", bool(low and high)))
+    return out
+
+
+# inline typed-list reads, writes and read-modify-writes (int, float and
+# instance elements): the three user-codegen sites, distinct from the
+# runtime helpers
+LIST_INDEX_SHAPES = """\
+class Tok:
+    kind: int
+
+def shapes(i: int) -> int:
+    xs: list[int] = [1, 2, 3]
+    lf: list[float] = [1.5, 2.5]
+    ts: list[Tok] = [Tok(1), Tok(2)]
+    xs[-3] = xs[i] + xs[-1]
+    lf[i] = lf[-2] + lf[i]
+    ts[-1].kind = ts[i].kind
+    return xs[5] + ts[0].kind
+
+print(shapes(1))
+"""
+
+# the same function plus two read-modify-writes: `xs[-1] += xs[i]` checks
+# its right-hand side read and its own slot, `lf[-2] *= 2.0` one slot
+LIST_INDEX_AUG_SHAPES = LIST_INDEX_SHAPES.replace(
+    "    return xs[5]", "    xs[-1] += xs[i]\n    lf[-2] *= 2.0\n    return xs[5]")
+
+
+def test_runtime_list_index_checks_test_both_bounds(runtime_ir):
+    guards = _list_index_guards(runtime_ir)
+    assert len(guards) >= 8, "runtime lost its list bounds checks?"
+    assert not [g for g, ok in guards if not ok], [g for g, ok in guards if not ok]
+
+
+@pytest.mark.parametrize("rel", dh.CORPUS_LL, ids=dh.CORPUS_LL)
+def test_corpus_list_index_checks_test_both_bounds(corpus_ll, rel):
+    assert not [g for g, ok in _list_index_guards(corpus_ll[rel]) if not ok]
+
+
+def test_inline_list_index_checks_test_both_bounds():
+    guards = _list_index_guards(_user_ll(LIST_INDEX_SHAPES))
+    inline = [g for g, _ in guards if g.startswith("shapes::")]
+    # xs[i], xs[-1], lf[-2], lf[i], ts[i] reads; xs[-3], lf[i], ts[-1]
+    # writes
+    assert len(inline) >= 8, f"shape program lost its inline checks: {inline}"
+    assert not [g for g, ok in guards if not ok], [g for g, ok in guards if not ok]
+
+
+def test_aug_assign_on_a_typed_list_is_checked_like_a_read_and_a_write():
+    # `l[i] += v` used to gep the raw index: no check, and a negative index
+    # wrote in front of the array. It must add exactly the checks of the
+    # read it performs (right-hand side, then its own element) - no more
+    # (a duplicated guard would mean the shared slot is bypassed in part)
+    # and no fewer.
+    base = _list_index_guards(_user_ll(LIST_INDEX_SHAPES))
+    with_aug = _list_index_guards(_user_ll(LIST_INDEX_AUG_SHAPES))
+    added = len(with_aug) - len(base)
+    assert added == 3, f"l[i] += v added {added} checks, expected 3"
+    assert not [g for g, ok in with_aug if not ok], [g for g, ok in with_aug if not ok]
+
+
+# user code that addressing a typed list's items directly, without the
+# checked slot: function -> why it is still safe
+DIRECT_ITEM_ACCESS = {
+    "_convert_rawlist_for_loop":
+        "the index is the loop counter, bounded by the cond block "
+        "(index < rawlist_len) on every iteration",
+}
+
+
+def _item_access_owners(path):
+    """{method of TypedCodegen: (geps into the items array, uses
+    _inline_list_slot)}"""
+    with open(path) as h:
+        tree = ast.parse(h.read())
+    out = {}
+    for cls in tree.body:
+        if not (isinstance(cls, ast.ClassDef) and cls.name == "TypedCodegen"):
+            continue
+        for fn in cls.body:
+            if not isinstance(fn, ast.FunctionDef):
+                continue
+            geps, via_slot = 0, False
+            for node in ast.walk(fn):
+                if not (isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Attribute)):
+                    continue
+                first = node.args[0] if node.args else None
+                if (node.func.attr == "gep" and isinstance(first, ast.Name)
+                        and first.id.startswith("items")):
+                    geps += 1
+                via_slot = via_slot or node.func.attr == "_inline_list_slot"
+            if geps:
+                out[fn.name] = (geps, via_slot)
+    return out
+
+
+def test_user_codegen_touches_list_items_only_through_the_checked_slot():
+    # the runtime emitters (_emit*/_create* and the join helper) build the
+    # library functions that own their own loop bounds
+    def runtime(fn):
+        return fn.startswith(("_emit", "_create", "_join_item"))
+
+    stray = {fn: n for fn, (n, via_slot) in
+             _item_access_owners(os.path.join(REPO, "silu/typed_codegen.py")).items()
+             if not via_slot and not runtime(fn) and fn not in DIRECT_ITEM_ACCESS}
+    assert not stray, (
+        f"{stray} address a typed list's items directly; an unchecked gep "
+        "with the raw index is how `l[-1] += v` wrote in front of the array "
+        "- go through _inline_list_slot")

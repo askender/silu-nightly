@@ -446,6 +446,18 @@ MATCH_CPYTHON = [
     ("long_loop_int_parse_stack",
      'total = 0\ni = 0\nwhile i < 2000000:\n'
      '    total = total + int("42")\n    i = i + 1\nprint(total, i)\n'),
+    # negative indices that ARE in range keep working on both sides of
+    # the two-sided typed-list bounds check (read and write, int and float)
+    ("typed_list_negative_indices_in_range",
+     'xs: list[int] = [10, 20, 30]\nlf: list[float] = [1.5, 2.5]\n'
+     'xs[-1] = 99\nlf[-2] = lf[-2] + 1\n'
+     'print(xs[-3], xs[-1], xs[0], lf[-2], lf[-1])\n'),
+    # l[i] += v used to address the raw index: l[-1] += v wrote in front
+    # of the array and left the list unchanged
+    ("typed_list_aug_assign_negative_index",
+     'li: list[int] = [1, 2, 3]\nlf: list[float] = [1.5, 2.5]\n'
+     'li[-1] += 10\nli[-3] *= 2\nlf[-2] += 0.25\n'
+     'print(li[0], li[1], li[2], lf[0], lf[1])\n'),
 ]
 
 # CPython has no implicit record constructor, so these Silu programs are
@@ -570,6 +582,25 @@ MUST_PANIC = [
      'print("before")\nprint(0.0 ** -1.0)\n', "before\n", "ZeroDivisionError"),
     ("float_pow_negative_fractional_panics",
      'print("before")\nprint((-2.0) ** 1.5)\n', "before\n", "ValueError"),
+    # --- a typed list checked only `adj < len`: an index below -len
+    # adjusts to a negative effective index and passed the check. It read
+    # heap words before the items (list[int] printed 6816471072) and the
+    # write stored outside the list, silently.
+    ("typed_list_negative_index_read_panics",
+     "li: list[int] = [1, 2]\nprint('before')\nprint(li[-3])\n",
+     "before\n", "IndexError"),
+    ("typed_list_negative_index_write_panics",
+     "li: list[int] = [1, 2]\nprint('before')\nli[-3] = 9\nprint('after')\n",
+     "before\n", "IndexError"),
+    ("typed_float_list_negative_index_read_panics",
+     "lf: list[float] = [1.0, 2.0]\nprint('before')\nprint(lf[-3])\n",
+     "before\n", "IndexError"),
+    ("typed_list_positive_index_read_panics",
+     "li: list[int] = [1, 2]\nprint('before')\nprint(li[5])\n",
+     "before\n", "IndexError"),
+    ("typed_list_aug_assign_out_of_range_panics",
+     "li: list[int] = [1, 2]\nprint('before')\nli[-3] += 1\nprint('after')\n",
+     "before\n", "IndexError"),
 ]
 
 # (id, source, text that must appear in the build error)
