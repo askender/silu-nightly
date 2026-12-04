@@ -297,6 +297,10 @@ def anno_type(anno: JValue) -> str:
             return "str"
         if nm == "object":
             return "obj"
+        if nm == "list":
+            return "obj"
+        if nm == "dict":
+            return "dict:any"
         if find_class(nm) is not None:
             return nm
         return "int"
@@ -392,6 +396,7 @@ class Gen:
     # may grow in place (`s = s + x`): any other left operand of a
     # concat is someone else's buffer and gets a fresh result
     str_inplace_ok: str
+    fn_assigned: list[str]
 
     def emit(self, line: str) -> int:
         pad: str = "    "
@@ -460,7 +465,9 @@ class Gen:
             return "p_truthy(" + a.text + ")"
         if a.ty == "str":
             return "((" + a.text + ")->cp != 0)"
-        if a.ty.startswith("list:") or a.ty == "list" or a.ty.startswith("dict:") or a.ty == "dict":
+        if a.ty.startswith("dict:") or a.ty == "dict":
+            return "((" + a.text + ")->cnt != 0)"
+        if a.ty.startswith("list:") or a.ty == "list":
             return "((" + a.text + ")->len != 0)"
         return a.text
 
@@ -476,10 +483,14 @@ class Gen:
             return "pbool(" + a.text + ")"
         if a.ty == "str":
             return "pstr(" + a.text + ")"
-        if a.ty == "list:str":
+        if a.ty == "list:str" or a.ty == "list":
             # static str lists carry raw Str* elements; box each one
             return "plist_strs(" + a.text + ")"
-        if a.ty.startswith("list:") or a.ty == "list":
+        if a.ty == "list:int" or a.ty == "list:bool":
+            return "plist_ints(" + a.text + ")"
+        if a.ty == "list:float":
+            return "plist_floats(" + a.text + ")"
+        if a.ty.startswith("list:"):
             return "plist(" + a.text + ")"
         if a.ty == "JValue" and find_class("JValue") is not None:
             return "pjv(" + a.text + ")"
@@ -504,6 +515,24 @@ class Gen:
         i: int = 0
         while i < len(self.names):
             if self.names[i] == name:
+                return True
+            i += 1
+        return False
+
+    def var_declared_any(self, name: str) -> bool:
+        if self.var_declared(name):
+            return True
+        i: int = 0
+        while i < len(self.g_names):
+            if self.g_names[i] == name:
+                return True
+            i += 1
+        return False
+
+    def in_fn_assigned(self, name: str) -> bool:
+        i: int = 0
+        while i < len(self.fn_assigned):
+            if self.fn_assigned[i] == name:
                 return True
             i += 1
         return False
@@ -592,6 +621,8 @@ class Gen:
     # ---- expressions ----
 
     def expr(self, node: JValue) -> TE:
+        inplace_tgt: str = self.str_inplace_ok
+        self.str_inplace_ok = ""
         t: str = tag(node)
         if t == "const":
             cv: JValue = elem(node, 1)
@@ -607,16 +638,20 @@ class Gen:
                 return te(self.lit(cv.s), "str")
             if cv.kind == JKind.NIL:
                 return te("0", "none")
-            return te("0", "int")
+            raise ValueError("ir2c: unsupported const kind")
         if t == "funcref":
             # a lifted lambda referenced by name; text carries the source
             # name (no C symbol prefix), type tags it as a function ref
             mangled: str = node.arr[1].s
             if find_func(mangled) is None:
-                return te("0", "int")
+                raise ValueError("ir2c: unknown function ref: " + mangled)
             return te(mangled, "func")
         if t == "name":
             nm: str = node.arr[1].s
+            if self.in_fn_assigned(nm) and not self.var_declared(nm):
+                raise ValueError("ir2c: local variable '" + nm + "' is read before it is assigned")
+            if not self.var_declared_any(nm):
+                raise ValueError("ir2c: name '" + nm + "' is not defined")
             return te("v_" + nm, self.var_type(nm))
         if t == "attribute":
             # enum member?
@@ -641,13 +676,29 @@ class Gen:
             base: TE = self.expr(node.arr[1])
             key: JValue = node.arr[2]
             if tag(key) == "slice":
+                has_lo: str = "0"
                 lo_s: str = "0"
                 if key.arr[1].kind != JKind.NIL:
+                    has_lo = "1"
                     lo_s = self.expr(key.arr[1]).text
-                hi_s: str = "(" + base.text + ")->cp"
+                has_hi: str = "0"
+                hi_s: str = "0"
                 if key.arr[2].kind != JKind.NIL:
+                    has_hi = "1"
                     hi_s = self.expr(key.arr[2]).text
-                return te("str_slice(" + base.text + ", " + lo_s + ", " + hi_s + ")", "str")
+                has_st: bool = len(key.arr) > 3 and key.arr[3].kind != JKind.NIL
+                st_s: str = "1"
+                if has_st:
+                    st_s = self.expr(key.arr[3]).text
+                if base.ty == "str":
+                    if not has_st:
+                        if has_hi == "0":
+                            hi_s = "(" + base.text + ")->cp"
+                        return te("str_slice(" + base.text + ", " + lo_s + ", " + hi_s + ")", "str")
+                    return te("str_slice_step(" + base.text + ", " + lo_s + ", " + has_lo + ", " + hi_s + ", " + has_hi + ", " + st_s + ")", "str")
+                if base.ty == "obj":
+                    return te("p_slice(" + base.text + ", " + lo_s + ", " + has_lo + ", " + hi_s + ", " + has_hi + ", " + st_s + ")", "obj")
+                raise ValueError("ir2c: unsupported slice on " + base.ty)
             idx: TE = self.expr(key)
             if base.ty == "str":
                 return te("str_at(" + base.text + ", " + idx.text + ")", "str")
@@ -670,12 +721,13 @@ class Gen:
                 # append or concat, corrupting the stored value)
                 return te("str_copy(dict_get_str(" + base.text + ", " + idx.text + "))", "str")
             if base.ty.startswith("dict:I"):
-                vt: str = "int"
                 if base.ty.endswith(":float"):
-                    vt = "float"
-                if vt == "float":
-                    return te("bits_f(dict_get(" + base.text + ", " + idx.text + "))", "float")
+                    return te("bits_f(dicti_get(" + base.text + ", " + idx.text + "))", "float")
+                if base.ty.endswith(":str"):
+                    return te("str_copy(dicti_get_str(" + base.text + ", " + idx.text + "))", "str")
                 return te("dicti_get(" + base.text + ", " + idx.text + ")", "int")
+            if base.ty == "dict:S:float":
+                return te("bits_f(dict_get(" + base.text + ", " + idx.text + "))", "float")
             if base.ty == "dict" or base.ty.startswith("dict:"):
                 return te("dict_get(" + base.text + ", " + idx.text + ")", "int")
             if base.ty.startswith("list:"):
@@ -703,14 +755,16 @@ class Gen:
             a: TE = self.expr(node.arr[1])
             b: TE = self.expr(node.arr[2])
             if t == "+" and a.ty == "str" and b.ty == "str":
-                # in place ONLY into the slot being reassigned. Any
-                # other left operand (another variable, a dict entry, a
-                # list element, a boxed str) is a borrowed buffer:
-                # `t = s + "d"` used to grow s itself and alias t to it
-                if a.text == "v_" + self.str_inplace_ok:
+                # in place ONLY for top-level `s = s + rhs` where rhs does
+                # not read `s` (otherwise `e = e + e[0:1] + e` or `s = s + s`
+                # would mutate `s` before reading the right operand)
+                inplace_names: list[str] = [inplace_tgt]
+                if inplace_tgt != "" and a.text == "v_" + inplace_tgt and not elem_refs_name(node.arr[2], inplace_names):
                     return te("str_add(" + a.text + ", " + b.text + ")", "str")
                 return te("str_concat(" + a.text + ", " + b.text + ")", "str")
             if t == "%" and a.ty == "str":
+                if b.ty != "int" and b.ty != "bool":
+                    raise ValueError("ir2c: unsupported str % formatting with " + b.ty)
                 return te("str_mod(" + a.text + ", " + b.text + ")", "str")
             if t == "|" or t == "&" or t == "^" or t == "<<" or t == ">>":
                 cop: str = t
@@ -760,15 +814,26 @@ class Gen:
                     return te("(" + na + " + " + nb + ")", "int")
                 ba: str = self.box_te(a)
                 bb: str = self.box_te(b)
-                return te("pconcat(" + ba + ", " + bb + ")", "obj")
+                return te("p_add(" + ba + ", " + bb + ")", "obj")
             op: str = t
             if op == "//":
-                if a.ty == "int" and b.ty == "int":
+                if (a.ty == "int" or a.ty == "bool") and (b.ty == "int" or b.ty == "bool"):
                     return te("silu_fdiv(" + a.text + ", " + b.text + ")", "int")
-                return te("((int64_t)((" + a.text + ") / (" + b.text + ")))", "int")
+                if (a.ty == "float" or a.ty == "int" or a.ty == "bool") and (b.ty == "float" or b.ty == "int" or b.ty == "bool"):
+                    return te("silu_ffdiv((double)(" + a.text + "), (double)(" + b.text + "))", "float")
+                raise ValueError("ir2c: unsupported // on " + a.ty + " and " + b.ty)
             if op == "/":
-                # Python truediv always goes through double
-                return te("(((double)(" + a.text + ")) / ((double)(" + b.text + ")))", "float")
+                if (a.ty == "float" or a.ty == "int" or a.ty == "bool") and (b.ty == "float" or b.ty == "int" or b.ty == "bool"):
+                    return te("silu_tdiv((double)(" + a.text + "), (double)(" + b.text + "))", "float")
+                raise ValueError("ir2c: unsupported / on " + a.ty + " and " + b.ty)
+            if op == "%":
+                if (a.ty == "int" or a.ty == "bool") and (b.ty == "int" or b.ty == "bool"):
+                    return te("silu_imod(" + a.text + ", " + b.text + ")", "int")
+                if (a.ty == "float" or a.ty == "int" or a.ty == "bool") and (b.ty == "float" or b.ty == "int" or b.ty == "bool"):
+                    return te("silu_fmod((double)(" + a.text + "), (double)(" + b.text + "))", "float")
+                raise ValueError("ir2c: unsupported % on " + a.ty + " and " + b.ty)
+            if not ((a.ty == "int" or a.ty == "float" or a.ty == "bool") and (b.ty == "int" or b.ty == "float" or b.ty == "bool")):
+                raise ValueError("ir2c: unsupported " + op + " on " + a.ty + " and " + b.ty)
             ty: str = "int"
             if a.ty == "float" or b.ty == "float":
                 ty = "float"
@@ -776,15 +841,10 @@ class Gen:
         if t == "<" or t == "<=" or t == ">" or t == ">=":
             a2: TE = self.expr(node.arr[1])
             b2: TE = self.expr(node.arr[2])
-            if a2.ty == "obj" or b2.ty == "obj":
-                # numeric view of a dynamic operand
-                ta2: str = a2.text
-                tb2: str = b2.text
-                if a2.ty == "obj":
-                    ta2 = "((int64_t)((" + a2.text + ")->i))"
-                if b2.ty == "obj":
-                    tb2 = "((int64_t)((" + b2.text + ")->i))"
-                return te("(" + ta2 + " " + t + " " + tb2 + ")", "bool")
+            if a2.ty == "obj" or b2.ty == "obj" or a2.ty.startswith("list") or b2.ty.startswith("list"):
+                ba2: str = self.box_te(a2)
+                bb2: str = self.box_te(b2)
+                return te("(p_cmp(" + ba2 + ", " + bb2 + ") " + t + " 0)", "bool")
             if a2.ty == "str" and b2.ty == "str":
                 # string ordering is lexicographic, never pointer order
                 return te("(str_cmp(" + a2.text + ", " + b2.text + ") " + t + " 0)", "bool")
@@ -801,42 +861,171 @@ class Gen:
                 ba3: str = self.box_te(a3)
                 bb3: str = self.box_te(b3)
                 return te("(p_eq(" + ba3 + ", " + bb3 + "))", "bool") if t == "==" else te("(!p_eq(" + ba3 + ", " + bb3 + "))", "bool")
+            if a3.ty.startswith("list") or b3.ty.startswith("list"):
+                if not (a3.ty.startswith("list") and b3.ty.startswith("list")):
+                    return te("0" if t == "==" else "1", "bool")
+                ba3l: str = self.box_te(a3)
+                bb3l: str = self.box_te(b3)
+                return te("(p_eq(" + ba3l + ", " + bb3l + "))", "bool") if t == "==" else te("(!p_eq(" + ba3l + ", " + bb3l + "))", "bool")
+            if (a3.ty == "dict" or a3.ty.startswith("dict:")) and (b3.ty == "dict" or b3.ty.startswith("dict:")):
+                deq: str = "dict_eq"
+                if a3.ty.startswith("dict:I") and b3.ty.startswith("dict:I"):
+                    if a3.ty.endswith(":str") and b3.ty.endswith(":str"):
+                        deq = "dicti_eq_str"
+                    elif a3.ty == b3.ty:
+                        deq = "dicti_eq"
+                    else:
+                        raise ValueError("ir2c: cannot compare " + a3.ty + " and " + b3.ty)
+                elif a3.ty.startswith("dict:I") or b3.ty.startswith("dict:I"):
+                    raise ValueError("ir2c: cannot compare " + a3.ty + " and " + b3.ty)
+                elif a3.ty == "dict:S:str" and b3.ty == "dict:S:str":
+                    deq = "dict_eq_str"
+                elif (a3.ty == "dict:obj" or a3.ty == "dict:S:obj") and (b3.ty == "dict:obj" or b3.ty == "dict:S:obj"):
+                    deq = "dict_eq_obj"
+                elif a3.ty == b3.ty or a3.ty == "dict" or b3.ty == "dict":
+                    deq = "dict_eq"
+                else:
+                    raise ValueError("ir2c: cannot compare " + a3.ty + " and " + b3.ty)
+                dc_call: str = deq + "(" + a3.text + ", " + b3.text + ")"
+                if t == "!=":
+                    dc_call = "(!" + dc_call + ")"
+                return te("(" + dc_call + ")", "bool")
             if a3.ty == "str" and b3.ty == "str":
                 fn: str = "str_eq"
                 if t == "!=":
                     fn = "str_ne"
                 return te(fn + "(" + a3.text + ", " + b3.text + ")", "bool")
             return te("(" + a3.text + " " + t + " " + b3.text + ")", "bool")
-        if t == "and":
-            return te("(" + self.expr(node.arr[1]).text + " && " + self.and_rest(node) + ")", "bool")
-        if t == "or":
-            return te("(" + self.expr(node.arr[1]).text + " || " + self.or_rest(node) + ")", "bool")
+        if t == "and" or t == "or":
+            n_sc: int = len(node.arr) - 1
+            sc_tes: list[TE] = []
+            si: int = 1
+            all_bool_sc: bool = True
+            same_ty_sc: str = ""
+            while si <= n_sc:
+                sv: TE = self.expr(node.arr[si])
+                sc_tes.append(sv)
+                if sv.ty != "bool":
+                    all_bool_sc = False
+                if same_ty_sc == "":
+                    same_ty_sc = sv.ty
+                elif same_ty_sc != sv.ty:
+                    same_ty_sc = "mixed"
+                si += 1
+            if all_bool_sc:
+                op_sc: str = " && " if t == "and" else " || "
+                acc_sc: str = sc_tes[0].text
+                si = 1
+                while si < len(sc_tes):
+                    acc_sc = acc_sc + op_sc + sc_tes[si].text
+                    si += 1
+                return te("(" + acc_sc + ")", "bool")
+            if same_ty_sc != "mixed" and same_ty_sc != "none":
+                # fold right-to-left with GNU statement-expr so each operand
+                # evaluates once and returns the deciding operand verbatim
+                res_sc: str = sc_tes[len(sc_tes) - 1].text
+                ct_sc: str = cty(same_ty_sc)
+                si = len(sc_tes) - 2
+                while si >= 0:
+                    lv_sc: TE = sc_tes[si]
+                    c_sc: str = self.cond_text(te("_sc", same_ty_sc))
+                    if t == "and":
+                        res_sc = "({ " + ct_sc + " _sc = (" + lv_sc.text + "); " + c_sc + " ? (" + res_sc + ") : _sc; })"
+                    else:
+                        res_sc = "({ " + ct_sc + " _sc = (" + lv_sc.text + "); " + c_sc + " ? _sc : (" + res_sc + "); })"
+                    si -= 1
+                return te(res_sc, same_ty_sc)
+            # heterogeneous operands: box to PObj*
+            res_b: str = self.box_te(sc_tes[len(sc_tes) - 1])
+            si = len(sc_tes) - 2
+            while si >= 0:
+                lv_b: str = self.box_te(sc_tes[si])
+                if t == "and":
+                    res_b = "({ PObj* _sc = (" + lv_b + "); p_truthy(_sc) ? (" + res_b + ") : _sc; })"
+                else:
+                    res_b = "({ PObj* _sc = (" + lv_b + "); p_truthy(_sc) ? _sc : (" + res_b + "); })"
+                si -= 1
+            return te(res_b, "obj")
         if t == "not":
-            return te("(!" + self.expr(node.arr[1]).text + ")", "bool")
+            na: TE = self.expr(node.arr[1])
+            return te("(!" + self.cond_text(na) + ")", "bool")
         if t == "is" or t == "is not":
             a4: TE = self.expr(node.arr[1])
             rhs: JValue = node.arr[2]
             op2: str = "=="
             if t == "is not":
                 op2 = "!="
+            rhs_is_none: bool = rhs.kind == JKind.NIL
+            if not rhs_is_none and rhs.kind == JKind.ARR and len(rhs.arr) >= 2 and tag(rhs) == "const" and rhs.arr[1].kind == JKind.NIL:
+                rhs_is_none = True
             if a4.ty == "obj":
                 # identity on PObj tags; None rides as ("const", None)
-                rhs_none2: bool = rhs.kind == JKind.NIL
-                if not rhs_none2 and rhs.kind == JKind.ARR and len(rhs.arr) >= 2 and tag(rhs) == "const" and rhs.arr[1].kind == JKind.NIL:
-                    rhs_none2 = True
-                if rhs_none2:
+                if rhs_is_none:
                     body_is: str = "p_is(" + a4.text + ", 0)"
-                elif rhs.kind == JKind.ARR and len(rhs.arr) >= 2 and tag(rhs) == "const" and rhs.arr[1].n == 1 and (rhs.arr[1].kind == JKind.NUM or rhs.arr[1].kind == JKind.BOOL):
-                    body_is = "(p_is(" + a4.text + ", 3) && (" + a4.text + ")->i)"
-                elif rhs.kind == JKind.ARR and len(rhs.arr) >= 2 and tag(rhs) == "const" and (rhs.arr[1].kind == JKind.NUM or rhs.arr[1].kind == JKind.BOOL):
-                    body_is = "(p_is(" + a4.text + ", 3) && !(" + a4.text + ")->i)"
+                elif rhs.kind == JKind.ARR and len(rhs.arr) >= 2 and tag(rhs) == "const" and rhs.arr[1].kind == JKind.BOOL:
+                    if rhs.arr[1].n == 1:
+                        body_is = "(p_is(" + a4.text + ", 3) && (" + a4.text + ")->i)"
+                    else:
+                        body_is = "(p_is(" + a4.text + ", 3) && !(" + a4.text + ")->i)"
                 else:
-                    body_is = "p_is(" + a4.text + ", 3)"
+                    r4: TE = self.expr(rhs)
+                    if r4.ty == "obj":
+                        body_is = "((" + a4.text + ") == (" + r4.text + "))"
+                    else:
+                        body_is = "0"
                 if t == "is not":
                     body_is = "(!" + body_is + ")"
                 return te("(" + body_is + ")", "bool")
-            return te("(" + a4.text + " " + op2 + " 0)", "bool")
-        if t == "list" or t == "tuple":
+            if rhs_is_none:
+                if a4.ty == "none":
+                    return te("1" if t == "is" else "0", "bool")
+                if a4.ty == "int" or a4.ty == "float" or a4.ty == "bool" or a4.ty == "str" or a4.ty.startswith("list") or a4.ty.startswith("dict"):
+                    return te("0" if t == "is" else "1", "bool")
+                return te("(" + a4.text + " " + op2 + " 0)", "bool")
+            r4b: TE = self.expr(rhs)
+            if a4.ty == "none" and r4b.ty == "none":
+                return te("1" if t == "is" else "0", "bool")
+            if a4.ty != r4b.ty:
+                return te("0" if t == "is" else "1", "bool")
+            return te("((" + a4.text + ") " + op2 + " (" + r4b.text + "))", "bool")
+        if t == "tuple":
+            # tuples always carry PObj tag 6 (distinct from list tag 5 so
+            # isinstance(t, tuple), (1, 2) == [1, 2], and repr(...) match CPython)
+            twrap: JValue = elem(node, 1)
+            tn_e: int = 0
+            if twrap.kind == JKind.ARR:
+                tn_e = len(twrap.arr)
+            if tn_e == 0:
+                return te("ptuple(list_new())", "obj")
+            targs_s: str = ""
+            tk: int = 0
+            while tk < tn_e:
+                tev: TE = self.expr(elem(twrap, tk))
+                tone: str = self.box_te(tev)
+                if targs_s == "":
+                    targs_s = tone
+                else:
+                    targs_s = targs_s + ", " + tone
+                tk += 1
+            tname: str = "DTUP" + self.show_int(len(self.litlists))
+            tbody: list[str] = []
+            tpsig: str = "static PObj* " + tname + "("
+            tk2: int = 0
+            while tk2 < tn_e:
+                if tk2 > 0:
+                    tpsig = tpsig + ", "
+                tpsig = tpsig + "PObj* a" + self.show_int(tk2)
+                tk2 += 1
+            tpsig = tpsig + ")"
+            tbody.append(tpsig + " { List* l = list_new();")
+            tk3: int = 0
+            while tk3 < tn_e:
+                tbody.append("    list_push(l, (int64_t)a" + self.show_int(tk3) + ");")
+                tk3 += 1
+            tbody.append("    return ptuple(l); }")
+            self.litlists.append("\n".join(tbody))
+            return te(tname + "(" + targs_s + ")", "obj")
+        if t == "list":
             # elements ride in a wrapping array: [op, [e1, e2, ...]]
             wrap: JValue = elem(node, 1)
             n_e: int = 0
@@ -890,6 +1079,33 @@ class Gen:
                 if elem_refs_name(elem(wrap, k6), self.names):
                     refs_local = True
                 k6 += 1
+            if hom_ty != "" and hom_ty != "mixed" and find_class(hom_ty) is not None:
+                # homogeneous list[Class]: preserve raw Class* pointers in List*
+                cname_l: str = "CLIT" + self.show_int(len(self.litlists))
+                cbody_l: list[str] = []
+                cpsig: str = "static List* " + cname_l + "("
+                ck: int = 0
+                while ck < n_e:
+                    if ck > 0:
+                        cpsig = cpsig + ", "
+                    cpsig = cpsig + "void* a" + self.show_int(ck)
+                    ck += 1
+                cpsig = cpsig + ")"
+                cbody_l.append(cpsig + " { List* l = list_new();")
+                ck2: int = 0
+                while ck2 < n_e:
+                    cbody_l.append("    list_push(l, (int64_t)(intptr_t)a" + self.show_int(ck2) + ");")
+                    ck2 += 1
+                cbody_l.append("    return l; }")
+                self.litlists.append("\n".join(cbody_l))
+                cargs: str = ""
+                ck3: int = 0
+                while ck3 < n_e:
+                    if ck3 > 0:
+                        cargs = cargs + ", "
+                    cargs = cargs + tes[ck3].text
+                    ck3 += 1
+                return te(cname_l + "(" + cargs + ")", "list:" + hom_ty)
             if (hom_ty == "float" or hom_ty == "int" or hom_ty == "str") and not refs_local:
                 fname2: str = "LITL" + self.show_int(len(self.litlists))
                 body2: list[str] = []
@@ -907,8 +1123,17 @@ class Gen:
                 return te(fname2 + "()", "list:" + hom_ty)
             if not all_const or (not all_str and not all_int and not all_float):
                 # mixed or non-str constants (["const", None]): every
-                # element must box into a PObj - the static LITL path
-                # would push raw Str*/int words
+                # element must box into a PObj - compute args first so
+                # nested DLIT helpers never collide on len(self.litlists)
+                args_s: str = ""
+                k4: int = 0
+                while k4 < n_e:
+                    one: str = self.box_te(tes[k4])
+                    if args_s == "":
+                        args_s = one
+                    else:
+                        args_s = args_s + ", " + one
+                    k4 += 1
                 dname: str = "DLIT" + self.show_int(len(self.litlists))
                 dbody: list[str] = []
                 psig: str = "static PObj* " + dname + "("
@@ -928,16 +1153,6 @@ class Gen:
                     k3 += 1
                 dbody.append("    return plist(l); }")
                 self.litlists.append("\n".join(dbody))
-                args_s: str = ""
-                k4: int = 0
-                while k4 < n_e:
-                    ev4: TE = self.expr(elem(wrap, k4))
-                    one: str = self.box_te(ev4)
-                    if args_s == "":
-                        args_s = one
-                    else:
-                        args_s = args_s + ", " + one
-                    k4 += 1
                 return te(dname + "(" + args_s + ")", "obj")
             if all_const and (all_str or all_int or all_float):
                 fname: str = "LITL" + self.show_int(len(self.litlists))
@@ -963,21 +1178,26 @@ class Gen:
             w: JValue = elem(node, 1)
             if w.kind == JKind.ARR and len(w.arr) > 0:
                 # literal dict with constant entries -> cached constructor
-                dname: str = "DDICT" + self.show_int(len(self.litlists))
-                dbody: list[str] = []
                 k: int = 0
                 vtes: list[TE] = []
                 all_int_v: bool = True
                 all_float_v: bool = True
                 all_str_v: bool = True
                 all_int_k: bool = True
+                all_str_k: bool = True
                 while k < len(w.arr):
                     pairv: JValue = elem(w, k)
                     kv0: TE = self.expr(pairv.arr[0])
                     vtes.append(kv0)
                     if kv0.ty != "int":
                         all_int_k = False
+                    if kv0.ty != "str":
+                        all_str_k = False
+                    if kv0.ty != "int" and kv0.ty != "str":
+                        raise ValueError("ir2c: unsupported dict key type: " + kv0.ty)
                     vv0: TE = self.expr(pairv.arr[1])
+                    if vv0.ty == "dict" or vv0.ty.startswith("dict:"):
+                        raise ValueError("ir2c: nested dict values are not supported")
                     vtes.append(vv0)
                     if vv0.ty != "int":
                         all_int_v = False
@@ -986,6 +1206,12 @@ class Gen:
                     if vv0.ty != "str":
                         all_str_v = False
                     k += 1
+                if not all_int_k and not all_str_k:
+                    raise ValueError("ir2c: mixed dict key types are not supported")
+                # compute name AFTER recursing into entries so nested dicts
+                # never collide on DDICT<N>
+                dname: str = "DDICT" + self.show_int(len(self.litlists))
+                dbody: list[str] = []
                 if all_float_v and not all_int_v:
                     # homogeneous float values ride as raw bit patterns
                     setter: str = "dict_set"
@@ -1025,6 +1251,16 @@ class Gen:
                     dbody.append("    return d; }")
                     self.litlists.append("\n".join(dbody))
                     return te(dname + "()", "dict:S:int")
+                if all_int_k and all_str_v:
+                    # dict[int, str] literal: int-keyed table holding Str* pointers
+                    dbody.append("static DictI* " + dname + "(void) { DictI* d = dicti_new();")
+                    k2is: int = 0
+                    while k2is < len(vtes) // 2:
+                        dbody.append("    dicti_set(d, " + vtes[k2is * 2].text + ", (int64_t)(intptr_t)" + vtes[k2is * 2 + 1].text + ");")
+                        k2is += 1
+                    dbody.append("    return d; }")
+                    self.litlists.append("\n".join(dbody))
+                    return te(dname + "()", "dict:I:str")
                 if all_str_v:
                     # homogeneous str values stay unboxed: dict[str, str]
                     # - the value pointer rides raw in the int64 slot
@@ -1050,19 +1286,38 @@ class Gen:
             b_in: TE = self.expr(node.arr[2])
             call: str
             if b_in.ty.startswith("dict:I"):
+                if a_in.ty != "int" and a_in.ty != "bool":
+                    raise ValueError("ir2c: dict[int, ...] key must be int, got " + a_in.ty)
                 call = "dicti_has(" + b_in.text + ", " + a_in.text + ")"
             elif b_in.ty == "dict" or b_in.ty.startswith("dict:"):
+                if a_in.ty != "str":
+                    raise ValueError("ir2c: dict[str, ...] key must be str, got " + a_in.ty)
                 call = "dict_has(" + b_in.text + ", " + a_in.text + ")"
             elif b_in.ty == "str":
+                if a_in.ty != "str":
+                    raise ValueError("ir2c: 'in <str>' requires str, got " + a_in.ty)
                 call = "str_in_str(" + a_in.text + ", " + b_in.text + ")"
-            elif b_in.ty == "list:str":
-                call = "str_in_list(" + a_in.text + ", " + b_in.text + ")"
+            elif b_in.ty == "obj":
+                call = "p_in_list(" + self.box_te(a_in) + ", " + b_in.text + ")"
+            elif b_in.ty == "list:str" or b_in.ty == "list":
+                if a_in.ty != "str":
+                    call = "0"
+                else:
+                    call = "str_in_list(" + a_in.text + ", " + b_in.text + ")"
             elif b_in.ty == "list:int":
-                # int-list membership: i64 word scan (list_ops corpus)
-                call = "i64_in_list(" + a_in.text + ", " + b_in.text + ")"
+                if a_in.ty == "float":
+                    call = "f64_in_list_i(" + a_in.text + ", " + b_in.text + ")"
+                elif a_in.ty == "int" or a_in.ty == "bool":
+                    call = "i64_in_list(" + a_in.text + ", " + b_in.text + ")"
+                else:
+                    call = "0"
+            elif b_in.ty == "list:float":
+                if a_in.ty == "float" or a_in.ty == "int" or a_in.ty == "bool":
+                    call = "f64_in_list((double)(" + a_in.text + "), " + b_in.text + ")"
+                else:
+                    call = "0"
             else:
-                # tuple membership: linear string scan
-                call = "str_in_list(" + a_in.text + ", " + b_in.text + ")"
+                raise ValueError("ir2c: unsupported membership test on " + b_in.ty)
             if t == "not in":
                 call = "(!" + call + ")"
             return te("(" + call + ")", "bool")
@@ -1072,8 +1327,9 @@ class Gen:
             cond0: TE = self.expr(node.arr[1])
             tv: TE = self.expr(node.arr[2])
             fv: TE = self.expr(node.arr[3])
-            ty2: str = tv.ty
-            return te("(" + self.cond_text(cond0) + " ? " + tv.text + " : " + fv.text + ")", ty2)
+            if tv.ty != fv.ty:
+                return te("(" + self.cond_text(cond0) + " ? " + self.box_te(tv) + " : " + self.box_te(fv) + ")", "obj")
+            return te("(" + self.cond_text(cond0) + " ? " + tv.text + " : " + fv.text + ")", tv.ty)
         raise ValueError("ir2c: unsupported expression: " + t)
 
 
@@ -1104,6 +1360,10 @@ class Gen:
     def call_expr(self, node: JValue) -> TE:
         callee: JValue = node.arr[1]
         args: JValue = node.arr[2]
+        kwargs: JValue = jnull()
+        if len(node.arr) > 3:
+            kwargs = elem(node, 3)
+        has_kw: bool = kwargs.kind == JKind.ARR and len(kwargs.arr) > 0
         if tag(callee) == "name":
             nm: str = callee.arr[1].s
             vt_f: str = self.var_type(nm)
@@ -1113,16 +1373,44 @@ class Gen:
                 target: str = vt_f[5:]
                 fnf: FnInfo = find_func(target)
                 if fnf is not None:
-                    return te("fn_" + target + "(" + self.args_text_typed(args, fnf.param_types, 0) + ")", fnf.ret)
-                return te("0", "int")
-            if nm == "isinstance" and len(args.arr) > 0:
+                    return te("fn_" + target + "(" + self.bind_call_args(args, kwargs, fnf.params, fnf.param_types, 0, target) + ")", fnf.ret)
+                raise ValueError("ir2c: unknown function ref: " + target)
+            if nm == "isinstance" or nm == "len" or nm == "float" or nm == "int" or nm == "str" or nm == "fmt" or nm == "input" or nm == "file_exists" or nm == "read_stdin" or nm == "read_file" or nm == "ord" or nm == "chr":
+                if has_kw:
+                    raise ValueError("ir2c: keyword arguments are not supported on builtin '" + nm + "'")
+            if nm == "isinstance":
+                if len(args.arr) != 2:
+                    raise ValueError("ir2c: isinstance() takes 2 arguments")
                 a0c: TE = self.expr(elem(args, 0))
                 cls_n: JValue = elem(args, 1)
+                abox: str = self.box_te(a0c)
+                if cls_n.kind == JKind.ARR and len(cls_n.arr) > 1 and tag(cls_n) == "tuple":
+                    # isinstance(x, (T1, T2, ...)): evaluate box once and OR each tag
+                    t_items: JValue = cls_n.arr[1]
+                    ors: list[str] = []
+                    ti: int = 0
+                    while ti < len(t_items.arr):
+                        te_n: JValue = elem(t_items, ti)
+                        tnm: str = te_n.arr[1].s if (te_n.kind == JKind.ARR and len(te_n.arr) > 1 and tag(te_n) == "name") else ""
+                        tg: int = 1
+                        if tnm == "float":
+                            tg = 2
+                        elif tnm == "bool":
+                            tg = 3
+                        elif tnm == "str":
+                            tg = 4
+                        elif tnm == "list":
+                            tg = 5
+                        elif tnm == "tuple":
+                            tg = 6
+                        ors.append("p_is(_io, " + self.show_int(tg) + ")")
+                        ti += 1
+                    if len(ors) == 0:
+                        return te("0", "bool")
+                    return te("({ PObj* _io = (" + abox + "); (" + " || ".join(ors) + "); })", "bool")
                 cls_name: str = ""
                 if cls_n.kind == JKind.ARR and len(cls_n.arr) > 1 and tag(cls_n) == "name":
                     cls_name = cls_n.arr[1].s
-                elif cls_n.kind == JKind.ARR and len(cls_n.arr) > 1 and tag(cls_n) == "tuple":
-                    cls_name = cls_n.arr[1].arr[1].arr[1].s
                 tag_n: int = 1
                 if cls_name == "float":
                     tag_n = 2
@@ -1130,13 +1418,14 @@ class Gen:
                     tag_n = 3
                 elif cls_name == "str":
                     tag_n = 4
-                elif cls_name == "list" or cls_name == "tuple":
+                elif cls_name == "list":
                     tag_n = 5
-                abox: str = a0c.text
-                if a0c.ty == "JValue" and find_class("JValue") is not None:
-                    abox = "pjv(" + a0c.text + ")"
+                elif cls_name == "tuple":
+                    tag_n = 6
                 return te("p_is(" + abox + ", " + self.show_int(tag_n) + ")", "bool")
             if nm == "len":
+                if len(args.arr) != 1:
+                    raise ValueError("ir2c: len() takes 1 argument")
                 a: TE = self.expr(elem(args, 0))
                 if a.ty == "obj":
                     return te("plen(" + a.text + ")", "int")
@@ -1144,21 +1433,31 @@ class Gen:
                     return te("(" + a.text + ")->cnt", "int")
                 if a.ty == "str":
                     return te("(" + a.text + ")->cp", "int")
-                return te("(" + a.text + ")->len", "int")
+                if a.ty.startswith("list:") or a.ty == "list":
+                    return te("(" + a.text + ")->len", "int")
+                raise ValueError("ir2c: len() unsupported on " + a.ty)
             if nm == "float":
+                if len(args.arr) != 1:
+                    raise ValueError("ir2c: float() takes 1 argument")
                 a2: TE = self.expr(elem(args, 0))
                 if a2.ty == "obj":
                     return te("obj_to_f64(" + a2.text + ")", "float")
                 if a2.ty == "str":
                     return te("str_to_f64(" + a2.text + ")", "float")
-                return te("((double)(" + a2.text + "))", "float")
-            if nm == "int" and len(args.arr) == 2:
-                a3b: TE = self.expr(elem(args, 0))
-                b3b: TE = self.expr(elem(args, 1))
-                if a3b.ty == "obj":
-                    return te("obj_to_i64_base(" + a3b.text + ", (int)(" + b3b.text + "))", "int")
-                return te("str_to_i64_base(" + a3b.text + ", (int)(" + b3b.text + "))", "int")
+                if a2.ty == "int" or a2.ty == "float" or a2.ty == "bool":
+                    return te("((double)(" + a2.text + "))", "float")
+                raise ValueError("ir2c: float() unsupported on " + a2.ty)
             if nm == "int":
+                if len(args.arr) == 2:
+                    a3b: TE = self.expr(elem(args, 0))
+                    b3b: TE = self.expr(elem(args, 1))
+                    if a3b.ty == "obj":
+                        return te("obj_to_i64_base(" + a3b.text + ", (int)(" + b3b.text + "))", "int")
+                    if a3b.ty == "str":
+                        return te("str_to_i64_base(" + a3b.text + ", (int)(" + b3b.text + "))", "int")
+                    raise ValueError("ir2c: int(x, base) requires str, got " + a3b.ty)
+                if len(args.arr) != 1:
+                    raise ValueError("ir2c: int() takes 1 or 2 arguments")
                 a3: TE = self.expr(elem(args, 0))
                 if a3.ty == "obj":
                     return te("obj_to_i64(" + a3.text + ")", "int")
@@ -1166,8 +1465,12 @@ class Gen:
                     return te("str_to_i64(" + a3.text + ")", "int")
                 if a3.ty == "float":
                     return te("f64_to_i64(" + a3.text + ")", "int")
-                return te(a3.text, "int")
+                if a3.ty == "int" or a3.ty == "bool":
+                    return te(a3.text, "int")
+                raise ValueError("ir2c: int() unsupported on " + a3.ty)
             if nm == "str":
+                if len(args.arr) != 1:
+                    raise ValueError("ir2c: str() takes 1 argument")
                 a4: TE = self.expr(elem(args, 0))
                 if a4.ty == "obj":
                     return te("(pstr_of(" + a4.text + ")->s)", "str")
@@ -1175,7 +1478,15 @@ class Gen:
                     return te("str_from_i64(" + a4.text + ")", "str")
                 if a4.ty == "float":
                     return te("str_from_f64(" + a4.text + ")", "str")
-                return te(a4.text, "str")
+                if a4.ty == "bool":
+                    return te("((" + a4.text + ") ? str_of(\"True\") : str_of(\"False\"))", "str")
+                if a4.ty == "none":
+                    return te("str_of(\"None\")", "str")
+                if a4.ty == "str":
+                    return a4
+                if a4.ty.startswith("list"):
+                    return te("(pstr_of(" + self.box_te(a4) + ")->s)", "str")
+                raise ValueError("ir2c: str() unsupported on " + a4.ty)
             if nm == "fmt":
                 # f-string desugar: fold every arg to its str form and
                 # concatenate (str_add folds left to right)
@@ -1194,30 +1505,42 @@ class Gen:
                     fk2 += 1
                 return te(fout, "str")
             if nm == "input":
+                if len(args.arr) != 0:
+                    raise ValueError("ir2c: input() takes 0 arguments")
                 return te("read_line()", "str")
             if nm == "file_exists":
+                if len(args.arr) != 1:
+                    raise ValueError("ir2c: file_exists() takes 1 argument")
                 # file_exists(path) -> bool (Rust Path::exists)
                 fae: TE = self.expr(elem(args, 0))
                 return te("silu_file_exists(" + fae.text + ")", "bool")
             if nm == "read_stdin":
+                if len(args.arr) != 0:
+                    raise ValueError("ir2c: read_stdin() takes 0 arguments")
                 return te("read_stdin_all()", "str")
             if nm == "read_file":
+                if len(args.arr) != 1:
+                    raise ValueError("ir2c: read_file() takes 1 argument")
                 # read_file(path) -> str - the front end's import
                 # expansion reads .si modules through this
                 a_rf: TE = self.expr(elem(args, 0))
                 return te("silu_read_file(" + a_rf.text + ")", "str")
             if nm == "ord":
+                if len(args.arr) != 1:
+                    raise ValueError("ir2c: ord() takes 1 argument")
                 a5: TE = self.expr(elem(args, 0))
                 return te("str_ord0(" + a5.text + ")", "int")
             if nm == "chr":
+                if len(args.arr) != 1:
+                    raise ValueError("ir2c: chr() takes 1 argument")
                 a6: TE = self.expr(elem(args, 0))
                 return te("str_chr1(" + a6.text + ")", "str")
             if find_class(nm) is not None:
                 bc3: ClassInfo = find_class(nm)
-                return te(nm + "__new(" + self.args_text_typed(args, bc3.field_types, 0) + ")", nm)
+                return te(nm + "__new(" + self.bind_call_args(args, kwargs, bc3.field_names, bc3.field_types, 0, nm) + ")", nm)
             fn: FnInfo = find_func(nm)
             if fn is not None:
-                return te("fn_" + nm + "(" + self.args_text_typed(args, fn.param_types, 0) + ")", fn.ret)
+                return te("fn_" + nm + "(" + self.bind_call_args(args, kwargs, fn.params, fn.param_types, 0, nm) + ")", fn.ret)
             raise ValueError("ir2c: unsupported call: " + nm)
         if tag(callee) == "attribute":
             # method call: x.m(args) -> X__m(x, args)
@@ -1232,47 +1555,67 @@ class Gen:
                     if fn2 is not None:
                         ret = fn2.ret
                     mfn2: FnInfo = find_func(m)
-                    extra = self.args_text_typed(args, mfn2.param_types, 1)
+                    extra = self.bind_call_args(args, kwargs, mfn2.params, mfn2.param_types, 1, m)
                     if extra == "":
                         return te(m + "(" + recv.text + ")", ret)
                     return te(m + "(" + recv.text + ", " + extra + ")", ret)
-            # string method?
+            if has_kw:
+                raise ValueError("ir2c: keyword arguments are not supported for method calls")
+            # string / container method
             recv2: TE = self.expr(callee.arr[1])
             mname: str = callee.arr[2].s
             arg0: TE = self.expr(elem(args, 0)) if len(args.arr) > 0 else te("", "none")
-            if mname == "get" and len(args.arr) == 1:
+            is_dict_recv = (recv2.ty.startswith("dict:I")
+                            or recv2.ty.startswith("dict:")
+                            or recv2.ty == "dict")
+            is_list_recv = (recv2.ty.startswith("list:") or recv2.ty == "list")
+            if mname == "get" and len(args.arr) == 1 and is_dict_recv:
                 # get(k) without a default boxes the outcome: present
-                # -> pint(value), missing -> pnil (Python's None)
+                # -> boxed value, missing -> pnil (Python's None)
                 kg: TE = self.expr(elem(args, 0))
                 if recv2.ty == "dict:obj" or recv2.ty == "dict:S:obj":
-                    return te("((PObj*)dict_get(" + recv2.text + ", " + kg.text + "))", "obj")
-                if recv2.ty == "dict:S:str":
-                    raise ValueError("ir2c: dict[str, str].get() requires an explicit default argument (e.g. d.get(k, ''))")
+                    return te("(dict_has(" + recv2.text + ", " + kg.text + ") ? ((PObj*)dict_get(" + recv2.text + ", " + kg.text + ")) : pnil())", "obj")
+                if recv2.ty == "dict:S:str" or recv2.ty == "dict:I:str":
+                    raise ValueError("ir2c: dict[K, str].get() requires an explicit default argument (e.g. d.get(k, ''))")
+                if recv2.ty == "dict:S:float":
+                    return te("(dict_has(" + recv2.text + ", " + kg.text + ") ? pfloat(bits_f(dict_get(" + recv2.text + ", " + kg.text + "))) : pnil())", "obj")
+                if recv2.ty == "dict:I:float":
+                    return te("(dicti_has(" + recv2.text + ", " + kg.text + ") ? pfloat(bits_f(dicti_get(" + recv2.text + ", " + kg.text + "))) : pnil())", "obj")
                 if recv2.ty.startswith("dict:I"):
                     return te("(dicti_has(" + recv2.text + ", " + kg.text + ") ? pint(dicti_get(" + recv2.text + ", " + kg.text + ")) : pnil())", "obj")
                 return te("(dict_has(" + recv2.text + ", " + kg.text + ") ? pint(dict_get(" + recv2.text + ", " + kg.text + ")) : pnil())", "obj")
-            if mname == "get" and len(args.arr) == 2:
+            if mname == "get" and len(args.arr) == 2 and is_dict_recv:
                 if recv2.ty == "dict:S:str":
                     kd2: TE = self.expr(elem(args, 0))
                     dd2: TE = self.expr(elem(args, 1))
                     return te("str_copy((Str*)(intptr_t)dict_get_or(" + recv2.text + ", " + kd2.text + ", (int64_t)(intptr_t)" + dd2.text + "))", "str")
+                if recv2.ty == "dict:I:str":
+                    kd2is: TE = self.expr(elem(args, 0))
+                    dd2is: TE = self.expr(elem(args, 1))
+                    return te("str_copy((Str*)(intptr_t)dicti_get_or(" + recv2.text + ", " + kd2is.text + ", (int64_t)(intptr_t)" + dd2is.text + "))", "str")
+                if recv2.ty == "dict:S:float":
+                    kd2f: TE = self.expr(elem(args, 0))
+                    dd2f: TE = self.expr(elem(args, 1))
+                    return te("bits_f(dict_get_or(" + recv2.text + ", " + kd2f.text + ", bits_i((double)(" + dd2f.text + "))))", "float")
+                if recv2.ty == "dict:I:float":
+                    kd2if: TE = self.expr(elem(args, 0))
+                    dd2if: TE = self.expr(elem(args, 1))
+                    return te("bits_f(dicti_get_or(" + recv2.text + ", " + kd2if.text + ", bits_i((double)(" + dd2if.text + "))))", "float")
                 if recv2.ty.startswith("dict:I"):
                     return te("dicti_get_or(" + recv2.text + ", " + self.expr(elem(args, 0)).text + ", " + self.expr(elem(args, 1)).text + ")", "int")
                 if recv2.ty.startswith("dict:") or recv2.ty == "dict":
                     return te("dict_get_or(" + recv2.text + ", " + self.expr(elem(args, 0)).text + ", " + self.expr(elem(args, 1)).text + ")", "int")
-            is_dict_recv = (recv2.ty.startswith("dict:I")
-                            or recv2.ty.startswith("dict:")
-                            or recv2.ty == "dict")
             if mname == "pop" and len(args.arr) >= 1 and is_dict_recv:
                 a1: TE = self.expr(elem(args, 1)) if len(args.arr) == 2 else te("", "none")
+                if recv2.ty == "dict:I:str":
+                    if len(args.arr) == 2:
+                        return te("((Str*)(intptr_t)dicti_pop_or(" + recv2.text + ", " + arg0.text + ", (int64_t)(intptr_t)" + a1.text + "))", "str")
+                    return te("((Str*)(intptr_t)dicti_del(" + recv2.text + ", " + arg0.text + "))", "str")
                 if recv2.ty.startswith("dict:I"):
                     if len(args.arr) == 2:
                         return te("dicti_pop_or(" + recv2.text + ", " + arg0.text + ", " + a1.text + ")", "int")
                     return te("dicti_del(" + recv2.text + ", " + arg0.text + ")", "int")
                 if recv2.ty == "dict:S:str":
-                    # str values ride the int64 slot: pop returns the str
-                    # pointer; the 1-arg form is the loud dict_del (miss
-                    # = KeyError, matching the Python twin)
                     if len(args.arr) == 2:
                         return te("((Str*)(intptr_t)dict_pop_or(" + recv2.text + ", " + arg0.text + ", (int64_t)(intptr_t)" + a1.text + "))", "str")
                     return te("((Str*)(intptr_t)dict_del(" + recv2.text + ", " + arg0.text + "))", "str")
@@ -1281,6 +1624,8 @@ class Gen:
                 return te("dict_del(" + recv2.text + ", " + arg0.text + ")", "int")
             if mname == "setdefault" and len(args.arr) == 2 and is_dict_recv:
                 a1s: TE = self.expr(elem(args, 1))
+                if recv2.ty == "dict:I:str":
+                    return te("str_copy((Str*)(intptr_t)dicti_setdefault(" + recv2.text + ", " + arg0.text + ", (int64_t)(intptr_t)" + a1s.text + "))", "str")
                 if recv2.ty.startswith("dict:I"):
                     return te("dicti_setdefault(" + recv2.text + ", " + arg0.text + ", " + a1s.text + ")", "int")
                 if recv2.ty == "dict:S:str":
@@ -1290,100 +1635,130 @@ class Gen:
                 if recv2.ty.startswith("dict:I"):
                     return te("dicti_clear(" + recv2.text + ")", "none")
                 return te("dict_clear(" + recv2.text + ")", "none")
-            if mname == "startswith" or mname == "endswith":
-                fn_s: str = "str_starts_with"
-                if mname == "endswith":
-                    fn_s = "str_ends_with"
-                if 2 <= len(args.arr) <= 3:
-                    # CPython's start/end arguments: the clamp helpers
-                    # share the typed planes' rawstr_*_range semantics;
-                    # typed str receivers only (dynamic boxes would
-                    # emit wrong-type C)
-                    if recv2.ty != "str":
-                        raise ValueError("ir2c: multi-arg " + mname
-                                         + " needs a typed str receiver")
-                    a0b: TE = self.expr(elem(args, 0))
-                    s0b: TE = self.expr(elem(args, 1))
-                    lo_b: str = "str_cp_clamp(" + recv2.text + ", " + s0b.text + ")"
-                    if len(args.arr) == 3:
-                        s1b: TE = self.expr(elem(args, 2))
-                        hi_b: str = "str_cp_clamp(" + recv2.text + ", " + s1b.text + ")"
-                    else:
-                        hi_b = recv2.text + "->len"
-                    fn_r: str = "str_starts_range" if mname == "startswith" else "str_ends_range"
-                    return te(fn_r + "(" + recv2.text + ", " + a0b.text + ", " + lo_b + ", " + hi_b + ")", "bool")
-                return te(fn_s + "(" + recv2.text + ", " + arg0.text + ")", "bool")
-            if mname == "join":
-                return te("str_join(" + arg0.text + ", " + recv2.text + ")", "str")
-            if mname == "replace" and len(args.arr) == 2:
-                a1r: TE = self.expr(elem(args, 1))
-                return te("str_replace(" + recv2.text + ", " + arg0.text + ", " + a1r.text + ")", "str")
-            if mname == "strip" and len(args.arr) == 0:
-                return te("str_strip(" + recv2.text + ")", "str")
-            if mname == "lower" and len(args.arr) == 0:
-                return te("str_lower(" + recv2.text + ")", "str")
-            if mname == "upper" and len(args.arr) == 0:
-                return te("str_upper(" + recv2.text + ")", "str")
-            if mname == "find" and len(args.arr) == 1:
-                a0f: TE = self.expr(elem(args, 0))
-                return te("str_find(" + recv2.text + ", " + a0f.text + ")", "int")
-            if mname == "index" and len(args.arr) == 1:
-                a0i: TE = self.expr(elem(args, 0))
-                return te("str_index(" + recv2.text + ", " + a0i.text + ")", "int")
-            if ((mname == "find") or (mname == "rfind")
-                    or (mname == "index") or (mname == "startswith")
-                    or (mname == "endswith")) and (
-                    2 <= len(args.arr) <= 3):
-                # CPython's start/end arguments; the C helpers share the
-                # clamp rules with the typed planes' rawstr_*_range.
-                # Raw str receivers only - a dynamic receiver rides a
-                # PObj box here and would emit wrong-type C
-                if recv2.ty != "str":
-                    raise ValueError("ir2c: multi-arg " + mname
-                                     + " needs a typed str receiver")
-                a0r: TE = self.expr(elem(args, 0))
-                s0r: TE = self.expr(elem(args, 1))
-                lo_c: str = "str_cp_clamp(" + recv2.text + ", " + s0r.text + ")"
-                if len(args.arr) == 3:
-                    s1r: TE = self.expr(elem(args, 2))
-                    hi_c: str = "str_cp_clamp(" + recv2.text + ", " + s1r.text + ")"
-                else:
-                    hi_c = recv2.text + "->len"
-                if mname == "find":
-                    return te("str_find_range(" + recv2.text + ", " + a0r.text + ", " + lo_c + ", " + hi_c + ")", "int")
-                if mname == "rfind":
-                    return te("str_rfind_range(" + recv2.text + ", " + a0r.text + ", " + lo_c + ", " + hi_c + ")", "int")
-                if mname == "index":
-                    return te("str_index_range(" + recv2.text + ", " + a0r.text + ", " + lo_c + ", " + hi_c + ")", "int")
-                fn_r: str = "str_starts_range" if mname == "startswith" else "str_ends_range"
-                return te(fn_r + "(" + recv2.text + ", " + a0r.text + ", " + lo_c + ", " + hi_c + ")", "int")
-            if mname == "split" and len(args.arr) <= 1:
-                if len(args.arr) == 0:
-                    return te("str_split_ws(" + recv2.text + ")", "list:str")
-                a0s: TE = self.expr(elem(args, 0))
-                return te("str_split(" + recv2.text + ", " + a0s.text + ")", "list:str")
-            if mname == "isdigit":
-                return te("str_isdigit(" + recv2.text + ")", "bool")
-            if mname == "isalpha":
-                return te("str_isalpha(" + recv2.text + ")", "bool")
-            if mname == "append":
+            if mname == "index" and len(args.arr) == 1 and (is_list_recv or recv2.ty == "obj"):
+                if recv2.ty == "obj":
+                    return te("p_index(" + recv2.text + ", " + self.box_te(arg0) + ")", "int")
+                if recv2.ty == "list:str" or recv2.ty == "list":
+                    return te("list_index_s(" + recv2.text + ", " + arg0.text + ")", "int")
                 if recv2.ty == "list:float":
-                    return te("list_push_f(" + recv2.text + ", " + arg0.text + ")", "none")
+                    return te("list_index_f(" + recv2.text + ", (double)(" + arg0.text + "))", "int")
+                return te("list_index_i(" + recv2.text + ", " + arg0.text + ")", "int")
+            if recv2.ty == "str":
+                if mname == "startswith" or mname == "endswith":
+                    fn_s: str = "str_starts_with"
+                    if mname == "endswith":
+                        fn_s = "str_ends_with"
+                    if 2 <= len(args.arr) <= 3:
+                        a0b: TE = self.expr(elem(args, 0))
+                        s0b: TE = self.expr(elem(args, 1))
+                        lo_b: str = "str_cp_clamp(" + recv2.text + ", " + s0b.text + ")"
+                        if len(args.arr) == 3:
+                            s1b: TE = self.expr(elem(args, 2))
+                            hi_b: str = "str_cp_clamp(" + recv2.text + ", " + s1b.text + ")"
+                        else:
+                            hi_b = recv2.text + "->len"
+                        fn_r: str = "str_starts_range" if mname == "startswith" else "str_ends_range"
+                        return te(fn_r + "(" + recv2.text + ", " + a0b.text + ", " + lo_b + ", " + hi_b + ")", "bool")
+                    if len(args.arr) == 1:
+                        return te(fn_s + "(" + recv2.text + ", " + arg0.text + ")", "bool")
+                if mname == "join" and len(args.arr) == 1:
+                    return te("str_join(" + arg0.text + ", " + recv2.text + ")", "str")
+                if mname == "replace" and len(args.arr) == 2:
+                    a1r: TE = self.expr(elem(args, 1))
+                    return te("str_replace(" + recv2.text + ", " + arg0.text + ", " + a1r.text + ")", "str")
+                if mname == "strip" and len(args.arr) == 0:
+                    return te("str_strip(" + recv2.text + ")", "str")
+                if mname == "lower" and len(args.arr) == 0:
+                    return te("str_lower(" + recv2.text + ")", "str")
+                if mname == "upper" and len(args.arr) == 0:
+                    return te("str_upper(" + recv2.text + ")", "str")
+                if mname == "find" and len(args.arr) == 1:
+                    a0f: TE = self.expr(elem(args, 0))
+                    return te("str_find(" + recv2.text + ", " + a0f.text + ")", "int")
+                if mname == "index" and len(args.arr) == 1:
+                    a0i: TE = self.expr(elem(args, 0))
+                    return te("str_index(" + recv2.text + ", " + a0i.text + ")", "int")
+                if ((mname == "find") or (mname == "rfind")
+                        or (mname == "index")) and (
+                        2 <= len(args.arr) <= 3):
+                    a0r: TE = self.expr(elem(args, 0))
+                    s0r: TE = self.expr(elem(args, 1))
+                    lo_c: str = "str_cp_clamp(" + recv2.text + ", " + s0r.text + ")"
+                    if len(args.arr) == 3:
+                        s1r: TE = self.expr(elem(args, 2))
+                        hi_c: str = "str_cp_clamp(" + recv2.text + ", " + s1r.text + ")"
+                    else:
+                        hi_c = recv2.text + "->len"
+                    if mname == "find":
+                        return te("str_find_range(" + recv2.text + ", " + a0r.text + ", " + lo_c + ", " + hi_c + ")", "int")
+                    if mname == "rfind":
+                        return te("str_rfind_range(" + recv2.text + ", " + a0r.text + ", " + lo_c + ", " + hi_c + ")", "int")
+                    return te("str_index_range(" + recv2.text + ", " + a0r.text + ", " + lo_c + ", " + hi_c + ")", "int")
+                if mname == "split" and len(args.arr) <= 1:
+                    if len(args.arr) == 0:
+                        return te("str_split_ws(" + recv2.text + ")", "list:str")
+                    a0s: TE = self.expr(elem(args, 0))
+                    return te("str_split(" + recv2.text + ", " + a0s.text + ")", "list:str")
+                if mname == "isdigit" and len(args.arr) == 0:
+                    return te("str_isdigit(" + recv2.text + ")", "bool")
+                if mname == "isalpha" and len(args.arr) == 0:
+                    return te("str_isalpha(" + recv2.text + ")", "bool")
+            if mname == "append" and len(args.arr) == 1 and (is_list_recv or recv2.ty == "obj"):
+                if recv2.ty == "list:float":
+                    return te("list_push_f(" + recv2.text + ", (double)(" + arg0.text + "))", "none")
                 if recv2.ty == "obj":
                     return te("pappend(" + recv2.text + ", " + self.box_te(arg0) + ")", "none")
-                if recv2.ty.startswith("list:"):
-                    return te("list_push(" + recv2.text + ", (int64_t)(" + arg0.text + "))", "none")
                 return te("list_push(" + recv2.text + ", (int64_t)(" + arg0.text + "))", "none")
-            if mname == "pop" and len(args.arr) == 0:
-                # popped slot zeroed (the .ll runtime's rawlist_pop rule);
-                # empty pop panics like the native IndexError
-                if recv2.ty == "list:str":
+            if mname == "pop" and len(args.arr) == 0 and is_list_recv:
+                if recv2.ty == "list:str" or recv2.ty == "list":
                     return te("list_pop_str(" + recv2.text + ")", "str")
                 return te("list_pop(" + recv2.text + ")", "int")
-            if mname == "clear" and len(args.arr) == 0:
+            if mname == "clear" and len(args.arr) == 0 and is_list_recv:
                 return te("list_clear(" + recv2.text + ")", "none")
-            raise ValueError("ir2c: unsupported method: ." + mname)
+            raise ValueError("ir2c: unsupported method: ." + mname + " on " + recv2.ty)
         raise ValueError("ir2c: unsupported call target: " + tag(callee))
+
+    def bind_call_args(self, args: JValue, kwargs: JValue, params: list[str], ptypes: list[str], skip: int, cname: str) -> str:
+        n_expected: int = len(params) - skip
+        n_pos: int = len(args.arr)
+        n_kw: int = len(kwargs.arr) if (kwargs is not None and kwargs.kind == JKind.ARR) else 0
+        if n_pos > n_expected:
+            raise ValueError("ir2c: call to '" + cname + "' with too many positional arguments")
+        ordered: list[JValue] = []
+        filled: list[int] = []
+        bi: int = 0
+        while bi < n_expected:
+            ordered.append(jnull())
+            filled.append(0)
+            bi += 1
+        bi = 0
+        while bi < n_pos:
+            ordered[bi] = elem(args, bi)
+            filled[bi] = 1
+            bi += 1
+        ki: int = 0
+        while ki < n_kw:
+            pair: JValue = elem(kwargs, ki)
+            kname: str = pair.arr[0].s
+            found: int = -1
+            pi: int = 0
+            while pi < n_expected:
+                if params[pi + skip] == kname:
+                    found = pi
+                pi += 1
+            if found < 0:
+                raise ValueError("ir2c: unexpected keyword argument '" + kname + "' in call to '" + cname + "'")
+            if filled[found] != 0:
+                raise ValueError("ir2c: multiple values for argument '" + kname + "' in call to '" + cname + "'")
+            ordered[found] = pair.arr[1]
+            filled[found] = 1
+            ki += 1
+        bi = 0
+        while bi < n_expected:
+            if filled[bi] == 0:
+                raise ValueError("ir2c: missing required argument '" + params[bi + skip] + "' in call to '" + cname + "'")
+            bi += 1
+        return self.args_text_typed(jarr(ordered), ptypes, skip)
 
     def args_text(self, args: JValue) -> str:
         none_t: list[str] = []
@@ -1406,6 +1781,8 @@ class Gen:
                     text = "((double)((" + a.text + ")->f))"
                 elif pt == "bool" and a.ty == "obj":
                     text = "((int64_t)((" + a.text + ")->i))"
+                elif pt == "obj" and (a.ty == "list:int" or a.ty == "list:float"):
+                    raise ValueError("ir2c: passing " + a.ty + " into untyped list/object parameter is not supported")
                 elif pt == "obj" and a.ty != "obj":
                     text = self.box_te(a)
                 elif (pt == "list" or pt.startswith("list:")) and a.ty == "obj":
@@ -1414,6 +1791,14 @@ class Gen:
                     text = "((" + a.text + ")->items)"
                 elif pt == "dict" and a.ty == "obj":
                     text = "((Dict*)(" + a.text + ")->i)"
+                elif pt == "str" and a.ty != "str" and a.ty != "obj":
+                    raise ValueError("ir2c: expected str argument, got " + a.ty)
+                elif (pt == "int" or pt == "bool") and (a.ty == "str" or a.ty.startswith("list") or a.ty.startswith("dict")):
+                    raise ValueError("ir2c: expected int argument, got " + a.ty)
+                elif (pt == "list" or pt.startswith("list:")) and not (a.ty == "list" or a.ty.startswith("list:") or a.ty == "obj"):
+                    raise ValueError("ir2c: expected list argument, got " + a.ty)
+                elif (pt == "dict" or pt.startswith("dict:")) and not (a.ty == "dict" or a.ty.startswith("dict:") or a.ty == "obj"):
+                    raise ValueError("ir2c: expected dict argument, got " + a.ty)
             if out == "":
                 out = text
             else:
@@ -1440,11 +1825,35 @@ class Gen:
                 self.types.append("func:" + val.text)
             return 0
         if self.var_declared(nm):
-            if self.var_type(nm) == "obj" and val.ty != "obj":
+            old_ty: str = self.var_type(nm)
+            if old_ty == "obj" and val.ty != "obj":
                 self.emit("v_" + nm + " = " + self.box_te(val) + ";")
                 return 0
-            self.emit("v_" + nm + " = " + val.text + ";")
-            return 0
+            if old_ty == val.ty:
+                self.emit("v_" + nm + " = " + val.text + ";")
+                return 0
+            if (old_ty == "int" and val.ty == "bool") or (old_ty == "bool" and val.ty == "int"):
+                self.emit("v_" + nm + " = " + val.text + ";")
+                return 0
+            if old_ty == "float" and (val.ty == "int" or val.ty == "bool"):
+                self.emit("v_" + nm + " = (double)(" + val.text + ");")
+                return 0
+            if (old_ty == "list" or old_ty.startswith("list:")) and (val.ty == "list" or val.ty.startswith("list:")):
+                self.emit("v_" + nm + " = " + val.text + ";")
+                return 0
+            if (old_ty == "list" or old_ty.startswith("list:")) and val.ty == "obj":
+                self.emit("v_" + nm + " = ((" + val.text + ")->items);")
+                return 0
+            if old_ty == "str" and val.ty == "obj":
+                self.emit("v_" + nm + " = (pstr_of(" + val.text + ")->s);")
+                return 0
+            if (old_ty == "dict" or old_ty.startswith("dict:S")) and (val.ty == "dict" or val.ty.startswith("dict:S")):
+                self.emit("v_" + nm + " = " + val.text + ";")
+                return 0
+            if old_ty.startswith("dict:I") and val.ty.startswith("dict:I"):
+                self.emit("v_" + nm + " = " + val.text + ";")
+                return 0
+            raise ValueError("ir2c: cannot rebind '" + nm + "' from " + old_ty + " to " + val.ty)
         self.names.append(nm)
         vty: str = val.ty
         vinit: str = val.text
@@ -1472,6 +1881,8 @@ class Gen:
                 # annotated: x: T = expr - for the empty-list/dict literal
                 # the annotation owns the representation
                 aty: str = anno_type(stmt.arr[3])
+                if aty == "dict:any":
+                    raise ValueError("ir2c: untyped dict annotation requires dict[K, V]")
                 if aty.startswith("dict:I"):
                     lv2: JValue = stmt.arr[2]
                     if lv2.kind == JKind.ARR and tag(lv2) == "dict":
@@ -1501,6 +1912,8 @@ class Gen:
                     lv: JValue = stmt.arr[2]
                     if lv.kind == JKind.ARR and len(lv.arr) >= 2 and tag(lv) == "list" and lv.arr[1].kind == JKind.ARR and len(lv.arr[1].arr) == 0:
                         val_a = te("list_new()", aty)
+                if aty == "str" and tag(elem(stmt, 2)) == "name":
+                    val_a = te("str_copy(" + val_a.text + ")", "str")
                 if self.var_declared(elem_str(stmt, 1)):
                     self.emit("v_" + elem_str(stmt, 1) + " = " + val_a.text + ";")
                     return 0
@@ -1514,6 +1927,8 @@ class Gen:
                 self.str_inplace_ok = elem_str(stmt, 1)
                 val: TE = self.expr(elem(stmt, 2))
                 self.str_inplace_ok = ""
+                if val.ty == "str" and tag(elem(stmt, 2)) == "name":
+                    val = te("str_copy(" + val.text + ")", "str")
                 self.declare_or_assign(elem_str(stmt, 1), val)
                 return 0
             if stmt.arr[1].kind == JKind.ARR and tag(stmt.arr[1]) == "attribute":
@@ -1561,8 +1976,14 @@ class Gen:
                 # in-place branch corrupt the dict's entry
                 # (d[k] = s; s += "!" once answered the mutated text)
                 self.emit("dict_set(" + base_sa.text + ", " + key_sa.text + ", (int64_t)(intptr_t)str_copy(" + val_sa.text + "));")
+            elif base_sa.ty == "dict:I:float":
+                self.emit("dicti_set(" + base_sa.text + ", " + key_sa.text + ", bits_i((double)(" + val_sa.text + ")));")
+            elif base_sa.ty == "dict:I:str":
+                self.emit("dicti_set(" + base_sa.text + ", " + key_sa.text + ", (int64_t)(intptr_t)str_copy(" + val_sa.text + "));")
             elif base_sa.ty.startswith("dict:I"):
                 self.emit("dicti_set(" + base_sa.text + ", " + key_sa.text + ", " + val_sa.text + ");")
+            elif base_sa.ty == "dict:S:float":
+                self.emit("dict_set(" + base_sa.text + ", " + key_sa.text + ", bits_i((double)(" + val_sa.text + ")));")
             elif base_sa.ty == "dict" or base_sa.ty.startswith("dict:"):
                 self.emit("dict_set(" + base_sa.text + ", " + key_sa.text + ", " + val_sa.text + ");")
             elif base_sa.ty == "list:float":
@@ -1605,13 +2026,22 @@ class Gen:
                 base3: TE = self.expr(tgt.arr[1])
                 key3: TE = self.expr(tgt.arr[2])
                 val3b: TE = self.expr(elem(stmt, 3))
-                if base3.ty == "list:float":
+                if base3.ty == "obj":
+                    if cop == "+":
+                        self.emit("pset(" + base3.text + ", " + key3.text + ", p_add(pget(" + base3.text + ", " + key3.text + "), " + self.box_te(val3b) + "));")
+                    else:
+                        self.emit("pset(" + base3.text + ", " + key3.text + ", pint(((int64_t)(pget(" + base3.text + ", " + key3.text + ")->i)) " + cop + " ((int64_t)(" + val3b.text + "))));")
+                elif base3.ty == "list:float":
                     self.emit("list_set_f(" + base3.text + ", " + key3.text + ", (bits_f(list_get(" + base3.text + ", " + key3.text + ")) " + cop + " " + val3b.text + "));")
                 elif base3.ty == "dict:S:str":
                     # str aug: loud-miss read + str_add, written back raw
                     self.emit("dict_set(" + base3.text + ", " + key3.text + ", (int64_t)(intptr_t)str_add(dict_get_str(" + base3.text + ", " + key3.text + "), " + val3b.text + "));")
+                elif base3.ty == "dict:I:float":
+                    self.emit("dicti_set(" + base3.text + ", " + key3.text + ", bits_i(bits_f(dicti_get(" + base3.text + ", " + key3.text + ")) " + cop + " (double)(" + val3b.text + ")));")
                 elif base3.ty.startswith("dict:I"):
                     self.emit("dicti_set(" + base3.text + ", " + key3.text + ", (dicti_get(" + base3.text + ", " + key3.text + ") " + cop + " " + val3b.text + "));")
+                elif base3.ty == "dict:S:float":
+                    self.emit("dict_set(" + base3.text + ", " + key3.text + ", bits_i(bits_f(dict_get(" + base3.text + ", " + key3.text + ")) " + cop + " (double)(" + val3b.text + ")));")
                 elif base3.ty == "dict" or base3.ty.startswith("dict:"):
                     self.emit("dict_set(" + base3.text + ", " + key3.text + ", (dict_get(" + base3.text + ", " + key3.text + ") " + cop + " " + val3b.text + "));")
                 else:
@@ -1715,11 +2145,45 @@ class Gen:
         raise SystemExit(1)
 
     def gen_print(self, args: JValue, kwargs: JValue) -> int:
+        sep_line: str = "silu_sep();"
+        end_line: str = "silu_nl();"
+        if kwargs is not None and kwargs.kind == JKind.ARR:
+            k: int = 0
+            while k < len(kwargs.arr):
+                pair: JValue = elem(kwargs, k)
+                if pair.kind == JKind.ARR and len(pair.arr) == 2:
+                    knm: str = pair.arr[0].s
+                    v: JValue = pair.arr[1]
+                    lit_s: str = ""
+                    has_lit: bool = False
+                    if v.kind == JKind.STR:
+                        lit_s = v.s
+                        has_lit = True
+                    elif v.kind == JKind.ARR and len(v.arr) == 2 and v.arr[0].s == "const" and v.arr[1].kind == JKind.STR:
+                        lit_s = v.arr[1].s
+                        has_lit = True
+                    if knm == "end":
+                        if not has_lit:
+                            raise ValueError("ir2c: print() end= takes a string literal")
+                        if lit_s == "":
+                            end_line = ""
+                        else:
+                            end_line = "silu_print_str(" + self.lit(lit_s) + ");"
+                    elif knm == "sep":
+                        if not has_lit:
+                            raise ValueError("ir2c: print() sep= takes a string literal")
+                        if lit_s == "":
+                            sep_line = ""
+                        else:
+                            sep_line = "silu_print_str(" + self.lit(lit_s) + ");"
+                    else:
+                        raise ValueError("ir2c: print() does not support keyword argument '" + knm + "'")
+                k += 1
         i: int = 0
         while i < len(args.arr):
             a: TE = self.expr(elem(args, i))
-            if i > 0:
-                self.emit("silu_sep();")
+            if i > 0 and sep_line != "":
+                self.emit(sep_line)
             if a.ty == "str":
                 self.emit("silu_print_str(" + a.text + ");")
             elif a.ty == "obj":
@@ -1728,25 +2192,15 @@ class Gen:
                 self.emit("silu_print_f64(" + a.text + ");")
             elif a.ty == "bool":
                 self.emit("silu_print_bool(" + a.text + ");")
-            else:
+            elif a.ty == "int":
                 self.emit("silu_print_int(" + a.text + ");")
+            elif a.ty == "none":
+                self.emit('fputs("None", stdout);')
+            elif a.ty == "list:int" or a.ty == "list:bool" or a.ty == "list:float" or a.ty == "list:str" or a.ty == "list":
+                self.emit("silu_print_str(pstr_of(" + self.box_te(a) + ")->s);")
+            else:
+                raise ValueError("ir2c: unsupported print argument type: " + a.ty)
             i += 1
-        # print(..., end=E): E == "" suppresses the newline. kwargs is
-        # an array of (name, value) OBJ pairs (value rides in .nxt)
-        end_line: str = "silu_nl();"
-        if kwargs is not None and kwargs.kind == JKind.ARR:
-            k: int = 0
-            while k < len(kwargs.arr):
-                pair: JValue = elem(kwargs, k)
-                if pair.kind == JKind.ARR and len(pair.arr) == 2:
-                    if pair.arr[0].s == "end":
-                        v: JValue = pair.arr[1]
-                        # value rides as a ("const", "") node
-                        if v.kind == JKind.STR and v.s == "":
-                            end_line = ""
-                        elif v.kind == JKind.ARR and len(v.arr) == 2 and v.arr[0].s == "const" and v.arr[1].s == "":
-                            end_line = ""
-                k += 1
         if end_line != "":
             self.emit(end_line)
         return 0
@@ -1769,39 +2223,57 @@ class Gen:
                 kn = target.arr[1].s
         int_keys: bool = recv.ty.startswith("dict:I")
         iv: str = "v___di" + self.show_int(len(self.names))
+        dc: str = "v___dc" + self.show_int(len(self.names))
+        de: str = "v___de" + self.show_int(len(self.names))
         self.decls.append("int64_t " + iv + ";")
+        self.decls.append("int64_t " + dc + ";")
+        self.decls.append("void* " + de + ";")
+        self.emit(dc + " = (" + recv.text + ")->cnt;")
+        self.emit(de + " = (" + recv.text + ")->ents;")
         self.emit("for (" + iv + " = 0; " + iv + " < (" + recv.text + ")->cap; " + iv + "++) {")
         self.indent += 1
+        self.emit("if ((" + recv.text + ")->cnt != " + dc + " || (" + recv.text + ")->ents != " + de + ") { fprintf(stderr, \"RuntimeError: dictionary changed size during iteration\\n\"); exit(1); }")
         self.emit("if (!(" + recv.text + ")->ents[" + iv + "].used) continue;")
         if kn != "":
+            k_new_ty: str = "int" if int_keys else "str"
+            if self.var_declared(kn) and self.var_type(kn) != k_new_ty:
+                raise ValueError("ir2c: loop variable '" + kn + "' reused with conflicting type: " + self.var_type(kn) + " vs " + k_new_ty)
             if int_keys:
-                self.decls.append("int64_t v_" + kn + ";")
+                if not self.var_declared(kn):
+                    self.decls.append("int64_t v_" + kn + ";")
+                    self.names.append(kn)
+                    self.types.append("int")
                 self.emit("v_" + kn + " = (" + recv.text + ")->ents[" + iv + "].key;")
-                self.names.append(kn)
-                self.types.append("int")
             else:
-                self.decls.append("Str* v_" + kn + ";")
+                if not self.var_declared(kn):
+                    self.decls.append("Str* v_" + kn + ";")
+                    self.names.append(kn)
+                    self.types.append("str")
                 self.emit("v_" + kn + " = (" + recv.text + ")->ents[" + iv + "].key;")
-                self.names.append(kn)
-                self.types.append("str")
         if vn != "":
             vt: str = "int"
             if recv.ty == "dict:obj" or recv.ty == "dict:S:obj":
                 vt = "obj"
             if recv.ty.endswith(":float"):
                 vt = "float"
+            if recv.ty == "dict:S:str" or recv.ty == "dict:I:str":
+                vt = "str"
+            if self.var_declared(vn) and self.var_type(vn) != vt:
+                raise ValueError("ir2c: loop variable '" + vn + "' reused with conflicting type: " + self.var_type(vn) + " vs " + vt)
+            if not self.var_declared(vn):
+                self.decls.append(cty(vt) + " v_" + vn + ";")
+                self.names.append(vn)
+                self.types.append(vt)
             if vt == "obj":
-                self.decls.append("PObj* v_" + vn + ";")
                 self.emit("v_" + vn + " = (PObj*)((" + recv.text + ")->ents[" + iv + "].val);")
             elif vt == "float":
-                self.decls.append("double v_" + vn + ";")
                 self.emit("v_" + vn + " = bits_f((" + recv.text + ")->ents[" + iv + "].val);")
+            elif vt == "str":
+                self.emit("v_" + vn + " = str_copy((Str*)(intptr_t)((" + recv.text + ")->ents[" + iv + "].val));")
             else:
-                self.decls.append("int64_t v_" + vn + ";")
                 self.emit("v_" + vn + " = (" + recv.text + ")->ents[" + iv + "].val;")
-            self.names.append(vn)
-            self.types.append(vt)
         self.gen_stmts(body)
+        self.emit("if ((" + recv.text + ")->cnt != " + dc + " || (" + recv.text + ")->ents != " + de + ") { fprintf(stderr, \"RuntimeError: dictionary changed size during iteration\\n\"); exit(1); }")
         self.indent -= 1
         self.emit("}")
         return 0
@@ -1819,17 +2291,38 @@ class Gen:
             mnm: str = am.arr[2].s
             if mnm == "items" or mnm == "keys" or mnm == "values":
                 return self.gen_dict_for(stmt, am.arr[1], mnm)
-        # for i in range(n) / range(a, b): plain counting loop
+        # for i in range(n) / range(a, b) / range(a, b, step)
         if tag(iter_node) == "call" and tag(iter_node.arr[1]) == "name" and iter_node.arr[1].arr[1].s == "range":
             rargs: JValue = iter_node.arr[2]
+            rn: int = len(rargs.arr)
+            if rn < 1 or rn > 3:
+                raise ValueError("ir2c: range() takes 1 to 3 arguments")
             rstart: str = "0"
             rstop: TE = self.expr(elem(rargs, 0))
-            if len(rargs.arr) >= 2:
+            rstep: str = "1"
+            has_step: bool = False
+            if rn >= 2:
                 rstart = rstop.text
                 rstop = self.expr(elem(rargs, 1))
+            if rn == 3:
+                st_node: JValue = elem(rargs, 2)
+                if tag(st_node) == "const" and st_node.arr[1].kind == JKind.NUM and st_node.arr[1].n == 0:
+                    raise ValueError("ir2c: range() arg 3 must not be zero")
+                rstep = self.expr(st_node).text
+                has_step = True
             rv: str = "v_" + target.arr[1].s
             self.decls.append("int64_t " + rv + ";")
-            self.emit("for (" + rv + " = " + rstart + "; " + rv + " < " + rstop.text + "; " + rv + "++) {")
+            if not has_step:
+                self.emit("for (" + rv + " = " + rstart + "; " + rv + " < " + rstop.text + "; " + rv + "++) {")
+            else:
+                rst_v: str = "v___rs" + self.show_int(len(self.names))
+                ren_v: str = "v___re" + self.show_int(len(self.names))
+                self.decls.append("int64_t " + rst_v + ";")
+                self.decls.append("int64_t " + ren_v + ";")
+                self.emit(ren_v + " = " + rstop.text + ";")
+                self.emit(rst_v + " = " + rstep + ";")
+                self.emit("if (" + rst_v + " == 0) { fprintf(stderr, \"ValueError: range() arg 3 must not be zero\\n\"); exit(1); }")
+                self.emit("for (" + rv + " = " + rstart + "; (" + rst_v + " > 0 ? " + rv + " < " + ren_v + " : " + rv + " > " + ren_v + "); " + rv + " += " + rst_v + ") {")
             self.indent += 1
             self.names.append(target.arr[1].s)
             self.types.append("int")
@@ -1883,21 +2376,28 @@ class Gen:
             elemty: str = it.ty[5:]
             tvx: str = "v_" + target.arr[1].s
             ivx: str = "v___i" + self.show_int(len(self.names))
-            if elemty == "float":
-                self.decls.append("double " + tvx + ";")
-            elif elemty == "str":
-                self.decls.append("Str* " + tvx + ";")
-            else:
-                self.decls.append("int64_t " + tvx + ";")
+            if self.var_declared(target.arr[1].s) and self.var_type(target.arr[1].s) != elemty:
+                raise ValueError("ir2c: loop variable '" + target.arr[1].s + "' type conflict")
+            if not self.var_declared(target.arr[1].s):
+                if elemty == "float":
+                    self.decls.append("double " + tvx + ";")
+                elif elemty == "str":
+                    self.decls.append("Str* " + tvx + ";")
+                elif find_class(elemty) is not None:
+                    self.decls.append(elemty + "* " + tvx + ";")
+                else:
+                    self.decls.append("int64_t " + tvx + ";")
+                self.names.append(target.arr[1].s)
+                self.types.append(elemty)
             self.decls.append("int64_t " + ivx + ";")
-            self.names.append(target.arr[1].s)
-            self.types.append(elemty)
             self.emit("for (" + ivx + " = 0; " + ivx + " < (" + it.text + ")->len; " + ivx + "++) {")
             self.indent += 1
             if elemty == "float":
                 self.emit(tvx + " = bits_f((" + it.text + ")->items[" + ivx + "]);")
             elif elemty == "str":
                 self.emit(tvx + " = (Str*)((" + it.text + ")->items)[" + ivx + "];")
+            elif find_class(elemty) is not None:
+                self.emit(tvx + " = (" + elemty + "*)(intptr_t)((" + it.text + ")->items[" + ivx + "]);")
             else:
                 self.emit(tvx + " = (" + it.text + ")->items[" + ivx + "];")
             self.gen_stmts(body)
@@ -1907,13 +2407,16 @@ class Gen:
         if it.ty == "str" and tag(target) == "name":
             cvs2: str = "v_" + target.arr[1].s
             ivs2: str = "v___i" + self.show_int(len(self.names))
+            svs2: str = "v___s" + self.show_int(len(self.names))
             self.decls.append("Str* " + cvs2 + ";")
             self.decls.append("int64_t " + ivs2 + ";")
-            self.emit("for (" + ivs2 + " = 0; " + ivs2 + " < (" + it.text + ")->cp; " + ivs2 + "++) {")
+            self.decls.append("Str* " + svs2 + ";")
+            self.emit(svs2 + " = str_copy(" + it.text + ");")
+            self.emit("for (" + ivs2 + " = 0; " + ivs2 + " < (" + svs2 + ")->cp; " + ivs2 + "++) {")
             self.indent += 1
             self.names.append(target.arr[1].s)
             self.types.append("str")
-            self.emit(cvs2 + " = str_at(" + it.text + ", " + ivs2 + ");")
+            self.emit(cvs2 + " = str_at(" + svs2 + ", " + ivs2 + ");")
             self.gen_stmts(body)
             self.indent -= 1
             self.emit("}")
@@ -1933,21 +2436,53 @@ class Gen:
             self.names.append(target.arr[1].s)
             self.types.append(it.ty)
             return 0
+        if tag(target) == "tuple_unpack" and it.ty == "obj":
+            utgts: JValue = target.arr[1]
+            un: int = len(utgts.arr)
+            iv_u: str = "v___i" + self.show_int(len(self.names))
+            ev_u: str = "v___e" + self.show_int(len(self.names))
+            self.decls.append("int64_t " + iv_u + ";")
+            self.decls.append("PObj* " + ev_u + ";")
+            ui: int = 0
+            while ui < un:
+                unm: str = utgts.arr[ui].s
+                if self.var_declared(unm) and self.var_type(unm) != "obj":
+                    raise ValueError("ir2c: loop variable '" + unm + "' type conflict")
+                if not self.var_declared(unm):
+                    self.decls.append("PObj* v_" + unm + ";")
+                    self.names.append(unm)
+                    self.types.append("obj")
+                ui += 1
+            self.emit("for (" + iv_u + " = 0; " + iv_u + " < plen(" + it.text + "); " + iv_u + "++) {")
+            self.indent += 1
+            self.emit(ev_u + " = pget(" + it.text + ", " + iv_u + ");")
+            self.emit("if (plen(" + ev_u + ") != " + self.show_int(un) + ") { fprintf(stderr, \"ValueError: not enough/too many values to unpack\\n\"); exit(1); }")
+            ui = 0
+            while ui < un:
+                self.emit("v_" + utgts.arr[ui].s + " = pget(" + ev_u + ", " + self.show_int(ui) + ");")
+                ui += 1
+            self.gen_stmts(body)
+            self.indent -= 1
+            self.emit("}")
+            return 0
         if tag(target) == "name":
             tv: str = "v_" + target.arr[1].s
-            self.decls.append("PObj* " + tv + ";")
+            if self.var_declared(target.arr[1].s) and self.var_type(target.arr[1].s) != "obj":
+                raise ValueError("ir2c: loop variable '" + target.arr[1].s + "' type conflict")
+            if not self.var_declared(target.arr[1].s):
+                self.decls.append("PObj* " + tv + ";")
+                self.names.append(target.arr[1].s)
+                self.types.append("obj")
             iv2: str = "v___i" + self.show_int(len(self.names))
             self.decls.append("int64_t " + iv2 + ";")
             self.emit("for (" + iv2 + " = 0; " + iv2 + " < plen(" + it.text + "); " + iv2 + "++) {")
             self.indent += 1
-            self.names.append(target.arr[1].s)
-            self.types.append("obj")
             self.emit(tv + " = pget(" + it.text + ", " + iv2 + ");")
             self.gen_stmts(body)
             self.indent -= 1
             self.emit("}")
             return 0
-        return 0
+        raise ValueError("ir2c: unsupported for-loop target: " + tag(target))
 
     def gen_match(self, stmt: JValue) -> int:
         subj: TE = self.expr(elem(stmt, 1))
@@ -1970,12 +2505,14 @@ class Gen:
             if tag(pat) == "match_value":
                 pv: TE = self.expr(pat.arr[1])
                 self.emit(head + "(m_subj == (int64_t)(" + pv.text + ")) {")
-            else:
+            elif tag(pat) == "match_as" and (len(pat.arr) < 2 or pat.arr[1].kind == JKind.NIL):
                 # wildcard / capture
                 if i == n - 1:
                     self.emit("else {")
                 else:
                     self.emit(head + "(1) {")
+            else:
+                raise ValueError("ir2c: unsupported match pattern: " + tag(pat))
             self.indent += 1
             self.gen_stmts(body)
             self.indent -= 1
@@ -1991,6 +2528,8 @@ class Gen:
         self.names = []
         self.types = []
         self.decls = []
+        self.fn_assigned = []
+        collect_assigned_names(fn.body, self.fn_assigned)
         self.cur_ret = fn.ret
         params: list[str] = fn.params
         ptypes: list[str] = fn.param_types
@@ -2013,6 +2552,8 @@ class Gen:
         self.emit(sig + " {")
         self.indent += 1
         self.gen_stmts(fn.body)
+        if fn.ret == "obj" and not definitely_returns(fn.body):
+            self.emit("return pnil();")
         self.indent -= 1
         self.emit("}")
         self.splice_decls(start)
@@ -2050,6 +2591,8 @@ class Gen:
         self.names = []
         self.types = []
         self.decls = []
+        self.fn_assigned = []
+        collect_assigned_names(fn.body, self.fn_assigned)
         self.cur_ret = fn.ret
         sig: str = cty(fn.ret) + " " + fn.name + "(" + cls.name + "* v_self"
         self.names.append("self")
@@ -2070,11 +2613,42 @@ class Gen:
         self.emit(sig + " {")
         self.indent += 1
         self.gen_stmts(fn.body)
+        if fn.ret == "obj" and not definitely_returns(fn.body):
+            self.emit("return pnil();")
         self.indent -= 1
         self.emit("}")
         self.splice_decls(start2)
         self.emit("")
         return 0
+
+
+def collect_assigned_names(stmts: JValue, out: list[str]) -> int:
+    if stmts is None or stmts.kind != JKind.ARR:
+        return 0
+    i: int = 0
+    while i < len(stmts.arr):
+        st: JValue = elem(stmts, i)
+        t: str = tag(st)
+        if (t == "assign" or t == "ann_assign") and len(st.arr) >= 2 and st.arr[1].kind == JKind.STR:
+            out.append(st.arr[1].s)
+        elif t == "if":
+            collect_assigned_names(elem(st, 2), out)
+            if len(st.arr) > 3:
+                collect_assigned_names(elem(st, 3), out)
+        elif t == "while":
+            collect_assigned_names(elem(st, 2), out)
+        elif t == "for":
+            tgt: JValue = elem(st, 1)
+            if tag(tgt) == "name":
+                out.append(tgt.arr[1].s)
+            elif tag(tgt) == "tuple_unpack":
+                k: int = 0
+                while k < len(tgt.arr[1].arr):
+                    out.append(tgt.arr[1].arr[k].s)
+                    k += 1
+            collect_assigned_names(elem(st, 3), out)
+        i += 1
+    return 0
 
 
 # ---------- collection pass ----------
@@ -2194,11 +2768,31 @@ def infer_rets() -> int:
         if rt == "mixed":
             fn.ret = "obj"
         elif rt != "none" and rt != "":
-            fn.ret = rt
+            if definitely_returns(fn.body):
+                fn.ret = rt
+            else:
+                # falling off the end returns None in Python
+                fn.ret = "obj"
         if not inferred_already:
             INFERRED.append(fn.name)
         i += 1
     return 0
+
+
+def definitely_returns(stmts: JValue) -> bool:
+    if stmts is None or stmts.kind != JKind.ARR:
+        return False
+    i: int = 0
+    while i < len(stmts.arr):
+        st: JValue = elem(stmts, i)
+        t: str = tag(st)
+        if t == "return" or t == "raise":
+            return True
+        if t == "if":
+            if len(st.arr) > 3 and definitely_returns(elem(st, 2)) and definitely_returns(elem(st, 3)):
+                return True
+        i += 1
+    return False
 
 
 def body_return_type(node: JValue, body: JValue) -> str:
@@ -2538,6 +3132,7 @@ RUNTIME: list[str] = [
     "}",
     "static Str* str_at(Str* s, int64_t i) {",
     "    if (i < 0) i += s->cp;",
+    "    if (i < 0 || i >= s->cp) { fprintf(stderr, \"IndexError: string index out of range\\n\"); exit(1); }",
     "    int64_t o = str_cp_off(s, i);",
     "    unsigned char b = (unsigned char)s->data[o];",
     "    int64_t k = b < 0x80 ? 1 : (b < 0xE0 ? 2 : (b < 0xF0 ? 3 : 4));",
@@ -2551,7 +3146,29 @@ RUNTIME: list[str] = [
     "    int64_t a = str_cp_off(s, lo); int64_t b = str_cp_off(s, hi);",
     "    return str_new(s->data + a, b - a);",
     "}",
-    "static Str* str_add(Str* a, Str* b) { if (a->cap > a->len && a->cap - a->len >= b->len) { memcpy(a->data + a->len, b->data, b->len); a->len += b->len; a->cp += b->cp; return a; } Str* r = str_new(\"\", 0); int64_t nc = a->len + b->len; nc = nc * 2 < 16 ? 16 : nc * 2; r->data = silu_malloc(nc); memcpy(r->data, a->data, a->len); memcpy(r->data + a->len, b->data, b->len); r->len = a->len + b->len; r->cap = nc; r->cp = a->cp + b->cp; return r; }",
+    "static Str* str_slice_step(Str* s, int64_t lo, int has_lo, int64_t hi, int has_hi, int64_t step) {",
+    "    if (step == 0) { fprintf(stderr, \"ValueError: slice step cannot be zero\\n\"); exit(1); }",
+    "    int64_t n = s->cp;",
+    "    if (step > 0) {",
+    "        if (!has_lo) lo = 0; else { if (lo < 0) lo += n; if (lo < 0) lo = 0; if (lo > n) lo = n; }",
+    "        if (!has_hi) hi = n; else { if (hi < 0) hi += n; if (hi < 0) hi = 0; if (hi > n) hi = n; }",
+    "    } else {",
+    "        if (!has_lo) lo = n - 1; else { if (lo < 0) lo += n; if (lo < -1) lo = -1; if (lo >= n) lo = n - 1; }",
+    "        if (!has_hi) hi = -1; else { if (hi < 0) hi += n; if (hi < -1) hi = -1; if (hi >= n) hi = n - 1; }",
+    "    }",
+    "    int64_t* offs = silu_malloc((size_t)(n + 1) * sizeof(int64_t));",
+    "    int64_t o = 0, ci = 0;",
+    "    while (ci < n && o < s->len) { offs[ci++] = o; unsigned char b = (unsigned char)s->data[o]; o += b < 0x80 ? 1 : (b < 0xE0 ? 2 : (b < 0xF0 ? 3 : 4)); }",
+    "    offs[ci] = s->len;",
+    "    int64_t tot = 0;",
+    "    for (int64_t i = lo; step > 0 ? i < hi : i > hi; i += step) tot += offs[i + 1] - offs[i];",
+    "    char* buf = silu_malloc((size_t)(tot + 1));",
+    "    int64_t w = 0;",
+    "    for (int64_t i = lo; step > 0 ? i < hi : i > hi; i += step) { int64_t k = offs[i + 1] - offs[i]; memcpy(buf + w, s->data + offs[i], (size_t)k); w += k; }",
+    "    return str_new(buf, tot);",
+    "}",
+    "static Str* str_add(Str* a, Str* b) { if (a != b && a->cap > a->len && a->cap - a->len >= b->len) { memcpy(a->data + a->len, b->data, b->len); a->len += b->len; a->cp += b->cp; return a; } Str* r = str_new(\"\", 0); int64_t nc = a->len + b->len; nc = nc * 2 < 16 ? 16 : nc * 2; r->data = silu_malloc(nc); memcpy(r->data, a->data, a->len); memcpy(r->data + a->len, b->data, b->len); r->len = a->len + b->len; r->cap = nc; r->cp = a->cp + b->cp; return r; }",
+    "static Str* str_concat(Str* a, Str* b) { Str* r = str_new(\"\", 0); int64_t nc = a->len + b->len; nc = nc * 2 < 16 ? 16 : nc * 2; r->data = silu_malloc(nc); memcpy(r->data, a->data, a->len); memcpy(r->data + a->len, b->data, b->len); r->len = a->len + b->len; r->cap = nc; r->cp = a->cp + b->cp; return r; }",
     "static Str* str_repeat(Str* s, int64_t n) { if (n <= 0 || s->len == 0) return str_new(\"\", 0); int64_t tot = s->len * n; char* buf = silu_malloc(tot + 1); for (int64_t i = 0; i < n; i++) memcpy(buf + i * s->len, s->data, s->len); buf[tot] = 0; Str* r = str_new(\"\", 0); r->data = buf; r->len = tot; r->cap = tot; r->cp = s->cp * n; return r; }",
     "static int str_eq(Str* a, Str* b) { return a->len == b->len && memcmp(a->data, b->data, a->len) == 0; }",
     "static int str_cmp(Str* a, Str* b) { int64_t n = a->len < b->len ? a->len : b->len; int c = memcmp(a->data, b->data, n); if (c) return c; return a->len < b->len ? -1 : (a->len > b->len ? 1 : 0); }",
@@ -2579,8 +3196,8 @@ RUNTIME: list[str] = [
     "static double f64_pow(double a, double b) { if (a == 0.0 && b < 0.0) { fprintf(stderr, \"ZeroDivisionError: 0.0 cannot be raised to a negative power\\n\"); exit(1); } double r = pow(a, b); uint64_t ab, eb, rb; memcpy(&ab, &a, 8); memcpy(&eb, &b, 8); memcpy(&rb, &r, 8); ab &= 0x7fffffffffffffffULL; eb &= 0x7fffffffffffffffULL; rb &= 0x7fffffffffffffffULL; if (ab < 0x7ff0000000000000ULL && eb < 0x7ff0000000000000ULL) { if (rb == 0x7ff0000000000000ULL) { fprintf(stderr, \"OverflowError: (34, 'Result too large')\\n\"); exit(1); } if (r != r) { fprintf(stderr, \"ValueError: negative number cannot be raised to a fractional power\\n\"); exit(1); } } return r; }",
     "static List* list_new(void) { List* l = silu_malloc(sizeof(List)); l->len = 0; l->cap = 0; l->items = 0; return l; }",
     "static void list_push(List* l, int64_t v) { if (l->len == l->cap) { int64_t nc = l->cap ? l->cap * 2 : 8; int64_t* ni = silu_malloc(nc * 8); if (l->len) memcpy(ni, l->items, l->len * 8); l->items = ni; l->cap = nc; } l->items[l->len++] = v; }",
-    "static int64_t list_get(List* l, int64_t i) { if (i < 0) i += l->len; return l->items[i]; }",
-    "static void list_set(List* l, int64_t i, int64_t v) { if (i < 0) i += l->len; l->items[i] = v; }",
+    "static int64_t list_get(List* l, int64_t i) { if (i < 0) i += l->len; if (i < 0 || i >= l->len) { fprintf(stderr, \"IndexError: list index out of range\\n\"); exit(1); } return l->items[i]; }",
+    "static void list_set(List* l, int64_t i, int64_t v) { if (i < 0) i += l->len; if (i < 0 || i >= l->len) { fprintf(stderr, \"IndexError: list assignment index out of range\\n\"); exit(1); } l->items[i] = v; }",
     "typedef struct { Str* key; int64_t val; int used; } DEnt;",
     "typedef struct { DEnt* ents; int64_t cap, cnt; } Dict;",
     "static Dict* dict_new(void) { Dict* d = silu_malloc(sizeof(Dict)); d->cap = 16; d->cnt = 0; d->ents = silu_malloc(sizeof(DEnt) * 16); memset(d->ents, 0, sizeof(DEnt) * 16); return d; }",
@@ -2588,7 +3205,7 @@ RUNTIME: list[str] = [
     "static void dict_grow(Dict* d) { int64_t nc = d->cap * 2; DEnt* ne = silu_malloc(sizeof(DEnt) * nc); memset(ne, 0, sizeof(DEnt) * nc); for (int64_t i = 0; i < d->cap; i++) { if (d->ents[i].used) { int64_t j = str_hash(d->ents[i].key) % nc; while (ne[j].used) j = (j + 1) % nc; ne[j] = d->ents[i]; } } d->ents = ne; d->cap = nc; }",
     "static void dict_set(Dict* d, Str* k, int64_t v) { if (d->cnt * 2 >= d->cap) dict_grow(d); int64_t j = str_hash(k) % d->cap; while (d->ents[j].used && !str_eq(d->ents[j].key, k)) j = (j + 1) % d->cap; if (!d->ents[j].used) { d->ents[j].used = 1; d->ents[j].key = k; d->cnt++; } d->ents[j].val = v; }",
     "static int64_t dict_has(Dict* d, Str* k) { int64_t j = str_hash(k) % d->cap; while (d->ents[j].used) { if (str_eq(d->ents[j].key, k)) return 1; j = (j + 1) % d->cap; } return 0; }",
-    "static int64_t dict_get(Dict* d, Str* k) { int64_t j = str_hash(k) % d->cap; while (d->ents[j].used) { if (str_eq(d->ents[j].key, k)) return d->ents[j].val; j = (j + 1) % d->cap; } return 0; }",
+    "static int64_t dict_get(Dict* d, Str* k) { int64_t j = str_hash(k) % d->cap; while (d->ents[j].used) { if (str_eq(d->ents[j].key, k)) return d->ents[j].val; j = (j + 1) % d->cap; } fprintf(stderr, \"KeyError\\n\"); exit(1); return 0; }",
     "static int str_starts_with(Str* s, Str* p) { return s->len >= p->len && memcmp(s->data, p->data, p->len) == 0; }",
     "static int str_ends_with(Str* s, Str* p) { return s->len >= p->len && memcmp(s->data + s->len - p->len, p->data, p->len) == 0; }",
     "static Str* str_copy(Str* s) { Str* r = str_new(\"\", 0); r->data = silu_malloc(s->len + 1); memcpy(r->data, s->data, s->len); r->len = s->len; r->cap = s->len; r->cp = s->cp; return r; }",
@@ -2615,7 +3232,7 @@ RUNTIME: list[str] = [
 
 
     "static Str* str_join(List* l, Str* sep) { int64_t total = 0; for (int64_t i = 0; i < l->len; i++) { if (i) total += sep->len; total += ((Str*)l->items[i])->len; } char* buf = silu_malloc(total); int64_t o = 0; for (int64_t i = 0; i < l->len; i++) { Str* s = (Str*)l->items[i]; if (i) { memcpy(buf + o, sep->data, sep->len); o += sep->len; } memcpy(buf + o, s->data, s->len); o += s->len; } return str_new(buf, total); }",
-    "typedef struct { int tag; int64_t i; double f; Str* s; List* items; } PObj; /* 0 nil 1 int 2 float 3 bool 4 str 5 list */",
+    "typedef struct { int tag; int64_t i; double f; Str* s; List* items; } PObj; /* 0 nil 1 int 2 float 3 bool 4 str 5 list 6 tuple */",
     "static PObj* pmake(int tag) { PObj* o = silu_malloc(sizeof(PObj)); o->tag = tag; o->i = 0; o->f = 0; o->s = 0; o->items = 0; return o; }",
     "static int64_t obj_to_i64(PObj* o) { if (o->tag == 4) return str_to_i64(o->s); if (o->tag == 2) return f64_to_i64(o->f); return o->i; }",
     "static int64_t obj_to_i64_base(PObj* o, int b) { return o->tag == 4 ? str_to_i64_base(o->s, b) : obj_to_i64(o); }",
@@ -2625,37 +3242,63 @@ RUNTIME: list[str] = [
     "static PObj* pbool(int64_t v) { PObj* o = pmake(3); o->i = !!v; return o; }",
     "static PObj* pstr(Str* v) { PObj* o = pmake(4); o->s = v; return o; }",
     "static PObj* plist(List* v) { PObj* o = pmake(5); o->items = v; return o; }",
+    "static PObj* ptuple(List* v) { PObj* o = pmake(6); o->items = v; return o; }",
     "static PObj* pnil(void) { return pmake(0); }",
     "static int p_is(PObj* o, int tag) { return o->tag == tag; }",
-    "static int64_t plen(PObj* o) { return o->tag == 4 ? o->s->cp : (o->tag == 5 ? o->items->len : 0); }",
-    "static PObj* pget(PObj* o, int64_t i) { if (o->tag == 5) { PObj* e = (PObj*)list_get(o->items, i); return e ? e : pnil(); } if (o->tag == 4) return pstr(str_at(o->s, i)); return pnil(); }",
-    "static PObj* pstr_of(PObj* o) { switch (o->tag) { case 0: return pstr(str_of(\"None\")); case 1: return pstr(str_from_i64(o->i)); case 2: return pstr(str_from_f64(o->f)); case 3: return pstr(str_of(o->i ? \"True\" : \"False\")); default: return pstr(o->s); } }",
+    "static int64_t plen(PObj* o) { return o->tag == 4 ? o->s->cp : ((o->tag == 5 || o->tag == 6) ? o->items->len : 0); }",
+    "static PObj* pget(PObj* o, int64_t i) { if (o->tag == 5 || o->tag == 6) { PObj* e = (PObj*)list_get(o->items, i); return e ? e : pnil(); } if (o->tag == 4) return pstr(str_at(o->s, i)); return pnil(); }",
+    "static PObj* p_slice(PObj* o, int64_t lo, int has_lo, int64_t hi, int has_hi, int64_t step) { if (o->tag == 4) return pstr(str_slice_step(o->s, lo, has_lo, hi, has_hi, step)); if (o->tag != 5 && o->tag != 6) { fprintf(stderr, \"TypeError: object is not subscriptable\\n\"); exit(1); } if (step == 0) { fprintf(stderr, \"ValueError: slice step cannot be zero\\n\"); exit(1); } int64_t n = o->items->len; if (step > 0) { if (!has_lo) lo = 0; else { if (lo < 0) lo += n; if (lo < 0) lo = 0; if (lo > n) lo = n; } if (!has_hi) hi = n; else { if (hi < 0) hi += n; if (hi < 0) hi = 0; if (hi > n) hi = n; } } else { if (!has_lo) lo = n - 1; else { if (lo < 0) lo += n; if (lo < -1) lo = -1; if (lo >= n) lo = n - 1; } if (!has_hi) hi = -1; else { if (hi < 0) hi += n; if (hi < -1) hi = -1; if (hi >= n) hi = n - 1; } } List* out = list_new(); for (int64_t i = lo; step > 0 ? i < hi : i > hi; i += step) list_push(out, o->items->items[i]); return o->tag == 6 ? ptuple(out) : plist(out); }",
+    "static Str* str_repr_escape(Str* s) { int has_sq = 0, has_dq = 0; for (int64_t i = 0; i < s->len; i++) { if (s->data[i] == '\\'') has_sq = 1; if (s->data[i] == '\"') has_dq = 1; } char q = (has_sq && !has_dq) ? '\"' : '\\''; char* buf = silu_malloc((size_t)(s->len * 4 + 4)); int64_t w = 0; buf[w++] = q; for (int64_t i = 0; i < s->len; i++) { unsigned char c = (unsigned char)s->data[i]; if (c == '\\\\') { buf[w++] = '\\\\'; buf[w++] = '\\\\'; } else if (c == '\\n') { buf[w++] = '\\\\'; buf[w++] = 'n'; } else if (c == '\\r') { buf[w++] = '\\\\'; buf[w++] = 'r'; } else if (c == '\\t') { buf[w++] = '\\\\'; buf[w++] = 't'; } else if (c == (unsigned char)q) { buf[w++] = '\\\\'; buf[w++] = q; } else if (c < 0x20 || c == 0x7f) { static const char hx[] = \"0123456789abcdef\"; buf[w++] = '\\\\'; buf[w++] = 'x'; buf[w++] = hx[c >> 4]; buf[w++] = hx[c & 15]; } else { buf[w++] = (char)c; } } buf[w++] = q; return str_new(buf, w); }",
+    "static Str* prepr_str(PObj* o);",
+    "static PObj* pstr_of(PObj* o) { switch (o->tag) { case 0: return pstr(str_of(\"None\")); case 1: return pstr(str_from_i64(o->i)); case 2: return pstr(str_from_f64(o->f)); case 3: return pstr(str_of(o->i ? \"True\" : \"False\")); case 4: return pstr(o->s); case 5: case 6: return pstr(prepr_str(o)); default: return pstr(str_of(\"None\")); } }",
+    "static Str* prepr_str(PObj* o) { if (o->tag == 4) return str_repr_escape(o->s); if (o->tag == 5 || o->tag == 6) { Str* acc = str_of(o->tag == 6 ? \"(\" : \"[\"); for (int64_t i = 0; i < o->items->len; i++) { if (i > 0) acc = str_add(acc, str_of(\", \")); PObj* e = (PObj*)o->items->items[i]; acc = str_add(acc, prepr_str(e ? e : pnil())); } if (o->tag == 6 && o->items->len == 1) acc = str_add(acc, str_of(\",\")); acc = str_add(acc, str_of(o->tag == 6 ? \")\" : \"]\")); return acc; } return pstr_of(o)->s; }",
     "static PObj* pjv(void* jv);",
-    "static int p_eq(PObj* a, PObj* b) { if (a->tag != b->tag) return 0; switch (a->tag) { case 1: return a->i == b->i; case 2: return a->f == b->f; case 3: return a->i == b->i; case 4: return str_eq(a->s, b->s); case 5: { if (a->items->len != b->items->len) return 0; for (int64_t i = 0; i < a->items->len; i++) if (!p_eq((PObj*)list_get(a->items, i), (PObj*)list_get(b->items, i))) return 0; return 1; } default: return 1; } }",
+    "static int p_eq(PObj* a, PObj* b) { if ((a->tag == 1 || a->tag == 2 || a->tag == 3) && (b->tag == 1 || b->tag == 2 || b->tag == 3)) { if (a->tag == 2 || b->tag == 2) return (a->tag == 2 ? a->f : (double)a->i) == (b->tag == 2 ? b->f : (double)b->i); return a->i == b->i; } if (a->tag != b->tag) return 0; switch (a->tag) { case 4: return str_eq(a->s, b->s); case 5: case 6: { if (a->items->len != b->items->len) return 0; for (int64_t i = 0; i < a->items->len; i++) if (!p_eq((PObj*)list_get(a->items, i), (PObj*)list_get(b->items, i))) return 0; return 1; } default: return 1; } }",
     "static int p_eq_str(PObj* o, Str* s) { return o->tag == 4 && str_eq(o->s, s); }",
+    "static int p_cmp(PObj* a, PObj* b) { if ((a->tag == 1 || a->tag == 2 || a->tag == 3) && (b->tag == 1 || b->tag == 2 || b->tag == 3)) { if (a->tag == 2 || b->tag == 2) { double fa = a->tag == 2 ? a->f : (double)a->i; double fb = b->tag == 2 ? b->f : (double)b->i; return fa < fb ? -1 : (fa > fb ? 1 : 0); } return a->i < b->i ? -1 : (a->i > b->i ? 1 : 0); } if (a->tag == 4 && b->tag == 4) return str_cmp(a->s, b->s); if ((a->tag == 5 && b->tag == 5) || (a->tag == 6 && b->tag == 6)) { int64_t n = a->items->len < b->items->len ? a->items->len : b->items->len; for (int64_t i = 0; i < n; i++) { int c = p_cmp((PObj*)list_get(a->items, i), (PObj*)list_get(b->items, i)); if (c != 0) return c; } return a->items->len < b->items->len ? -1 : (a->items->len > b->items->len ? 1 : 0); } fprintf(stderr, \"TypeError: unsupported comparison\\n\"); exit(1); return 0; }",
+    "static PObj* p_add(PObj* a, PObj* b) { if ((a->tag == 1 || a->tag == 3) && (b->tag == 1 || b->tag == 3)) return pint(a->i + b->i); if ((a->tag == 1 || a->tag == 2 || a->tag == 3) && (b->tag == 1 || b->tag == 2 || b->tag == 3)) return pfloat((a->tag == 2 ? a->f : (double)a->i) + (b->tag == 2 ? b->f : (double)b->i)); if (a->tag == 4 && b->tag == 4) return pstr(str_concat(a->s, b->s)); if (a->tag == 5 && b->tag == 5) { List* l = list_new(); for (int64_t i = 0; i < a->items->len; i++) list_push(l, list_get(a->items, i)); for (int64_t i = 0; i < b->items->len; i++) list_push(l, list_get(b->items, i)); return plist(l); } if (a->tag == 6 && b->tag == 6) { List* l = list_new(); for (int64_t i = 0; i < a->items->len; i++) list_push(l, list_get(a->items, i)); for (int64_t i = 0; i < b->items->len; i++) list_push(l, list_get(b->items, i)); return ptuple(l); } fprintf(stderr, \"TypeError: unsupported operand type(s) for +\\n\"); exit(1); return pnil(); }",
+    "static int64_t p_index(PObj* o, PObj* v) { if (o->tag != 5 && o->tag != 6) { fprintf(stderr, \"TypeError: object has no index()\\n\"); exit(1); } for (int64_t i = 0; i < o->items->len; i++) { PObj* e = (PObj*)o->items->items[i]; if (p_eq(e ? e : pnil(), v)) return i; } fprintf(stderr, \"ValueError: value is not in list\\n\"); exit(1); return -1; }",
+    "static int64_t list_index_i(List* l, int64_t v) { for (int64_t i = 0; i < l->len; i++) if (l->items[i] == v) return i; fprintf(stderr, \"ValueError: value is not in list\\n\"); exit(1); return -1; }",
+    "static int64_t list_index_s(List* l, Str* v) { for (int64_t i = 0; i < l->len; i++) if (str_eq((Str*)(intptr_t)l->items[i], v)) return i; fprintf(stderr, \"ValueError: value is not in list\\n\"); exit(1); return -1; }",
+    "static int64_t list_index_f(List* l, double v) { for (int64_t i = 0; i < l->len; i++) { double d; memcpy(&d, &l->items[i], 8); if (d == v) return i; } fprintf(stderr, \"ValueError: value is not in list\\n\"); exit(1); return -1; }",
+    "static int p_in_list(PObj* needle, PObj* hay) { if (hay->tag != 5 && hay->tag != 6) { fprintf(stderr, \"TypeError: argument is not iterable\\n\"); exit(1); } for (int64_t i = 0; i < hay->items->len; i++) { PObj* e = (PObj*)hay->items->items[i]; if (p_eq(needle, e ? e : pnil())) return 1; } return 0; }",
     "static Str* str_mod(Str* fmt, int64_t v) { char buf[64]; const char* f = fmt->data; char* o = buf; while (*f) { if (*f == '%' && f[1]) { f++; if (*f == 'd') { o += sprintf(o, \"%lld\", (long long)v); } else if (*f == 'x') { o += sprintf(o, \"%llx\", (unsigned long long)v); } else if (*f == 's') { o += sprintf(o, \"%lld\", (long long)v); } else { int w = 0; while (*f >= '0' && *f <= '9') { w = w * 10 + (*f - '0'); f++; } if (*f == 'x') { o += sprintf(o, \"%0*llx\", w, (unsigned long long)v); } else { o += sprintf(o, \"%lld\", (long long)v); } } f++; } else { *o++ = *f++; } } *o = 0; return str_of(buf); }",
     "static int str_in_str(Str* needle, Str* hay) { if (needle->len == 0) return 1; for (int64_t i = 0; i + needle->len <= hay->len; i++) if (memcmp(hay->data + i, needle->data, needle->len) == 0) return 1; return 0; }",
     "static int str_in_list(Str* s, List* l) { for (int64_t i = 0; i < l->len; i++) if (str_eq(s, (Str*)list_get(l, i))) return 1; return 0; }",
     "static int i64_in_list(int64_t v, List* l) { for (int64_t i = 0; i < l->len; i++) if (list_get(l, i) == v) return 1; return 0; }",
+    "static int f64_in_list_i(double v, List* l) { for (int64_t i = 0; i < l->len; i++) if ((double)list_get(l, i) == v) return 1; return 0; }",
+    "static int f64_in_list(double v, List* l) { for (int64_t i = 0; i < l->len; i++) { double d; int64_t b = list_get(l, i); memcpy(&d, &b, 8); if (d == v) return 1; } return 0; }",
     "static int64_t list_pop(List* l) { if (l->len == 0) { fprintf(stderr, \"IndexError: pop from empty list\\n\"); exit(1); } l->len--; int64_t v = l->items[l->len]; l->items[l->len] = 0; return v; }",
     "static Str* list_pop_str(List* l) { if (l->len == 0) { fprintf(stderr, \"IndexError: pop from empty list\\n\"); exit(1); } l->len--; Str* s = (Str*)l->items[l->len]; l->items[l->len] = 0; return s; }",
     "static void list_clear(List* l) { l->len = 0; }",
-    "static int p_truthy(PObj* o) { switch (o->tag) { case 0: return 0; case 1: case 3: return o->i != 0; case 2: return o->f != 0; case 4: return o->s->cp != 0; case 5: return o->items->len != 0; default: return 0; } }",
+    "static int p_truthy(PObj* o) { switch (o->tag) { case 0: return 0; case 1: case 3: return o->i != 0; case 2: return o->f != 0; case 4: return o->s->cp != 0; case 5: case 6: return o->items->len != 0; default: return 0; } }",
     "static PObj* plist_strs(List* l) { List* o = list_new(); for (int64_t i = 0; i < l->len; i++) list_push(o, (int64_t)pstr((Str*)list_get(l, i))); return plist(o); }",
-    "static void pset(PObj* o, int64_t i, PObj* v) { if (o->tag != 5) return; if (i < 0) i += o->items->len; if (i < 0 || i >= o->items->len) return; o->items->items[i] = (int64_t)v; }",
+    "static PObj* plist_ints(List* l) { List* o = list_new(); for (int64_t i = 0; i < l->len; i++) list_push(o, (int64_t)pint(list_get(l, i))); return plist(o); }",
+    "static PObj* plist_floats(List* l) { List* o = list_new(); for (int64_t i = 0; i < l->len; i++) { double d; int64_t b = list_get(l, i); memcpy(&d, &b, 8); list_push(o, (int64_t)pfloat(d)); } return plist(o); }",
+    "static void pset(PObj* o, int64_t i, PObj* v) { if (o->tag != 5) return; if (i < 0) i += o->items->len; if (i < 0 || i >= o->items->len) { fprintf(stderr, \"IndexError: list assignment index out of range\\n\"); exit(1); } o->items->items[i] = (int64_t)v; }",
     "static void pappend(PObj* l, PObj* v) { if (l->tag != 5) return; list_push(l->items, (int64_t)v); }",
     "static PObj* pconcat(PObj* a, PObj* b) { List* l = list_new(); if (a->tag == 5) for (int64_t i = 0; i < a->items->len; i++) list_push(l, list_get(a->items, i)); if (b->tag == 5) for (int64_t i = 0; i < b->items->len; i++) list_push(l, list_get(b->items, i)); PObj* o = pmake(5); o->items = l; return o; }",
-    "static int64_t silu_fdiv(int64_t a, int64_t b) { int64_t q = a / b; if ((a % b != 0) && ((a < 0) != (b < 0))) q--; return q; }",
+    "static int64_t silu_fdiv(int64_t a, int64_t b) { if (b == 0) { fprintf(stderr, \"ZeroDivisionError: integer division or modulo by zero\\n\"); exit(1); } int64_t q = a / b; if ((a % b != 0) && ((a < 0) != (b < 0))) q--; return q; }",
+    "static int64_t silu_imod(int64_t a, int64_t b) { if (b == 0) { fprintf(stderr, \"ZeroDivisionError: integer division or modulo by zero\\n\"); exit(1); } int64_t r = a % b; if (r != 0 && ((r < 0) != (b < 0))) r += b; return r; }",
+    "static double silu_tdiv(double a, double b) { if (b == 0.0) { fprintf(stderr, \"ZeroDivisionError: division by zero\\n\"); exit(1); } return a / b; }",
+    "static double silu_ffdiv(double a, double b) { if (b == 0.0) { fprintf(stderr, \"ZeroDivisionError: float floor division by zero\\n\"); exit(1); } return floor(a / b); }",
+    "static double silu_fmod(double a, double b) { if (b == 0.0) { fprintf(stderr, \"ZeroDivisionError: float modulo by zero\\n\"); exit(1); } double r = fmod(a, b); if (r != 0.0 && ((r < 0.0) != (b < 0.0))) r += b; return r; }",
     "typedef struct { int64_t key, val; int used; } IEnt;",
     "typedef struct { IEnt* ents; int64_t cap, cnt; } DictI;",
     "static DictI* dicti_new(void) { DictI* d = silu_malloc(sizeof(DictI)); d->cap = 16; d->cnt = 0; d->ents = silu_malloc(sizeof(IEnt) * 16); memset(d->ents, 0, sizeof(IEnt) * 16); return d; }",
     "static int64_t ihash(int64_t k) { uint64_t x = (uint64_t)k; x ^= x >> 33; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33; return (int64_t)(x & 0x7fffffffffffffffLL); }",
     "static void dicti_grow(DictI* d) { int64_t nc = d->cap * 2; IEnt* ne = silu_malloc(sizeof(IEnt) * nc); memset(ne, 0, sizeof(IEnt) * nc); for (int64_t i = 0; i < d->cap; i++) { if (d->ents[i].used) { int64_t j = ihash(d->ents[i].key) % nc; while (ne[j].used) j = (j + 1) % nc; ne[j] = d->ents[i]; } } d->ents = ne; d->cap = nc; }",
     "static void dicti_set(DictI* d, int64_t k, int64_t v) { if (d->cnt * 2 >= d->cap) dicti_grow(d); int64_t j = ihash(k) % d->cap; while (d->ents[j].used && d->ents[j].key != k) j = (j + 1) % d->cap; if (!d->ents[j].used) { d->ents[j].used = 1; d->ents[j].key = k; d->cnt++; } d->ents[j].val = v; }",
-    "static int64_t dicti_get(DictI* d, int64_t k) { int64_t j = ihash(k) % d->cap; while (d->ents[j].used) { if (d->ents[j].key == k) return d->ents[j].val; j = (j + 1) % d->cap; } return 0; }",
+    "static int64_t dicti_get(DictI* d, int64_t k) { int64_t j = ihash(k) % d->cap; while (d->ents[j].used) { if (d->ents[j].key == k) return d->ents[j].val; j = (j + 1) % d->cap; } fprintf(stderr, \"KeyError\\n\"); exit(1); return 0; }",
+    "static Str* dicti_get_str(DictI* d, int64_t k) { return (Str*)(intptr_t)dicti_get(d, k); }",
     "static int64_t dicti_get_or(DictI* d, int64_t k, int64_t def) { int64_t j = ihash(k) % d->cap; while (d->ents[j].used) { if (d->ents[j].key == k) return d->ents[j].val; j = (j + 1) % d->cap; } return def; }",
     "static int64_t silu_file_exists(Str* s) { char* b = silu_malloc(s->len + 1); memcpy(b, s->data, s->len); b[s->len] = 0; FILE* f = fopen(b, \"r\"); if (f) { fclose(f); return 1; } return 0; }",
     "static int64_t dicti_has(DictI* d, int64_t k) { int64_t j = ihash(k) % d->cap; while (d->ents[j].used) { if (d->ents[j].key == k) return 1; j = (j + 1) % d->cap; } return 0; }",
+    "static int dict_eq(Dict* a, Dict* b) { if (a->cnt != b->cnt) return 0; for (int64_t i = 0; i < a->cap; i++) if (a->ents[i].used) { if (!dict_has(b, a->ents[i].key) || dict_get(b, a->ents[i].key) != a->ents[i].val) return 0; } return 1; }",
+    "static int dict_eq_str(Dict* a, Dict* b) { if (a->cnt != b->cnt) return 0; for (int64_t i = 0; i < a->cap; i++) if (a->ents[i].used) { if (!dict_has(b, a->ents[i].key) || !str_eq((Str*)(intptr_t)dict_get(b, a->ents[i].key), (Str*)(intptr_t)a->ents[i].val)) return 0; } return 1; }",
+    "static int dict_eq_obj(Dict* a, Dict* b) { if (a->cnt != b->cnt) return 0; for (int64_t i = 0; i < a->cap; i++) if (a->ents[i].used) { if (!dict_has(b, a->ents[i].key) || !p_eq((PObj*)(intptr_t)dict_get(b, a->ents[i].key), (PObj*)(intptr_t)a->ents[i].val)) return 0; } return 1; }",
+    "static int dicti_eq(DictI* a, DictI* b) { if (a->cnt != b->cnt) return 0; for (int64_t i = 0; i < a->cap; i++) if (a->ents[i].used) { if (!dicti_has(b, a->ents[i].key) || dicti_get(b, a->ents[i].key) != a->ents[i].val) return 0; } return 1; }",
+    "static int dicti_eq_str(DictI* a, DictI* b) { if (a->cnt != b->cnt) return 0; for (int64_t i = 0; i < a->cap; i++) if (a->ents[i].used) { if (!dicti_has(b, a->ents[i].key) || !str_eq((Str*)(intptr_t)dicti_get(b, a->ents[i].key), (Str*)(intptr_t)a->ents[i].val)) return 0; } return 1; }",
     "static int64_t dict_get_or(Dict* d, Str* k, int64_t def) { int64_t j = str_hash(k) % d->cap; while (d->ents[j].used) { if (str_eq(d->ents[j].key, k)) return d->ents[j].val; j = (j + 1) % d->cap; } return def; }",
     "static int64_t dict_del(Dict* d, Str* k) { int64_t j = str_hash(k) % d->cap; while (d->ents[j].used) { if (str_eq(d->ents[j].key, k)) { int64_t v = d->ents[j].val; d->ents[j].used = 0; d->cnt--; return v; } j = (j + 1) % d->cap; } fprintf(stderr, \"KeyError\\n\"); exit(1); return 0; }",
     "static int64_t dict_pop_or(Dict* d, Str* k, int64_t def) { int64_t j = str_hash(k) % d->cap; while (d->ents[j].used) { if (str_eq(d->ents[j].key, k)) { int64_t v = d->ents[j].val; d->ents[j].used = 0; d->cnt--; return v; } j = (j + 1) % d->cap; } return def; }",
@@ -2669,12 +3312,11 @@ RUNTIME: list[str] = [
     "static List* list_repeat_i(int64_t e, int64_t n) { List* l = list_new(); for (int64_t i = 0; i < n; i++) list_push(l, e); return l; }",
     "static List* list_repeat_f(double e, int64_t n) { List* l = list_new(); int64_t b = 0; memcpy(&b, &e, 8); for (int64_t i = 0; i < n; i++) list_push(l, b); return l; }",
     "static void list_push_f(List* l, double v) { int64_t b = 0; memcpy(&b, &v, 8); list_push(l, b); }",
-    "static void list_set_f(List* l, int64_t i, double v) { if (i < 0) i += l->len; int64_t b = 0; memcpy(&b, &v, 8); l->items[i] = b; }",
+    "static void list_set_f(List* l, int64_t i, double v) { if (i < 0) i += l->len; if (i < 0 || i >= l->len) { fprintf(stderr, \"IndexError: list assignment index out of range\\n\"); exit(1); } int64_t b = 0; memcpy(&b, &v, 8); l->items[i] = b; }",
     "static double bits_f(int64_t b) { double d; memcpy(&d, &b, 8); return d; }",
     "static int64_t bits_i(double d) { int64_t b; memcpy(&b, &d, 8); return b; }",
-    "static int64_t ipow_i(int64_t b, int64_t e) { int64_t r = 1; while (e > 0) { if (e & 1) r *= b; b *= b; e >>= 1; } return r; }",
+    "static int64_t ipow_i(int64_t b, int64_t e) { if (e < 0) { fprintf(stderr, \"TypeError: int pow with negative exponent\\n\"); exit(1); } int64_t r = 1; while (e > 0) { if (e & 1) { if (__builtin_mul_overflow(r, b, &r)) { fprintf(stderr, \"OverflowError: integer exponentiation overflow\\n\"); exit(1); } } e >>= 1; if (e > 0) { if (__builtin_mul_overflow(b, b, &b)) { fprintf(stderr, \"OverflowError: integer exponentiation overflow\\n\"); exit(1); } } } return r; }",
     "static Str* read_line(void) { char buf[4096]; if (!fgets(buf, 4096, stdin)) return str_of(\"\"); int64_t n = (int64_t)strlen(buf); if (n && buf[n-1] == '\\n') n--; return str_new(buf, n); }",
-    "static Str* str_concat(Str* a, Str* b) { Str* r = str_new(\"\", 0); int64_t nc = a->len + b->len; nc = nc * 2 < 16 ? 16 : nc * 2; r->data = silu_malloc(nc); memcpy(r->data, a->data, a->len); memcpy(r->data + a->len, b->data, b->len); r->len = a->len + b->len; r->cap = nc; r->cp = a->cp + b->cp; return r; }",
     "static Str* silu_read_file(Str* p) { char* b = silu_malloc(p->len + 1); memcpy(b, p->data, p->len); b[p->len] = 0; FILE* f = fopen(b, \"r\"); if (!f) { return str_new(\"\", 0); } int64_t cap = 65536, len = 0; char* buf = silu_malloc(cap); int64_t k; while ((k = (int64_t)fread(buf + len, 1, cap - len, f)) > 0) { len += k; if (len == cap) { cap *= 2; char* nb = silu_malloc(cap); memcpy(nb, buf, len); buf = nb; } } fclose(f); return str_new(buf, len); }",
     "static Str* read_stdin_all(void) { int64_t cap = 65536, len = 0; char* buf = silu_malloc(cap); int64_t k; while ((k = (int64_t)fread(buf + len, 1, cap - len, stdin)) > 0) { len += k; if (len == cap) { cap *= 2; char* nb = silu_malloc(cap); memcpy(nb, buf, len); buf = nb; } } return str_new(buf, len); }",
     "static void silu_sep(void) { putchar(' '); }",
@@ -2696,15 +3338,23 @@ def main() -> int:
     infer_rets()
     infer_rets()
     # module-level variable types (functions reference them)
-    gen0: Gen = Gen("", 0, [], [], [], [], [], [], [], [], "none", "")
+    gen0: Gen = Gen("", 0, [], [], [], [], [], [], [], [], "none", "", [])
     mv: int = 0
     while mv < len(elem(root, 1).arr):
         mst: JValue = elem(elem(root, 1), mv)
         if tag(mst) == "ann_assign" and mst.arr[2].kind != JKind.NIL:
             gen0.g_names.append(elem_str(mst, 1))
             gen0.g_types.append(anno_type(mst.arr[3]))
+        elif tag(mst) == "assign" and mst.arr[1].kind == JKind.STR:
+            gnm: str = elem_str(mst, 1)
+            if not gen0.var_declared_any(gnm):
+                gen0.g_names.append(gnm)
+                gty: str = value_return_type(mst.arr[2], elem(root, 1))
+                if gty == "":
+                    gty = "int"
+                gen0.g_types.append(gty)
         mv += 1
-    gen: Gen = Gen("", 0, [], [], [], [], [], gen0.g_names, gen0.g_types, [], "none", "")
+    gen: Gen = Gen("", 0, [], [], [], [], [], gen0.g_names, gen0.g_types, [], "none", "", [])
     i: int = 0
     while i < len(RUNTIME):
         gen.emit(RUNTIME[i])
@@ -2842,6 +3492,9 @@ def main() -> int:
     gen.names = []
     gen.types = []
     gen.decls = []
+    gen.fn_assigned = []
+    gen.g_names = []
+    gen.g_types = []
     gen.emit("int main(void) {")
     gen.indent = 1
     top: JValue = elem(root, 1)
@@ -2917,9 +3570,9 @@ def main() -> int:
     full: str = head + pool + tail
     # strip the dynamic-value runtime when the program never uses it:
     # scan the emitted code outside the prelude for any obj-family call
-    body_part: str = tail
+    body_part: str = pool + tail
     obj_used: bool = False
-    probes: list[str] = ["pmake(", "pget(", "pconcat(", "plen(", "p_is(", "p_truthy(", "pstr_of(", "p_eq(", "p_eq_str(", "pset(", "pappend(", "plist_strs(", "DLIT"]
+    probes: list[str] = ["PObj", "pmake(", "pint(", "pfloat(", "pbool(", "pstr(", "plist(", "ptuple(", "pnil(", "pget(", "p_slice(", "pconcat(", "p_add(", "p_cmp(", "p_index(", "plen(", "p_is(", "p_truthy(", "pstr_of(", "prepr_str(", "p_eq(", "p_eq_str(", "p_in_list(", "pset(", "pappend(", "plist_strs(", "plist_ints(", "plist_floats(", "dict_eq_obj(", "obj_to_", "DLIT", "DTUP"]
     pi: int = 0
     while pi < len(probes):
         if body_part.find(probes[pi]) >= 0:
@@ -2933,7 +3586,7 @@ def main() -> int:
         while rt < len(all_lines):
             ln: str = all_lines[rt]
             is_rt: bool = rt < len(RUNTIME)
-            if is_rt and (ln.find("PObj") >= 0 or ln.find("pmake(") >= 0 or ln.find("pint(") >= 0 or ln.find("pfloat(") >= 0 or ln.find("pbool(") >= 0 or ln.find("pstr(") >= 0 or ln.find("plist(") >= 0 or ln.find("pnil(") >= 0 or ln.find("p_is(") >= 0 or ln.find("p_truthy(") >= 0 or ln.find("plen(") >= 0 or ln.find("pget(") >= 0 or ln.find("pstr_of(") >= 0 or ln.find("p_eq(") >= 0 or ln.find("p_eq_str(") >= 0 or ln.find("pset(") >= 0 or ln.find("pappend(") >= 0 or ln.find("pconcat(") >= 0 or ln.find("plist_strs(") >= 0):
+            if is_rt and (ln.find("PObj") >= 0 or ln.find("pmake(") >= 0 or ln.find("pint(") >= 0 or ln.find("pfloat(") >= 0 or ln.find("pbool(") >= 0 or ln.find("pstr(") >= 0 or ln.find("plist(") >= 0 or ln.find("ptuple(") >= 0 or ln.find("pnil(") >= 0 or ln.find("p_is(") >= 0 or ln.find("p_truthy(") >= 0 or ln.find("plen(") >= 0 or ln.find("pget(") >= 0 or ln.find("p_slice(") >= 0 or ln.find("pstr_of(") >= 0 or ln.find("prepr_str(") >= 0 or ln.find("p_eq(") >= 0 or ln.find("p_eq_str(") >= 0 or ln.find("p_cmp(") >= 0 or ln.find("p_add(") >= 0 or ln.find("p_index(") >= 0 or ln.find("p_in_list(") >= 0 or ln.find("pset(") >= 0 or ln.find("pappend(") >= 0 or ln.find("pconcat(") >= 0 or ln.find("plist_strs(") >= 0 or ln.find("plist_ints(") >= 0 or ln.find("plist_floats(") >= 0 or ln.find("dict_eq_obj(") >= 0 or ln.find("obj_to_") >= 0):
                 rt += 1
                 continue
             kept.append(ln)

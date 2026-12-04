@@ -1718,6 +1718,19 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **ir2c（C 后端）OPEN BUG 全清零（2026-12-04）**：302 探针电池上
+  `ir2c` 由 1 TIMEOUT / 12 CRASH / 11 SILENT / 13 DIFF / 59 BADCODE 清至
+  这五类全 0（仅余五平面共有的文档化 ASCII 大小写边界 1 格 DIFF），
+  **六平面全部 0 OPEN BUG**。根因级修复：`pstr_of` 对 list 盒子解引用空
+  `s`、`box_te` 把 `list:int`/`list:float` 裸字当 `PObj*`；运行时裁剪
+  漏探针导致 `plist` 被删；`DDICT`/`DLIT` 取号早于递归（嵌套重定义）；
+  `list_get/set`、`dict_get`、`silu_fdiv`、`ipow_i` 缺边界/缺键/除零/幂
+  检查；`str_slice` 忽略 step；`for c in s` 未快照；`range` 无 arity/
+  step；字典边迭代边改无检测；`dict[K,float]` 读回裸位；`and`/`or` 恒
+  返回 bool；`isinstance` 元组只测第二个；tuple 与 list 共用 tag；无注解
+  函数落空返回垃圾。**不支持的构造现在全部响亮 `ValueError("ir2c: ...")`**
+  （kwargs 绑定校验、调用实参个数、未声明名、先读后写、异类重绑、循环
+  变量类型冲突、方法接收者类型），`te("0", "int")` 兜底清零。
 - [x] **用户函数循环内 `alloca` 全面清零（2026-12-04）**：
   实证 `while` 循环体内 1e6 次 `int("42")` 因 `ival` 出参逃逸进调用、
   优化器无法消除而在 `silu build`（`-O2`）与 `siluc1`（`-O0`/`-O1`/`-O2`）

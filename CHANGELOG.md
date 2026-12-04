@@ -5,6 +5,34 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Closed all 95 open bugs on the C backend (`selfhost/ir2c.si`): `ir2c` went
+from 1 TIMEOUT / 12 CRASH / 11 SILENT / 13 DIFF / 59 BADCODE to zero on every
+one of those categories across the 302-probe battery (the single remaining
+`DIFF` is the documented ASCII-only `upper()`/`lower()` boundary shared by all
+planes). Root-cause fixes: `pstr_of` dereferenced a null `s` for list boxes
+and `box_te` wrapped raw `list:int]`/`list[float]` words as `PObj*` pointers
+(SIGSEGV); the runtime prelude stripper deleted the `PObj` family whenever a
+program only used `plist(` (`call to undeclared function 'plist'`);
+`DDICT`/`DLIT` helper names were minted before recursing into nested literals
+(`redefinition of 'DDICT0'`); `list_get`/`list_set`/`dict_get`/`dicti_get`/
+`silu_fdiv`/`ipow_i` had no bounds, missing-key, divide-by-zero, or pow
+overflow/negative-exponent checks; `str_slice` ignored the step and
+`str_add(a, a)` appended from its own buffer; `for ch in s` did not snapshot
+the iterated string (infinite loop when the body rebinds it); `range()` had no
+arity or step handling; dicts were mutated under their own loop unchecked;
+`dict[K, float]` read back raw `i64` bits; `and`/`or` always produced `bool`
+instead of the deciding operand; `if_expr` with unlike branch types produced
+invalid C; `isinstance(x, (T1, T2))` only tested the second tuple element;
+tuples shared the list tag; `match` or-patterns were silently treated as
+wildcards; unannotated functions that fell off the end returned garbage
+instead of `None`. Everything ir2c does not support is now a loud
+`ValueError("ir2c: ...")` (kwargs binding with duplicate/missing/unexpected
+checks, call arity, undeclared names, read-before-assignment, type-changing
+rebinds, loop-variable type conflicts, method receiver types, nested dict
+literals, wrong-typed arguments) instead of `te("0", "int")` or C that fails
+to compile. `tools/probe_battery_baseline.json` now records 134 ir2c loud
+rejects with reasons and no open bugs on any of the six planes.
+
 Hoisted all 17 user-codegen mid-block `alloca` sites across
 `silu/typed_codegen.py`, `silu/typed_expr.py`, and `silu/typed_call.py`
 (`ival`, `fval`, `sc_result`, `iter_idx`, `riter_idx`, `siter_off`,
