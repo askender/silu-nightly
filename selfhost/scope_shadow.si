@@ -1,0 +1,162 @@
+# A function-local binding is LOCAL: it shadows a same-named module
+# global with a slot and a kind of its own, whatever kinds either side
+# has. (The local used to inherit the module global's kind: an int
+# global n under a function-local `n = "x"` answered len(n) == 0, and a
+# list global under a function-local list literal was stored into the
+# global itself.)
+g_n = 5
+def shadow_int() -> int:
+    n = 7
+    return n
+
+g_xs = [1]
+def shadow_list() -> int:
+    xs = [2, 3]
+    xs.append(4)
+    return len(xs)
+
+g_x = 1.5
+def shadow_float() -> float:
+    x = 2.5
+    return x
+
+g_s = "a"
+def shadow_str() -> str:
+    s = "b"
+    return s
+
+g_ws = ["a"]
+def shadow_str_list() -> int:
+    ws = ["b", "c"]
+    return len(ws)
+
+g_d = {"a": 1, "b": 2}
+def shadow_dict() -> int:
+    d = {"a": 1, "b": 2, "c": 3}
+    return len(d)
+
+def shadow_from_param(k: int) -> int:
+    n = k + 1
+    return n
+
+# the local's kind need not be the global's
+g_k1 = "a"
+def kind_str_to_list() -> int:
+    k1 = [1, 2]
+    return len(k1)
+
+g_k2 = [1]
+def kind_list_to_str() -> str:
+    k2 = "b"
+    return k2
+
+g_k3 = 1
+def kind_int_to_float() -> float:
+    k3 = 2.5
+    return k3
+
+g_k4 = 1.5
+def kind_float_to_int() -> int:
+    k4 = 3
+    return k4
+
+g_k5 = 1
+def kind_int_to_str() -> int:
+    k5 = "x"
+    return len(k5)
+
+g_k6 = ["a"]
+def kind_str_list_to_list() -> int:
+    k6 = [1, 2]
+    return len(k6)
+
+g_k7 = [1]
+def kind_list_to_str_list() -> int:
+    k7 = ["b", "c"]
+    return len(k7)
+
+g_k8 = ["a", "b"]
+def kind_str_list_to_list_append() -> int:
+    k8 = ["c"]
+    k8.append("d")
+    return len(k8)
+
+# an annotated local takes its declared kind
+g_k9 = 1
+def annotated_local() -> int:
+    k9: str = "abc"
+    return len(k9)
+
+# loop variables and a copy of a list element are locals like any other
+g_i = 100
+def loop_counter() -> int:
+    total = 0
+    for i in range(3):
+        total += i
+    return total
+
+def loop_counter_after() -> int:
+    for i in range(3):
+        print(i)
+    return i
+
+g_words = ["a", "bb"]
+g_w = "zz"
+def element_copy() -> int:
+    w = g_words[1]
+    return len(w)
+
+# a local of one function is invisible to the next
+def sets_local() -> int:
+    n = 5
+    return n
+
+def reads_global() -> int:
+    return g_n
+
+def sets_local_str() -> str:
+    s = "b"
+    return s
+
+def reads_global_str() -> str:
+    return g_s
+
+# a Json element first assigned inside a function is a local slot too
+def box(v: int) -> Json:
+    return v
+
+g_o: dict[str, Json] = {}
+g_o["id"] = box(7)
+
+def pick_local() -> int:
+    n = g_o["id"]
+    return json_int(n)
+
+g_j = 99
+def pick_local_over_global() -> int:
+    j = g_o["id"]
+    return json_int(j)
+
+print(shadow_int(), g_n)
+print(shadow_list(), g_xs)
+print(shadow_float(), g_x)
+print(shadow_str(), g_s)
+print(shadow_str_list(), len(g_ws))
+print(shadow_dict(), len(g_d))
+print(shadow_from_param(1), g_n)
+print(kind_str_to_list(), g_k1)
+print(kind_list_to_str(), g_k2)
+print(kind_int_to_float(), g_k3)
+print(kind_float_to_int(), g_k4)
+print(kind_int_to_str(), g_k5)
+print(kind_str_list_to_list(), len(g_k6))
+print(kind_list_to_str_list(), len(g_k7))
+print(kind_str_list_to_list_append(), len(g_k8))
+print(annotated_local(), g_k9)
+print(loop_counter(), g_i)
+print(loop_counter_after(), g_i)
+print(element_copy(), g_w)
+print(sets_local(), reads_global())
+print(sets_local_str(), reads_global_str(), g_s)
+print(pick_local())
+print(pick_local_over_global(), g_j)

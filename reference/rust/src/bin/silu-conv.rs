@@ -128,6 +128,9 @@ thread_local! {
     static FN_PY: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static FN_D: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static JSON_SLOTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    // Json names that are function LOCALS (an alloca), as opposed to
+    // the module-level ones JSON_SLOTS lists on their own
+    static FN_JSON: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static IN_FN: RefCell<bool> = const { RefCell::new(false) };
     static CUR_FN: RefCell<String> = const { RefCell::new(String::new()) };
     static FN_RET: RefCell<String> = const { RefCell::new(String::new()) };
@@ -1386,6 +1389,46 @@ thread_local! {
 fn is_declared(name: &str) -> bool {
     TAIL.with(|t| t.borrow().iter()
         .any(|g| g.contains(&format!("@\"{}\"", name))))
+}
+
+/// The function being converted lists `name` in one of its own
+/// registries: the name is local, and no module registry may answer for
+/// it (a function-local int under a module-level float of the same name
+/// was loaded as the module's double).
+fn has_fn_slot(n: &str) -> bool {
+    is_local_s(n) || is_local_buf(n) || is_local_i(n) || is_local_f(n)
+        || is_local_b(n)
+        || FN_L.with(|f| f.borrow().iter().any(|(k, _)| k == n))
+        || FN_D.with(|f| f.borrow().iter().any(|k| k == n))
+        || FN_JSON.with(|f| f.borrow().iter().any(|k| k == n))
+        || fn_ty_of(n).is_some()
+}
+
+/// Whether the function being converted holds a slot for `name`: a
+/// parameter, or a local it declared (FN_ALLOCAS lists every local).
+fn is_fn_local(name: &str) -> bool {
+    FN_PARAM_NAMES.with(|p| p.borrow().iter().any(|x| x == name))
+        || FN_ALLOCAS.with(|f| f.borrow().iter().any(|(k, _)| k == name))
+        || has_fn_slot(name)
+}
+
+/// A function reads a name it assigns before any slot for it exists:
+/// the read precedes the first assignment (CPython: UnboundLocalError).
+/// Such a read used to fall through to a module global of the same name
+/// and answer with its value.
+fn check_unassigned_read(name: &str) {
+    if IN_FN.with(|v| *v.borrow())
+        && FN_ASSIGNED.with(|f| f.borrow().iter().any(|x| x == name))
+        && !is_fn_local(name) {
+        bail(&format!("read of local '{}' before assignment", name));
+    }
+}
+
+/// Load a function-local Json slot (a local `it = items[i]`), as the
+/// `%"n"` counterpart of the module-level `@"n"` load.
+fn load_fn_json(b: &mut FnB, slot: &str, n: &str) -> Typed {
+    b.line(format!("  %\"{}\" = load i8*, i8** %\"{}\"", slot, n));
+    Typed::Inst(format!("%\"{}\"", slot))
 }
 
 // int/float comparison condition -> i1 ref; ops shared by while/if
@@ -2775,6 +2818,15 @@ fn conv_assign(b: &mut FnB, st: &Val) {
     }
     let name = st.get(1).str_of();
     let rhs = st.get(2);
+    // Assignment makes a name local. A name this function assigns that
+    // has no local slot yet is being declared by this store, even when a
+    // module global of that name exists - the store must not land in
+    // the global (`xs = [1]` at module level and `xs = [2, 3]` in a
+    // function left len(xs) == 2 at module level). It takes the
+    // auto-declaration arms, which know about functions.
+    let shadow = IN_FN.with(|v| *v.borrow())
+        && !is_fn_local(&name)
+        && FN_ASSIGNED.with(|f| f.borrow().iter().any(|x| x == &name));
     if IN_FN.with(|v| *v.borrow()) && (is_local_i(&name) || is_local_f(&name)) {
         let fs = F_SLOTS.with(|f| f.borrow().clone());
         let v = eval_mod(b, &rhs, &fs);
@@ -2791,7 +2843,7 @@ fn conv_assign(b: &mut FnB, st: &Val) {
     }
     let is_f = F_SLOTS.with(|f| f.borrow().iter().any(|x| x == &name));
     let is_s = STR_SLOTS.with(|s| s.borrow().iter().any(|x| x == &name));
-    if is_f {
+    if is_f && !shadow {
         let fs = F_SLOTS.with(|f| f.borrow().clone());
         let v = eval_mod(b, &rhs, &fs);
         let r = to_f64(b, v);
@@ -2811,7 +2863,7 @@ fn conv_assign(b: &mut FnB, st: &Val) {
             b.silent();
             b.line(format!("  store i1 {}, i1* %\"{}\"", r, name));
         }
-    } else if is_py(&name) {
+    } else if is_py(&name) && !shadow {
         let fs = F_SLOTS.with(|f| f.borrow().clone());
         let v = eval_mod(b, &rhs, &fs);
         let r = to_pyobj(b, v);
@@ -2869,15 +2921,15 @@ fn conv_assign(b: &mut FnB, st: &Val) {
         let r = to_raw(b, v);
         b.line(format!("  store i8* {}, i8** %\"{}\"", r, name));
         b.silent(); // discarded stmt-result slot (probe z6: .20 stmt, .21 pre-push)
-    } else if !is_s && !is_local_s(&name)
+    } else if shadow || (!is_s && !is_local_s(&name)
         && !is_declared(&name) && !is_local_i(&name)
         && !is_local_f(&name) && !is_local_b(&name)
         && !FN_L.with(|f| f.borrow().iter().any(|(k, _)| k == &name))
         && !is_py(&name)
-        && fn_ty_of(&name).is_none() {
+        && fn_ty_of(&name).is_none()) {
         // Json subscript read: it = items[i] (list[Json]) or n1 = o["id"]
         // (dict[str,Json]). The element is an i64 slot bit-pattern; the
-        // target auto-declares a Json global and inttoptr's the bits
+        // target auto-declares a Json slot and inttoptr's the bits
         // (jsonparse_json main evidence)
         if rhs.head() == "subscript" && rhs.get(1).head() == "name" {
             let bn = rhs.get(1).get(1).str_of();
@@ -2895,13 +2947,24 @@ fn conv_assign(b: &mut FnB, st: &Val) {
                 let fs = F_SLOTS.with(|f| f.borrow().clone());
                 let v = eval_mod(b, &rhs, &fs);
                 let Typed::I64(bits) = v else { bail("json subscript") };
-                JSON_SLOTS.with(|sl| sl.borrow_mut().push(name.clone()));
-                tail_push(format!("@\"{}\" = global i8* null", name));
                 let pt = b.nx();
                 b.line(format!(
                     "  %\"{}\" = inttoptr i64 {} to i8*", pt, bits));
                 b.silent();
-                b.line(format!("  store i8* %\"{}\", i8** @\"{}\"", pt, name));
+                if IN_FN.with(|v| *v.borrow()) {
+                    // a function-local Json slot: a plain alloca (no
+                    // initializer), stored straight away
+                    FN_ALLOCAS.with(|f| f.borrow_mut()
+                        .push((name.clone(), "i8*".into())));
+                    FN_JSON.with(|t| t.borrow_mut().push(name.clone()));
+                    b.line(format!(
+                        "  store i8* %\"{}\", i8** %\"{}\"", pt, name));
+                } else {
+                    JSON_SLOTS.with(|sl| sl.borrow_mut().push(name.clone()));
+                    tail_push(format!("@\"{}\" = global i8* null", name));
+                    b.line(format!(
+                        "  store i8* %\"{}\", i8** @\"{}\"", pt, name));
+                }
                 return;
             }
         }
@@ -2943,24 +3006,39 @@ fn conv_assign(b: &mut FnB, st: &Val) {
             }
         }
         // w = vocab[k]: str-element read via copy_into; the destination
-        // auto-declares (str global) BEFORE the rhs (wordcount evidence)
+        // auto-declares (str global, or a function-local slot) BEFORE
+        // the rhs (wordcount evidence)
         if rhs.head() == "subscript" && rhs.get(1).head() == "name" {
             let bn2 = rhs.get(1).get(1).str_of();
             if LST_SLOTS.with(|t| t.borrow().iter().any(|x| x == &bn2))
                 && lst_elem_ty(&bn2) == "str" {
-                tail_push(format!("@\"{}\" = global i8* null", name));
-                STR_SLOTS.with(|t| t.borrow_mut().push(name.clone()));
+                let in_fn = IN_FN.with(|v| *v.borrow());
+                if in_fn {
+                    FN_ALLOCAS.with(|f| f.borrow_mut()
+                        .push((name.clone(), "str".into())));
+                    FN_S.with(|t| t.borrow_mut().push(name.clone()));
+                } else {
+                    tail_push(format!("@\"{}\" = global i8* null", name));
+                    STR_SLOTS.with(|t| t.borrow_mut().push(name.clone()));
+                }
+                let slot = if in_fn { format!("%\"{}\"", name) }
+                           else { format!("@\"{}\"", name) };
                 let l = b.nx();
                 b.line(format!("  %\"{}\" = load i8*, i8** @\"{}\"", l, bn2));
+                if in_fn {
+                    // the new local's null-initializing store (emitted in
+                    // the entry block, but created - and numbered - here)
+                    b.silent();
+                }
                 let k = b.expr_i64(&rhs.get(2), &global_slot);
                 let d = b.nx();
-                b.line(format!("  %\"{}\" = load i8*, i8** @\"{}\"", d, name));
+                b.line(format!("  %\"{}\" = load i8*, i8** {}", d, slot));
                 let c = b.nx();
                 b.line(format!(
                     "  %\"{}\" = call i8* @\"rawlist_str_copy_into\"(i8* %\"{}\", i64 {}, i8* %\"{}\")",
                     c, l, k, d));
                 b.silent();
-                b.line(format!("  store i8* %\"{}\", i8** @\"{}\"", c, name));
+                b.line(format!("  store i8* %\"{}\", i8** {}", c, slot));
                 return;
             }
         }
@@ -5400,6 +5478,7 @@ fn convert_func(fd: &Val) -> String {
     FN_D.with(|f| *f.borrow_mut() = Vec::new());
     FN_TY.with(|y| *y.borrow_mut() = Vec::new());
     FN_S.with(|y| *y.borrow_mut() = Vec::new());
+    FN_JSON.with(|y| *y.borrow_mut() = Vec::new());
     FN_SBUF.with(|y| *y.borrow_mut() = Vec::new());
     FN_B.with(|y| *y.borrow_mut() = Vec::new());
     FN_STOR.with(|y| *y.borrow_mut() = Vec::new());
@@ -6310,6 +6389,10 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
         },
         "name" => {
             let n = e.get(1).str_of();
+            check_unassigned_read(&n);
+            // a function-local name is answered by the local registries
+            // only: the module registries below are skipped for it
+            let local = has_fn_slot(&n);
             let l = b.nx();
             let _ = (slot_i, slot_f);
             if is_local_s(&n) || is_local_buf(&n) {
@@ -6330,7 +6413,10 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                     l, n));
                 return Typed::Pyo(format!("%\"{}\"", l));
             }
-            if JSON_SLOTS.with(|t| t.borrow().iter().any(|x| x == &n)) {
+            if FN_JSON.with(|t| t.borrow().iter().any(|x| x == &n)) {
+                return load_fn_json(b, &l, &n);
+            }
+            if !local && JSON_SLOTS.with(|t| t.borrow().iter().any(|x| x == &n)) {
                 b.line(format!("  %\"{}\" = load i8*, i8** @\"{}\"", l, n));
                 return Typed::Inst(format!("%\"{}\"", l));
             }
@@ -6353,7 +6439,7 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                     }
                 }
             }
-            if is_local_f(&n) || fslots.iter().any(|f| f == &n) {
+            if is_local_f(&n) || (!local && fslots.iter().any(|f| f == &n)) {
                 b.line(format!("  %\"{}\" = load double, double* {}",
                     l, if is_local_f(&n) { format!("%\"{}\"", n) }
                        else { format!("@\"{}\"", n) }));
@@ -6367,23 +6453,20 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                 b.line(format!("  %\"{}\" = load i64, i64* %\"{}\"", l, n));
                 return Typed::I64(format!("%\"{}\"", l));
             }
-            if IN_FN.with(|v| *v.borrow())
-                && FN_ASSIGNED.with(|f| f.borrow().iter().any(|x| x == &n)) {
-                bail(&format!("read of local '{}' before assignment", n));
-            }
-            if STR_SLOTS.with(|t| t.borrow().iter().any(|f| f == &n)) {
+            if !local && STR_SLOTS.with(|t| t.borrow().iter().any(|f| f == &n)) {
                 b.line(format!("  %\"{}\" = load i8*, i8** @\"{}\"", l, n));
                 return Typed::Str(format!("%\"{}\"", l));
             }
-            if PY_SLOTS.with(|t| t.borrow().iter().any(|f| f == &n)) {
+            if !local && PY_SLOTS.with(|t| t.borrow().iter().any(|f| f == &n)) {
                 b.line(format!(
                     "  %\"{}\" = load {{i32, i8*}}*, {{i32, i8*}}** @\"{}\"",
                     l, n));
                 return Typed::Pyo(format!("%\"{}\"", l));
             }
-            if LST_SLOTS.with(|t| t.borrow().iter().any(|f| f == &n))
+            if !local
+                && (LST_SLOTS.with(|t| t.borrow().iter().any(|f| f == &n))
                 || DCT_SLOTS.with(|t| t.borrow().iter().any(|f| f == &n))
-                || global_ty_of(&n).is_some() {
+                || global_ty_of(&n).is_some()) {
                 // container/instance globals: the slot is an i8* - the
                 // old i64 fallback load was a wrong-type read (g3/g2
                 // probe evidence)
@@ -8513,7 +8596,11 @@ fn eval_list_comp(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
             } else if is_local_i(&tname) || is_local_s(&tname) || is_local_f(&tname)
                 || is_local_b(&tname) || fn_ty_of(&tname).is_some()
                 || global_ty_of(&tname).is_some()
-                || (!IN_FN.with(|v| *v.borrow()) && is_declared(&tname)) {
+                || is_declared(&tname) {
+                // a module-level typed name too, inside a function: the
+                // target used to be bound straight into the module slot
+                // (`x = 5` and `[x for x in xs]` in a function answered
+                // with the last element for x afterwards)
                 bail(&format!("comprehension target {} shadows a typed variable", tname));
             }
         }
@@ -9969,6 +10056,10 @@ fn eval_mod(b: &mut FnB, e: &Val, fslots: &[String]) -> Typed {
     }
     if e.head() == "name" {
         let n = e.get(1).str_of();
+        check_unassigned_read(&n);
+        // a function-local name is answered by the local registries
+        // only: the module registries below are skipped for it
+        let local = has_fn_slot(&n);
         let l = b.nx();
         if is_local_s(&n) || is_local_buf(&n) {
             b.line(format!("  %\"{}\" = load i8*, i8** %\"{}\"", l, n));
@@ -9988,7 +10079,10 @@ fn eval_mod(b: &mut FnB, e: &Val, fslots: &[String]) -> Typed {
                 l, py_slot(&n)));
             return Typed::Pyo(format!("%\"{}\"", l));
         }
-        if JSON_SLOTS.with(|t| t.borrow().iter().any(|x| x == &n)) {
+        if FN_JSON.with(|t| t.borrow().iter().any(|x| x == &n)) {
+            return load_fn_json(b, &l, &n);
+        }
+        if !local && JSON_SLOTS.with(|t| t.borrow().iter().any(|x| x == &n)) {
             b.line(format!("  %\"{}\" = load i8*, i8** @\"{}\"", l, n));
             return Typed::Inst(format!("%\"{}\"", l));
         }
@@ -10015,11 +10109,11 @@ fn eval_mod(b: &mut FnB, e: &Val, fslots: &[String]) -> Typed {
             b.line(format!("  %\"{}\" = load double, double* %\"{}\"", l, n));
             return Typed::F64(format!("%\"{}\"", l));
         }
-        if STR_SLOTS.with(|s| s.borrow().iter().any(|f| f == &n)) {
+        if !local && STR_SLOTS.with(|s| s.borrow().iter().any(|f| f == &n)) {
             b.line(format!("  %\"{}\" = load i8*, i8** @\"{}\"", l, n));
             return Typed::Str(format!("%\"{}\"", l));
         }
-        if fslots.iter().any(|f| f == &n) {
+        if !local && fslots.iter().any(|f| f == &n) {
             b.line(format!("  %\"{}\" = load double, double* @\"{}\"", l, n));
             return Typed::F64(format!("%\"{}\"", l));
         }
@@ -10027,16 +10121,13 @@ fn eval_mod(b: &mut FnB, e: &Val, fslots: &[String]) -> Typed {
             b.line(format!("  %\"{}\" = load i64, i64* %\"{}\"", l, n));
             return Typed::I64(format!("%\"{}\"", l));
         }
-        if LST_SLOTS.with(|t| t.borrow().iter().any(|f| f == &n))
-            || DCT_SLOTS.with(|t| t.borrow().iter().any(|f| f == &n)) {
+        if !local
+            && (LST_SLOTS.with(|t| t.borrow().iter().any(|f| f == &n))
+            || DCT_SLOTS.with(|t| t.borrow().iter().any(|f| f == &n))) {
             // container globals: i8* slot (same as the eval_expr arm;
             // the i64 fallback was a wrong-type read)
             b.line(format!("  %\"{}\" = load i8*, i8** @\"{}\"", l, n));
             return Typed::Inst(format!("%\"{}\"", l));
-        }
-        if IN_FN.with(|v| *v.borrow())
-            && FN_ASSIGNED.with(|f| f.borrow().iter().any(|x| x == &n)) {
-            bail(&format!("read of local '{}' before assignment", n));
         }
         if !is_declared(&n) {
             bail(&format!("unknown name: {}", n));

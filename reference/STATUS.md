@@ -1718,6 +1718,87 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [ ] **六个并行子代理的半成品（2026-12-05 14:40 被 5 小时用量上限
+  中断，均未提交、未出报告）**。工作树都在 `/Users/askender/aix1/silu-wt/`
+  （基线 aa3a9e2），未提交改动已另存为 `<name>_wip2.patch` 与
+  `<name>_wip2.status`。续跑优先用原代理（SendMessage，上下文还在），
+  否则按补丁在新工作树上接手；**每个都要重新跑
+  `tools/gates.sh --no-pytest` + 受影响 pytest，逐个单独提交**。
+  - `calls`（方法实参数量单一入口）：`_BUILTIN_ARITY/_METHOD_ARITY`
+    表在 `silu/typed_helpers.py` + 一个检查器，接入 typed_call /
+    typed_codegen 兜底臂与 pop 分派 / funcref 分派、importer +
+    interpreter（重复关键字）、`pyobj_runtime`（`len(None)`/非容器）、
+    Rust 镜像表；前缀已重生成（487,785→489,542 B）。代理自述：
+    27 个语料程序不动点成立；测试/电池/gates/补丁未做。**追加项未完成
+    或状态未知**：q8 `xs.startswith(1)` / q9 `d.lower()` 在 pybuild/siluc1
+    上 SIGSEGV（探针 `/tmp/augidx/scope/q/`）；Rust 神谕 `is_str_family`
+    只按方法名派发（`li.index(3)` 被当字符串搜、`li: list[int]` 上
+    SIGSEGV）。另：编译平面的 `set.add(x, '', '')` 静默接受多余实参，
+    应进同一张实参数量表（压平器那头的补参陷阱已在作用域里程碑修掉）。
+  - `batteryparity`（电池即语料）：`tools/probe_battery.py` 加 PARITY /
+    PANICMSG 判定与基线（+3 个文件）；代理停在"测试侧修正（恒等断言、
+    五平面单消息用例、真实计数器）"。
+  - `asanx`（ASan 门禁扩充）：新文件 `tests/asan_programs.py`、
+    `test_asan_battery.py`、`test_asan_ir2c.py`、`test_asan_open_reports.py`、
+    `test_asan_panics.py`、`test_asan_reachers.py`、
+    `test_runtime_reachability.py`、`tools/runtime_reach.py`；代理停在
+    "把'从未写入的堆字节'检测子做成运行时门禁的常驻对照"。
+  - `frontends2`（三前端一致）：只动了 `selfhost/silu_fe.si` 与
+    `reference/rust/src/main.rs`（+1128/−361），代理停在"应用 unescape
+    的编辑"；`for xs[0] in`、链式比较、importer 线索未知。
+  - `dynsem`（动态层语义）：动了 typed_codegen/helpers/expr、
+    `silu_ir_to_llvm.py`、`pyobj_runtime.py`、`const_prefix.ll`、Rust
+    `main.rs` + `silu-conv.rs`；解释器尚未改（停在插入 `_refusal` 前
+    的辅助函数）；`{**a}`、`x /= 4`、None 入 str 槽、`None.foo`、带注解
+    函数落空、`INT64_MIN // -1` 的逐项状态未知。
+  - `ir2c`（C 后端）：`selfhost/ir2c.si` 大改（+3346/−1542），**处于
+    重写中途、大概率不可构建**——代理停在"更新 `expect_ty`、assign
+    分派、aug 路径与下标赋值的求值顺序"。线索 1–7 见
+    `/Users/askender/aix1/silu-wt/ir2c_leads/`。
+  入口只对"重新绑定的名字"弹出实例种类，保留标量种类——局部量沿用
+  模块全局的表示。探针（CPython 为参照，修前 pybuild/siluc/siluc1）：
+  `n = 1; def f() -> int: n = "x"; return len(n)` 打印 `0 1`（CPython
+  `1 1`，静默错答案）；`s = "a"` 下局部 `s = [1, 2]` 运行期 PANIC
+  `expected str`；`n = 1` 下局部 `n = 2.5` PANIC `float cannot be used
+  as int`；`ws = ["a"]` 下局部 `ws = [1, 2]` 编译期错拒。修复：
+  `_forget_module_bindings`（两个函数体生成器共用）弹出类提示/种类/
+  槽位，种类取自本函数赋值；`_scope_rebound` 让读先于赋值保持
+  UnboundLocalError 文案；`_emit_local_rawstr_drops` 改按
+  `_scope_local_vars`（`_module_kinds` 删除）。**语料字节不变**。
+  **rs 神谕同修**：`xs = [1]; def f(): xs = [2, 3]` 曾打印 `2 2` →
+  `conv_assign` 的 `shadow` 路由、Json 局部（`FN_JSON`）、
+  `w = vocab[k]` 的 IN_FN 路径（null-store silent 在基座 load 之后）、
+  两处名字分发先问 `has_fn_slot`、推导式目标遮蔽模块类型名 bail。
+  **钉板 `selfhost/scope_shadow.si`**（ir 35/35、ll 34/34；三处登记）。
+  **不变量**：`test_corpus_functions_never_store_into_a_module_global`
+  + 探测器自检。**语义钉** +9 MATCH +1 REJECT（跨种类遮蔽三个在旧
+  转换器上红，已验证）。**rs 字母表缺口**（bail）：bool 局部量 /
+  返回 bool（`def f(k: int) -> bool: n = k > 2`）、`if <int 名字>:`
+  （`if k:` / `if m:`）、`print(1, list[str] 全局)`、`pass`、遮蔽实例
+  （`p = P(2)`）、for 目标遮蔽全局。探针源码在
+  `/tmp/augidx/scope/si/`（u*、x*、w*、y*、z*、a01–a17、b01–b03）。
+  **连带修压平器陷阱**：`tools/flatten_codegen.py --si` 的
+  builder 补参规则原是"除容器名黑名单外全补"——新起名字的 set 的
+  `.add(x)` 被静默补成 `.add(x, "", "")`（编译平面 `set.add` 忽略
+  多余实参，只有 `test_si_converter_interpreter_parity` 解释孪生时
+  才炸）；提交时自举转换器里已有三处被补错（`refs`、
+  `_exported_funcs`、`owned_copies`）。改为 builder 接收者白名单
+  （`BUILDER_RECV` + `*builder`），新测试
+  `tests/test_flatten_codegen.py`（旧输出上红：恰好那四处）。
+- [ ] **ir2c 新线索（2026-12-05 探针时发现，与作用域无关）**：
+  ①函数局部首次赋值取 list[str] 元素得空串——
+  `words = ["a", "bb"]; def f() -> int: w = words[1]; return len(w)`
+  CPython 2，ir2c 0（无同名全局时同样错；pybuild/siluc1/rust 正确）；
+  ②`for i in range(3): pass` 之后 `return i` CPython 2，ir2c 3
+  （循环变量留在 n 而非 n-1）。线索文件：
+  `/Users/askender/aix1/silu-wt/ir2c_leads/` 第 6、7 条。**wasm 后端
+  同样在这两个形状上错**（`node wasm/test_backend.mjs <file>`，
+  aa3a9e2）：①`len(w)` 得垃圾值（50356834）；②trap unreachable。
+  两个独立后端在同一形状上同错，推测是 IR 消费端的共同缺口（未
+  验证）：主平面在这条 auto-decl 臂里先把局部 str 槽置 null 再
+  `rawlist_str_copy_into`，后端若展开赋值时没有先置空，就把垃圾
+  指针当目标。修 ir2c / wasm 时从这条臂查起。
+  wasm 的作用域本身正确（x10/u3/x2/x4/ud/a01/a11/a13 都过）。
 - [x] **增强赋值求值顺序对齐 CPython（2026-12-05）**：CPython 是
   "目标（对象、下标、当前值）→ 右值 → 存储"；编译平面先转换右值：
   `xs[idx[0]] += f()` 得 `[10, 25]`（CPython `[15, 20]`）、`xs[5] += f()`

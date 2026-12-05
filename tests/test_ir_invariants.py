@@ -716,3 +716,80 @@ def test_aug_assign_reads_the_target_before_the_right_hand_side(runtime_names):
     assert calls == ["key", "val", "key", "val"], (
         f"{calls}: the right-hand side of an augmented assignment ran "
         "before its target was read")
+
+
+# --- a function never stores into a module global -------------------------
+# Silu has no `global` statement: any assignment inside a function makes
+# the name local. So no function other than main (the module scope) ever
+# stores into a module global. The Rust oracle used to store a
+# function-local `xs = [2, 3]` straight into the module-level xs (len(xs)
+# answered 2 2 for CPython's 2 1); the Python plane kept the store local
+# but let the name keep the module global's KIND (`n = 1` above a
+# function-local `n = "x"` answered len(n) == 0) - that side is pinned by
+# value in tests/test_semantics_vs_cpython.py.
+
+SHADOW_SLOT_SHAPES = """\
+g_n = 5
+g_xs = [1]
+g_s = "a"
+g_x = 1.5
+
+
+def f(k: int) -> int:
+    n = 7
+    xs = [2, 3]
+    s = "b"
+    x = k
+    n = n + k
+    return n + len(xs) + len(s) + x
+
+
+print(f(1), g_n, len(g_xs), g_s, g_x)
+"""
+
+
+def _module_global_stores(ll_text, runtime_names):
+    """`fn: line` for every store whose pointer operand is a module
+    global, inside a function the runtime prefix does not define (main
+    is the module scope and stores into module globals by design)."""
+    out = []
+    for fname, blocks in _parse_functions(ll_text):
+        if fname in runtime_names or fname == "main":
+            continue
+        for _lbl, lines in blocks:
+            for ln in lines:
+                s = ln.strip()
+                if not s.startswith("store "):
+                    continue
+                m = re.search(r'(@(?:"[^"]+"|\S+))\s*$', s)
+                if m and m.group(1) != '@"__silu_line"':
+                    out.append(f"{fname}: {s}")
+    return out
+
+
+@pytest.mark.parametrize("rel", dh.CORPUS_LL, ids=dh.CORPUS_LL)
+def test_corpus_functions_never_store_into_a_module_global(runtime_names, corpus_ll, rel):
+    assert not _module_global_stores(corpus_ll[rel], runtime_names)
+
+
+def test_a_rebound_name_is_stored_into_a_function_local_slot(runtime_names):
+    ll = _user_ll(SHADOW_SLOT_SHAPES)
+    assert not _module_global_stores(ll, runtime_names)
+    for fname, blocks in _parse_functions(ll):
+        if fname == "f":
+            body = "\n".join(ln for _lbl, lines in blocks for ln in lines)
+            break
+    slots = set(re.findall(r'^\s*(%"[^"]+") = alloca ', body, re.M))
+    assert {f'%"{n}"' for n in ("n", "xs", "s", "x")} <= slots, (
+        f"{sorted(slots)}: a function-local binding has no slot of its own")
+
+
+def test_the_global_store_detector_sees_a_module_slot_written_from_a_function(runtime_names):
+    """The detector itself, on a function body bent back into the oracle's
+    old shape: the rebound name's alloca replaced by the module slot."""
+    ll = _user_ll(SHADOW_SLOT_SHAPES)
+    assert 'store i64 7, i64* %"n"' in ll
+    bent = ll.replace('store i64 7, i64* %"n"', 'store i64 7, i64* @"g_n"', 1)
+    assert _module_global_stores(bent, runtime_names) == [
+        'f: store i64 7, i64* @"g_n"'], (
+        "a store into a module global inside a function went unnoticed")

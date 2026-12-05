@@ -81,7 +81,6 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         # the 28-entry method dispatch map in _call_method, built once
         # on first use (its values need the runtime emitters finished)
         self._method_map_cache = None
-        self._module_kinds = set()
         self._module_vars: set = set()
         # names this function scope declared itself: a slot we created
         # is always safe to reuse for the same kind, even when a module
@@ -89,6 +88,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         # capture; without this the second declare opened a SECOND slot
         # and the initializer's store vanished into the first)
         self._scope_local_vars: set = set()
+        # names the function scope being converted rebinds: they are
+        # local throughout it, so a read before the first assignment
+        # has no storage to read (Python's UnboundLocalError)
+        self._scope_rebound: set = set()
         # str names whose slot holds a BORROWED buffer (function
         # parameters): reads are free, but in-place append is
         # forbidden - `s += x` rebinds via concat instead, exactly the
@@ -8244,27 +8247,34 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 f"'{cls}' object has no attribute '{method_name}'"
             )
 
+    def _unbound_local_message(self, name: str) -> str:
+        # a function-local slot is created at its FIRST assignment; a
+        # read before it has no storage. This is Python's
+        # UnboundLocalError (the name is assigned later in this function,
+        # so it is local throughout) - it used to surface as a bare
+        # KeyError('x') from the converter
+        where = ""
+        if self.current_function is not None:
+            where = " in function '" + self.current_function.name + "'"
+        return (
+            "name '" + name + "' is read before it is assigned"
+            + where + ": it is assigned later in this scope, which"
+            " makes it local (Python raises UnboundLocalError"
+            " here) - pass it in, or use another name"
+        )
+
     def _load_var(self, name: str) -> Tuple[str, Any]:
         if name in self.var_kinds:
-            kind = self.var_kinds[name]
             if name not in self.variables:
-                # a function-local slot is created at its FIRST
-                # assignment; a read before it has no storage. This is
-                # Python's UnboundLocalError (the name is assigned later
-                # in this function, so it is local throughout) - it used
-                # to surface as a bare KeyError('x') from the converter
-                where = ""
-                if self.current_function is not None:
-                    where = " in function '" + self.current_function.name + "'"
-                raise NameError(
-                    "name '" + name + "' is read before it is assigned"
-                    + where + ": it is assigned later in this scope, which"
-                    " makes it local (Python raises UnboundLocalError"
-                    " here) - pass it in, or use another name"
-                )
-            return (kind, self.current_builder.load(self.variables[name]))
+                raise NameError(self._unbound_local_message(name))
+            return (
+                self.var_kinds[name],
+                self.current_builder.load(self.variables[name]),
+            )
         if name in self.variables:
             return (OBJ, self.current_builder.load(self.variables[name]))
+        if name in self._scope_rebound:
+            raise NameError(self._unbound_local_message(name))
         if (
             name in self.functions
             or name in self.function_defs
@@ -8458,15 +8468,17 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
 
         Rawstr slots are always exclusively owned (name assignment,
         parameter passing and returns all copy), so freeing every
-        function-local slot at each exit is safe; module globals are
-        excluded (their names are recorded in _module_kinds)."""
+        slot this scope allocated itself is safe at each exit. Module
+        globals are not among them - and a local that shadows a
+        module-level str global is still a local (its buffer used to
+        leak: the name was excluded because the module scope knew
+        it)."""
         if self.current_function is None or self.current_function.name == "main":
             return
-        module_kinds = self._module_kinds
         for name, kind in list(self.var_kinds.items()):
             if (
                 kind == RAWSTR
-                and name not in module_kinds
+                and name in self._scope_local_vars
                 and name in self.variables
                 and (
                     name not in self._borrowed_strs
@@ -9638,11 +9650,32 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         if name not in self._class_ids:
             self._class_ids[name] = len(self._class_ids) + 1
 
+    def _forget_module_bindings(self, func_def: list):
+        """A name this body rebinds is function-local: the module scope
+        must not answer for it - not the class hints, not the KIND and
+        not the storage slot. The local takes its kind from this body's
+        own assignments, like every other local. (`n = 1` at module
+        level and `n = "x"` in a function kept the int kind and answered
+        len(n) == 0; an inherited module slot split the name across two
+        slots, and the initializer's store vanished - a module-level
+        match capture n plus a function-local n miscompiled to 0.)"""
+        rebound: set = set()
+        for param_name in func_def[2] if len(func_def) > 2 else ():
+            rebound.add(param_name)
+        self._collect_rebound_names(
+            func_def[3] if len(func_def) > 3 else [], rebound
+        )
+        for name in rebound:
+            self._var_class.pop(name, None)
+            self._list_elem_class.pop(name, None)
+            self.var_kinds.pop(name, None)
+            self.variables.pop(name, None)
+        self._scope_rebound = rebound
+
     def _collect_rebound_names(self, stmts: list, sink: set):
         """Names assigned/declared/iterated anywhere in this body: a
         function-local binding shadows any same-named module global, so
-        name-keyed side tables (_var_class, _list_elem_class) must not
-        answer for it from the module scope."""
+        the name-keyed module scope must not answer for it."""
         for stmt in stmts if isinstance(stmts, list) else []:
             if not isinstance(stmt, (list, tuple)) or not stmt:
                 continue
@@ -11182,6 +11215,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         old_function = self.current_function
         old_builder = self.current_builder
         old_scope_locals = self._scope_local_vars
+        old_scope_rebound = self._scope_rebound
         old_borrowed = self._borrowed_strs
         old_owned = self._owned_strs
         old_variables = self.variables.copy()
@@ -11225,35 +11259,13 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self._scope_depth = self._scope_depth + 1
         if self._scope_depth == 1:
             self._module_vars = set(self.variables.keys())
-            self._module_kinds = set(self.var_kinds.keys())
         self.variables = dict(self.variables)
         self.var_kinds = dict(self.var_kinds)
         self._var_class = dict(self._var_class)
         self._scope_local_vars = set()
         self._borrowed_strs = set()
         self._owned_strs = set()
-        # a name this body rebinds is function-local: drop any module-
-        # scope class hints for it (they answered for the global, and
-        # the shadowed local may hold a different class entirely)
-        _rebound: set = set()
-        for _pn in func_def[2] if len(func_def) > 2 else ():
-            _rebound.add(_pn)
-        self._collect_rebound_names(func_def[3] if len(func_def) > 3 else [], _rebound)
-        for _rn in _rebound:
-            self._var_class.pop(_rn, None)
-            self._list_elem_class.pop(_rn, None)
-            # an inherited instance-kind is just as wrong as a class
-            # hint: the local rebinds the name (a fresh declare_var
-            # reinstates the local kind on its first assignment)
-            _rk = self.var_kinds.get(_rn, None)
-            if _rk is not None and _is_inst(_rk):
-                self.var_kinds.pop(_rn, None)
-            # the STORAGE slot must go too: an inherited module slot
-            # let some paths read it while the body's own declare used
-            # a fresh alloca - the name split across two slots and the
-            # initializer's store vanished (module-level match capture
-            # n + a function-local n miscompiled to 0)
-            self.variables.pop(_rn, None)
+        self._forget_module_bindings(func_def)
 
         for index, param_name in enumerate(func_def[2]):
             kind = param_kinds[index]
@@ -11344,6 +11356,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self.current_builder = old_builder
         self.variables = old_variables
         self._scope_local_vars = old_scope_locals
+        self._scope_rebound = old_scope_rebound
         self._borrowed_strs = old_borrowed
         self._owned_strs = old_owned
         self.var_kinds = old_kinds
@@ -11361,6 +11374,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         old_function = self.current_function
         old_builder = self.current_builder
         old_scope_locals = self._scope_local_vars
+        old_scope_rebound = self._scope_rebound
         old_borrowed = self._borrowed_strs
         old_owned = self._owned_strs
         old_variables = self.variables.copy()
@@ -11387,35 +11401,13 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self._scope_depth = self._scope_depth + 1
         if self._scope_depth == 1:
             self._module_vars = set(self.variables.keys())
-            self._module_kinds = set(self.var_kinds.keys())
         self.variables = dict(self.variables)
         self.var_kinds = dict(self.var_kinds)
         self._var_class = dict(self._var_class)
         self._scope_local_vars = set()
         self._borrowed_strs = set()
         self._owned_strs = set()
-        # a name this body rebinds is function-local: drop any module-
-        # scope class hints for it (they answered for the global, and
-        # the shadowed local may hold a different class entirely)
-        _rebound: set = set()
-        for _pn in func_def[2] if len(func_def) > 2 else ():
-            _rebound.add(_pn)
-        self._collect_rebound_names(func_def[3] if len(func_def) > 3 else [], _rebound)
-        for _rn in _rebound:
-            self._var_class.pop(_rn, None)
-            self._list_elem_class.pop(_rn, None)
-            # an inherited instance-kind is just as wrong as a class
-            # hint: the local rebinds the name (a fresh declare_var
-            # reinstates the local kind on its first assignment)
-            _rk = self.var_kinds.get(_rn, None)
-            if _rk is not None and _is_inst(_rk):
-                self.var_kinds.pop(_rn, None)
-            # the STORAGE slot must go too: an inherited module slot
-            # let some paths read it while the body's own declare used
-            # a fresh alloca - the name split across two slots and the
-            # initializer's store vanished (module-level match capture
-            # n + a function-local n miscompiled to 0)
-            self.variables.pop(_rn, None)
+        self._forget_module_bindings(func_def)
 
         # methods: bind the self parameter's class for attribute access
         method_class = self._method_class.get(func_def[1])
@@ -11490,6 +11482,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self.current_builder = old_builder
         self.variables = old_variables
         self._scope_local_vars = old_scope_locals
+        self._scope_rebound = old_scope_rebound
         self._borrowed_strs = old_borrowed
         self._owned_strs = old_owned
         self.var_kinds = old_kinds

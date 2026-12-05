@@ -506,6 +506,41 @@ MATCH_CPYTHON = [
     ("str_slot_reassigned_same_shape",
      'words = ["aé", "éa"]\nw: str = words[0]\nprint(w[1])\nw = words[1]\n'
      'print(w[1], w, len(w))\nw = words[0]\nprint(w[1], w)\n'),
+    # --- a function-local binding is local: it shadows a same-named
+    # module global with a slot and a kind of its own. The local used to
+    # inherit the module global's kind: an int global under a
+    # function-local `n = "x"` answered len(n) == 0, a str global under a
+    # local list literal raised "expected str", an int global under a
+    # local float raised "float cannot be used as int"
+    ("local_shadows_global_same_kind",
+     "n = 5\nxs = [1]\nx = 1.5\ns = 'a'\ndef f() -> int:\n    n = 7\n"
+     "    xs = [2, 3]\n    xs.append(4)\n    x = 2.5\n    s = 'b'\n"
+     "    return n + len(xs) + len(s)\nprint(f(), n, xs, x, s)\n"),
+    ("local_shadows_global_with_another_kind",
+     "n = 1\ns = 'a'\ndef f() -> int:\n    n = 'x'\n    return len(n)\n"
+     "def g() -> int:\n    s = [1, 2]\n    return len(s)\n"
+     "print(f(), g(), n, s)\n"),
+    ("local_shadows_global_int_with_float",
+     "n = 1\ndef f() -> float:\n    n = 2.5\n    return n\nprint(f(), n)\n"),
+    ("local_shadows_global_float_with_int",
+     "x = 1.5\ndef f() -> int:\n    x = 3\n    return x\nprint(f(), x)\n"),
+    ("local_shadows_global_str_list_with_list",
+     'ws = ["a"]\ndef f() -> int:\n    ws = [1, 2]\n    return len(ws)\n'
+     'print(f(), len(ws))\n'),
+    ("loop_variable_shadows_global",
+     "i = 100\ndef f() -> int:\n    total = 0\n    for i in range(3):\n"
+     "        total += i\n    return total\nprint(f(), i)\n"),
+    ("local_of_one_function_leaves_the_global_alone",
+     "n = 1\ns = 'a'\ndef f() -> int:\n    n = 5\n    return n\n"
+     "def g() -> int:\n    return n\ndef h() -> str:\n    s = 'b'\n"
+     "    return s\ndef k() -> str:\n    return s\n"
+     "print(f(), g(), h(), k(), n, s)\n"),
+    ("annotated_local_shadows_global",
+     "n = 1\ndef f() -> int:\n    n: str = 'abc'\n    return len(n)\n"
+     "print(f(), n)\n"),
+    ("parameter_shadows_global",
+     "n = 5\ndef f(n: int) -> int:\n    n = n + 1\n    return n\n"
+     "print(f(1), n)\n"),
 ]
 
 # CPython has no implicit record constructor, so these Silu programs are
@@ -750,6 +785,11 @@ MUST_REJECT = [
      "def f(s: str, items: list) -> list:\n    return [s for s in items]\n"
      "print(f('o', []))\n",
      "shadows a rawstr variable and the elements are not of that kind"),
+    # the same through an augmented assignment, over a module global of
+    # the same name (the global must not be read, let alone written)
+    ("aug_assign_reads_local_before_its_assignment",
+     "n = 1\ndef f() -> int:\n    n = n + 1\n    return n\nprint(f(), n)\n",
+     "is read before it is assigned"),
 ]
 
 

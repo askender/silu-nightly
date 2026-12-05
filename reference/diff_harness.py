@@ -34,6 +34,7 @@ CORPUS_IR = [
     "selfhost/float_edge.si",
     "selfhost/comp_unpack.si",
     "selfhost/aug_order.si",
+    "selfhost/scope_shadow.si",
     "selfhost/ir_interp.si",
     "selfhost/silu_fe.si",
     "selfhost/typed_codegen_flat.si",

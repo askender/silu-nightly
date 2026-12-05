@@ -5,6 +5,48 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+A function-local binding no longer inherits the kind of the module
+global it shadows. Assignment inside a function makes the name local, as
+in Python, but the typed converter kept the module global's kind for it:
+under a module-level `n = 1` a function-local `n = "x"` made `len(n)`
+answer 0 (pybuild, siluc and siluc1 alike - a silent wrong answer),
+`n = 2.5` raised "float cannot be used as int" at run time, and under
+`ws = ["a"]` a local `ws = [1, 2]` was refused at compile time. The
+interpreter was right. A rebound name now drops the inherited kind and
+slot when the function body is entered and takes its kind from the
+function's own assignments; a read before the first assignment is still
+reported as Python's UnboundLocalError. A local str shadowing a
+module-level str global is freed at function exit (it leaked: the exit
+drop excluded every name the module scope knew). No corpus program
+changes its bytes.
+- The Rust oracle stored a function-local `xs = [2, 3]` straight into
+  the module-level xs (2 2 where CPython prints 2 1) and read a local
+  through a module registry of another kind. A name the function
+  assigns that has no slot of its own takes the local auto-declaration
+  arms; the Json-element and `w = vocab[k]` arms, which only knew how to
+  make a global, learned the function-local shape; name reads consult
+  the function registries before the module ones; a comprehension target
+  shadowing a module-level typed name inside a function bails (it wrote
+  the target into the module slot).
+- tools/flatten_codegen.py pads only the calls of receivers known to
+  be llvmlite builders. It padded every receiver but a blacklist of
+  container names, so a set under a new name had its `.add(x)` turned
+  into `.add(x, "", "")` (four sites in the self-hosted converter, three
+  of them long-standing): compiled set.add ignores extra arguments, and
+  only the interpreted twin raised. A builder local under an
+  unregistered name now fails to build the twin instead.
+  tests/test_flatten_codegen.py holds the rule.
+- selfhost/scope_shadow.si joins the ir and ll corpora (35/35, 34/34):
+  25 shapes of a local shadowing a global, same kind and cross-kind.
+- tests/test_ir_invariants.py: no function other than main stores into
+  a module global (true for the whole corpus), plus a detector
+  self-check. tests/test_semantics_vs_cpython.py pins nine more shapes;
+  the three cross-kind ones are red on the old converter.
+Still outside the Rust oracle's alphabet (it bails): bool locals and
+bool returns, `if <int name>:`, printing a list[str] global, `pass`.
+The C backend (ir2c) scopes correctly; two unrelated ir2c defects found
+while probing it are listed in reference/STATUS.md.
+
 An augmented assignment reads its target before its right-hand side now,
 as CPython does. `xs op= v` evaluates the object, the index and the
 current value first - an out-of-range index or a missing key raises at

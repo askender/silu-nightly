@@ -41,6 +41,27 @@ RENAMES = {
     "_convert_statement": "_base_convert_statement",
 }
 
+# The .si has no default parameters, so --si mode fills the omitted
+# trailing arguments of llvmlite builder calls. Only a receiver KNOWN to
+# be a builder is touched: the rule used to pad every receiver but a
+# blacklist of container names, so a set variable under a new name got
+# its `.add(x)` silently padded to `.add(x, "", "")` - compiled set.add
+# ignores extra arguments, and only the interpreted twin raised. A
+# builder local under a name missing here fails loudly instead: the
+# twin does not compile.
+BUILDER_RECV = {"b", "rb", "eb", "jb", "vb", "db", "rvb", "cs_b",
+                "ct_b", "cb", "li_b", "peb", "ub"}
+
+
+def is_builder_receiver(recv):
+    """Whether an ast expression (the receiver of a method call) is an
+    llvmlite builder: a local of a known name, or `*builder`."""
+    if isinstance(recv, ast.Name):
+        return recv.id in BUILDER_RECV or recv.id.endswith("builder")
+    if isinstance(recv, ast.Attribute):
+        return recv.attr.endswith("builder")
+    return False
+
 
 def _reject_silent_divergence(tree, src_name):
     """Silu has no default parameter values: a Python default in the
@@ -406,14 +427,6 @@ def si_main():
     ARITY["builder_"] = 1
     ARITY["const_"] = 2
     ARITY["module_"] = 1
-    NON_BUILDER_RECV = {"sink", "_rebound", "seen", "useset", "parts", "out",
-                        "probes", "calls", "fill", "parent_names",
-                        "repeated", "field_names", "tags"}
-    # attribute receivers that are real container objects, not the
-    # llvmlite builder (self._scope_local_vars.add(name) would
-    # otherwise get builder-arity-rewritten to three arguments)
-    NON_BUILDER_ATTR = {"_scope_local_vars", "_owned_strs",
-                        "_borrowed_strs"}
     _t = A.parse(text)
     _lines = text.split("\n")
     _edits = []
@@ -424,12 +437,7 @@ def si_main():
         if _m not in ARITY or _n.keywords:
             continue
         _recv = _n.func.value
-        if isinstance(_recv, A.Name) and _recv.id in NON_BUILDER_RECV:
-            continue
-        if isinstance(_recv, A.Attribute) and _recv.attr in NON_BUILDER_ATTR:
-            continue
-        if (isinstance(_recv, A.Attribute)
-                and _recv.attr in ("attributes", "metadata")):
+        if not is_builder_receiver(_recv):
             continue
         _missing = ARITY[_m] - len(_n.args)
         if _missing <= 0:

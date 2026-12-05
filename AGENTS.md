@@ -64,10 +64,10 @@ tools/gates.sh                               # 全门禁一条命令：ruff + IR
 tools/gates.sh --no-pytest                   # 只跑平面门禁（秒~分钟级）
 python3 tools/regen_rust_prefix.py            # 改运行时发射器后重生成 rs 前缀快照（--check 只校验）
 export PATH="$HOME/.cargo/bin:$PATH"        # cargo 常不在默认 PATH
-$PY312 reference/diff_harness.py ir fe rustfe    # 前端 IR 平面，34/34
-$PY312 reference/diff_harness.py ir fe pyir      # 自举前端 vs Python 前端，34/34
-$PY312 reference/diff_harness.py ll conv rustconv # 完整 .ll 平面，33/33
-$PY312 reference/diff_harness.py ll conv pyll     # 自举转换器 vs Python 转换器，33/33
+$PY312 reference/diff_harness.py ir fe rustfe    # 前端 IR 平面，35/35
+$PY312 reference/diff_harness.py ir fe pyir      # 自举前端 vs Python 前端，35/35
+$PY312 reference/diff_harness.py ll conv rustconv # 完整 .ll 平面，34/34
+$PY312 reference/diff_harness.py ll conv pyll     # 自举转换器 vs Python 转换器，34/34
 $PY312 -m pytest tests/test_asan_runtime.py -q   # 内存安全门禁（真 ASan，约 1 分钟）
 $PY312 -m pytest tests/test_asan_compiler.py -q  # 编译器自身跑真 ASan（慢层，约 3 分钟）
 $PY312 tools/probe_battery.py                 # 探针电池：265 个真 Python 程序 × 6 平面对拍
@@ -90,6 +90,38 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
 
 ## 当前状态锚点（2026-12-05 核对）
 
+- **作用域：函数局部量不继承模块全局（2026-12-05，STATUS §四首条）**：
+  Python 平面在函数入口只弹出"重新绑定名字"的实例种类，保留标量种类
+  → 局部量沿用模块全局的表示：`n = 1` 下的函数局部 `n = "x"` 使
+  `len(n)` 得 **0**（静默错答案，pybuild/siluc/siluc1 同错）、`n = 2.5`
+  运行期错报 `float cannot be used as int`、`ws = ["a"]` 下的局部
+  `ws = [1, 2]` 编译期错拒（解释器一直是对的）。修复：
+  `_forget_module_bindings`（两个函数体生成器共用）对函数体内重新绑定
+  的名字弹出类提示、**种类**与槽位，局部量的种类取自本函数自己的赋值；
+  读先于首次赋值仍是 UnboundLocalError 文案（`_scope_rebound`）；函数
+  出口的 rawstr 释放按"本作用域自己分配的槽"判（`_scope_local_vars`），
+  不再按名字排除模块种类（遮蔽 str 全局的局部 str 曾泄漏）。**语料
+  .ll 字节不变。** **rs 神谕同修**（它把函数局部 `xs = [2, 3]` 直接
+  写进模块全局，打印 `2 2`）：`conv_assign` 里"函数赋值过且尚无局部槽"
+  的名字走 auto-decl 臂（`shadow`）；Json 元素 / `w = vocab[k]` 两个
+  只会造全局的特例臂补函数局部路径（`FN_JSON`；局部 str 的 null-store
+  silent 在基座 load 之后）；名字读取先问函数注册表再问模块注册表
+  （`has_fn_slot`，两处分发同改）；函数内推导式目标遮蔽模块类型名
+  一律 bail（曾把目标写进模块槽）。**新钉板 `selfhost/scope_shadow.si`**
+  （25 个形状；ir 35/35、ll 34/34）。**结构不变量**
+  `test_corpus_functions_never_store_into_a_module_global`：非 main
+  函数的 store 指针只可能是 `__silu_line`（全语料 0 例外）+ 探测器
+  自检；语义门禁 +9 钉 +1 拒绝钉（另一种类遮蔽的三个在旧代码上红）。
+  **rs 神谕字母表缺口**（一律 bail，非错字节）：bool 局部量与返回
+  bool、`if <int 名字>:` 真值判断、打印 list[str] 全局、`pass`、遮蔽
+  实例、for 目标遮蔽全局。**ir2c 作用域本身正确**，探针时发现两条无关
+  线索（见 STATUS §四）。**教训**：按名字查的模块作用域表（种类、
+  类提示、出口释放表）都会替同名局部量作答——新增任何名字键注册表
+  时，查询前先问"这个名字在本函数里有没有自己的槽"。**CI 认知更正**：
+  push 触发的 CI 只跑 `fast`（ruff + 快层 pytest），`gates`（慢层）与
+  `wasm` 作业只在 schedule / workflow_dispatch / tag 时跑——本地
+  `tools/gates.sh` 才是全量；wasm 层可用 `wasm/test_*.mjs` 本地补跑
+  （aa3a9e2 上全绿，约 2.5 分钟，需要 `~/wasi-sdk` 与 node）。
 - **字符池 + 解释器 + C 驱动 + 增强赋值顺序（2026-12-05，STATUS §四 前四条）**：
   ①**单码点池块永不写**（db3a0a6）：`c = s[0]; c += "x"` 把共享池块
   原地改写，此后每个 `"x"` 都成 `"cx"`（四个编译平面同错）→
@@ -516,6 +548,16 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
 - **`rawstr_append` 对任意参数正确**：源字节可以落在目标自己的缓冲
   里（`s = s + s`），此时不 realloc 而是分配-拷贝，旧缓冲在追加拷贝
   完成之后才释放。调用方不需要再为自追加绕道 concat。
+- **函数局部量遮蔽模块全局**：Silu 没有 `global`，函数里任何赋值都让
+  名字成为局部量——非 main 函数里 store 的指针只可能是 `__silu_line`
+  （全语料不变量，`test_ir_invariants.py`）。局部量有自己的槽位和
+  种类（种类取自本函数的赋值）；任何按名字查的模块作用域表（种类、
+  类提示、出口释放表；rs 的 F_SLOTS/STR_SLOTS/PY_SLOTS/JSON_SLOTS…）
+  都不能替它作答：Python 平面在函数入口对重新绑定的名字弹出种类与
+  槽位；rs 神谕先问 `has_fn_slot` 再问模块注册表，`conv_assign` 里
+  "赋值过且无局部槽"的名字走 auto-decl 臂——新增"造全局"的特例臂
+  （Json 元素、list[str] 字面量、`w = vocab[k]`）时必须带 IN_FN 分支。
+  钉板 `selfhost/scope_shadow.si`。
 - **增强赋值目标在前**：`obj[k] op= v` 的发射顺序固定为 obj → key →
   当前值（含判界/缺键检查——越界、缺键在右值之前触发）→ 右值 →
   运算 → 存储；`_conv_aug_assign` 的五个下标臂各自在当前值之后才转换
@@ -580,6 +622,14 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   `sanitize_address` 属性的函数，IR 输入没有。要用
   `tools/asan_run.py`（加属性 + 已知越界读对照）。报告时 macOS 的
   atos 符号化会挂几分钟——先 `symbolize=0` 跑，再事后 `atos -o`。
+- **`tools/flatten_codegen.py --si` 只给已知是 builder 的接收者补参**：
+  `.si` 没有默认参数，builder 调用省略的尾参由压平器补齐。旧规则是
+  "除容器名黑名单外全部补"——新起名字的 set 的 `.add(x)` 被静默补成
+  `.add(x, "", "")`，编译平面的 `set.add` 忽略多余实参，只有解释器跑
+  孪生时才炸（`test_si_converter_interpreter_parity`；提交时自举转换器
+  里已有三处被补错的 set.add）。现在是白名单（`BUILDER_RECV` +
+  `*builder`）：新 builder 局部名没登记 → 孪生构建响亮失败；新 set
+  变量随便起名。`tests/test_flatten_codegen.py` 守护。
 - **`silu/llvmlite_text.py` 与 `selfhost/llvmlite.si` 是手工保持逐
   字节相同的锁定孪生**（`tests/test_llvmlite_text.py` 锁）。只改
   Python 一侧对 `siluc1` 毫无作用——它编的是 `.si`，而且 `.py` 不在

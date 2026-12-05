@@ -36,6 +36,9 @@ def _corpus():
         # an augmented assignment reads its target before its right-hand
         # side (index and value each record that they ran)
         os.path.join(REPO, "selfhost", "aug_order.si"),
+        # a function-local binding shadows a same-named module global
+        # with a slot and a kind of its own
+        os.path.join(REPO, "selfhost", "scope_shadow.si"),
     ]
     return files
 
@@ -120,5 +123,5 @@ def test_frontend_corpus_parity():
     # concat_chain + the P9 char-pair pin + list_ops + pop_clear +
     # dict_ops + record_global + dict_local + str_methods + dict_str
     # ) + calc + ir_interp + silu_fe + flat converter + float_edge
-    # + comp_unpack + aug_order
-    assert checked == 32
+    # + comp_unpack + aug_order + scope_shadow
+    assert checked == 33
