@@ -5,6 +5,38 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+The wasm backend after a second audit of 1,498 programs aimed at the
+new capabilities: 93 more wrong answers with exit 0 and 66 programs
+that should have raised, in 22 root causes. Three follow-ups take the
+wrong answers to 40 and the missing errors to 45 (the rest are being
+worked on); the remaining 40 include the documented Silu-wide
+coercions.
+
+- A float local or parameter keeps its kind (an int bound to it is
+  coerced, as on the native planes). A local read inside a loop before
+  anything in that loop assigns it sees, on the next turn, the kind the
+  previous turn left: re-typing such a name in the loop now traps at
+  the loop's end (`v = 1; while ...: print(v + 1); v = "ab"` printed an
+  address where CPython raises TypeError).
+- An augmented assignment checks both operands (`x = 1; x *= "ab"`,
+  `x += [1]`, `s += 1`, `d += 1`, `None += 1` were pointer arithmetic);
+  `xs += ys` and `xs *= n` are the lists of `xs = xs + ys` and
+  `xs = xs * n`.
+- The shape a function gives an empty module containers is settled
+  inside every inference round (a parameter receiving it was typed from
+  the empty list and read a str pointer as an int). Every name the top
+  level binds is a wasm global wherever the binding sits (a loop
+  target, an assignment or a match capture inside an if / loop / match
+  body); a loop target keeps one shape. None equals None alone and is
+  not stored into a container or an int/bool slot (it printed 0 or a
+  pointer); an int is not passed to an annotated str parameter; None as
+  a slice bound is the default. print evaluates like CPython: the
+  positional arguments first, then sep / end / flush in source order.
+
+The first audit set stands at 417 match, 154 loud, 8 silent (all
+documented differences), 2 missing errors (language-wide: a function
+reading a module global before the module binds it).
+
 The siluc driver's runtime cache has one slot per compiler. One slot
 (~/.cache/silu-runtime/driver) served every worktree and every compiler
 on the machine; a build from a worktree with another runtime rebuilt it

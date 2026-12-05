@@ -716,6 +716,43 @@ def stmt_list(s: JValue, i: int) -> JValue:
     return jarr([])
 
 
+def iter_elem_type(node: JValue) -> str:
+    # the kind a for-target takes over this iterable
+    if is_range_call(node) == 1:
+        return "i"
+    it: str = top_type(node)
+    if it == "s" or it == "ls":
+        return "s"
+    if it == "lf":
+        return "f"
+    if it == "lb":
+        return "b"
+    if is_dict(it) == 1:
+        if int_keyed(it) == 1:
+            return "i"
+        return "s"
+    return "i"
+
+
+def set_global_type(vname: str, gty: str) -> int:
+    # register a module variable, or retype one whose kind was unknown
+    if vname not in GNAMES:
+        GNAMES.append(vname)
+        GTYPES.append(gty)
+    else:
+        gi: int = 0
+        while gi < len(GNAMES):
+            if GNAMES[gi] == vname:
+                if GTYPES[gi] == "":
+                    GTYPES[gi] = gty
+                gty = GTYPES[gi]
+            gi += 1
+    # registered as soon as it is known: a later initializer reads it
+    # through TOPG
+    TOPG.set_type("$" + vname, gty)
+    return 0
+
+
 def infer_globals(stmts: JValue) -> int:
     # the module variables' names and types: a top-level annotation
     # fixes the type, a bare assign infers it from its first
@@ -732,7 +769,15 @@ def infer_globals(stmts: JValue) -> int:
                 ANNTYPES_T.append(ann_type(elem(s, 3)))
                 TOPG.set_type("$" + vname, ann_type(elem(s, 3)))
         i += 1
-    i = 0
+    return infer_globals_walk(stmts)
+
+
+def infer_globals_walk(stmts: JValue) -> int:
+    # every name the top level binds, wherever the binding statement
+    # sits (a loop target, an assignment inside an if or a loop): a
+    # function reads any of them, so each is a wasm global. A loop
+    # target that was unknown takes the iterable's element kind.
+    i: int = 0
     while i < len(stmts.arr):
         s = elem(stmts, i)
         t0: str = tag(s)
@@ -750,18 +795,7 @@ def infer_globals(stmts: JValue) -> int:
                     gty0 = ann_type(elem(s, 3))
                 else:
                     gty0 = top_type(elem(s, 2))
-                if vname not in GNAMES:
-                    GNAMES.append(vname)
-                    GTYPES.append(gty0)
-                else:
-                    gi: int = 0
-                    while gi < len(GNAMES):
-                        if GNAMES[gi] == vname:
-                            GTYPES[gi] = gty0
-                        gi += 1
-                # registered as soon as it is known: a later initializer
-                # reads it through TOPG
-                TOPG.set_type("$" + vname, gty0)
+                set_global_type(vname, gty0)
         elif t0 == "tuple_assign" and (tag(elem(s, 2)) == "tuple" or tag(elem(s, 2)) == "list"):
             # a, b = e1, e2: each target is a global typed by its value
             tgs: JValue = elem(s, 1)
@@ -769,19 +803,39 @@ def infer_globals(stmts: JValue) -> int:
             tj: int = 0
             while tj < len(tgs.arr) and tj < len(vls.arr):
                 if tgs.arr[tj].kind == JKind.STR:
-                    tvname: str = elem_str(tgs, tj)
-                    tgty: str = top_type(elem(vls, tj))
-                    if tvname not in GNAMES:
-                        GNAMES.append(tvname)
-                        GTYPES.append(tgty)
-                    else:
-                        tgj: int = 0
-                        while tgj < len(GNAMES):
-                            if GNAMES[tgj] == tvname:
-                                GTYPES[tgj] = tgty
-                            tgj += 1
-                    TOPG.set_type("$" + tvname, tgty)
+                    set_global_type(elem_str(tgs, tj), top_type(elem(vls, tj)))
                 tj += 1
+        elif t0 == "for" and tag(elem(s, 1)) == "name":
+            set_global_type(elem(elem(s, 1), 1).s, iter_elem_type(elem(s, 2)))
+        if t0 == "if":
+            infer_globals_walk(elem(s, 2))
+            infer_globals_walk(elem(s, 3))
+        elif t0 == "while":
+            infer_globals_walk(elem(s, 2))
+            infer_globals_walk(stmt_list(s, 3))
+        elif t0 == "for":
+            infer_globals_walk(elem(s, 3))
+            infer_globals_walk(stmt_list(s, 4))
+        elif t0 == "match":
+            # a captured field is a binding like any other: typed by
+            # the class's field
+            cases: JValue = elem(s, 2)
+            ci: int = 0
+            while ci < len(cases.arr):
+                cs: JValue = elem(cases, ci)
+                pat: JValue = elem(cs, 1)
+                if tag(pat) == "match_class":
+                    cx: int = class_lookup(elem(elem(pat, 1), 1).s)
+                    kwn: JValue = elem(pat, 3)
+                    binds: JValue = elem(pat, 4)
+                    bj: int = 0
+                    while bj < len(binds.arr) and cx >= 0:
+                        fx: int = class_field_index(cx, elem_str(kwn, bj))
+                        if fx >= 0:
+                            set_global_type(elem_str(elem(binds, bj), 2), CALL_T[class_foff(cx) + fx])
+                        bj += 1
+                infer_globals_walk(elem(cs, 3))
+                ci += 1
         i += 1
     return 0
 
@@ -1071,6 +1125,19 @@ def always_returns(stmts: JValue) -> int:
             return 0
         i -= 1
     return 0
+
+
+def is_none_const(node: JValue) -> int:
+    # the None literal as the front end spells it: ["const", None]
+    if node.kind != JKind.ARR:
+        return 0
+    if tag(node) != "const":
+        return 0
+    return 1 if elem(node, 1).kind == JKind.NIL else 0
+
+
+def param_annotated(fi: int, j: int) -> int:
+    return 1 if elem(FUNCS[fi].ptypes, j).kind != JKind.NIL else 0
 
 
 def is_number(g: Gen, node: JValue) -> int:
@@ -1581,17 +1648,25 @@ def emit_expr(g: Gen, node: JValue) -> str:
                 sb: JValue = elem(idx, 2)
                 sc: JValue = elem(idx, 3)
                 base: str = emit_expr(g, elem(node, 1))
-                if sa.kind == JKind.NIL:
+                # a bound left out, or None (CPython's default); any
+                # other kind has no meaning as a bound
+                if sa.kind == JKind.NIL or is_none_const(sa) == 1:
                     a2: str = "(i64.const 0)"
                 else:
+                    if is_number(g, sa) == 0:
+                        return "(unreachable)"
                     a2 = emit_expr(g, sa)
-                if sb.kind == JKind.NIL:
+                if sb.kind == JKind.NIL or is_none_const(sb) == 1:
                     b2: str = "(i64.const 0)"
                 else:
+                    if is_number(g, sb) == 0:
+                        return "(unreachable)"
                     b2 = emit_expr(g, sb)
-                if sc.kind == JKind.NIL:
+                if sc.kind == JKind.NIL or is_none_const(sc) == 1:
                     s2: str = "(i64.const 1)"
                 else:
+                    if is_number(g, sc) == 0:
+                        return "(unreachable)"
                     s2 = emit_expr(g, sc)
                 ha: str = "0"
                 if sa.kind != JKind.NIL:
@@ -1737,6 +1812,10 @@ def emit_expr(g: Gen, node: JValue) -> str:
             pt: str = param_type(fi, i)
             if INF[0] == 1:
                 rec_kind(RNEW, RBASE[fi] + i, expr_type(g, elem(args, i)))
+            if (pt == "i" or pt == "b") and param_annotated(fi, i) == 1 and is_number(g, elem(args, i)) == 0:
+                # an annotated int/bool parameter takes a number: a
+                # list or a None went through as a pointer
+                return "(unreachable)"
             if pt == "f":
                 folded = folded + " " + to_f(g, elem(args, i))
             elif pt == "s":
@@ -1907,6 +1986,24 @@ def emit_expr(g: Gen, node: JValue) -> str:
         if expr_type(g, elem(node, 1)) == "f" or expr_type(g, elem(node, 2)) == "f":
             return "(i64.extend_i32_u (f64.ge " + to_f(g, elem(node, 1)) + " " + to_f(g, elem(node, 2)) + "))"
         return "(i64.extend_i32_u (i64.ge_s " + emit_expr(g, elem(node, 1)) + " " + emit_expr(g, elem(node, 2)) + "))"
+    if t == "==" or t == "!=":
+        # None is the null value, 0 in its slot: it equals None alone
+        # (None == 0 answered True) and orders against nothing
+        kna: str = expr_type(g, elem(node, 1))
+        knb: str = expr_type(g, elem(node, 2))
+        if kna == "N" or knb == "N":
+            same: str = "0"
+            if kna == "N" and knb == "N":
+                same = "1"
+            if t == "!=":
+                if same == "1":
+                    same = "0"
+                else:
+                    same = "1"
+            return "(i64.extend_i32_u (i32.const " + same + "))"
+    if t == "<" or t == "<=" or t == ">" or t == ">=":
+        if expr_type(g, elem(node, 1)) == "N" or expr_type(g, elem(node, 2)) == "N":
+            return "(unreachable)"
     if t == "==":
         if expr_type(g, elem(node, 1)) == "s" or expr_type(g, elem(node, 2)) == "s":
             return "(i64.extend_i32_u (i32.wrap_i64 (call $str_eq " + emit_expr(g, elem(node, 1)) + " " + emit_expr(g, elem(node, 2)) + ")))"
@@ -2017,12 +2114,16 @@ def bind_match_fields(g: Gen, sl: str, ci: int, pat: JValue) -> int:
         vn: str = "$" + bname
         g.set_type(vn, ft)
         bound_add(vn)
+        # at module level the captured name is a wasm global
+        bop: str = "local.set"
+        if is_module_global(g, bname) == 1:
+            bop = "global.set"
         if ft == "s":
-            g.emit("(local.set " + vn + " (call $s_copy " + slot + "))")
+            g.emit("(" + bop + " " + vn + " (call $s_copy " + slot + "))")
         elif ft == "f":
-            g.emit("(local.set " + vn + " (f64.reinterpret_i64 " + slot + "))")
+            g.emit("(" + bop + " " + vn + " (f64.reinterpret_i64 " + slot + "))")
         else:
-            g.emit("(local.set " + vn + " " + slot + ")")
+            g.emit("(" + bop + " " + vn + " " + slot + ")")
         j += 1
     return 0
 
@@ -2263,6 +2364,10 @@ def emit_range_for(g: Gen, stmt: JValue) -> int:
     g.emit("(then (br_if " + rex + " (i64.le_s (local.get " + k + ") (local.get " + b + "))))")
     g.emit("(else (br_if " + rex + " (i64.ge_s (local.get " + k + ") (local.get " + b + ")))))")
     if isglob == 1:
+        gtn: str = g.get_type("$" + tgt)
+        if gtn != "" and gtn != "i" and gtn != "b":
+            # a range run through a global of another kind
+            g.emit("(unreachable)")
         g.emit("(global.set $" + tgt + " (local.get " + k + "))")
     else:
         g.emit("(local.set $" + tgt + " (local.get " + k + "))")
@@ -2331,9 +2436,10 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
             # a value of another kind than the container's elements
             g.emit("(unreachable)")
             return 0
-        if (bt == "li" or bt == "ds" or bt == "dsi") and (vt4 == "s" or vt4 == "f" or vt4 == "b" or vt4 == "N"):
+        if (bt == "li" or bt == "ds" or bt == "dsi") and vt4 != "i" and vt4 != "" and vt4 != "J":
             # a mixed container, a bool or None among ints: no machine
-            # shape here (bools printed as 1/0, None as 0)
+            # shape here (bools printed as 1/0, None as 0). A Json
+            # value is an opaque handle and belongs in these slots.
             g.emit("(unreachable)")
             return 0
         if bt == "lb" and vt4 != "b":
@@ -2719,11 +2825,14 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
                     # parameter): a str or float element cannot be
                     # stored soundly - it was a raw pointer in an int
                     # list, printed as a number
-                    if vt3 == "s" or vt3 == "f":
+                    if vt3 == "s" or vt3 == "f" or vt3 == "N":
                         g.emit("(unreachable)")
                         return 0
-                elif (ct3 == "li" and (vt3 == "s" or vt3 == "f")) or (ct3 == "ls" and vt3 != "s") or (ct3 == "lf" and vt3 != "f"):
-                    # a mixed list has no machine shape here
+                elif (ct3 == "li" and vt3 != "i" and vt3 != "" and vt3 != "J") or (ct3 == "ls" and vt3 != "s" and vt3 != "") or (ct3 == "lf" and is_number(g, valn) == 0) or (ct3 == "lb" and vt3 != "b" and vt3 != ""):
+                    # a mixed list has no machine shape here: None
+                    # stored into an int list printed as 0, a bool as 1.
+                    # (A Json value is an opaque handle in an i64 slot:
+                    # list[Json] reads as li and takes it.)
                     g.emit("(unreachable)")
                     return 0
                 # receiver first, then the value (CPython order), each
@@ -2742,10 +2851,32 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
         name: str = elem(elem(stmt, 1), 1).s
         args: JValue = elem(stmt, 2)
         if name == "print":
-            # keyword arguments: sep goes between the values and end
-            # after the last one, both strs (defaults " " and "\n").
-            # They were dropped silently: print(1, end="") printed the
-            # newline. Any other keyword, or a non-str one, is a trap.
+            # CPython's order: every positional argument is evaluated
+            # first (into a local: a str is snapshotted by copy, since
+            # a later argument may extend that buffer in place), then
+            # the keywords - sep between the values, end after the last
+            # one, both strs (defaults " " and "\n"); flush is a no-op
+            # here (output is unbuffered) but its argument runs. The
+            # keywords used to be dropped (print(1, end="") printed the
+            # newline) and then ran before the positional arguments.
+            pvs: list[str] = []
+            pks: list[str] = []
+            i: int = 0
+            while i < len(args.arr):
+                at: str = expr_type(g, elem(args, i))
+                pv: str = g.fresh()
+                if at == "f":
+                    g.set_type(pv, "f")
+                    g.emit("(local.set " + pv + " " + to_f(g, elem(args, i)) + ")")
+                elif at == "s":
+                    g.emit("(local.set " + pv + " (call $s_copy " + emit_expr(g, elem(args, i)) + "))")
+                elif at == "N":
+                    g.emit("(drop " + emit_expr(g, elem(args, i)) + ")")
+                else:
+                    g.emit("(local.set " + pv + " " + emit_expr(g, elem(args, i)) + ")")
+                pvs.append(pv)
+                pks.append(at)
+                i += 1
             kwargs: JValue = elem(stmt, 3)
             sepv: str = ""
             endv: str = ""
@@ -2754,8 +2885,6 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
                 kw: JValue = elem(kwargs, ki)
                 kwn: str = elem_str(kw, 0)
                 if kwn == "flush":
-                    # output is unbuffered here: nothing to flush - the
-                    # argument still runs for its side effects
                     g.emit("(drop " + emit_expr(g, elem(kw, 1)) + ")")
                     ki += 1
                     continue
@@ -2769,49 +2898,44 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
                 else:
                     endv = klw
                 ki += 1
-            i: int = 0
-            while i < len(args.arr):
+            i = 0
+            while i < len(pks):
                 if i > 0:
                     if sepv == "":
                         g.emit("(call $print_sp)")
                     else:
                         g.emit("(call $write (i32.const 1) (local.get " + sepv + ") (call $str_blen (local.get " + sepv + ")))")
-                at: str = expr_type(g, elem(args, i))
+                at = pks[i]
+                gv: str = "(local.get " + pvs[i] + ")"
                 if at == "b":
-                    g.emit("(call $print_bool " + emit_expr(g, elem(args, i)) + ")")
+                    g.emit("(call $print_bool " + gv + ")")
                 elif at == "f":
-                    g.emit("(call $print_f64 " + emit_expr(g, elem(args, i)) + ")")
+                    g.emit("(call $print_f64 " + gv + ")")
                 elif at == "li":
-                    g.emit("(call $print_li " + emit_expr(g, elem(args, i)) + ")")
+                    g.emit("(call $print_li " + gv + ")")
                 elif at == "lf":
-                    g.emit("(call $print_lf " + emit_expr(g, elem(args, i)) + ")")
+                    g.emit("(call $print_lf " + gv + ")")
                 elif at == "ds":
-                    g.emit("(call $print_ds " + emit_expr(g, elem(args, i)) + ")")
+                    g.emit("(call $print_ds " + gv + ")")
                 elif at == "dsf":
-                    g.emit("(call $print_dsf " + emit_expr(g, elem(args, i)) + ")")
+                    g.emit("(call $print_dsf " + gv + ")")
                 elif at == "dss":
-                    g.emit("(call $print_dss " + emit_expr(g, elem(args, i)) + ")")
+                    g.emit("(call $print_dss " + gv + ")")
                 elif at == "dsi":
-                    g.emit("(call $print_dsi " + emit_expr(g, elem(args, i)) + ")")
+                    g.emit("(call $print_dsi " + gv + ")")
                 elif at == "ls":
-                    g.emit("(call $print_ls " + emit_expr(g, elem(args, i)) + ")")
+                    g.emit("(call $print_ls " + gv + ")")
                 elif at == "lb":
-                    g.emit("(call $print_lb " + emit_expr(g, elem(args, i)) + ")")
+                    g.emit("(call $print_lb " + gv + ")")
                 elif at == "N":
-                    # the argument still runs (its side effects)
-                    g.emit("(drop " + emit_expr(g, elem(args, i)) + ")")
                     g.emit("(call $write (i32.const 1) (i64.const " + str(g.ar.intern("None")) + ") (i64.const 4))")
                 elif at == "dsif" or at == "dsis":
                     # int-keyed float/str dict rendering: loud gap
                     g.emit("(unreachable)")
                 elif at == "s":
-                    # single evaluation: the slice result goes to a fresh
-                    # local; write reads it twice (ptr + blen)
-                    se: str = g.fresh()
-                    g.emit("(local.set " + se + " " + emit_expr(g, elem(args, i)) + ")")
-                    g.emit("(call $write (i32.const 1) (local.get " + se + ") (call $str_blen (local.get " + se + ")))")
+                    g.emit("(call $write (i32.const 1) " + gv + " (call $str_blen " + gv + "))")
                 else:
-                    g.emit("(call $print_i64 " + emit_expr(g, elem(args, i)) + ")")
+                    g.emit("(call $print_i64 " + gv + ")")
                 i += 1
             if endv == "":
                 g.emit("(call $print_nl)")
@@ -2836,6 +2960,9 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
             pt3: str = param_type(fi, i)
             if INF[0] == 1:
                 rec_kind(RNEW, RBASE[fi] + i, expr_type(g, elem(args, i)))
+            if (pt3 == "i" or pt3 == "b") and param_annotated(fi, i) == 1 and is_number(g, elem(args, i)) == 0:
+                g.emit("(unreachable)")
+                return 0
             if pt3 == "f":
                 # the statement-level call site lacked the float
                 # coercion its expression-level twin had (an int
@@ -2909,6 +3036,14 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
         if INF[0] == 1:
             # evidence for an unannotated return (infer_kinds)
             rec_kind(RRET, CURFN[0], expr_type(g, elem(stmt, 1)))
+        if (g.rtype == "i" or g.rtype == "b") and FUNCS[CURFN[0]].rann == 1:
+            # an annotated int/bool answer: a str, a container or None
+            # returned here went back to the caller as a pointer / a 0
+            rkk: str = expr_type(g, elem(stmt, 1))
+            if rkk == "s" or rkk == "N" or rkk == "J" or is_list(rkk) == 1 or is_dict(rkk) == 1:
+                g.emit("(unreachable)")
+                g.emit("(br $fn_exit)")
+                return 0
         if g.rtype == "f":
             g.emit("(local.set $rv " + to_f(g, elem(stmt, 1)) + ")")
         elif g.rtype == "s":
@@ -2962,6 +3097,12 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
         setop: str = "local.set"
         if is_module_global(g, elem(elem(stmt, 1), 1).s) == 1:
             setop = "global.set"
+            # one wasm global, one shape: a str run through a global
+            # every function reads as an int is a pointer to them
+            gtk: str = g.get_type(var)
+            ekk: str = iter_elem_type(elem(stmt, 2))
+            if gtk != "" and gtk != ekk:
+                g.emit("(unreachable)")
         bound_add(var)
         lst: str = emit_expr(g, elem(stmt, 2))
         if bt == "s":
@@ -3522,6 +3663,7 @@ def infer_kinds(ar: Arena, stmts: JValue) -> int:
         i += 1
     infer_globals(stmts)
     adopt_module_kinds(stmts, OPEN)
+    adopt_in_functions()
     i = 0
     while i < len(FUNCS):
         j = 0
@@ -3543,8 +3685,11 @@ def infer_kinds(ar: Arena, stmts: JValue) -> int:
         rounds += 1
         # module variables typed from an answer that got inferred in
         # the previous round, and the shapes of empty literals after it
+        # - including those a function gives them: a parameter that
+        # receives such a list is typed from what the list holds
         infer_globals(stmts)
         adopt_module_kinds(stmts, OPEN)
+        adopt_in_functions()
         j = 0
         while j < len(RNEW):
             RNEW[j] = ""
@@ -3579,6 +3724,7 @@ def infer_kinds(ar: Arena, stmts: JValue) -> int:
     # module variables typed from an answer the last round changed
     infer_globals(stmts)
     adopt_module_kinds(stmts, OPEN)
+    adopt_in_functions()
     ar.off = soff
     # list[str] has no pop here: the data segments are rebuilt
     kept: list[str] = []
@@ -4773,8 +4919,6 @@ def main() -> int:
     # what the call sites pass to unannotated parameters, and what
     # unannotated functions return - before any body is emitted for real
     infer_kinds(ar, stmts)
-    # ... then the shapes those answers give to empty module containers
-    adopt_in_functions()
     # pass 1b: which functions (transitively) narrow-window-extend a
     # str param - only their callers need the $s_copy arg protection;
     # everyone else binds str params as plain aliases (linear parsing:

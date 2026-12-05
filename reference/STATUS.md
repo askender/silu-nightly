@@ -1745,6 +1745,22 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   Silu 全语言既定行为**。新增 10 个门禁示例：后端 28/28、wat2wasm
   53/53、语料 16/16、编译 31/31、run 4+24。探针集与结果表在
   `/tmp/wasm_audit/`（`runner.py` + `results.txt`，`WASM_BACKEND=<bin>`）。
+  **第二次审计（新能力专项，1,498 探针，`/tmp/wasm_audit2/`）**：在 03:08
+  的后端上另有 93 个静默错答案 + 66 个该报错却静默 + 1 个死循环
+  （`for k in d: d[k + "x"] = 1`），22 个根因。已修三批（f2eff07、
+  66c7eb5、本条）：float 名字不变型、循环携带读检查、增强赋值双操作数
+  检查与 `xs += ys`/`xs *= n`、定型进推断轮、模块级所有绑定成全局
+  （循环目标/match 捕获/嵌套体内的赋值）、None 相等与不进容器/int 槽、
+  print 按 CPython 顺序求值、切片 None 边界——**静默错 93→40、缺报错
+  66→45**。剩余项由 wasmfix 代理在独立工作树处理：容器打印的 repr
+  转义、空容器首存为计算表达式时的定型盲区（`top_kind` 缺臂）、
+  `xs = xs + [...]` 的定型、float 列表按位比较、float 幂定义域与
+  `/= //= %=` 除零、`len(None)`/下标/排序的操作数守卫、路径敏感的
+  绑定（零次循环后读循环变量、只在另一分支绑定的名字读成 0）、
+  推断轮里守卫提前返回吞掉调用点证据、dsis/dsif 打印、下标增强赋值的
+  str 元素、match 的 str 字面量 case 等。**教训**：给"int 槽容器"
+  加存储守卫时记得 Json 值是 i64 槽里的不透明句柄（list[Json] 读作
+  li、dict[str, Json] 读作 ds）——`jsonparse_json.si` 因此 trap 过一次。
   **仍是响亮缺口（trap，不是错答案）**：推导式、f-string、三元、链式
   比较lambda、`is`、set、元组作值、嵌套容器、`upper/lower/get/append`
   之外的 str/list/dict 方法、多数内建（min/max/sum/sorted/abs/...）、
