@@ -1718,6 +1718,28 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **C 驱动 `tools/siluc_main.c` 内存与健壮性六项（2026-12-05，子代理
+  实现、主会话合并）**：真 ASan 下逐项先复现后修
+  （`tests/test_siluc_driver_memory.py` 12 例，旧代码 10 红）：
+  ①`try_forward` 回复缓冲恰好 `cap` 字节却在 `resp[got]` 写终止符，
+  循环在 8 MiB 上限或 realloc 失败时带着 `got == cap` 跳出 → 1 字节堆
+  越界写，且成功构建的 verdict 被截掉 → 去掉上限、满缓冲先增长、
+  无 verdict 的回复响亮说明；②两段声明列表（64KB/256KB 栈数组 +
+  无界 `strcat`）→ 按需增长的 `Buf`（真实编译器离旧上限很远，桩编译器
+  才够得着）；③`read_all` 把管道的 `ftell() == -1` 当长度 →
+  `malloc(0)` + `fread(…, (size_t)-1)` → 不可寻址即"无缓存"重建；
+  ④daemon 的 `select` EINTR 被当空闲超时，一个信号就拆掉 daemon →
+  EINTR 重来；⑤`sun_path` 静默截断 → daemon/客户端共用
+  `sock_addr_of`，过长即响亮拒绝（客户端转直连）；⑥缓存键只哈希主源
+  文件，导入模块变化或 `siluc1` 被替换后仍答 CACHED → 键 = 主源文件 +
+  同目录全部 `*.si`（名字+内容，导入闭包的超集）+ `siluc1` 的
+  (mtime,size)，`silucd.stamp` 文件机制删除。合法输入行为不变（48 个
+  程序，交给 clang 的 50 个 .ll 与 45 个产物逐字节相同）。
+  **仍留**：`accept` 持续失败（EMFILE）会空转；`run_capture` 的
+  `malloc/realloc` 未检查；请求行超 8192 字节被 `snprintf` 截断；
+  daemon 身份不在键里（驱动升级后旧 daemon 最长再服务 5 分钟）；
+  `siluc1` 的 mtime 是秒级；未在 Linux 上实测（EINTR 测试用定时信号，
+  理论上通用）。
 - [x] **解释器：执行前拒绝子集外构造 + 三处与 CPython 的分歧
   （2026-12-05，子代理实现、主会话合并）**：根因是这些 AST 节点没有
   visitor，基类对"没有 visitor 的节点"的默认行为是把子节点当普通语句

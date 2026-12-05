@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <dirent.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
@@ -87,17 +88,28 @@ static void die(const char *msg) {
     exit(1);
 }
 
+/* Whole file as a NUL-terminated buffer, or NULL when it cannot be read
+   as one. Only a seekable file has a length to allocate for: ftell
+   answers -1 for a pipe or any other unseekable stream, and that -1
+   used to become malloc(0) followed by fread(buf, 1, (size_t)-1, f) -
+   a heap overflow of whatever the writer sent. Callers treat NULL as
+   "no cached copy" and rebuild. */
 static char *read_all(const char *path, long *out_len) {
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
-    long len = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    char *buf = malloc(len + 1);
-    if (fread(buf, 1, len, f) != (size_t)len) { fclose(f); free(buf); return NULL; }
+    long len = -1;
+    char *buf = NULL;
+    if (fseek(f, 0, SEEK_END) == 0) len = ftell(f);
+    if (len >= 0 && fseek(f, 0, SEEK_SET) == 0
+            && (buf = malloc((size_t)len + 1)) != NULL
+            && fread(buf, 1, (size_t)len, f) == (size_t)len) {
+        buf[len] = 0;
+        if (out_len) *out_len = len;
+    } else {
+        free(buf);
+        buf = NULL;
+    }
     fclose(f);
-    buf[len] = 0;
-    if (out_len) *out_len = len;
     return buf;
 }
 
@@ -174,10 +186,41 @@ static int run_quiet(const char *argv[]) {
 
 /* ---------- runtime prefix split + declaration synthesis ---------- */
 
+static void *xrealloc(void *p, size_t n) {
+    void *q = realloc(p, n);
+    if (!q) die("out of memory");
+    return q;
+}
+
+/* Growable text buffer. The two declaration lists below used to be fixed
+   stack arrays (64KB and 256KB) appended to with strcat and no bound:
+   declaration text beyond the capacity was written past the array.
+   Capacity is now the buffer's own business, grown on demand. */
 typedef struct {
-    char kind;            /* 'f' function, 'g' global */
+    char *p;        /* NUL-terminated, NULL while empty */
+    size_t len, cap;
+} Buf;
+
+static void buf_add(Buf *b, const char *s, size_t n) {
+    if (b->len + n + 1 > b->cap) {
+        size_t cap = b->cap ? b->cap : 8192;
+        while (cap < b->len + n + 1) {
+            if (cap > (size_t)-1 / 2) die("declaration text too large");
+            cap *= 2;
+        }
+        b->p = xrealloc(b->p, cap);
+        b->cap = cap;
+    }
+    memcpy(b->p + b->len, s, n);
+    b->len += n;
+    b->p[b->len] = 0;
+}
+
+typedef struct {
+    char kind;            /* 'f' function, 'g'/'c' global/constant */
     char sig[LINE];       /* full define-line text or global type */
     char name[256];
+    unsigned char declared; /* its synthesized declaration is in `decls` */
 } Sym;
 
 static Sym g_syms[MAX_SYMS];
@@ -234,6 +277,7 @@ static void parse_runtime_symbols(const char *rt_ll) {
             if (at && at < eol) {
                 Sym *s = &g_syms[g_nsyms++];
                 s->kind = 'f';
+                s->declared = 0;
                 size_t siglen = len < LINE - 1 ? len : LINE - 1;
                 memcpy(s->sig, p, siglen);
                 s->sig[siglen] = 0;
@@ -264,6 +308,7 @@ static void parse_runtime_symbols(const char *rt_ll) {
                 if (kp && kp < eol) {
                     Sym *s = &g_syms[g_nsyms++];
                     s->kind = cp ? 'c' : 'g';
+                    s->declared = 0;
                     const char *nm = p + 2;
                     const char *close = strchr(nm, '"');
                     size_t nmlen = close - nm;
@@ -303,7 +348,7 @@ static void parse_runtime_symbols(const char *rt_ll) {
     }
 }
 
-static const Sym *find_sym(const char *name, size_t len) {
+static Sym *find_sym(const char *name, size_t len) {
     for (int i = 0; i < g_nsyms; i++)
         if (strlen(g_syms[i].name) == len &&
             memcmp(g_syms[i].name, name, len) == 0)
@@ -564,8 +609,7 @@ static int run_compile(int argc, char **argv) {
     const char *body = fb + rt_len;
 
     /* header declares from the FULL text's header region */
-    char header_decls[65536];
-    header_decls[0] = 0;
+    Buf header_decls = {0};
     {
         const char *p = fb;
         while (p < fb + rt_len) {
@@ -573,8 +617,8 @@ static int run_compile(int argc, char **argv) {
             if (!eol) break;
             size_t len = eol - p;
             if (len >= 7 && strncmp(p, "declare", 7) == 0) {
-                strncat(header_decls, p, len);
-                strcat(header_decls, "\n");
+                buf_add(&header_decls, p, len);
+                buf_add(&header_decls, "\n", 1);
             }
             p = eol + 1;
         }
@@ -587,18 +631,18 @@ static int run_compile(int argc, char **argv) {
             if (!eol) break;
             size_t len = eol - q;
             if (len >= 7 && strncmp(q, "declare", 7) == 0) {
-                strncat(header_decls, q, len);
-                strcat(header_decls, "\n");
+                buf_add(&header_decls, q, len);
+                buf_add(&header_decls, "\n", 1);
             }
             q = eol + 1;
         }
     }
 
     /* 5. synthesized declarations: every @"sym" the body references
-          that the runtime defines and the body does not */
+          that the runtime defines and the body does not (once per
+          symbol, in first-reference order) */
     udef_collect(body);
-    char decls[262144];
-    decls[0] = 0;
+    Buf decls = {0};
     {
         const char *p = body;
         while ((p = strstr(p, "@\"")) != NULL) {
@@ -606,8 +650,8 @@ static int run_compile(int argc, char **argv) {
             const char *close = strchr(nm, '"');
             if (!close) break;
             size_t len = close - nm;
-            const Sym *s = find_sym(nm, len);
-            if (s && !udef_has(nm, len)) {
+            Sym *s = find_sym(nm, len);
+            if (s && !s->declared && !udef_has(nm, len)) {
                 char one[LINE + 300];
                 if (s->kind == 'f') {
                     /* declare with the REAL signature: a vararg (...)
@@ -652,8 +696,8 @@ static int run_compile(int argc, char **argv) {
                              s->name, s->kind == 'c' ? "constant" : "global",
                              s->sig);
                 }
-                if (!strstr(decls, one))
-                    strcat(decls, one);
+                s->declared = 1;
+                buf_add(&decls, one, strlen(one));
             }
             p = close;
         }
@@ -672,8 +716,8 @@ static int run_compile(int argc, char **argv) {
     if (!header_end || header_end > body) die("invalid module header");
     fwrite(full_ll, 1, header_end - full_ll + 1, uf);
     fputc('\n', uf);
-    if (header_decls[0]) { fputs(header_decls, uf); fputc('\n', uf); }
-    if (decls[0]) { fputs(decls, uf); fputc('\n', uf); }
+    if (header_decls.len) { fputs(header_decls.p, uf); fputc('\n', uf); }
+    if (decls.len) { fputs(decls.p, uf); fputc('\n', uf); }
     fputs(body, uf);
     fclose(uf);
 
@@ -820,12 +864,13 @@ static int run_compile(int argc, char **argv) {
  *     SILUC_DAEMON=1 siluc file.si -o out forward to the server
  *
  * The daemon keeps the driver process warm and content-caches builds:
- * a request is "hash(source) out mtime" in <cache>/builds.log; a hit
- * whose output still exists and is at least as new as the recorded
- * build responds without compiling (~2ms vs ~160ms). Requests run in
- * forked children (fresh siluc1/clang state per build, same
- * concurrency properties as N direct siluc processes); a child's
- * stderr is wired to its client so compiler diagnostics stream live.
+ * a request is "key(inputs) out mtime" in <cache>/builds.log (see
+ * THE BUILD KEY below); a hit whose output still exists and is at least
+ * as new as the recorded build responds without compiling (~2ms vs
+ * ~160ms). Requests run in forked children (fresh siluc1/clang state
+ * per build, same concurrency properties as N direct siluc processes);
+ * a child's stderr is wired to its client so compiler diagnostics
+ * stream live.
  * The direct path is untouched: without SILUC_DAEMON nothing changes.
  */
 
@@ -838,21 +883,115 @@ static void compute_cache_dir(void) {
         snprintf(g_cache_dir, sizeof g_cache_dir, "%s/.cache/silu-runtime/driver", home ? home : ".");
 }
 
-static unsigned long long fnv1a64_file(const char *path, int *ok) {
+/* THE BUILD KEY: a cached binary may be served only when every input of
+   the compile is what it was when the binary was built.
+
+   - the source file. Hashing it alone (the original key) kept the cache
+     answering CACHED after an IMPORTED module changed, serving a binary
+     the direct path no longer produced;
+   - every regular *.si beside it. The front end resolves `import foo`
+     and `from foo import x` as foo.si in the source's directory (the
+     driver runs siluc1 there), so those files are a superset of the
+     import closure - including imports nested in function bodies,
+     which hoist at compile time. Names are keyed too: a module that
+     APPEARS beside the source turns an unresolved import into a
+     resolved one;
+   - the compiler: (mtime, size) of siluc1, so records built by another
+     compiler never match. This was a stamp file compared when the
+     daemon STARTED; a siluc1 replaced under a live daemon was bypassed
+     until the daemon exited. The runtime object is NOT keyed: the first
+     build of a cache home creates rt.o, so a key containing it could
+     never be hit again (the second build of a program recompiled), and
+     rt.o is derived anyway - from siluc1's prefix and from clang, and
+     a newer clang does not make a binary of the same siluc1 stale. */
+
+static unsigned long long fnv1a64_init(void) {
+    return 1469598103934665603ULL;
+}
+
+static void fnv1a64_feed(unsigned long long *h, const void *data, size_t n) {
+    const unsigned char *b = data;
+    for (size_t i = 0; i < n; i++) {
+        *h ^= b[i];
+        *h *= 1099511628211ULL;
+    }
+}
+
+/* One file into the hash, framed as "byte count, bytes". The count
+   comes from the open file itself. 0 when the file cannot be read whole
+   (missing, or a read error). */
+static int fnv1a64_feed_file(unsigned long long *h, const char *path) {
     FILE *f = fopen(path, "rb");
-    if (!f) { *ok = 0; return 0; }
-    unsigned long long h = 1469598103934665603ULL;
+    if (!f) return 0;
+    struct stat st;
+    unsigned long long size = 0;
+    if (fstat(fileno(f), &st) == 0) size = (unsigned long long)st.st_size;
+    fnv1a64_feed(h, &size, sizeof size);
     char buf[65536];
     size_t n;
-    *ok = 1;
-    while ((n = fread(buf, 1, sizeof buf, f)) > 0) {
-        for (size_t i = 0; i < n; i++) {
-            h ^= (unsigned char)buf[i];
-            h *= 1099511628211ULL;
-        }
-    }
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0)
+        fnv1a64_feed(h, buf, n);
+    int ok = !ferror(f);
     fclose(f);
-    return h;
+    return ok;
+}
+
+static int cmp_names(const void *a, const void *b) {
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* every regular *.si in dir, in name order (whatever readdir happens
+   to return): "name NUL" then the file as fnv1a64_feed_file frames it.
+   0 when the directory cannot be listed or a file cannot be read. */
+static int fnv1a64_feed_si_dir(unsigned long long *h, const char *dir) {
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    char **names = NULL;
+    size_t n = 0, cap = 0;
+    int ok = 1;
+    struct dirent *e;
+    while (ok && (e = readdir(d)) != NULL) {
+        size_t l = strlen(e->d_name);
+        char path[4096];
+        struct stat st;
+        if (l < 3 || strcmp(e->d_name + l - 3, ".si") != 0
+                || snprintf(path, sizeof path, "%s/%s", dir, e->d_name) >= (int)sizeof path
+                || stat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (n == cap) {
+            char **grown = realloc(names, (cap ? cap * 2 : 64) * sizeof *grown);
+            if (!grown) { ok = 0; break; }
+            names = grown;
+            cap = cap ? cap * 2 : 64;
+        }
+        names[n] = strdup(e->d_name);
+        if (!names[n]) { ok = 0; break; }
+        n++;
+    }
+    closedir(d);
+    if (ok) qsort(names, n, sizeof *names, cmp_names);
+    for (size_t i = 0; ok && i < n; i++) {
+        char path[4096];
+        if (snprintf(path, sizeof path, "%s/%s", dir, names[i]) >= (int)sizeof path) {
+            ok = 0;
+            break;
+        }
+        fnv1a64_feed(h, names[i], strlen(names[i]) + 1);
+        ok = fnv1a64_feed_file(h, path);
+    }
+    for (size_t i = 0; i < n; i++) free(names[i]);
+    free(names);
+    return ok;
+}
+
+static void fnv1a64_feed_file_id(unsigned long long *h, const char *path) {
+    struct stat st;
+    char one[96];
+    if (stat(path, &st) != 0) {
+        fnv1a64_feed(h, "|missing", 8);
+        return;
+    }
+    snprintf(one, sizeof one, "|%lld %lld", (long long)st.st_mtime, (long long)st.st_size);
+    fnv1a64_feed(h, one, strlen(one));
 }
 
 /* build-cache hit: hash matches, the output exists and is at least as
@@ -939,15 +1078,24 @@ static void serve_request(int conn) {
         _exit(1);
     }
     long t0 = now_ms();
-    int ok;
-    unsigned long long hv = fnv1a64_file(src, &ok);
-
-    if (!ok) {
+    unsigned long long key = fnv1a64_init();
+    char src_dir[4096], self_buf[4096];
+    if (!fnv1a64_feed_file(&key, src)) {
         dprintf(conn, "ERR cannot read source\n");
         _exit(1);
     }
+    snprintf(src_dir, sizeof src_dir, "%s", src);
+    if (!fnv1a64_feed_si_dir(&key, dirname(src_dir))) {
+        dprintf(conn, "ERR cannot read the source directory\n");
+        _exit(1);
+    }
+    snprintf(self_buf, sizeof self_buf, "%s", resolve_self());
+    char siluc1_path[4200];
+    snprintf(siluc1_path, sizeof siluc1_path, "%s/siluc1", dirname(self_buf));
+    fnv1a64_feed_file_id(&key, siluc1_path);
+
     char hash[32];
-    snprintf(hash, sizeof hash, "%016llx", hv);
+    snprintf(hash, sizeof hash, "%016llx", key);
     if (build_cache_hit(hash, out)) {
         dprintf(conn, "OK %ld CACHED\n", now_ms() - t0);
         _exit(0);
@@ -980,6 +1128,22 @@ static void serve_request(int conn) {
 static int g_server_fd = -1;
 static char g_sock_path[4096];
 
+/* The daemon's socket address for `path`. sockaddr_un.sun_path holds
+   104 bytes on macOS and 108 on Linux, NUL included. strncpy used to
+   cut a longer path to fit: the daemon then bound and served a name
+   that differed from the one it logged and unlinked at teardown (the
+   truncated socket file leaked), and two cache homes sharing the first
+   103 characters shared ONE daemon - so a client could have its
+   program compiled by another checkout's siluc1. 0 = does not fit. */
+static int sock_addr_of(struct sockaddr_un *addr, const char *path) {
+    size_t n = strlen(path);
+    memset(addr, 0, sizeof *addr);
+    addr->sun_family = AF_UNIX;
+    if (n >= sizeof addr->sun_path) return 0;
+    memcpy(addr->sun_path, path, n + 1);
+    return 1;
+}
+
 static void serve_teardown(void) {
     if (g_serving_child) return; /* a die()ing child must not unlink */
     if (g_server_fd >= 0) close(g_server_fd);
@@ -991,15 +1155,20 @@ static int serve_mode(void) {
     make_cache_dirs(g_cache_dir);
     snprintf(g_sock_path, sizeof g_sock_path, "%s/silucd.sock", g_cache_dir);
 
+    struct sockaddr_un addr;
+    if (!sock_addr_of(&addr, g_sock_path)) {
+        char msg[4096 + 160];
+        snprintf(msg, sizeof msg, "daemon socket path does not fit sockaddr_un "
+                 "(%zu chars, %zu max): %s - point XDG_CACHE_HOME at a shorter path",
+                 strlen(g_sock_path), sizeof addr.sun_path - 1, g_sock_path);
+        die(msg);
+    }
+
     signal(SIGPIPE, SIG_IGN);
     signal(SIGCHLD, SIG_IGN); /* no zombies */
 
     /* stale socket from a dead daemon: a refused connect means it is
        safe to take over; a live daemon means we are done (idempotent) */
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof addr);
-    addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, g_sock_path, sizeof addr.sun_path - 1);
     int probe = socket(AF_UNIX, SOCK_STREAM, 0);
     if (probe >= 0) {
         int alive = (connect(probe, (struct sockaddr *)&addr, sizeof addr) == 0);
@@ -1009,65 +1178,23 @@ static int serve_mode(void) {
     }
 
     g_dbg_fd = dup(2);
-    /* the build cache must not outlive the compiler that produced it:
-       fold siluc1 + rt.o identity (size, mtime) into a stamp; on
-       mismatch the log truncates (review leftover: cache hits bypassed
-       the direct path's rt.clang stamp after compiler updates) */
+    /* compaction: the log grows per build; cap it by keeping the tail
+       when it passes 512KB */
     {
-        char self_buf[4096], siluc1_path[4200], rt_path[4096];
-        snprintf(self_buf, sizeof self_buf, "%s", resolve_self());
-        char *dd = dirname(self_buf);
-        snprintf(siluc1_path, sizeof siluc1_path, "%s/siluc1", dd);
-        snprintf(rt_path, sizeof rt_path, "%s/rt.o", g_cache_dir);
-        unsigned long long fp = 1469598103934665603ULL;
-        const char *parts[2] = { siluc1_path, rt_path };
-        for (int pi = 0; pi < 2; pi++) {
-            struct stat pst;
-            if (stat(parts[pi], &pst) == 0) {
-                char one[256];
-                snprintf(one, sizeof one, "|%ld %lld", (long)pst.st_mtime,
-                         (long long)pst.st_size);
-                for (const char *q = one; *q; q++) {
-                    fp ^= (unsigned char)*q;
-                    fp *= 1099511628211ULL;
-                }
-            }
-        }
-        char stamp[64], stamp_path[4096], log_path[4096];
-        snprintf(stamp, sizeof stamp, "%016llx", fp);
-        snprintf(stamp_path, sizeof stamp_path, "%s/silucd.stamp", g_cache_dir);
+        char log_path[4096];
         snprintf(log_path, sizeof log_path, "%s/builds.log", g_cache_dir);
-        FILE *sf = fopen(stamp_path, "r");
-        char old_stamp[64] = "";
-        if (sf) {
-            if (!fgets(old_stamp, sizeof old_stamp, sf)) old_stamp[0] = 0;
-            char *nlc = strchr(old_stamp, '\n');
-            if (nlc) *nlc = 0;
-            fclose(sf);
-        }
-        if (strcmp(old_stamp, stamp) != 0) {
-            /* compiler identity changed (or first run): stale cache
-               lines would keep serving binaries from an older siluc1 */
-            FILE *lf = fopen(log_path, "w");
-            if (lf) fclose(lf);
-            sf = fopen(stamp_path, "w");
-            if (sf) { fputs(stamp, sf); fclose(sf); }
-        } else {
-            /* compaction: the log grows per build; cap it by keeping
-               the tail when it passes 512KB */
-            struct stat lst;
-            if (stat(log_path, &lst) == 0 && lst.st_size > 512 * 1024) {
-                char *all = read_all(log_path, NULL);
-                if (all) {
-                    long size = (long)strlen(all);
-                    long cut = size - 64 * 1024;
-                    while (cut > 0 && all[cut] != '\n') cut--;
-                    if (cut > 0) {
-                        FILE *lf = fopen(log_path, "w");
-                        if (lf) { fputs(all + cut + 1, lf); fclose(lf); }
-                    }
-                    free(all);
+        struct stat lst;
+        if (stat(log_path, &lst) == 0 && lst.st_size > 512 * 1024) {
+            char *all = read_all(log_path, NULL);
+            if (all) {
+                long size = (long)strlen(all);
+                long cut = size - 64 * 1024;
+                while (cut > 0 && all[cut] != '\n') cut--;
+                if (cut > 0) {
+                    FILE *lf = fopen(log_path, "w");
+                    if (lf) { fputs(all + cut + 1, lf); fclose(lf); }
                 }
+                free(all);
             }
         }
     }
@@ -1085,9 +1212,21 @@ static int serve_mode(void) {
         FD_SET(g_server_fd, &rfds);
         struct timeval tv = { 300, 0 }; /* idle exit: no requests in 5min */
         int r = select(g_server_fd + 1, &rfds, NULL, NULL, &tv);
-        if (r <= 0) {
+        /* A caught signal (or SIGSTOP/SIGCONT on Linux) makes select
+           fail with EINTR. That is neither a timeout nor an error: no
+           connection was accepted, tv is re-armed above. Treating it as
+           the idle timeout tore the daemon down - socket unlinked - at
+           whatever signal happened to arrive. */
+        if (r < 0 && errno == EINTR) continue;
+        if (r == 0) {
             serve_teardown();
             _exit(0);
+        }
+        if (r < 0) {
+            /* EBADF, EINVAL...: the loop cannot recover - say why */
+            char msg[128];
+            snprintf(msg, sizeof msg, "daemon select failed (%s)", strerror(errno));
+            die(msg); /* atexit runs serve_teardown */
         }
         int conn = accept(g_server_fd, NULL, NULL);
         if (conn < 0) continue;
@@ -1122,9 +1261,15 @@ static const char *resolve_self(void) {
 static int try_forward(const char *src_abs, const char *out) {
     snprintf(g_sock_path, sizeof g_sock_path, "%s/silucd.sock", g_cache_dir);
     struct sockaddr_un addr;
-    memset(&addr, 0, sizeof addr);
-    addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, g_sock_path, sizeof addr.sun_path - 1);
+    if (!sock_addr_of(&addr, g_sock_path)) {
+        /* never connect to a cut-down name (see sock_addr_of): the
+           direct path builds the same binary */
+        fprintf(stderr, "siluc: daemon socket path does not fit sockaddr_un "
+                "(%zu chars, %zu max): %s - compiling directly; point "
+                "XDG_CACHE_HOME at a shorter path\n",
+                strlen(g_sock_path), sizeof addr.sun_path - 1, g_sock_path);
+        return -1;
+    }
     signal(SIGPIPE, SIG_IGN);
 
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -1174,28 +1319,34 @@ static int try_forward(const char *src_abs, const char *out) {
         close(fd); return -1;
     }
     /* read to EOF into a growing buffer: the verdict is the LAST line
-       and diagnostics can exceed any fixed size (review S4) */
+       and diagnostics can exceed any fixed size (review S4) - so there
+       is no cut-off. resp is exactly `cap` bytes and resp[got] takes
+       the terminator; the invariant is `got < cap` on leaving the loop:
+       a full buffer is grown BEFORE the next read can report EOF.
+       (The loop used to stop at 8MB - and on a failed realloc - with
+       got == cap, then wrote the terminator one byte past the
+       allocation, and lost the verdict of a build that had succeeded.) */
     size_t cap = 65536;
     char *resp = (char *)malloc(cap);
     if (!resp) { close(fd); return -1; }
     size_t got = 0;
     ssize_t n;
+    int read_err = 0;
     for (;;) {
         if (got == cap) {
-            if (cap >= (8u << 20)) break; /* absurd diagnostics: stop */
+            if (cap > (size_t)-1 / 2) die("daemon reply too large");
             cap *= 2;
-            char *bigger = (char *)realloc(resp, cap);
-            if (!bigger) break;
-            resp = bigger;
+            resp = (char *)xrealloc(resp, cap);
         }
         n = read(fd, resp + got, cap - got);
-        if (n <= 0) break;
-        got += (size_t)n;
+        if (n > 0) { got += (size_t)n; continue; }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) read_err = errno;
+        break;
     }
     close(fd);
     if (getenv("SILUC_DEBUG")) fprintf(stderr, "silucd: client got %zu bytes\n", got);
     if (got == 0) { free(resp); return -1; }
-    resp[got] = 0;
     resp[got] = 0;
     /* EOF-delimited protocol: everything on the connection is the
        build's diagnostics (the child wires its stderr here); the FINAL
@@ -1218,6 +1369,11 @@ static int try_forward(const char *src_abs, const char *out) {
     }
     if (verdict)
         fprintf(stderr, "silucd: %s\n", verdict);
+    else
+        /* the daemon died or the 600s receive timeout expired before
+           the verdict line: say so instead of failing silently */
+        fprintf(stderr, "silucd: daemon reply ended without a verdict (%s, %zu bytes)\n",
+                read_err ? strerror(read_err) : "connection closed", got);
     return 1;
 }
 

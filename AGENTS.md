@@ -1,7 +1,7 @@
 # AGENTS.md
 
 给 AI 代理与本仓库协作者的工作指南。**本文件是代理上下文的唯一权威
-入口**（CLAUDE.md 仅指向本文件）；写作时点：2026-11-07（最近更新 2026-11-09 晚）。
+入口**（CLAUDE.md 仅指向本文件）；写作时点：2026-11-07（最近更新 2026-12-05）。
 
 ## 项目是什么
 
@@ -88,8 +88,28 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
 ——门禁不会再跑在陈旧二进制上。**lint 属于门禁**：`tests/test_lint.py`
 跑的就是 CI 的那条 ruff 命令，pytest 全绿即蕴含 ruff 干净。
 
-## 当前状态锚点（2026-12-04 核对）
+## 当前状态锚点（2026-12-05 核对）
 
+- **字符池 + 解释器 + C 驱动（2026-12-05，STATUS §四 前三条）**：
+  ①**单码点池块永不写**（db3a0a6）：`c = s[0]; c += "x"` 把共享池块
+  原地改写，此后每个 `"x"` 都成 `"cx"`（四个编译平面同错）→
+  `rawstr_append` 写时复制并**返回有效缓冲**、两个窄窗发射点存回
+  （rs 镜像同形）；`rawlist_str_copy_into` 不朽目标当 null 目标新分配；
+  顺带修"复用缓冲不清码点偏移缓存"（`"aé"`→`"éa"` 同形替换命中陈旧
+  表项，按旧边界切片、输出非法 UTF-8）。前缀 487,785B。
+  ②**解释器执行前拒绝子集外构造**（4f9ddb8）：没有 visitor 的节点
+  基类会执行其子节点（`try/except` 静默改变结果、`print(*xs)` 打印
+  None）→ `visit_Module` 表驱动预检 + `generic_visit` 拒绝；另修
+  `"abc".upper` 取属性即崩、生成器表达式作用域泄漏、增强赋值求值顺序。
+  ③**C 驱动真 ASan 六项**：daemon 回复 1 字节堆越界写、无界栈缓冲、
+  缓存文件负长度、`select` EINTR 被当超时、socket 路径截断、缓存键漏
+  导入模块。**教训**：(a) 探针电池曾用严格 UTF-8 解码平面输出，非法
+  字节让门禁崩溃而不是报 DIFF（已改）；(b) 含 Silu 记录类的探针
+  CPython 不是参照，用 `tools/pycompat.py` 或解释器；(c)
+  `~/.cache/silu-selfhost` 全局缓存按 mtime 判新旧且所有 worktree
+  共用——在旧 worktree 里跑 `test_pipeline_fixed_point` 会拿别的新树
+  产物来比而假红；(d) 增强赋值的求值顺序在编译平面仍与 CPython 不同
+  （先求右值，待修）。
 - **打磨轮全清单收口（2026-12-04，STATUS §3.39 / §四）**：v1.25.0 是
   最新已发 tag；main 领先 v1.25.0（是否发新 tag 由用户裁决）。
   **电池二轮 P1 清单 ①–⑪ + 同名二次 ann_assign + `dict[str,str].get(k)`
@@ -276,7 +296,10 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   无串扰；EOF 界定协议（verdict 永远最后一行）——**stderr 与协议
   共用 fd 会在客户端早断后静默破坏编译**。daemon 子进程必须恢复
   `SIGCHLD SIG_DFL`（父的 SIG_IGN 让 run_quiet 的 waitpid 拿到
-  ECHILD 垃圾状态）。
+  ECHILD 垃圾状态）。**缓存键（2026-12-05 起）= 主源文件 + 同目录
+  全部 `*.si`（名字+内容，导入闭包的超集）+ `siluc1` 的 (mtime,size)**
+  ——此前只哈希主源文件，导入模块变化或 `siluc1` 被替换后仍答
+  CACHED。
 - **irvm 字节码平面落地（2026-11-14 深夜，STATUS.md §3.21）**：
   Rust 平面 tools/irvm（f0e1de8）+ Silu 孪生 selfhost/ir_vm.si（单文件
   自包含，stdin 首行 "@dump" 选 dump 模式）。门禁两道（探针在

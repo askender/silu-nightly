@@ -5,6 +5,40 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+The siluc C driver under a real AddressSanitizer: six defects in
+`tools/siluc_main.c`, each reproduced under ASan before the fix
+(`tests/test_siluc_driver_memory.py`: 12 tests, 10 red on the old code).
+- try_forward read the daemon's reply into a buffer of exactly `cap`
+  bytes and wrote the terminator at resp[got] with got == cap when the
+  loop stopped at its 8 MB cut-off or a failed realloc: one byte past
+  the allocation, and the verdict of a build that had succeeded was cut
+  off with the diagnostics. There is no cut-off now; a full buffer is
+  grown before the next read can report EOF, and a reply without a
+  verdict says so instead of failing silently.
+- The two declaration lists were 64 KB and 256 KB stack arrays appended
+  to with strcat and no bound. They are growable buffers (the real
+  compiler stays far below the old limits; a stand-in compiler reached
+  past them).
+- read_all took ftell()'s -1 for a pipe as a length: malloc(0) followed
+  by fread(buf, 1, (size_t)-1, f). An unseekable or unreadable cache
+  file is "no cached copy" now and the runtime is rebuilt.
+- The daemon's select() failing with EINTR was taken for the idle
+  timeout: a caught signal tore the daemon down, socket unlinked. EINTR
+  retries; only a zero return is the timeout.
+- A socket path longer than sockaddr_un was cut to fit: the daemon
+  bound and never unlinked another name, and two cache homes sharing
+  the first 103 characters shared one daemon. Both sides refuse and say
+  why (the client compiles directly).
+- The build cache keyed on the main source alone, so a changed imported
+  module - or a replaced siluc1 under a live daemon - kept answering
+  CACHED with a binary the direct path no longer made. The key is the
+  main source, every `*.si` beside it (names and contents: a superset
+  of the import closure) and siluc1's (mtime, size); the stamp file is
+  gone.
+For the programs today's compiler emits the driver hands clang the same
+`.ll` and produces the same binaries as before (48 programs compared,
+byte for byte).
+
 The interpreter refuses what the compiled planes refuse, before the
 program runs. It had no visitor for try / with / async / yield / `*xs` /
 `**d`, and the base class's answer to a node without a visitor is to run
