@@ -2086,6 +2086,9 @@
     }
   },
   "parity": {
+    "dyn/int64_min_floordiv_minus_one/parity": {
+      "why": "parameter inference: dm(a: object, b: object) -> object is called with int arguments only - py types its parameters and return from the call sites (raw i64(i64, i64), alwaysinline), rs keeps them boxed ({i32, i8*}*) - py's is the typed code, rs runs correctly boxed; the typed function d and the rest of the module are identical (same class as func/early_return/parity)"
+    },
     "float/special_values/parity": {
       "why": "int()/float() of a box: py emits the num_string/num_tag dispatch (a numeric box is converted, not parsed), rs assumes a string and calls pystr_to_rawstr directly - right for this probe, every argument is a string; the dispatch is not mirrored (cfe6ddf)"
     },

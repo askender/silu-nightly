@@ -536,15 +536,34 @@ impl FnB {
     }
 
     // Python %: srem + sign fixup. Divisor as bare text (const or %ref).
+    // INT64_MIN % -1 is 0 in Python, but executing the srem is undefined;
+    // the remainder by -1 is 0 for every left operand, and so is the
+    // remainder by 1 - -1 never reaches the srem (a select AFTER it
+    // would leave the srem executing; the Python twin's _py_mod_inline).
     fn py_mod(&mut self, a: &str, b: &str) -> String {
         self.zero_check(b);
+        let m1 = self.nx();
+        self.line(format!("  %\"{}\" = icmp eq i64 {}, -1", m1, b));
+        let safe = self.nx();
+        self.line(format!("  %\"{}\" = select  i1 %\"{}\", i64 1, i64 {}",
+                          safe, m1, b));
         let r = self.nx();
-        self.line(format!("  %\"{}\" = srem i64 {}, {}", r, a, b));
+        self.line(format!("  %\"{}\" = srem i64 {}, %\"{}\"", r, a, safe));
         self.sign_fixup(&format!("%\"{}\"", r), b, b)
     }
-    // Python //: sdiv + remainder-sign adjustment (-1)
+    // Python //: sdiv + remainder-sign adjustment (-1). INT64_MIN // -1
+    // is 2**63: outside i64, a loud overflow (the bare sdiv is POISON).
     fn py_floordiv(&mut self, a: &str, b: &str) -> String {
         self.zero_check(b);
+        let m1 = self.nx();
+        self.line(format!("  %\"{}\" = icmp eq i64 {}, -1", m1, b));
+        let m2 = self.nx();
+        self.line(format!(
+            "  %\"{}\" = icmp eq i64 {}, -9223372036854775808", m2, a));
+        let ovf = self.nx();
+        self.line(format!("  %\"{}\" = and i1 %\"{}\", %\"{}\"", ovf, m1, m2));
+        self.overflow_check(&format!("%\"{}\"", ovf),
+            "OverflowError: integer overflow in floordiv");
         let q = self.nx();
         self.line(format!("  %\"{}\" = sdiv i64 {}, {}", q, a, b));
         let r = self.nx();
@@ -1478,6 +1497,18 @@ fn check_unassigned_read(name: &str) {
 fn load_fn_json(b: &mut FnB, slot: &str, n: &str) -> Typed {
     b.line(format!("  %\"{}\" = load i8*, i8** %\"{}\"", slot, n));
     Typed::Inst(format!("%\"{}\"", slot))
+}
+
+// the LLVM type token of a module global the assign emitter declared
+// ("i64", "double", ...), None when undeclared
+fn declared_global_ty(name: &str) -> Option<String> {
+    let tag = format!("@\"{}\" = global ", name);
+    TAIL.with(|t| {
+        let found = t.borrow().iter()
+            .find_map(|g| g.strip_prefix(&tag))
+            .map(|rest| rest.split_whitespace().next().unwrap_or("").to_string());
+        found
+    })
 }
 
 // int/float comparison condition -> i1 ref; ops shared by while/if
@@ -2617,7 +2648,13 @@ fn conv_ann_assign(b: &mut FnB, st: &Val) {
         }
         if anno == "str" {
             STR_SLOTS.with(|sl| sl.borrow_mut().push(name.clone()));
-            if !matches!(&init.items().get(1), Some(Val::Str(_))) {
+            // the literal test must include the head: a NAME node is
+            // ["name", "v"], whose second item is a Val::Str too. It
+            // fell through to the literal arm, and `s: str = v` stored
+            // the string "v" (the variable's NAME) - accepted but wrong
+            // bytes, where the python plane copies v's value
+            if !(init.head() == "const"
+                 && matches!(&init.items().get(1), Some(Val::Str(_)))) {
                 // call/expr init: no init constant (doc = input());
                 // slice inits keep the slice's own buffer (no copy).
                 // The global declaration lands AFTER the init
@@ -3503,10 +3540,19 @@ fn conv_assign(b: &mut FnB, st: &Val) {
         }
         if let Typed::F64(_) = v {
             // float rhs auto-declares a float global (SOLAR_MASS evidence)
-            if !is_declared(&name) {
-                tail_push(format!(
-                    "@\"{}\" = global double {}", name, double_bits(0.0)));
-                F_SLOTS.with(|f| f.borrow_mut().push(name.clone()));
+            match declared_global_ty(&name).as_deref() {
+                None => {
+                    tail_push(format!(
+                        "@\"{}\" = global double {}", name, double_bits(0.0)));
+                    F_SLOTS.with(|f| f.borrow_mut().push(name.clone()));
+                }
+                Some("double") => {}
+                // declared as another kind by an earlier assignment: the
+                // store went through the old slot and print(x) showed
+                // the raw double bits (`x = 10; x = x / 4`). The python
+                // plane keeps such a name dynamic - no raw slot can.
+                Some(_) => bail(&format!(
+                    "name '{}' is rebound to another kind", name)),
             }
             let r = to_f64(b, v);
             b.silent();
@@ -3514,8 +3560,11 @@ fn conv_assign(b: &mut FnB, st: &Val) {
             return;
         }
         let Typed::I64(r) = v else { bail("assign type") };
-        if !is_declared(&name) {
-            tail_push(format!("@\"{}\" = global i64 0", name));
+        match declared_global_ty(&name).as_deref() {
+            None => { tail_push(format!("@\"{}\" = global i64 0", name)); }
+            Some("i64") => {}
+            Some(_) => bail(&format!(
+                "name '{}' is rebound to another kind", name)),
         }
         b.silent();
         b.line(format!("  store i64 {}, i64* @\"{}\"", r, name));
@@ -4297,6 +4346,7 @@ fn conv_block(b: &mut FnB, stmts: &[Val], loops: &mut Vec<String>) -> bool {
                 if rty == "str" && !matches!(st.get(1), Val::Null) {
                     v = match v {
                         Typed::Str(r) | Typed::Inst(r) => {
+                            none_as_str(&r);
                             let cp = b.nx();
                             b.line(format!(
                                 "  %\"{}\" = call i8* @\"rawstr_copy\"(i8* {})", cp, r));
@@ -5471,6 +5521,21 @@ fn convert_func(fd: &Val) -> String {
     }
     // missing return annotation -> infer from return statements
     // (parse_string -> str i8* + alwaysinline; parse_value -> pyobj)
+    // The annotation is the contract (the Python twin's
+    // _infer_function_signatures): a raw result has no None form, so a
+    // function that can fall off the end - None in Python - is refused.
+    // It used to return the kind's zero, "" / 0 / a null pointer.
+    let anno_is_raw = match ret_anno.head() {
+        "const" => false,             // -> None
+        "subscript" => true,          // list[...] / dict[...]
+        "name" => !is_obj_annotation(&ret_anno.get(1).str_of()),
+        _ => false,                   // no annotation
+    };
+    if anno_is_raw && !definitely_returns(&body) {
+        bail(&format!(
+            "function '{}' can fall off the end without returning, but its '-> {}' result cannot be None - return on every path or annotate '-> object'",
+            fd.get(1).str_of(), annotation_text(&ret_anno)));
+    }
     let rty = if matches!(ret_anno, Val::Null) {
         let inferred = infer_ret(&body, &params, &annos);
         match inferred.as_str() {
@@ -7342,6 +7407,7 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                             Typed::F64(r)
                         }
                         (Typed::Str(r), "str") | (Typed::Inst(r), "str") => {
+                            none_as_str(&r);
                             let cp = b.nx();
                             b.line(format!(
                                 "  %\"{}\" = call i8* @\"rawstr_copy\"(i8* {})", cp, r));
@@ -8004,8 +8070,10 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                                     "  %\"{}\" = call i8* @\"rawstr_copy\"(i8* {})", cp, r));
                                 parts.push(format!("i8* %\"{}\"", cp));
                             }
-                            Typed::Inst(r) | Typed::Str(r) =>
-                                parts.push(format!("i8* {}", r)),
+                            Typed::Inst(r) | Typed::Str(r) => {
+                                if ty == "str" { none_as_str(&r); }
+                                parts.push(format!("i8* {}", r));
+                            }
                             Typed::PStr(_) | Typed::Pyo(_) => {
                                 let r = to_raw(b, av);
                                 parts.push(format!("i8* {}", r));
@@ -8230,7 +8298,10 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                         || t.starts_with("inst:")
                         || t.starts_with("list:") => {
                         let r = match v {
-                            Typed::Inst(r) | Typed::Str(r) => r,
+                            Typed::Inst(r) | Typed::Str(r) => {
+                                if t == "str" { none_as_str(&r); }
+                                r
+                            }
                             Typed::PStr(_) | Typed::Pyo(_) => to_raw(b, v),
                             Typed::I64(ir) => {
                                 let pt = b.nx();
@@ -9136,6 +9207,14 @@ fn to_raw_alias(b: &mut FnB, t: Typed, alias: bool) -> String {
     format!("%\"{}\"", cp)
 }
 
+// The None literal rides as the ref "null". Where a str pointer is
+// expected that is not a str but a null i8*: `return None` from a
+// `-> str` function crashed and `g(None)` for `s: str` spun forever in
+// rawstr_concat. The Python twin's _coerce refuses it at compile time.
+fn none_as_str(r: &str) {
+    if r == "null" { bail("None cannot be used as str"); }
+}
+
 #[track_caller]
 fn to_raw(b: &mut FnB, t: Typed) -> String {
     // P9: an obj->rawstr coercion produces an owned fresh buffer; the
@@ -9143,6 +9222,12 @@ fn to_raw(b: &mut FnB, t: Typed) -> String {
     // unregistered: Python kinds pystr values RAWSTR-with-pystr-value
     // and borrows them (STATUS P9 kind/vocabulary mapping)
     let is_obj = matches!(t, Typed::Pyo(_));
+    // the None literal: a str slot is never None (its consumers read
+    // the buffer) - the Python twin's _coerce refuses it at compile time
+    if matches!(t, Typed::Str(ref r) | Typed::Inst(ref r)
+                | Typed::PStr(ref r) | Typed::Pyo(ref r) if r == "null") {
+        bail("None cannot be used as str");
+    }
     match t {
         Typed::Str(r) | Typed::Inst(r) => r,
         Typed::PStr(r) | Typed::Pyo(r) => {
@@ -9533,29 +9618,107 @@ fn infer_ret(body: &[Val], params: &[Val],
         }
         found
     }
-    fn definitely_returns(stmts: &[Val]) -> bool {
-        for st in stmts {
-            if !matches!(st, Val::List(_)) { continue; }
-            match st.head() {
-                "return" | "raise" => return true,
-                "if" => {
-                    let el = st.get(3).items();
-                    if !el.is_empty()
-                        && definitely_returns(&st.get(2).items())
-                        && definitely_returns(&el) {
-                        return true;
-                    }
-                }
-                _ => {}
-            }
-        }
-        false
-    }
     let found = scan(body, &mut binds);
     if found != "none" && !definitely_returns(body) {
         return "pyobj".into();
     }
     found
+}
+
+// `break` at the loop's own nesting level in its body (a nested loop's
+// break belongs to that loop) - the Python twin's _loop_can_break
+fn loop_can_break(stmts: &[Val]) -> bool {
+    for st in stmts {
+        match st.head() {
+            "break" => return true,
+            "for" | "while" => {}
+            "match" => {
+                for case in st.get(2).items() {
+                    if loop_can_break(&case.get(3).items()) { return true; }
+                }
+            }
+            "if" => {
+                if loop_can_break(&st.get(2).items())
+                    || loop_can_break(&st.get(3).items()) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+// `while True:` / `while 1:` (the Python twin's _is_const_true)
+fn is_const_true(e: &Val) -> bool {
+    e.head() == "const"
+        && (matches!(e.get(1), Val::Bool(true))
+            || matches!(e.get(1), Val::Int(n) if n != 0))
+}
+
+// every case body returns/raises and one case is an unguarded wildcard
+fn match_always_returns(cases: &[Val]) -> bool {
+    if cases.is_empty() { return false; }
+    let mut wildcard = false;
+    for case in cases {
+        if case.items().len() < 4 { return false; }
+        if !definitely_returns(&case.get(3).items()) { return false; }
+        let pat = case.get(1);
+        if pat.head() == "match_as" && matches!(pat.get(1), Val::Null)
+            && matches!(case.get(2), Val::Null) {
+            wildcard = true;
+        }
+    }
+    wildcard
+}
+
+// True when every path through the statements exits via return or raise
+// (the Python twin's _definitely_returns): the statement itself, an
+// if/else whose arms both do, a `while True:` loop no break leaves, a
+// match behind a wildcard whose every case does. A function that can
+// fall off the end yields None there.
+fn definitely_returns(stmts: &[Val]) -> bool {
+    for st in stmts {
+        match st.head() {
+            "return" | "raise" => return true,
+            "if" => {
+                let el = st.get(3).items();
+                if !el.is_empty()
+                    && definitely_returns(&st.get(2).items())
+                    && definitely_returns(&el) {
+                    return true;
+                }
+            }
+            "while" => {
+                if is_const_true(&st.get(1)) && !loop_can_break(&st.get(2).items()) {
+                    return true;
+                }
+            }
+            "match" => {
+                if match_always_returns(&st.get(2).items()) { return true; }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+// source spelling of an annotation for the fall-off-the-end refusal:
+// int, list[int], dict[str, int]
+fn annotation_text(a: &Val) -> String {
+    if a.head() == "name" { return a.get(1).str_of(); }
+    if a.head() == "subscript" {
+        let inner = a.get(2);
+        let parts: Vec<Val> = if inner.head() == "tuple" {
+            inner.get(1).items()
+        } else {
+            vec![inner]
+        };
+        let texts: Vec<String> = parts.iter()
+            .map(|p| annotation_text(p)).collect();
+        return format!("{}[{}]", annotation_text(&a.get(1)), texts.join(", "));
+    }
+    "?".into()
 }
 
 // dynamic-class ctor: malloc + typed field stores + make_instance(CID)

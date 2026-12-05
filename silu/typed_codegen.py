@@ -1669,7 +1669,12 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
 
 
 
+        # the one message for None in a str slot: the converter's
+        # compile-time refusal (TypeError("None cannot be used as str")),
+        # the interpreter's, and the run-time one below say the same
         self._type_error_msg = self._panic_string("TypeError: expected str")
+        self._none_as_str_msg = self._panic_string(
+            "TypeError: None cannot be used as str")
 
         # i64 rawutf8_cp_count(i8* data, i64 len) - code points = bytes
         # that are not continuation bytes ((b & 0xC0) != 0x80)
@@ -4582,10 +4587,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
 
 
         # PyObject* rawstr_to_pystr(i8* s) - boundary box (data copied).
-        # A null rawstr is None in a typed str slot (`x: str = None`
-        # stores a null pointer), so it crosses as the None box - the
-        # mirror of pystr_to_rawstr's null arm below. It used to read the
-        # length through the null pointer: print(x) died with SIGTRAP.
+        # A null rawstr crosses as the None box. No source feeds it any
+        # more (`x: str = None` is refused at compile time, the
+        # boundary unbox below panics on None) - it stays as a guard:
+        # boxing a stray null must not read the length through it
+        # (print(x) died with SIGTRAP when it did).
         self.rawstr_to_pystr = ir.func_(
             self.module,
             ir.FunctionType(pyobj_ptr, [i8p], False), 'rawstr_to_pystr',
@@ -4614,30 +4620,26 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         box_len = builder.trunc(s_len, ir.IntType(32))
         builder.ret(builder.call(self.create_str, [box_buffer, box_len]))
 
-        # i8* pystr_to_rawstr(PyObject* obj) - boundary unbox (copies)
+        # i8* pystr_to_rawstr(PyObject* obj) - boundary unbox (copies).
+        # None only gets here at run time (`v = None; s: str = v`, a
+        # `d.get(k)` miss, an object argument): the literal shapes are
+        # refused at compile time with the same words. It used to coalesce
+        # to the empty rawstr: `v = d.get("missing")` printed "" where
+        # Python has None, silently, on every plane.
         self.pystr_to_rawstr = ir.func_(
             self.module, ir.FunctionType(i8p, [pyobj_ptr], False), 'pystr_to_rawstr'
         )
         entry = self.pystr_to_rawstr.append_basic_block("entry")
-        null_block = self.pystr_to_rawstr.append_basic_block("ptr_null")
         ok_block = self.pystr_to_rawstr.append_basic_block("ok")
+        none_block = self.pystr_to_rawstr.append_basic_block("none_error")
         error_block = self.pystr_to_rawstr.append_basic_block("type_error")
         builder = ir.builder_(entry)
         (obj_arg,) = self.pystr_to_rawstr.args
+        # the None box is a null pointer
         is_null = builder.icmp_signed(
             "==", obj_arg, ir.const_(ir.PointerType(pyobj_ptr), None)
         )
-        builder.cbranch(is_null, null_block, ok_block)
-
-        # a null pystr (dict_get_or's missing-key default) yields the
-        # empty rawstr - Python's None coalesces to "" through the raw
-        # boundary (the dss probe: v = d.get("missing") prints "")
-        builder.position_at_end(null_block)
-        empty_gep = self._create_global_string_with_builder("", builder)
-        empty_copy = builder.call(
-            self.rawstr_new_copy, [empty_gep, ir.const_(i64, 0)]
-        )
-        builder.ret(empty_copy)
+        builder.cbranch(is_null, none_block, ok_block)
 
         builder.position_at_end(ok_block)
         tag = builder.load(builder.gep(obj_arg, [zero32, zero32]))
@@ -4659,6 +4661,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         wide_cp = builder.call(self.rawutf8_cp_count, [box_data, wide_len])
         struct_ptr = self._build_rawstr(builder, wide_len, wide_len, raw_buffer, wide_cp)
         builder.ret(builder.bitcast(struct_ptr, i8p))
+
+        builder.position_at_end(none_block)
+        none_msg = builder.gep(self._none_as_str_msg, [zero32, zero32])
+        self._emit_panic(builder, none_msg)
 
         builder.position_at_end(error_block)
         msg_ptr = builder.gep(self._type_error_msg, [zero32, zero32])
@@ -7689,6 +7695,14 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 return (I64, self.current_builder.extract_value(value, 1))
             raise ValueError(f"cannot coerce {kind} to {target}")
         if kind == OBJ:
+            if target == RAWSTR and isinstance(value, ir.Constant) \
+                    and value.constant is None:
+                # A str slot is never None (its consumers read the
+                # buffer), so the literal is refused here, at compile
+                # time. A None that only appears at run time (a
+                # `d.get(k)` miss, an object argument) takes the unbox
+                # below and panics there instead of answering "".
+                raise TypeError("None cannot be used as str")
             return (target, self._unbox(value, target))
         if kind == I1 and target == I64:
             return (I64, self.current_builder.zext(value, ir.IntType(64)))
@@ -9428,16 +9442,41 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 kind = self._annotation_kind(stmt[3])
                 if kind:
                     annotations[stmt[1]] = kind
-            elif op == "aug_assign" and isinstance(stmt[1], str):
-                current = annotations.get(stmt[1])
-                if current is None:
-                    current = candidates.get(
-                        stmt[1], self.var_kinds.get(stmt[1])
-                    )
-                if current == self._resolve_kind(stmt[3], annotations, candidates, func_ret):
-                    self._add_kind_candidate(stmt[1], current, annotations, candidates)
-                else:
-                    self._add_kind_candidate(stmt[1], None, annotations, candidates)
+            elif op == "aug_assign":
+                target_name = _target_name(stmt[1])
+                if target_name is not None:
+                    # `x op= v` rebinds x like `x = x op v`, so x keeps its
+                    # kind only when the operation yields it back - the
+                    # same resolution the plain form gets. The old rule
+                    # compared the kinds of x and v: `x = 10; x /= 4` kept
+                    # the int slot, stored the float into it and panicked
+                    # where `x = x / 4` answered 2.5 (`b += True` printed
+                    # True for 2). Function bodies spell the target as a
+                    # name node, which the old rule skipped altogether.
+                    current = annotations.get(target_name)
+                    if current is None:
+                        current = candidates.get(
+                            target_name, self.var_kinds.get(target_name)
+                        )
+                    if stmt[2] == "/=":
+                        result = F64  # true division never yields an int
+                    elif current == RAWSTR and stmt[2] != "+=":
+                        # the in-place str aug is `+=` only (`s *= n`
+                        # takes the dynamic slot)
+                        result = None
+                    else:
+                        result = self._resolve_kind(
+                            [stmt[2][:-1], ["name", target_name], stmt[3]],
+                            annotations, candidates, func_ret,
+                        )
+                    if current == result:
+                        self._add_kind_candidate(
+                            target_name, current, annotations, candidates
+                        )
+                    else:
+                        self._add_kind_candidate(
+                            target_name, None, annotations, candidates
+                        )
             elif op == "for":
                 iter_kind = I64 if is_range_call(stmt[2]) else None
                 if iter_kind is None:
@@ -10055,14 +10094,38 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                         break
         return out
 
-    def _dyn_dispatch_head(self, recv_tv, what, non_inst_blk):
-        """Prologue: tag-6 check, then cid + instance from the side
-        cell. Returns (b, cid, inst); the current block is the
+    def _dyn_dispatch_head(self, recv_tv, what, non_inst_blk, name):
+        """Prologue: None check, tag-6 check, then cid + instance from
+        the side cell. Returns (b, cid, inst); the current block is the
         dispatch-entry (unterminated). A non-instance receiver jumps
         to non_inst_blk when given (builtin fallback), else panics."""
         b = self.current_builder
         func = self.current_function
         obj = recv_tv[1]
+        # None is a null box: its tag must not be loaded. Reading it was
+        # a null dereference (SIGSEGV on `x.foo` with x = None), and a
+        # null test AFTER a load through the pointer is one LLVM may
+        # fold away - the test has to come first.
+        null_blk = func.append_basic_block("dyn_null")
+        tag_blk = func.append_basic_block("dyn_tag")
+        b.cbranch(
+            b.icmp_signed(
+                "==",
+                obj,
+                ir.const_(ir.PointerType(self.pyobj.pyobj_type), None),
+            ),
+            null_blk,
+            tag_blk,
+        )
+        b.position_at_end(null_blk)
+        msg = self._create_global_string_with_builder(
+            "AttributeError: 'NoneType' object has no attribute '"
+            + name
+            + "'",
+            b,
+        )
+        self._emit_panic(b, msg)
+        b.position_at_end(tag_blk)
         tag = b.load(b.gep(obj, [ir.const_(ir.IntType(32), 0),
                                  ir.const_(ir.IntType(32), 0)]))
         is_inst = b.icmp_signed("==", tag, ir.const_(ir.IntType(32), 6))
@@ -10083,7 +10146,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         return b, cid, inst
 
     def _emit_dyn_attr_read(self, recv_tv, attr):
-        b, cid, inst = self._dyn_dispatch_head(recv_tv, "getattr (attr " + attr + ")", None)
+        b, cid, inst = self._dyn_dispatch_head(
+            recv_tv, "getattr (attr " + attr + ")", None, attr
+        )
         func = self.current_function
         classes = self._dyn_member_classes(attr, False)
         merge = func.append_basic_block("ga_merge")
@@ -10145,7 +10210,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         return (OBJ, phi)
 
     def _emit_dyn_attr_write(self, recv_tv, attr, value_tv):
-        b, cid, inst = self._dyn_dispatch_head(recv_tv, "setattr (attr " + attr + ")", None)
+        b, cid, inst = self._dyn_dispatch_head(
+            recv_tv, "setattr (attr " + attr + ")", None, attr
+        )
         func = self.current_function
         classes = self._dyn_member_classes(attr, False)
         done = func.append_basic_block("sa_done")
@@ -10197,6 +10264,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         b, cid, inst = self._dyn_dispatch_head(
             recv_tv, "method",
             none_blk if fallback is not None else None,
+            method_name,
         )
         classes = self._dyn_member_classes(method_name, True)
         phis = []
@@ -10318,6 +10386,15 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             field_name, kind, _default, _fclass = __ftup
             if field_name == attr:
                 inst_tv = self._convert_node(obj_node)
+                if inst_tv[0] == OBJ:
+                    # the callee answers a box (it was compiled with its
+                    # dynamic signature: some other call site passes a
+                    # dynamic value). The instance hangs off the box's
+                    # payload - the dynamic attribute path reads it
+                    # there and refuses None. Reading the box itself as
+                    # the instance block answered the tag word (6) for
+                    # an int field, and crashed on a str field
+                    return self._emit_dyn_attr_read(inst_tv, attr)
                 inst_ptr = inst_tv[1]
                 if inst_tv[0] == I64:
                     # element read off an instance list (toks[i]): the
@@ -10359,6 +10436,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             field_name, kind, _default, _fclass = __ftup
             if field_name == attr:
                 inst_tv = self._convert_node(obj_node)
+                if inst_tv[0] == OBJ:
+                    # a boxed callee answer: see _emit_field_read
+                    self._emit_dyn_attr_write(inst_tv, attr, value_tv)
+                    return
                 value_tv = self._coerce(value_tv, kind)
                 slot = self._field_slot(inst_tv[1], index, kind)
                 if kind == RAWSTR:
@@ -10590,8 +10671,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     (val_bits,),
                 )
             return (kind, raw_ptr)
-        # None into a pointer-kind slot (instance/str/container): the
-        # null pointer (`is None` checks it at use sites)
+        # None into a pointer-kind slot (instance/container): the null
+        # pointer (`is None` checks it at use sites). A str field is not
+        # None-able: every str consumer reads the buffer, so the None
+        # literal falls through to _coerce's compile-time refusal.
         is_none_node = value_node is None or (
             isinstance(value_node, list)
             and len(value_node) >= 2
@@ -10599,7 +10682,6 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         )
         if is_none_node and (
             kind == INSTANCE
-            or kind == RAWSTR
             or kind in RAWLIST_KINDS
             or kind in RAWDICT_KINDS
         ):
@@ -10782,19 +10864,18 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 if not isinstance(stmt, (list, tuple)) or not stmt:
                     continue
                 op = stmt[0]
-                if op in ("assign", "ann_assign", "aug_assign"):
-                    if isinstance(stmt[1], str):
-                        sink.add(stmt[1])
+                target_name = _target_name(stmt[1]) if op in (
+                    "assign", "ann_assign", "aug_assign"
+                ) else None
+                if target_name is not None:
+                    # an aug-assignment rebinds its target like a plain
+                    # one (`x /= 4` is `x = x / 4`): the parameter must
+                    # not be pinned to the callers' kind
+                    sink.add(target_name)
                 elif op == "for" and len(stmt) >= 4:
-                    target = stmt[1]
-                    if isinstance(target, str):
-                        sink.add(target)
-                    elif (
-                        isinstance(target, (list, tuple))
-                        and len(target) >= 2
-                        and target[0] == "name"
-                    ):
-                        sink.add(target[1])
+                    target_name = _target_name(stmt[1])
+                    if target_name is not None:
+                        sink.add(target_name)
                     rebound_names(stmt[3], sink)
                 elif op == "if" and len(stmt) >= 4:
                     rebound_names(stmt[2], sink)
@@ -10820,26 +10901,6 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     find_returns(stmt[2], sink)
                 elif stmt[0] == "for" and len(stmt) >= 4:
                     find_returns(stmt[3], sink)
-
-        def definitely_returns(stmts: list) -> bool:
-            """True when every path through stmts exits via return or raise.
-            An unannotated function that can fall off the end yields None
-            on that path (like a bare `return`), so its return kind must
-            stay dynamic (PyObject*) rather than an unboxed scalar."""
-            for stmt in stmts if isinstance(stmts, list) else []:
-                if not isinstance(stmt, (list, tuple)) or not stmt:
-                    continue
-                op = stmt[0]
-                if op == "return" or op == "raise":
-                    return True
-                if op == "if" and len(stmt) >= 4:
-                    if (
-                        stmt[3]
-                        and definitely_returns(stmt[2])
-                        and definitely_returns(stmt[3])
-                    ):
-                        return True
-            return False
 
         sigs: Dict[str, Tuple[List[str], Optional[str]]] = {}
         for name, func_def in self.function_defs.items():
@@ -10879,6 +10940,20 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 param_kinds.append(kind if kind is not None else OBJ)
 
             ret_kind = annotated_ret.get(name)
+            if ret_kind is not None:
+                # The annotation is the contract: the raw result has no
+                # None form, so a path that falls off the end (None in
+                # Python) cannot be compiled. It used to return the
+                # kind's zero: "" for str, 0 for int, a null pointer
+                # for instances and containers (a crash at the first use).
+                if not _definitely_returns(body):
+                    raise TypeError(
+                        f"function '{_source_name(func_def[1] if len(func_def) > 1 else name)}'"
+                        f" can fall off the end without returning, but its"
+                        f" '-> {_annotation_text(func_def[5] if len(func_def) > 5 else None)}'"
+                        " result cannot be None - return on every path or "
+                        "annotate '-> object'"
+                    )
             if ret_kind is None:
                 param_env = _non_obj_param_env(params, param_kinds, False)
                 body_annotations: Dict[str, str] = {}
@@ -10893,7 +10968,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 returns: list = []
                 find_returns(body, returns)
                 inferred_ret: Optional[str] = None
-                ok = len(returns) > 0 and definitely_returns(body)
+                ok = len(returns) > 0 and _definitely_returns(body)
                 for rexpr in returns:
                     if rexpr is None:
                         ok = False  # bare return yields None
@@ -11326,6 +11401,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             if self.current_builder.block.is_terminated:
                 break
 
+        # An unterminated block here is unreachable code - the exit of a
+        # `while True:` loop with no break: _infer_function_signatures
+        # refuses a raw-ABI function that can fall off the end. It still
+        # needs a terminator of the return type.
         if not self.current_builder.block.is_terminated:
             self._emit_local_rawstr_drops()
             if ret_kind == RAWSTR:
@@ -12803,10 +12882,13 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 and len(value_node) >= 2
                 and value_node[:2] == ["const", None]
             )
-            if is_none_value and annotation_kind in (
-                INSTANCE, RAWSTR
-            ) or is_none_value and annotation_kind in RAWLIST_KINDS or (
-                is_none_value and annotation_kind in RAWDICT_KINDS
+            # None is a null pointer in an instance/container slot only.
+            # A str slot is never None (its consumers read the buffer):
+            # the literal goes on to _coerce, which refuses it.
+            if is_none_value and (
+                annotation_kind == INSTANCE
+                or annotation_kind in RAWLIST_KINDS
+                or annotation_kind in RAWDICT_KINDS
             ):
                 value = (
                     annotation_kind,

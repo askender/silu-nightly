@@ -1592,6 +1592,90 @@ EXPLORATORY = [
         del ls[0]
         print(li, ls)
     '''),
+
+    # --- dynamic-layer semantics (tests/test_dynamic_semantics.py pins
+    # each shape by value on every plane that can run it). A program the
+    # product planes refuse or stop with a panic is kind "reject" here:
+    # the Rust oracle and the C backend refuse most of these shapes with
+    # their own words, and a kind has to accept every plane's loud
+    # answer. The shapes the C backend answers wrongly are not listed
+    # (its cells would be DIFF): the bare INT64_MIN // -1, `x /= 4`,
+    # `x: str = None` (a crash there), None reaching a str slot at run
+    # time, an annotated function falling off the end.
+    _probe("dyn/int64_min_floordiv_minus_one", "reject", r'''
+        def d(x: int, y: int) -> int:
+            return x // y
+
+        def dm(a: object, b: object) -> object:
+            return a // b
+
+        xs: list[int] = [-9223372036854775807 - 1]
+        ys: list[int] = [0 - 1]
+        a = -9223372036854775807 - 1
+        b = 0 - 1
+        print("before")
+        print(d(xs[0], ys[0]))
+        print(dm(a, b))
+    '''),
+    _probe("dyn/int64_min_mod_minus_one", "reject", r'''
+        a = -9223372036854775807 - 1
+        b = 0 - 1
+        print(a % b, a % b == 0)
+
+        def m(x: int, y: int) -> int:
+            return x % y
+
+        print(m(a, b), m(7, -2), m(-7, 2), m(-7, -2), m(0, -1))
+
+        def dm(x: object, y: object) -> object:
+            return x % y
+
+        print(dm(a, b), dm(a, -1), dm(7, -2))
+        x = a
+        x %= b
+        print(x)
+        print(-9223372036854775807 % -1, 5 % -3, -5 % 3, 0 % -1, -1 % -1)
+    '''),
+    _probe("dyn/attribute_of_none", "reject", r'''
+        x = None
+        print("before")
+        print(x.foo)
+    '''),
+    _probe("dyn/attribute_of_int", "reject", r'''
+        x = 5
+        print(x.foo)
+    '''),
+    _probe("dyn/none_argument_for_a_str_parameter", "reject", r'''
+        def g(s: str) -> str:
+            return s + "!"
+
+        print(g(None))
+    '''),
+    _probe("dyn/dict_display_unpacking", "reject", r'''
+        a = {"x": 1, "y": 2}
+        b = {**a}
+        print(b, len(b))
+    '''),
+    _probe("dyn/dict_call_unpacking", "reject", r'''
+        a = {"x": 1}
+        b = dict(**a)
+        print(b)
+    '''),
+    _probe("dyn/star_unpacking_in_a_list", "reject", r'''
+        a = [1, 2]
+        b = [*a, 3]
+        print(b)
+    '''),
+    _probe("dyn/star_args_in_a_call", "reject", r'''
+        def f(a, b):
+            print(a, b)
+
+        xs = [1, 2]
+        f(*xs)
+    '''),
+    _probe("dyn/int_literal_out_of_i64_range", "reject", r'''
+        print(9223372036854775808)
+    '''),
 ]
 
 

@@ -24,6 +24,15 @@ in the compiler runtime or text emitter:
      runtime writers build a fresh block for an immortal target, the
      callers keep the pointer rawstr_append answers, and a reused str
      buffer drops its code-point-offset cache entry before it changes.
+  8. An unguarded signed 64-bit divide / remainder (`INT64_MIN // -1`
+     wrapped, answered a leftover register, or trapped; `INT64_MIN % -1`
+     was poison for the bare srem): `//` keeps its overflow branch in
+     front of the sdiv, `%` divides by 1 whenever the divisor is -1.
+  9. None crossing into a str slot: the boundary unbox answered the empty
+     string for a null box (and `x: str = None` stored a null pointer);
+     it panics with the one message, compile time and run time.
+  10. An attribute of None: the dynamic dispatch head loaded the tag
+     through the null box (SIGSEGV on `x.foo`, `x.foo = v`, `x.m()`).
 """
 
 import ast
@@ -793,3 +802,294 @@ def test_the_global_store_detector_sees_a_module_slot_written_from_a_function(ru
     assert _module_global_stores(bent, runtime_names) == [
         'f: store i64 7, i64* @"g_n"'], (
         "a store into a module global inside a function went unnoticed")
+
+
+# --- INT64_MIN // -1 and INT64_MIN % -1 -----------------------------------
+# CPython answers OverflowError for the first and 0 for the second. For
+# LLVM an EXECUTED `sdiv i64 INT64_MIN, -1` / `srem i64 INT64_MIN, -1` is
+# undefined: the quotient wrapped, answered a leftover register, or
+# trapped. A select AFTER the srem does not help - the srem still runs.
+# So every signed 64-bit divide and remainder with a divisor that could
+# be -1 has one of two guards in front of it: `//` branches to a panic
+# when the divisor is -1 and the dividend INT64_MIN (its own srem sits
+# behind that branch); `%` divides by 1 whenever the divisor is -1 - the
+# remainder is 0 either way. The only other divides are the slice-length
+# computations, whose dividend is the difference of two indices clamped
+# to [0, len].
+
+_MIN64 = "-9223372036854775808"
+_REG = r'%"[^"]+"'
+_SDIV_LINE = re.compile(
+    rf"^\s*({_REG}) = (sdiv|srem) i64 ({_REG}|-?\d+), ({_REG}|-?\d+)$")
+_SUBSTITUTED_DIVISOR = re.compile(
+    rf"^select  i1 ({_REG}), i64 1, i64 ({_REG}|-?\d+)$")
+_AND_LINE = re.compile(rf"^\s*({_REG}) = and i1 ({_REG}), ({_REG})$")
+_BR_LINE = re.compile(rf"^\s*br i1 ({_REG}), label ({_REG}), label {_REG}")
+
+SLICE_LENGTH_DIVISIONS = {"pyobj_str_slice", "pyobj_list_slice"}
+
+
+def _defs(lines):
+    """`register -> right-hand side` of a function's register defs
+    (registers without llvmlite's quotes)."""
+    return {
+        m.group(1)[2:-1]: m.group(2)
+        for ln in lines
+        for m in [re.match(rf"^\s*({_REG}) = (.+)$", ln)]
+        if m
+    }
+
+
+def _unguarded_divisions(ll_text, skip=frozenset()):
+    """(sites, `fn::block: line`): the signed 64-bit divides and
+    remainders whose divisor could be -1 (a register, or the constant),
+    and those of them that neither divide by the substituted divisor nor
+    sit behind INT64_MIN's branch."""
+    out, seen = [], 0
+    for fname, blocks in _parse_functions(ll_text):
+        if fname in skip:
+            continue
+        lines = [(lbl, ln) for lbl, ls in blocks for ln in ls]
+        defs = _defs([ln for _lbl, ln in lines])
+        by_label = dict(blocks)
+        for i, (lbl, ln) in enumerate(lines):
+            m = _SDIV_LINE.match(ln)
+            if not m:
+                continue
+            op, a, b = m.group(2), m.group(3), m.group(4)
+            if not (b.startswith('%"') or b == "-1"):
+                continue
+            seen += 1
+            # `%`: the divisor register is 1 whenever it is -1
+            if op == "srem" and b.startswith('%"'):
+                sub = _SUBSTITUTED_DIVISOR.fullmatch(defs.get(b[2:-1], ""))
+                if sub and defs.get(sub.group(1)[2:-1]) == (
+                        f"icmp eq i64 {sub.group(2)}, -1"):
+                    continue
+            # `//`: the `and` of the two tests, its branch to the panic
+            for j in range(i - 2, 0, -1):
+                g = _AND_LINE.match(lines[j][1])
+                if not g or g.group(2) == g.group(3):
+                    continue
+                br = _BR_LINE.match(lines[j + 1][1])
+                if not br or br.group(1) != g.group(1):
+                    continue
+                tests = {defs.get(t[2:-1]) for t in (g.group(2), g.group(3))}
+                if tests != {f"icmp eq i64 {b}, -1", f"icmp eq i64 {a}, {_MIN64}"}:
+                    continue
+                panic = by_label.get(br.group(2)[2:-1]) or []
+                if any('"silu_panic"' in t for t in panic) and any(
+                        "OverflowError" in t for t in panic):
+                    break
+            else:
+                out.append(f"{fname}::{lbl}: {ln.strip()}")
+    return seen, out
+
+
+def test_runtime_division_by_minus_one_never_reaches_sdiv_or_srem(runtime_ir):
+    seen, stray = _unguarded_divisions(runtime_ir)
+    assert seen == 7, "the runtime's divides changed: revisit the rule"
+    assert {s.split("::")[0] for s in stray} == SLICE_LENGTH_DIVISIONS, (
+        f"{stray}: INT64_MIN // -1 is undefined for a bare sdiv, "
+        "INT64_MIN % -1 for a bare srem")
+
+
+@pytest.mark.parametrize("rel", dh.CORPUS_LL, ids=dh.CORPUS_LL)
+def test_corpus_int_division_sits_behind_the_overflow_guard(
+        runtime_names, corpus_ll, rel):
+    _seen, stray = _unguarded_divisions(corpus_ll[rel], runtime_names - {"main"})
+    assert not stray, (
+        f"{stray}: INT64_MIN // -1 is undefined for a bare sdiv, "
+        "INT64_MIN % -1 for a bare srem")
+
+
+# every emitter form: register and constant operands, the two operators,
+# the augmented forms, a literal at module scope
+DIVISION_SHAPES = """\
+def d(x: int, y: int) -> int:
+    return x // y
+
+def m(x: int, y: int) -> int:
+    return x % y
+
+def dc(x: int) -> int:
+    return x // -1
+
+def mc(x: int) -> int:
+    return x % -1
+
+def dm(y: int) -> int:
+    return -9223372036854775808 // y
+
+def mm(y: int) -> int:
+    return -9223372036854775808 % y
+
+def a(x: int, y: int) -> int:
+    x //= y
+    x %= y
+    return x
+
+print(d(7, 2), m(7, 2), dc(7), mc(7), dm(3), mm(3), a(7, 2))
+print(-9223372036854775808 // -1, -9223372036854775808 % -1)
+"""
+
+
+def test_user_int_division_sits_behind_the_overflow_guard(runtime_names):
+    seen, stray = _unguarded_divisions(
+        _user_ll(DIVISION_SHAPES), runtime_names - {"main"})
+    assert seen == 15, f"shape program lost its divides: {seen}"
+    assert not stray, stray
+
+
+def test_the_division_guard_detector_sees_a_bare_divide(runtime_names):
+    """The detector itself, on the IR the fixes replaced: `//` without
+    its overflow branch (the bare sdiv), `%` dividing by its own -1."""
+    ll = _user_ll(DIVISION_SHAPES)
+    names = runtime_names - {"main"}
+    # no `and` of the two tests: every `//` is unguarded - its sdiv and
+    # the srem behind it - while every `%` keeps its substituted divisor
+    seen, stray = _unguarded_divisions(
+        re.sub(r'(?m)^\s+%"[^"]+" = and i1 .*\n', "", ll), names)
+    assert seen == 15, seen
+    assert sorted(x.split("::")[0] for x in stray) == [
+        "a", "a", "d", "d", "dc", "dc", "dm", "dm", "main", "main"], stray
+    # the substituted divisor is the -1 itself again: every `%` unguarded
+    _seen, stray = _unguarded_divisions(
+        ll.replace(", i64 1, i64 ", ", i64 -1, i64 "), names)
+    assert sorted(x.split("::")[0] for x in stray) == [
+        "a", "m", "main", "mc", "mm"], stray
+
+
+# --- None crossing into a str slot ----------------------------------------
+# A str slot is never None. `x: str = None` used to store the null
+# pointer (print(x) died), and the paths that went through the boundary
+# unbox answered the empty rawstr: `v = d.get("missing")` printed "" where
+# Python has None, silently, on every plane. The literal shapes are
+# refused at compile time now (the converters, the interpreter's preflight
+# - pinned by value in test_dynamic_semantics); a None that only appears
+# at run time is the boundary unbox's panic, with the same words.
+
+NONE_STR_SLOT = "v = None\ns: str = v\nprint(s)\n"
+
+
+def test_runtime_str_unbox_refuses_none_and_never_answers_an_empty_str(
+        runtime_ir):
+    # a None that reaches a str slot only at run time crosses the
+    # boundary unbox - the one place that can refuse it
+    ll = _user_ll(NONE_STR_SLOT)
+    main = ll[ll.index('define i32 @"main"()'):]
+    calls = [ln.strip() for ln in main.splitlines()
+             if 'call i8* @"pystr_to_rawstr"(' in ln]
+    assert calls == ['%".6" = call i8* @"pystr_to_rawstr"({i32, i8*}* %".5")'], (
+        calls, "the store into the str slot must cross pystr_to_rawstr")
+    entry = _runtime_block(runtime_ir, "pystr_to_rawstr", "entry")
+    test, branch = (_toks(ln) for ln in entry)
+    # the receiver is tested for null first: before any load through it
+    assert test[2:4] == ["icmp", "eq"] and test[-2:] == ['%".1"', "null"], entry
+    assert branch == ["br", "i1", test[0], "label", '%"none_error"',
+                      "label", '%"ok"'], branch
+    none = _runtime_block(runtime_ir, "pystr_to_rawstr", "none_error")
+    assert "TypeError_3a_20None_20cannot_20be_20used_20as_20str" in none[0], none
+    assert (none[1].startswith('  call void @"silu_panic"(')
+            and none[2] == "  unreachable"), none
+    # one way out of the function: the fresh block of a real str (it
+    # used to return the interned "" for an empty str, and null for None)
+    rets = [lbl for name, blocks in _parse_functions(runtime_ir)
+            if name == "pystr_to_rawstr"
+            for lbl, lines in blocks for ln in lines
+            if ln.strip().startswith("ret ")]
+    assert rets == ["str_ok"], rets
+    ok = _runtime_block(runtime_ir, "pystr_to_rawstr", "str_ok")
+    assert len([ln for ln in ok if ln.startswith("  store")]) == 4, ok
+
+
+# --- an attribute of None -------------------------------------------------
+# None is a null box. `x.foo`, `x.foo = v` and a user-class method call on
+# a dynamic receiver loaded the tag through that null pointer: SIGSEGV /
+# SIGTRAP on every compiled plane, where CPython raises AttributeError.
+# The dynamic dispatch head tests its receiver for null first and panics
+# (a test AFTER a load through the pointer is one LLVM may fold away).
+
+NONE_ATTRIBUTE_SHAPES = """\
+class P:
+    n: int
+
+    def bump(self) -> int:
+        self.n += 1
+        return self.n
+
+def f(x):
+    print(x.foo)
+
+def g(x, v):
+    x.foo = v
+
+def h(x):
+    return x.bump()
+
+x = None
+d = {"a": 1}
+print(d.foo)
+x.bar = 3
+print(h(P(1)))
+"""
+
+_TAG_LOAD = re.compile(
+    r'^\s*%"[^"]+" = getelementptr \{i32, i8\*\}, \{i32, i8\*\}\* (%"[^"]+"), i32 0, i32 0$')
+_NONE_ATTRIBUTE = "AttributeError_3a_20_27NoneType_27_20object_20has_20no_20attribute_20"
+
+
+def _tag_loads_without_a_null_test(ll_text, runtime_names):
+    """(heads, `fn::block`): every `dyn_tag` block of user code - the tag
+    load of a dynamic receiver - and those not entered through a null
+    test on the very register they load from, with the panic of None's
+    AttributeError on the other arm."""
+    out, seen = [], 0
+    for fname, blocks in _parse_functions(ll_text):
+        if fname in runtime_names:
+            continue
+        lines = [ln for _lbl, ls in blocks for ln in ls]
+        defs = _defs(lines)
+        by_label = dict(blocks)
+        for lbl, ls in blocks:
+            if not lbl.startswith("dyn_tag"):
+                continue
+            seen += 1
+            suffix = lbl[len("dyn_tag"):]
+            load = _TAG_LOAD.match(ls[0]) if ls else None
+            entered = [m for ln in lines for m in [re.match(
+                rf'^\s*br i1 ({_REG}), label %"dyn_null{re.escape(suffix)}", '
+                rf'label %"dyn_tag{re.escape(suffix)}"$', ln)] if m]
+            panic = by_label.get("dyn_null" + suffix) or []
+            if not (
+                load is not None
+                and len(entered) == 1
+                and defs.get(entered[0].group(1)[2:-1])
+                == f"icmp eq {{i32, i8*}}* {load.group(1)}, null"
+                and len(panic) == 3
+                and _NONE_ATTRIBUTE in panic[0]
+                and panic[1].startswith('  call void @"silu_panic"(')
+                and panic[2] == "  unreachable"
+            ):
+                out.append(f"{fname}::{lbl}")
+    return seen, out
+
+
+def test_an_attribute_access_tests_its_receiver_for_none_first(runtime_names):
+    seen, stray = _tag_loads_without_a_null_test(
+        _user_ll(NONE_ATTRIBUTE_SHAPES), runtime_names - {"main"})
+    assert seen == 5, f"shape program lost its dynamic heads: {seen}"
+    assert not stray, (
+        f"{stray}: None is a null box - its tag must not be loaded")
+
+
+def test_the_null_test_detector_sees_a_tag_load_on_a_null_box(runtime_names):
+    """The detector itself, on the head the fix replaced: the branch into
+    the tag load without its test."""
+    ll = _user_ll(NONE_ATTRIBUTE_SHAPES)
+    assert 'br i1 %".6", label %"dyn_null", label %"dyn_tag"' in ll
+    bent = ll.replace(
+        'br i1 %".6", label %"dyn_null", label %"dyn_tag"',
+        'br label %"dyn_tag"', 1)
+    assert _tag_loads_without_a_null_test(
+        bent, runtime_names - {"main"}) == (5, ["f::dyn_tag"])

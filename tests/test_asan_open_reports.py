@@ -66,7 +66,7 @@ OPEN = [
      "x: str = None\nprint(len(x))\n",
      "main + 32 (len of the typed slot loads the header of a null handle)",
      "TypeError: object of type 'NoneType' has no len()",
-     NONE_FAMILY),
+     None),
     ("subscript_none",
      "o: object = None\nprint(o[0])\n",
      "pyobj_subscript + 12 (tag word of a null receiver)",

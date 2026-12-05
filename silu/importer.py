@@ -284,6 +284,29 @@ def _reject_unsupported_subset(tree: ast.AST) -> None:
             raise SyntaxError(
                 "the walrus operator ':=' is not part of Silu "
                 f"(line {getattr(node, 'lineno', '?')})")
+        elif isinstance(node, ast.Dict) and any(k is None for k in node.keys):
+            # `{**a, "k": v}`: the items of `a` never reached the IR. b =
+            # {**a} built a dict of one phantom entry that printed {} and
+            # len() answered 1; on a typed dict the converter died with a
+            # bare IndexError. The self-hosted and Rust front ends reject
+            # the `**` at parse time.
+            raise SyntaxError(
+                "'**' dictionary unpacking is not part of Silu "
+                f"(line {getattr(node, 'lineno', '?')})")
+        elif isinstance(node, ast.Call) and any(
+                kw.arg is None for kw in node.keywords):
+            # dict(**a) built an EMPTY dict; the interpreter names it the
+            # same way
+            raise SyntaxError(
+                "'**' dictionary unpacking in a call is not part of Silu "
+                f"(line {getattr(node, 'lineno', '?')})")
+        elif isinstance(node, ast.Starred):
+            # `[*a, 3]`: the IR generator emits a 'starred' node no
+            # backend handles - refused here, at the front end, with the
+            # interpreter's wording
+            raise SyntaxError(
+                f"'*' unpacking is not part of Silu "
+                f"(line {getattr(node, 'lineno', '?')})")
         elif isinstance(node, ast.ClassDef) and node.decorator_list:
             for d in node.decorator_list:
                 if isinstance(d, ast.Name) and d.id == "export":

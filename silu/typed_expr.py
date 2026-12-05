@@ -203,6 +203,21 @@ class TypedExprMixin:
                 self.current_builder.icmp_signed("==", r_val, ir.const_(i64, 0)),
                 "ZeroDivisionError: division by zero",
             )
+            # INT64_MIN // -1 is 2**63: outside i64, so a loud overflow
+            # like every other. The bare sdiv was POISON - clang folded
+            # the literal form into a trap instruction and the runtime
+            # form into whatever was in the register.
+            self._panic_if(
+                self.current_builder.and_(
+                    self.current_builder.icmp_signed(
+                        "==", r_val, ir.const_(i64, -1)
+                    ),
+                    self.current_builder.icmp_signed(
+                        "==", l_val, ir.const_(i64, -9223372036854775808)
+                    ),
+                ),
+                "OverflowError: integer overflow in floordiv",
+            )
             return (I64, self._floor_div_inline(l_val, r_val))
         if op == "%":
             self._panic_if(
@@ -432,7 +447,18 @@ class TypedExprMixin:
     def _py_mod_inline(self, left: Any, right: Any) -> Any:
         i64 = ir.IntType(64)
         builder = self.current_builder
-        remainder = builder.srem(left, right)
+        # INT64_MIN % -1 is 0 in Python, but executing `srem INT64_MIN,
+        # -1` is undefined (clang folded the literal form into a trap
+        # instruction). The remainder by -1 is 0 for every left operand
+        # - and so is the remainder by 1: -1 never reaches the srem. A
+        # select AFTER the srem would not do - the srem would still
+        # execute (the runtime twin: _py_mod_apply).
+        divisor = builder.select(
+            builder.icmp_signed("==", right, ir.const_(i64, -1)),
+            ir.const_(i64, 1),
+            right,
+        )
+        remainder = builder.srem(left, divisor)
         r_ne_zero = builder.icmp_signed("!=", remainder, ir.const_(i64, 0))
         r_negative = builder.icmp_signed("<", remainder, ir.const_(i64, 0))
         right_negative = builder.icmp_signed("<", right, ir.const_(i64, 0))

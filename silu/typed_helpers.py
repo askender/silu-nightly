@@ -14,6 +14,13 @@ __all__ = [
     "_target_mentions",
     "_node_rebinds",
     "_body_rebinds",
+    "_target_name",
+    "_loop_can_break",
+    "_is_const_true",
+    "_match_always_returns",
+    "_definitely_returns",
+    "_annotation_text",
+    "_source_name",
     "_comp_target_names",
     "_const_int_of",
     "_rawlist_elem_size",
@@ -160,6 +167,148 @@ def _body_rebinds(stmts: Any, name: str) -> bool:
         if _node_rebinds(stmt, name):
             return True
     return False
+
+
+def _target_name(target: Any) -> Optional[str]:
+    """The name an assignment, aug-assignment or for target binds: the
+    IR spells it as a bare string (module statements, assign) or as a
+    name node (aug_assign, for). None for any other target."""
+    if isinstance(target, str):
+        return target
+    if (
+        isinstance(target, (list, tuple))
+        and len(target) >= 2
+        and target[0] == "name"
+        and isinstance(target[1], str)
+    ):
+        return target[1]
+    return None
+
+
+def _loop_can_break(stmts: Any) -> bool:
+    """True when a `break` at the loop's own nesting level exists in
+    its body - a nested loop's break belongs to that loop."""
+    if not isinstance(stmts, (list, tuple)):
+        return False
+    for stmt in stmts:
+        if not isinstance(stmt, (list, tuple)) or not stmt:
+            continue
+        head = stmt[0]
+        if head == "break":
+            return True
+        if head in ("for", "while"):
+            continue
+        if head == "match" and len(stmt) >= 3:
+            cases = stmt[2] if isinstance(stmt[2], (list, tuple)) else []
+            for case in cases:
+                if (
+                    isinstance(case, (list, tuple))
+                    and len(case) >= 4
+                    and _loop_can_break(case[3])
+                ):
+                    return True
+        elif head == "if" and len(stmt) >= 4:
+            if _loop_can_break(stmt[2]) or _loop_can_break(stmt[3]):
+                return True
+    return False
+
+
+def _is_const_true(node: Any) -> bool:
+    """`while True:` / `while 1:`: a constant condition that never ends
+    the loop."""
+    if not isinstance(node, (list, tuple)) or len(node) < 2:
+        return False
+    if node[0] != "const":
+        return False
+    value = node[1]
+    if value is True:
+        return True
+    return isinstance(value, int) and not isinstance(value, bool) and value != 0
+
+
+def _match_always_returns(cases: Any) -> bool:
+    """Every case body exits via return/raise, and one case is an
+    unguarded wildcard - so no value falls past the match."""
+    if not isinstance(cases, (list, tuple)) or not cases:
+        return False
+    wildcard = False
+    for case in cases:
+        if not isinstance(case, (list, tuple)) or len(case) < 4:
+            return False
+        if not _definitely_returns(case[3]):
+            return False
+        pattern = case[1]
+        if (
+            isinstance(pattern, (list, tuple))
+            and len(pattern) >= 2
+            and pattern[0] == "match_as"
+            and pattern[1] is None
+            and case[2] is None
+        ):
+            wildcard = True
+    return wildcard
+
+
+def _definitely_returns(stmts: Any) -> bool:
+    """True when every path through the statements exits via return or
+    raise: the statement itself; an if/else whose arms both do; a
+    `while True:` loop no break leaves; a match behind a wildcard whose
+    every case does. A function that can fall off the end yields None
+    there - which an annotated raw result cannot hold (refused), and
+    which keeps an unannotated one on the dynamic return ABI."""
+    if not isinstance(stmts, (list, tuple)):
+        return False
+    for stmt in stmts:
+        if not isinstance(stmt, (list, tuple)) or not stmt:
+            continue
+        head = stmt[0]
+        if head in ("return", "raise"):
+            return True
+        if head == "if" and len(stmt) >= 4 and stmt[3]:
+            if _definitely_returns(stmt[2]) and _definitely_returns(stmt[3]):
+                return True
+        elif head == "while" and len(stmt) >= 3:
+            if _is_const_true(stmt[1]) and not _loop_can_break(stmt[2]):
+                return True
+        elif head == "match" and len(stmt) >= 3:
+            if _match_always_returns(stmt[2]):
+                return True
+    return False
+
+
+def _source_name(name: Any) -> str:
+    """A function's source-level name for messages: the entry point is
+    the user's `main`, and a method is tabled as Class__method. (No str
+    methods here: `name` is a dynamic value in the .si twin, where
+    they are not supported.)"""
+    if name == "__silu_user_main":
+        return "main"
+    i = 1
+    while i + 2 < len(name):
+        if name[i:i + 2] == "__":
+            return name[:i] + "." + name[i + 2:]
+        i += 1
+    return name
+
+
+def _annotation_text(node: Any) -> str:
+    """Source spelling of an annotation node: int, list[int],
+    dict[str, int] (refusal messages)."""
+    if not isinstance(node, (list, tuple)) or len(node) < 2:
+        return "?"
+    if node[0] == "name" and isinstance(node[1], str):
+        return node[1]
+    if node[0] == "subscript" and len(node) >= 3:
+        inner = node[2]
+        if isinstance(inner, (list, tuple)) and len(inner) >= 2 and inner[0] == "tuple":
+            parts = inner[1]
+        else:
+            parts = (inner,)
+        texts = []
+        for part in parts:
+            texts.append(_annotation_text(part))
+        return _annotation_text(node[1]) + "[" + ", ".join(texts) + "]"
+    return "?"
 
 
 def _comp_target_names(generators: Any) -> list:

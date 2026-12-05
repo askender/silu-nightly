@@ -69,10 +69,21 @@ def _normalize_ir(node: Any) -> Any:
 
 
 def _py_mod_apply(builder, left_val, right_val):
-    """Python modulo: result has the sign of the divisor."""
+    """Python modulo: result has the sign of the divisor.
+
+    INT64_MIN % -1 is 0 in Python, but executing `srem INT64_MIN, -1` is
+    undefined (a poison result; a trap on x86). The remainder by -1 is 0
+    for every left operand - and so is the remainder by 1: -1 never
+    reaches the srem. A select AFTER the srem would not do - the srem
+    would still execute (the typed twin: _py_mod_inline)."""
     i64 = ir.IntType(64)
     zero = ir.const_(i64, 0)
-    r = builder.srem(left_val, right_val)
+    divisor = builder.select(
+        builder.icmp_signed("==", right_val, ir.const_(i64, -1)),
+        ir.const_(i64, 1),
+        right_val,
+    )
+    r = builder.srem(left_val, divisor)
     r_ne_zero = builder.icmp_signed("!=", r, zero)
     r_negative = builder.icmp_signed("<", r, zero)
     right_negative = builder.icmp_signed("<", right_val, zero)

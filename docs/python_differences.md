@@ -25,6 +25,8 @@
 | 整数 | 任意精度 bigint | 有符号 i64 | 与 CPython 一致（bigint） |
 | 超范围运算 | 正确结果 | panic（默认）/回绕（`SILU_CHECKS=0`） | 正确的 bigint 结果 |
 | `2 ** -1` | `0.5` | panic `int pow with negative exponent` | `0.5` |
+| `INT64_MIN // -1` / `INT64_MIN % -1` | `9223372036854775808` / `0` | `//` panic `OverflowError: integer overflow in floordiv`；`%` 得 `0`（2026-12-06 起） | 与 CPython 一致 |
+| 超出 i64 的整数字面量 | 正确的 bigint | 前端报错 `integer literal out of i64 range`（自举前端目前是编译器自身的 OverflowError，待对齐） | 与 CPython 一致 |
 | `round` / `divmod` | 有 | 无（响亮拒绝） | 无（运行期 `NameError`） |
 | `abs` / `min` / `max` / `any` / `all` | 有 | 无（响亮拒绝） | 有 |
 | `sum` | 有 | 有 | 有 |
@@ -161,6 +163,21 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
 
 - **一个名字一种类型**：同一作用域一个名字只能有一种表示（`x = 5`
   后 `x = "a"` 编译错误）。
+- **`x /= y` 让整型名字变成 float**（2026-12-06 起，与 `x = x / y`
+  一致）；`x: int = 10; x /= 4` 仍 panic `float cannot be used as int`。
+- **None 永不是 str**（2026-12-06 起）：源码里可见的 None 进 str 槽
+  （`x: str = None`、`-> str` 函数 `return None`、str 形参、str 字段、
+  list/dict 字面量与存储）是编译期错误 `None cannot be used as str`；
+  运行期才出现的 None 是四个编译平面同一文案的
+  `TypeError: None cannot be used as str`。
+- **None 上的属性读写**：`x.attr` / `x.attr = v` →
+  `AttributeError: 'NoneType' object has no attribute 'attr'`（2026-12-06
+  起）。None 上的方法调用、`len(None)`、`None + 1` 仍会崩溃，`None < 1`
+  静默答 False——待空指针入口检查。
+- **带返回注解的函数每条路径都必须 return**（注解不是 `object` 时）：
+  可能落空的函数编译期拒绝（`function 'f' can fall off the end without
+  returning ...`，2026-12-06 起）；`while True:` 无 break、通配符之后的
+  `match` 视为不会落空。无注解函数落空返回 None。
 - **装饰器**：仅支持函数上的 `@export`（C ABI 外链）；其余装饰器（含
   类装饰器）全部平面语法期响亮拒绝（`only @export is supported`，
   2026-12-04 起对齐共享解析关卡）。
@@ -202,7 +219,7 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
 | `async def` / `await` / `async for` | 有 | 响亮拒绝（执行前） | 响亮拒绝 |
 | `yield` / `yield from` | 有 | 响亮拒绝（执行前） | 响亮拒绝 |
 | 生成器表达式 `(x for x in xs)` | 有 | 支持 | 响亮拒绝 |
-| `*xs` 星号解包、`**d` 双星解包 | 有 | 响亮拒绝（执行前） | 响亮拒绝 |
+| `*xs` 星号解包、`**d` 双星解包 | 有 | 响亮拒绝（执行前） | 响亮拒绝；字典/列表显示里的 `{**a}`、`dict(**a)`、`f(**d)`、`[*a]`、`f(*xs)` 2026-12-06 起三个前端一致拒绝（此前 Python 平面对 `{**a}` 打 `{}`） |
 | `type X = int`、仅位置参数 `/` | 有 | 响亮拒绝（执行前） | 响亮拒绝 |
 | 分号 `;` 复合行 | 有 | 响亮拒绝 | 响亮拒绝 |
 | 反斜杠续行 | 有 | 支持 | 响亮拒绝 |

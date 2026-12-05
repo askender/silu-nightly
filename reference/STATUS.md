@@ -1718,6 +1718,39 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **动态层语义六项（2026-12-06，dynsem 代理补丁；集成代理在 7a77b4b 上
+  3-way 合并无冲突，主会话合入）**：`{**a}` / `dict(**a)` / `f(**d)` /
+  `[*a]` / `f(*xs)` 四前端拒绝；`x /= y` 等于 `x = x / y`（整型名字变
+  float）；None 永不是 str（源码可见 → 编译期 `None cannot be used as
+  str`，运行期才出现 → 四个编译平面同一文案，含 str 字段）；`x.attr` /
+  `x.attr = v` 在 None 上 → `AttributeError: 'NoneType' object has no
+  attribute ...`；带非 `object` 返回注解的函数每条路径必须 return（落空
+  → 编译期拒绝）；`INT64_MIN // -1` panic `OverflowError: integer overflow
+  in floordiv`、`INT64_MIN % -1` 得 0。连带：函数同时有 typed 与动态调用
+  点时，对其返回值读字段曾把装箱盒当实例（`mk(5).n` 答 6、str 字段
+  段错误）；Rust 前端对超出 i64 的整数字面量响了；Rust 神谕 `s: str = v`
+  存成字符串 `"v"`；`runtime_cache.py` 并行构建共用临时文件名。新测试
+  `tests/test_dynamic_semantics.py`（334 格，旧代码 207 红）、
+  `test_ir_invariants.py` +40。前缀 488,543 B。**电池新增 1 条 PARITY
+  基线**（`dyn/int64_min_floordiv_minus_one/parity`：siluc1 按调用点把
+  `object` 注解的函数定成裸 i64，silu-conv 保持装箱——形参推断类）。
+  **仍开着的 None 族**（空指针入口检查，既有的用户裁决项；
+  `tests/test_asan_open_reports.py` 钉住 5 个）：方法调用 `x.upper()`
+  （calls 代理在修）、`len(None)` / `None + 1` / `None[0]` /
+  `for i in None` / `-None` / `list(None)` 段错误；**静默**：`None < 1`
+  答 False、`xs.index(None)`、`d[None] = 1` 得 `{}`。其他遗留：
+  `silu exec`（IR 解释器）对 str 字段落 None 未镜像解释器的拒绝；
+  Rust 神谕 `while True: match … case _: n = n - 1` 打 0、
+  `def f(x): x += 1` 产出非法 IR；panic 行号（`__silu_line` 是单个
+  全局，模块级语句里调用之后的 panic 报被调函数的行）；**set 的打印
+  序与迭代序既非插入序也非 CPython 序**（`{1, 2, 3}` 打 `{3, 1, 2}`）
+  ——需要用户裁决一个文档化顺序；自举前端遇到超出 i64 的字面量是
+  编译器自身的 OverflowError（Python/Rust 前端是干净的报错，待
+  frontends 对齐）。**环境**：`~/.cache/silu-runtime/driver/` 是所有
+  工作树共用的单槽——另一棵树换了运行时重建它，本树的电池就报
+  `siluc: link failed`（假发现）；并行跑门禁时给每棵树私有的
+  `XDG_CACHE_HOME`（根因修复 = 缓存槽按内容分键，待做）。
+
 - [x] **ASan 门禁扩充（2026-12-06，asanx 代理补丁；主会话在 55c0f4f 上
   验证后合入）**：新增 `test_asan_panics` / `test_asan_battery` /
   `test_asan_reachers` / `test_asan_ir2c` / `test_runtime_reachability`

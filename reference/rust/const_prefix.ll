@@ -749,8 +749,8 @@ int_op:
   %".63" = icmp eq i64 %".62", 0
   br i1 %".63", label %"int_zero", label %"int_ok"
 error:
-  %".79" = getelementptr [50 x i8], [50 x i8]* @"str.TypeError_3a_20unsupported_20operand_20types_20for_20floordiv", i32 0, i32 0
-  call void @"silu_panic"(i8* %".79")
+  %".86" = getelementptr [50 x i8], [50 x i8]* @"str.TypeError_3a_20unsupported_20operand_20types_20for_20floordiv", i32 0, i32 0
+  call void @"silu_panic"(i8* %".86")
   unreachable
 float_zero:
   %".48" = getelementptr [36 x i8], [36 x i8]* @"str.ZeroDivisionError_3a_20division_20by_20zero", i32 0, i32 0
@@ -766,19 +766,29 @@ int_zero:
   call void @"silu_panic"(i8* %".65")
   unreachable
 int_ok:
-  %".68" = sdiv i64 %".58", %".62"
-  %".69" = srem i64 %".58", %".62"
-  %".70" = icmp ne i64 %".69", 0
-  %".71" = icmp slt i64 %".69", 0
-  %".72" = icmp slt i64 %".62", 0
-  %".73" = xor i1 %".71", %".72"
-  %".74" = and i1 %".70", %".73"
-  %".75" = select  i1 %".74", i64 -1, i64 0
-  %".76" = add i64 %".68", %".75"
-  %".77" = call {i32, i8*}* @"create_int"(i64 %".76")
-  ret {i32, i8*}* %".77"
+  %".68" = icmp eq i64 %".62", -1
+  %".69" = icmp eq i64 %".58", -9223372036854775808
+  %".70" = and i1 %".68", %".69"
+  br i1 %".70", label %"int_div_overflow", label %"int_div_ok"
+int_div_overflow:
+  %".72" = getelementptr [44 x i8], [44 x i8]* @"str.OverflowError_3a_20integer_20overflow_20in_20floordiv", i32 0, i32 0
+  call void @"silu_panic"(i8* %".72")
+  unreachable
+int_div_ok:
+  %".75" = sdiv i64 %".58", %".62"
+  %".76" = srem i64 %".58", %".62"
+  %".77" = icmp ne i64 %".76", 0
+  %".78" = icmp slt i64 %".76", 0
+  %".79" = icmp slt i64 %".62", 0
+  %".80" = xor i1 %".78", %".79"
+  %".81" = and i1 %".77", %".80"
+  %".82" = select  i1 %".81", i64 -1, i64 0
+  %".83" = add i64 %".75", %".82"
+  %".84" = call {i32, i8*}* @"create_int"(i64 %".83")
+  ret {i32, i8*}* %".84"
 }
 
+@"str.OverflowError_3a_20integer_20overflow_20in_20floordiv" = constant [44 x i8] c"OverflowError: integer overflow in floordiv\00"
 @"str.TypeError_3a_20unsupported_20operand_20types_20for_20floordiv" = constant [50 x i8] c"TypeError: unsupported operand types for floordiv\00"
 define {i32, i8*}* @"pyobj_mod"({i32, i8*}* %".1", {i32, i8*}* %".2")
 {
@@ -841,8 +851,8 @@ int_op:
   %".69" = icmp eq i64 %".68", 0
   br i1 %".69", label %"int_zero", label %"int_ok"
 error:
-  %".84" = getelementptr [45 x i8], [45 x i8]* @"str.TypeError_3a_20unsupported_20operand_20types_20for_20mod", i32 0, i32 0
-  call void @"silu_panic"(i8* %".84")
+  %".86" = getelementptr [45 x i8], [45 x i8]* @"str.TypeError_3a_20unsupported_20operand_20types_20for_20mod", i32 0, i32 0
+  call void @"silu_panic"(i8* %".86")
   unreachable
 float_zero:
   %".48" = getelementptr [36 x i8], [36 x i8]* @"str.ZeroDivisionError_3a_20division_20by_20zero", i32 0, i32 0
@@ -864,16 +874,18 @@ int_zero:
   call void @"silu_panic"(i8* %".71")
   unreachable
 int_ok:
-  %".74" = srem i64 %".64", %".68"
-  %".75" = icmp ne i64 %".74", 0
-  %".76" = icmp slt i64 %".74", 0
-  %".77" = icmp slt i64 %".68", 0
-  %".78" = xor i1 %".76", %".77"
-  %".79" = and i1 %".75", %".78"
-  %".80" = select  i1 %".79", i64 %".68", i64 0
-  %".81" = add i64 %".74", %".80"
-  %".82" = call {i32, i8*}* @"create_int"(i64 %".81")
-  ret {i32, i8*}* %".82"
+  %".74" = icmp eq i64 %".68", -1
+  %".75" = select  i1 %".74", i64 1, i64 %".68"
+  %".76" = srem i64 %".64", %".75"
+  %".77" = icmp ne i64 %".76", 0
+  %".78" = icmp slt i64 %".76", 0
+  %".79" = icmp slt i64 %".68", 0
+  %".80" = xor i1 %".78", %".79"
+  %".81" = and i1 %".77", %".80"
+  %".82" = select  i1 %".81", i64 %".68", i64 0
+  %".83" = add i64 %".76", %".82"
+  %".84" = call {i32, i8*}* @"create_int"(i64 %".83")
+  ret {i32, i8*}* %".84"
 }
 
 @"str.TypeError_3a_20unsupported_20operand_20types_20for_20mod" = constant [45 x i8] c"TypeError: unsupported operand types for mod\00"
@@ -7216,6 +7228,7 @@ cvt_done:
 
 @"char1_pool" = global [256 x i8*] zeroinitializer
 @"str.TypeError_3a_20expected_20str" = constant [24 x i8] c"TypeError: expected str\00"
+@"str.TypeError_3a_20None_20cannot_20be_20used_20as_20str" = constant [38 x i8] c"TypeError: None cannot be used as str\00"
 define i64 @"rawutf8_cp_count"(i8* %".1", i64 %".2")
 {
 entry:
@@ -10952,44 +10965,44 @@ define i8* @"pystr_to_rawstr"({i32, i8*}* %".1")
 {
 entry:
   %".3" = icmp eq {i32, i8*}* %".1", null
-  br i1 %".3", label %"ptr_null", label %"ok"
-ptr_null:
-  %".5" = getelementptr [1 x i8], [1 x i8]* @"str.", i32 0, i32 0
-  %".6" = call i8* @"rawstr_new_copy"(i8* %".5", i64 0)
-  ret i8* %".6"
+  br i1 %".3", label %"none_error", label %"ok"
 ok:
-  %".8" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 0
-  %".9" = load i32, i32* %".8"
-  %".10" = icmp eq i32 %".9", 2
-  br i1 %".10", label %"str_ok", label %"type_error"
+  %".5" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 0
+  %".6" = load i32, i32* %".5"
+  %".7" = icmp eq i32 %".6", 2
+  br i1 %".7", label %"str_ok", label %"type_error"
+none_error:
+  %".32" = getelementptr [38 x i8], [38 x i8]* @"str.TypeError_3a_20None_20cannot_20be_20used_20as_20str", i32 0, i32 0
+  call void @"silu_panic"(i8* %".32")
+  unreachable
 type_error:
   %".35" = getelementptr [24 x i8], [24 x i8]* @"str.TypeError_3a_20expected_20str", i32 0, i32 0
   call void @"silu_panic"(i8* %".35")
   unreachable
 str_ok:
-  %".12" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 1
-  %".13" = load i8*, i8** %".12"
-  %".14" = bitcast i8* %".13" to {i32, i8*}*
-  %".15" = getelementptr {i32, i8*}, {i32, i8*}* %".14", i32 0, i32 0
-  %".16" = load i32, i32* %".15"
-  %".17" = getelementptr {i32, i8*}, {i32, i8*}* %".14", i32 0, i32 1
-  %".18" = load i8*, i8** %".17"
-  %".19" = sext i32 %".16" to i64
-  %".20" = call i8* @"malloc"(i64 %".19")
-  call void @"llvm.memcpy.p0i8.p0i8.i64"(i8* %".20", i8* %".18", i64 %".19", i1 0)
-  %".22" = call i64 @"rawutf8_cp_count"(i8* %".18", i64 %".19")
-  %".23" = call i8* @"malloc"(i64 32)
-  %".24" = bitcast i8* %".23" to {i64, i64, i8*, i64}*
-  %".25" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".24", i32 0, i32 0
-  store i64 %".19", i64* %".25"
-  %".27" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".24", i32 0, i32 1
-  store i64 %".19", i64* %".27"
-  %".29" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".24", i32 0, i32 2
-  store i8* %".20", i8** %".29"
-  %".31" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".24", i32 0, i32 3
-  store i64 %".22", i64* %".31"
-  %".33" = bitcast {i64, i64, i8*, i64}* %".24" to i8*
-  ret i8* %".33"
+  %".9" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 1
+  %".10" = load i8*, i8** %".9"
+  %".11" = bitcast i8* %".10" to {i32, i8*}*
+  %".12" = getelementptr {i32, i8*}, {i32, i8*}* %".11", i32 0, i32 0
+  %".13" = load i32, i32* %".12"
+  %".14" = getelementptr {i32, i8*}, {i32, i8*}* %".11", i32 0, i32 1
+  %".15" = load i8*, i8** %".14"
+  %".16" = sext i32 %".13" to i64
+  %".17" = call i8* @"malloc"(i64 %".16")
+  call void @"llvm.memcpy.p0i8.p0i8.i64"(i8* %".17", i8* %".15", i64 %".16", i1 0)
+  %".19" = call i64 @"rawutf8_cp_count"(i8* %".15", i64 %".16")
+  %".20" = call i8* @"malloc"(i64 32)
+  %".21" = bitcast i8* %".20" to {i64, i64, i8*, i64}*
+  %".22" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".21", i32 0, i32 0
+  store i64 %".16", i64* %".22"
+  %".24" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".21", i32 0, i32 1
+  store i64 %".16", i64* %".24"
+  %".26" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".21", i32 0, i32 2
+  store i8* %".17", i8** %".26"
+  %".28" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".21", i32 0, i32 3
+  store i64 %".19", i64* %".28"
+  %".30" = bitcast {i64, i64, i8*, i64}* %".21" to i8*
+  ret i8* %".30"
 }
 
 define i8* @"rawstr_to_cstr"(i8* %".1")

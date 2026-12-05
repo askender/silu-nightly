@@ -5,6 +5,37 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Six holes where a compiled program answered something other than
+CPython, moved together on the Python plane, the self-hosted twin, the
+Rust mirror and the interpreter (tests/test_dynamic_semantics.py, 334
+cells, 207 red before; 40 new source-level guards in
+tests/test_ir_invariants.py):
+
+`{**a}`, `dict(**a)`, `f(**d)`, `[*a]` and `f(*xs)` are refused by every
+front end (pybuild printed `{}` for the first two). `x /= 4` is
+`x = x / 4`: an augmented assignment takes the kind of its result, so
+an int name becomes a float (it panicked `float cannot be used as
+int`; an annotated `x: int` still does). None is never a str: a None
+visible in the source (`x: str = None`, `return None` from a `-> str`
+function, a str parameter, a str field, a list or dict literal, a
+store) is a compile-time error, and one that appears at run time is
+`TypeError: None cannot be used as str` on all four compiled planes
+(it crashed, or printed the empty string). `x.attr` and `x.attr = v`
+on None are `AttributeError: 'NoneType' object has no attribute
+'attr'` (signal 11). A function whose return annotation is not
+`object` must return on every path; one that can fall off the end is
+refused at compile time (`-> str` printed the empty string, containers
+answered a null pointer). `INT64_MIN // -1` panics `OverflowError:
+integer overflow in floordiv` and `INT64_MIN % -1` is 0 (the first
+wrapped, the second crashed).
+
+Found on the way: a field read on the answer of a function called from
+both typed and dynamic sites read the box as the instance (6 where
+CPython says 5; a str field segfaulted); the Rust front end printed 0
+for an integer literal outside i64 and now refuses it; the Rust oracle
+stored the string "v" for `s: str = v`; parallel builds shared one
+driver temp file name (ENOENT).
+
 The sanitizer gates cover what they had never run. Under a real
 AddressSanitizer there were two gates - the runtime's semantic cells
 and the compiler binary itself - and nothing ran the paths that fail,

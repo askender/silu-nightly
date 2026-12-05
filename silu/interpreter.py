@@ -121,10 +121,18 @@ def _coerce_field_value(annotation: Any, value: Any) -> Any:
 
     Mirrors IRInterpreter._coerce_for_annotation: int rejects float (no
     silent truncation), int coerces to float, str requires str; container
-    annotations (list[...], dict[...]) pass through unchecked."""
-    if not isinstance(annotation, str) or value is None:
+    annotations (list[...], dict[...]) pass through unchecked.
+
+    None passes every annotation but str: a str slot is never None (the
+    converters refuse the literal at compile time and panic at run time,
+    with the same words)."""
+    if not isinstance(annotation, str):
         return value
     base = annotation.split("[", 1)[0].strip()
+    if value is None:
+        if base in ("str", "char*"):
+            raise TypeError("None cannot be used as str")
+        return value
     if base == "int":
         if isinstance(value, float):
             raise TypeError(
@@ -287,6 +295,103 @@ def _bindable(target: ast.AST) -> bool:
     )
 
 
+def _is_none_literal(node) -> bool:
+    return isinstance(node, ast.Constant) and node.value is None
+
+
+def _never_leaves_loop(body: list) -> bool:
+    """A `while True:` body with no break at the loop's own level (a
+    nested loop's break belongs to that loop)."""
+    for stmt in body:
+        if isinstance(stmt, ast.Break):
+            return False
+        if isinstance(stmt, (ast.For, ast.While)):
+            continue
+        if isinstance(stmt, ast.Match):
+            if any(not _never_leaves_loop(case.body) for case in stmt.cases):
+                return False
+            continue
+        for field in ("body", "orelse", "finalbody"):
+            inner = getattr(stmt, field, None)
+            if isinstance(inner, list) and not _never_leaves_loop(inner):
+                return False
+    return True
+
+
+def _is_const_true(node) -> bool:
+    """`while True:` / `while 1:` - a condition that never ends the loop."""
+    if isinstance(node, ast.Constant):
+        if node.value is True:
+            return True
+        return (isinstance(node.value, int)
+                and not isinstance(node.value, bool) and node.value != 0)
+    return False
+
+
+def _match_always_returns(node: ast.Match) -> bool:
+    """Every case body exits via return/raise behind an unguarded
+    wildcard, so no value falls past the match."""
+    wildcard = False
+    for case in node.cases:
+        if not _definitely_returns(case.body):
+            return False
+        if (isinstance(case.pattern, ast.MatchAs)
+                and case.pattern.pattern is None and case.guard is None):
+            wildcard = True
+    return wildcard
+
+
+def _definitely_returns(body: list) -> bool:
+    """True when every path through the statements exits via return or
+    raise: the statement itself; an if/else whose arms both do; a
+    `while True:` loop no break leaves; a match behind a wildcard whose
+    every case does. The compiled converters run the same analysis on
+    the IR (typed_helpers._definitely_returns); a function that can
+    fall off the end yields None there, which an annotated raw result
+    cannot hold."""
+    for stmt in body:
+        if isinstance(stmt, (ast.Return, ast.Raise)):
+            return True
+        if isinstance(stmt, ast.If) and stmt.orelse:
+            if _definitely_returns(stmt.body) and _definitely_returns(stmt.orelse):
+                return True
+        if (isinstance(stmt, ast.While) and _is_const_true(stmt.test)
+                and _never_leaves_loop(stmt.body)):
+            return True
+        if isinstance(stmt, ast.Match) and _match_always_returns(stmt):
+            return True
+    return False
+
+
+# return annotations whose raw result cannot hold None. A class name
+# is one too, but which names are classes is not known node by node -
+# the compiled converters refuse those, this check does not.
+_RAW_RETURN_ANNOTATIONS = ("int", "float", "bool", "str", "strbuf", "Json")
+
+
+def _annotated_raw(node) -> bool:
+    return (isinstance(node, ast.Name)
+            and node.id in _RAW_RETURN_ANNOTATIONS) or isinstance(node, ast.Subscript)
+
+
+def _returns_none_literal(body: list) -> bool:
+    """A `return None` in these statements, nested defs excluded."""
+    for stmt in body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(stmt, ast.Return):
+            if _is_none_literal(stmt.value):
+                return True
+        for field in ("body", "orelse", "finalbody"):
+            inner = getattr(stmt, field, None)
+            if isinstance(inner, list) and _returns_none_literal(inner):
+                return True
+        if isinstance(stmt, ast.Match) and any(
+                _returns_none_literal(case.body) for case in stmt.cases):
+            return True
+    return False
+
+
 def _refusal(node: ast.AST) -> Optional[Tuple[type, str]]:
     """(error class, message) to raise on node, or None when node is
     inside the Silu subset.
@@ -355,6 +460,26 @@ def _refusal(node: ast.AST) -> Optional[Tuple[type, str]]:
                 )
     if isinstance(node, ast.AnnAssign) and not isinstance(node.target, ast.Name):
         return NotImplementedError, "Only simple variable annotation assignments supported"
+    # A str slot is never None (the compiled converters refuse the
+    # literal at compile time: every str consumer reads the buffer)
+    if (isinstance(node, ast.AnnAssign) and _is_none_literal(node.value)
+            and isinstance(node.annotation, ast.Name)
+            and node.annotation.id == "str"):
+        return SyntaxError, "None cannot be used as str"
+    if isinstance(node, ast.FunctionDef) and node.returns is not None:
+        ret = node.returns
+        if _annotated_raw(ret) and not _definitely_returns(node.body):
+            # the annotation is the contract: a raw result has no None
+            # form, so a path that falls off the end (None in Python)
+            # cannot be compiled - the converters refuse it too
+            return SyntaxError, (
+                f"function '{node.name}' can fall off the end without "
+                f"returning, but its '-> {ast.unparse(ret)}' result cannot "
+                "be None - return on every path or annotate '-> object'"
+            )
+        if (isinstance(ret, ast.Name) and ret.id == "str"
+                and _returns_none_literal(node.body)):
+            return SyntaxError, "None cannot be used as str"
     if isinstance(node, ast.comprehension) and not _bindable(node.target):
         return TypeError, "unsupported comprehension target"
     if isinstance(node, ast.Assign):

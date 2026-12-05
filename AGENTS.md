@@ -95,6 +95,18 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
 
 ## 当前状态锚点（2026-12-06 核对）
 
+- **动态层语义六项（2026-12-06，STATUS §四）**：`{**a}` 族四前端拒绝；
+  `x /= y` 让整型名字变 float；None 永不是 str（编译期
+  `None cannot be used as str` / 运行期 `TypeError`，四编译平面同文案）；
+  None 上的属性读写 → `AttributeError: 'NoneType' object has no
+  attribute ...`；带非 `object` 返回注解的函数每条路径必须 return（落空
+  编译期拒绝）；`INT64_MIN // -1` panic OverflowError、`% -1` 得 0。新
+  测试 `tests/test_dynamic_semantics.py`（334 格）、`test_ir_invariants.py`
+  +40。**仍开着**：None 作为动态操作数（`len(None)`、`None + 1`、方法
+  调用）段错误——空指针入口检查是用户裁决项；`None < 1` 静默答 False。
+  **并行工作树须知**：siluc 驱动缓存在 `~/.cache` 下是单槽，别的树换了
+  运行时会让本树电池报假 `link failed`——每棵树用私有 `XDG_CACHE_HOME`；
+  `tools/wasm_gates.sh` 用固定的 /tmp 文件名，同一时刻只能有一棵树跑。
 - **ASan 门禁扩充（2026-12-06，STATUS §四）**：真 ASan 下新增五个
   模块——MUST_PANIC 程序、探针电池里被接受的全部程序、前缀中没有门禁
   程序到达的运行时函数的到达程序、C 后端（ir2c）的输出、以及"每个

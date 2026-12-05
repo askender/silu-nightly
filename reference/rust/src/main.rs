@@ -465,26 +465,29 @@ fn to_float(text: &str) -> f64 {
     0.0
 }
 
-fn to_int(text: &str) -> i64 {
+// None for a literal outside i64: `9223372036854775808` used to come
+// back as 0 (unwrap_or), a wrong constant on the only plane that
+// accepted it - the python converter and silu_fe.si both refuse it.
+fn to_int(text: &str) -> Option<i64> {
     let t = strip_uscores(text);
     // the radix prefix decides first: "0xFE" holds an 'e' but is not a
     // float (to_float once carried a hex special case for this ordering)
     if t.len() > 1 && t.starts_with('0') {
         let c = t.as_bytes()[1] as char;
         if c == 'x' || c == 'X' {
-            return i64::from_str_radix(&t[2..], 16).unwrap_or(0);
+            return i64::from_str_radix(&t[2..], 16).ok();
         }
         if c == 'b' || c == 'B' {
-            return i64::from_str_radix(&t[2..], 2).unwrap_or(0);
+            return i64::from_str_radix(&t[2..], 2).ok();
         }
         if c == 'o' || c == 'O' {
-            return i64::from_str_radix(&t[2..], 8).unwrap_or(0);
+            return i64::from_str_radix(&t[2..], 8).ok();
         }
     }
     if t.contains('.') || t.contains('e') || t.contains('E') {
-        return to_float(&t) as i64;
+        return Some(to_float(&t) as i64);
     }
-    t.parse::<i64>().unwrap_or(0)
+    t.parse::<i64>().ok()
 }
 
 fn const_num(tok: &Token) -> Val {
@@ -493,7 +496,7 @@ fn const_num(tok: &Token) -> Val {
     if b.len() >= 2 && b[0] == b'0' {
         let c = b[1] as char;
         if c == 'x' || c == 'X' || c == 'b' || c == 'B' || c == 'o' || c == 'O' {
-            return ns2("const", Val::i(to_int(t)));
+            return ns2("const", Val::i(int_literal(t, tok)));
         }
     }
     if t.contains('.') || t.contains('e') || t.contains('E') {
@@ -507,7 +510,15 @@ fn const_num(tok: &Token) -> Val {
         }
         return ns2("const", Val::f(v));
     }
-    ns2("const", Val::i(to_int(t)))
+    ns2("const", Val::i(int_literal(t, tok)))
+}
+
+fn int_literal(text: &str, tok: &Token) -> i64 {
+    match to_int(text) {
+        Some(v) => v,
+        None => fe_error(
+            &format!("integer literal out of i64 range: {}", strip_uscores(text)), tok),
+    }
 }
 
 fn fe_const_str(tok: &Token) -> Val {
@@ -1481,7 +1492,7 @@ impl Parser {
             {
                 self.nxt();
                 self.nxt();
-                return ns2("const", Val::i(to_int("-9223372036854775808")));
+                return ns2("const", Val::i(-9223372036854775808i64));
             }
             self.nxt();
             return ns2("-", self.parse_unary());

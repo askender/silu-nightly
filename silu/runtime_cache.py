@@ -91,7 +91,11 @@ def runtime_text(cached=True):
 
     text = str(TypedCodegen().module)
     os.makedirs(_CACHE_DIR, exist_ok=True)
-    tmp = cache + ".tmp"
+    # one temp per process: parallel builds of one fingerprint (the
+    # battery, pytest-xdist, other worktrees - the cache dir is shared)
+    # wrote the SAME temp name and the second rename failed with
+    # ENOENT ("No such file or directory: rt-text-*.ll.tmp")
+    tmp = f"{cache}.tmp{os.getpid()}"
     with open(tmp, "w", encoding="utf-8") as fh:
         fh.write(text)
     os.replace(tmp, cache)

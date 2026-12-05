@@ -496,7 +496,7 @@ class PyobjRuntimeMixin:
         )
         self.pyobj_floordiv = self._create_numeric_binary_function(
             "floordiv",
-            _floor_div_apply,
+            self._int_floordiv_apply,
             self._float_floordiv_apply,
             None,
             True,
@@ -576,6 +576,28 @@ class PyobjRuntimeMixin:
         """Python float floor division: floor(left / right)."""
         quotient = builder.fdiv(left_val, right_val)
         return builder.call(self.floor_f64, [quotient])
+
+    def _int_floordiv_apply(self, builder, left_val, right_val):
+        """int // int of the dynamic layer, called in the generator's
+        int_op block after its zero check. INT64_MIN // -1 is 2**63:
+        outside i64, so a loud overflow (the typed arm's twin). The
+        bare sdiv was POISON - 0 here, a trap elsewhere."""
+        i64 = ir.IntType(64)
+        is_minus_one = builder.icmp_signed("==", right_val, ir.const_(i64, -1))
+        is_min = builder.icmp_signed(
+            "==", left_val, ir.const_(i64, -9223372036854775808)
+        )
+        func = builder.function
+        bad_block = func.append_basic_block("int_div_overflow")
+        ok_block = func.append_basic_block("int_div_ok")
+        builder.cbranch(builder.and_(is_minus_one, is_min), bad_block, ok_block)
+        builder.position_at_end(bad_block)
+        msg = self._create_global_string_with_builder(
+            "OverflowError: integer overflow in floordiv", builder
+        )
+        self._emit_panic(builder, msg)
+        builder.position_at_end(ok_block)
+        return _floor_div_apply(builder, left_val, right_val)
 
     def _float_mod_apply(self, builder, left_val, right_val):
         """Python float modulo: result has the sign of the divisor."""

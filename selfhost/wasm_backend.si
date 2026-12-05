@@ -80,6 +80,8 @@ class Json:
                 self.pos += 1
             else:
                 return 0
+        # end of input: an annotated return must cover every path
+        return 0
 
     def value(self) -> JValue:
         self.ws()
