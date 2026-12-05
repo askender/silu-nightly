@@ -528,6 +528,149 @@ def bound_reset() -> int:
 def bound_add(nm: str) -> int:
     if nm not in BOUND:
         BOUND.append(nm)
+    loop_note_assigned(nm)
+    return 0
+
+
+# loop-carried reads. A local read inside a loop before anything in that
+# loop assigns it gets, on every turn after the first, the kind the
+# previous turn LEFT there. Re-typing that name inside the loop (the
+# per-assignment re-typing that makes `b = True; b = 5` work) then hands
+# the next turn's reader a value of another kind - an int read as a str
+# pointer printed garbage where CPython raises TypeError. Each loop
+# level snapshots the typed names; a name read before its first in-loop
+# assignment is carried; at the loop's end a carried name whose kind
+# changed traps there (after the body and the step, so a continue lands
+# on it too). In place only - this program has no `global`.
+LK_BASE: list[int] = []
+LK_NAME: list[str] = []
+LK_ENTRY: list[str] = []
+LK_CARRIED: list[int] = []
+LK_HIT: list[int] = []
+
+
+def lk_pop() -> int:
+    del LK_NAME[len(LK_NAME) - 1]
+    del LK_ENTRY[len(LK_ENTRY) - 1]
+    del LK_CARRIED[len(LK_CARRIED) - 1]
+    del LK_HIT[len(LK_HIT) - 1]
+    return 0
+
+
+def loop_kinds_reset() -> int:
+    while len(LK_NAME) > 0:
+        lk_pop()
+    while len(LK_BASE) > 0:
+        del LK_BASE[len(LK_BASE) - 1]
+    return 0
+
+
+def loop_kinds_enter(g: Gen) -> int:
+    # at a loop's head: the kind of every typed name, for this level
+    LK_BASE.append(len(LK_NAME))
+    i: int = 0
+    while i < len(g.tnames):
+        if g.ttypes[i] != "":
+            LK_NAME.append(g.tnames[i])
+            LK_ENTRY.append(g.ttypes[i])
+            LK_CARRIED.append(0)
+            LK_HIT.append(0)
+        i += 1
+    return 0
+
+
+def loop_kinds_exit(g: Gen) -> int:
+    # at a loop's end: a carried name whose kind this turn changed
+    # makes every later turn read it under the wrong kind
+    base: int = LK_BASE[len(LK_BASE) - 1]
+    del LK_BASE[len(LK_BASE) - 1]
+    bad: int = 0
+    i: int = base
+    while i < len(LK_NAME):
+        if LK_CARRIED[i] == 1 and LK_HIT[i] == 1 and g.get_type(LK_NAME[i]) != LK_ENTRY[i]:
+            bad = 1
+        i += 1
+    while len(LK_NAME) > base:
+        lk_pop()
+    if bad == 1:
+        g.emit("(unreachable)")
+    return 0
+
+
+def loop_note_assigned(nm: str) -> int:
+    i: int = 0
+    while i < len(LK_NAME):
+        if LK_NAME[i] == nm:
+            LK_HIT[i] = 1
+        i += 1
+    return 0
+
+
+def loop_note_read(nm: str) -> int:
+    # a read before this level's own assignment of the name: carried at
+    # this level and at every level around it
+    i: int = 0
+    while i < len(LK_NAME):
+        if LK_NAME[i] == nm and LK_HIT[i] == 0:
+            LK_CARRIED[i] = 1
+        i += 1
+    return 0
+
+
+def list_kind(vt: str) -> str:
+    # the list shape whose elements have kind vt; "" = no shape for it
+    if vt == "s":
+        return "ls"
+    if vt == "f":
+        return "lf"
+    if vt == "b":
+        return "lb"
+    if vt == "i" or vt == "":
+        return "li"
+    return ""
+
+
+# names bound so far in the function (or top-level code) being emitted:
+# reading a local before anything bound it is a trap (CPython raises
+# UnboundLocalError / NameError; the wasm local silently read as 0)
+BOUND: list[str] = []
+
+
+def bound_reset() -> int:
+    while len(BOUND) > 0:
+        del BOUND[0]
+    return 0
+
+
+def bound_add(nm: str) -> int:
+    if nm not in BOUND:
+        BOUND.append(nm)
+    loop_note_assigned(nm)
+    return 0
+
+
+# loop-carried reads. A local read inside a loop before anything in that
+# loop assigns it gets, on every turn after the first, the kind the
+# previous turn LEFT there. Re-typing that name inside the loop (the
+# per-assignment re-typing that makes `b = True; b = 5` work) then hands
+# the next turn's reader a value of another kind - an int read as a str
+# pointer printed garbage where CPython raises TypeError. Each loop
+# level snapshots the typed names; a name read before its first in-loop
+# assignment is carried; at the loop's end a carried name whose kind
+# changed traps there (before the step, after a continue too).
+LK_BASE: list[int] = []
+LK_NAME: list[str] = []
+LK_ENTRY: list[str] = []
+LK_CARRIED: list[int] = []
+LK_HIT: list[int] = []
+
+
+def loop_kinds_reset() -> int:
+    LK_BASE = []
+    LK_NAME = []
+    LK_ENTRY = []
+    LK_CARRIED = []
+    LK_HIT = []
     return 0
 
 
@@ -1307,6 +1450,8 @@ def emit_expr(g: Gen, node: JValue) -> str:
             # a local read before anything in this function bound it:
             # CPython raises UnboundLocalError (the zero local was read)
             return "(unreachable)"
+        if ("$" + nm) in g.names or ("$" + nm) in g.pars:
+            loop_note_read("$" + nm)
         if CTX[0] == 1 and ("$" + nm) not in g.names and ("$" + nm) not in g.pars and nm in GNAMES and ("$" + nm) not in BOUND:
             # at module level, a global read before the statement that
             # first binds it: CPython raises NameError
@@ -2113,6 +2258,7 @@ def emit_range_for(g: Gen, stmt: JValue) -> int:
     g.loop_exit = rex
     g.loop_top = rcx
     g.emit("(block " + rex + " (loop " + rtx)
+    loop_kinds_enter(g)
     g.emit("(if (i64.lt_s (local.get " + c + ") (i64.const 0))")
     g.emit("(then (br_if " + rex + " (i64.le_s (local.get " + k + ") (local.get " + b + "))))")
     g.emit("(else (br_if " + rex + " (i64.ge_s (local.get " + k + ") (local.get " + b + ")))))")
@@ -2124,6 +2270,7 @@ def emit_range_for(g: Gen, stmt: JValue) -> int:
     emit_stmts(g, elem(stmt, 3))
     g.emit(")")
     g.emit("(local.set " + k + " (i64.add (local.get " + k + ") (local.get " + c + ")))")
+    loop_kinds_exit(g)
     g.emit("(br " + rtx + ")))")
     g.loop_exit = saved_re
     g.loop_top = saved_rt
@@ -2249,6 +2396,12 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
             g.set_type(nm, ann_type(elem(stmt, 3)))
         vt: str = expr_type(g, elem(stmt, 2))
         cur3: str = g.get_type(nm)
+        if cur3 == "f" and (vt == "i" or vt == "b"):
+            # a float name (local or parameter) stays float: an int
+            # bound to it is coerced, as on the native planes
+            # (`x = 1.5; x = 2` prints 2.0; the re-typed store did not
+            # even validate)
+            vt = "f"
         if vt != "" and cur3 != "" and vt != cur3 and is_empty_literal(elem(stmt, 2)) == 0:
             # one machine shape per variable, module globals included:
             # an int list bound to a list[str] name (ds to dss, li to
@@ -2455,6 +2608,7 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
             # x += 1 before anything bound x: UnboundLocalError
             g.emit("(unreachable)")
             return 0
+        loop_note_read(tgt)
         if ftarget == "s":
             # plain-name str aug: += concatenates in place through the
             # narrow-window extend (was a silent pointer add before);
@@ -2789,6 +2943,7 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
             saved_st: str = g.loop_top
             g.loop_exit = se
             g.loop_top = sc
+            loop_kinds_enter(g)
             g.emit("(block " + se + " (loop " + st)
             g.emit("(br_if " + se + " (i64.ge_u (local.get " + sii + ") (call $str_clen (local.get " + si + "))))")
             g.set_type(var, "s")
@@ -2797,6 +2952,7 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
             emit_stmts(g, elem(stmt, 3))
             g.emit(")")
             g.emit("(local.set " + sii + " (i64.add (local.get " + sii + ") (i64.const 1)))")
+            loop_kinds_exit(g)
             g.emit("(br " + st + ")))")
             g.loop_exit = saved_se
             g.loop_top = saved_st
@@ -2819,6 +2975,7 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
             saved_dt: str = g.loop_top
             g.loop_exit = de
             g.loop_top = dc
+            loop_kinds_enter(g)
             g.emit("(block " + de + " (loop " + dt)
             g.emit("(br_if " + de + " (i64.ge_u (local.get " + dii + ") (call $ds_len (local.get " + di + "))))")
             if bt == "ds" or bt == "dsf" or bt == "dss":
@@ -2835,6 +2992,7 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
             emit_stmts(g, elem(stmt, 3))
             g.emit(")")
             g.emit("(local.set " + dii + " (i64.add (local.get " + dii + ") (i64.const 1)))")
+            loop_kinds_exit(g)
             g.emit("(br " + dt + ")))")
             g.loop_exit = saved_de
             g.loop_top = saved_dt
@@ -2851,6 +3009,7 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
         saved_ft: str = g.loop_top
         g.loop_exit = fe
         g.loop_top = fc
+        loop_kinds_enter(g)
         g.emit("(block " + fe + " (loop " + ft)
         g.emit("(br_if " + fe + " (i64.ge_u (local.get " + idx + ") (call $li_len (local.get " + li + "))))")
         if bt == "lf":
@@ -2868,6 +3027,7 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
         emit_stmts(g, elem(stmt, 3))
         g.emit(")")
         g.emit("(local.set " + idx + " (i64.add (local.get " + idx + ") (i64.const 1)))")
+        loop_kinds_exit(g)
         g.emit("(br " + ft + ")))")
         g.loop_exit = saved_fe
         g.loop_top = saved_ft
@@ -2879,11 +3039,19 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
         saved_we: str = g.loop_exit
         saved_wt: str = g.loop_top
         g.loop_exit = we
-        g.loop_top = wt
+        g.tmp += 1
+        # the body sits in its own block and is the continue target, so
+        # a continue lands on the loop-end check like in a for loop
+        wc: str = "$wc" + g.show_int(g.tmp)
+        g.loop_top = wc
         g.emit("(block " + we + " (loop " + wt)
+        loop_kinds_enter(g)
         cond: str = emit_truth(g, elem(stmt, 1))
         g.emit("(br_if " + we + " (i32.eqz " + cond + "))")
+        g.emit("(block " + wc)
         emit_stmts(g, elem(stmt, 2))
+        g.emit(")")
+        loop_kinds_exit(g)
         g.emit("(br " + wt + ")))")
         g.loop_exit = saved_we
         g.loop_top = saved_wt
@@ -3431,6 +3599,7 @@ def emit_toplevel(ar: Arena, stmts: JValue) -> Gen:
         j += 1
     open_reset()
     bound_reset()
+    loop_kinds_reset()
     CTX[0] = 1
     emit_stmts(sub, stmts)
     CTX[0] = 0
@@ -3497,6 +3666,7 @@ def emit_fn(g: Gen, fn: Fn) -> int:
         j += 1
     open_reset()
     bound_reset()
+    loop_kinds_reset()
     i = 0
     while i < len(params):
         bound_add("$" + params[i])
