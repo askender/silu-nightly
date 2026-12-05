@@ -308,10 +308,15 @@ def _run(binary):
 
 def _cpython(src):
     """The expected output: the same source run by CPython, the only
-    authority for expected values in this repo."""
+    authority for expected values in this repo. Without a bytecode
+    cache: the app's imported module is rewritten with the SAME size a
+    moment later, and a __pycache__ entry from the first run whose
+    recorded (second, size) still matches is imported stale - the
+    oracle then answered 10 for a module that says 20 (CI, 4c66b14)."""
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     r = subprocess.run([PY, os.path.basename(src)],
                        cwd=os.path.dirname(src), capture_output=True,
-                       text=True, timeout=60)
+                       text=True, timeout=60, env=env)
     assert r.returncode == 0, r.stderr
     return r.stdout
 
