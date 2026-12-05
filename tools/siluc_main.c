@@ -12,12 +12,19 @@
  * inline into hot loops: spectral 4.4ms -> 3.5ms, +20ms link)
  * runtime object. No Python anywhere.
  *
- * Cache layout (~/.cache/silu-runtime/driver/):
+ * Cache layout (~/.cache/silu-runtime/driver/rt-<key>/):
  *   rt.ll    - the runtime prefix text (the converter emits it as a
  *              strict prefix of every program; rebuilt when missing)
  *   rt.syms  - "kind\\tret-or-type\\tname" lines for every runtime
  *              symbol (for declaration synthesis)
- *   rt.o     - the compiled runtime object
+ *   rt.o     - the compiled runtime object (LTO bitcode);
+ *              rt-nolto.o for --no-lto links
+ * <key> names what the slot holds: a hash of the siluc1 binary and of
+ * the clang version line. Every worktree and every compiler build used
+ * to share ONE slot; a build from another tree rebuilt it under the
+ * first one's feet (`link failed` in a probe battery that ran next to
+ * it), and a --serve daemon answered another tree's clients with its
+ * own compiler. builds.log and the daemon socket live in the slot too.
  */
 
 #include <errno.h>
@@ -226,44 +233,6 @@ typedef struct {
 static Sym g_syms[MAX_SYMS];
 static int g_nsyms = 0;
 
-/* The LTO cache is compiler-identity sensitive: bitcode from a
-   different clang (a conda env's LLVM vs Apple's) cannot be read by
-   this linker's libLTO. rt.clang stamps the builder's --version
-   line; a mismatch rebuilds the cache with the current clang. */
-static void write_clang_stamp(const char *dir) {
-    const char *argv[] = { "clang", "--version", NULL };
-    char *out = NULL;
-    if (run_capture(argv, NULL, &out, NULL) != 0 || !out) return;
-    char stamp[4096], tmp[4096];
-    snprintf(stamp, sizeof stamp, "%s/rt.clang", dir);
-    snprintf(tmp, sizeof tmp, "%s/rt.clang.%ld.tmp", dir, (long)getpid());
-    FILE *f = fopen(tmp, "w");
-    if (!f) return;
-    const char *nl = strchr(out, '\n');
-    size_t n = nl ? (size_t)(nl - out) : strlen(out);
-    fwrite(out, 1, n, f);
-    fputc('\n', f);
-    fclose(f);
-    rename(tmp, stamp);
-}
-
-static int clang_stamp_matches(const char *dir) {
-    char stamp[4096], cur[512];
-    snprintf(stamp, sizeof stamp, "%s/rt.clang", dir);
-    FILE *f = fopen(stamp, "r");
-    if (!f) return 0;
-    size_t n = fread(cur, 1, sizeof cur - 1, f);
-    fclose(f);
-    cur[n] = 0;
-    if (n == 0) return 0;
-    const char *argv[] = { "clang", "--version", NULL };
-    char *out = NULL;
-    if (run_capture(argv, NULL, &out, NULL) != 0 || !out) return 0;
-    size_t m = strlen(cur);
-    int ok = strncmp(out, cur, m) == 0;
-    return ok;
-}
-
 static void parse_runtime_symbols(const char *rt_ll) {
     g_nsyms = 0;
     const char *p = rt_ll;
@@ -425,20 +394,16 @@ static const char *c_type_of(const char *ll_ty) {
     return "void*"; /* pyobj and raw structs pass as opaque */
 }
 
-static int run_compile(int argc, char **argv) {
-    const char *src = NULL, *out = NULL;
-    for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) out = argv[++i];
-        else if (strcmp(argv[i], "--object") == 0) g_object_mode = 1;
-        else if (strcmp(argv[i], "--no-lto") == 0) g_no_lto = 1;
-        else if (argv[i][0] != '-') src = argv[i];
-    }
-    if (!src || !out) {
-        fprintf(stderr, "usage: siluc file.si -o output [--object] [--no-lto]\n");
-        return 2;
-    }
+static char g_siluc1[4096];
+static char g_slot_dir[4096];
+static int g_self_located = 0;
+static int g_slot_ready = 0;
 
-    /* locate siluc1 next to this driver */
+/* where this driver (and the siluc1 next to it) lives - once per
+   process: dirname() may edit its argument, so the path is derived
+   one time only */
+static void set_exe_dir(void) {
+    if (g_self_located) return;
     ssize_t n = readlink("/proc/self/exe", g_exe_dir, sizeof g_exe_dir);
     if (n < 0) {
         /* macOS */
@@ -454,31 +419,95 @@ static int run_compile(int argc, char **argv) {
     if (n < 0 || (size_t)n >= sizeof g_exe_dir) die("locating self");
     g_exe_dir[n] = 0;
     char *dir = dirname(g_exe_dir);
-    char siluc1[4096];
-    snprintf(siluc1, sizeof siluc1, "%s/siluc1", dir);
+    snprintf(g_siluc1, sizeof g_siluc1, "%s/siluc1", dir);
+    g_self_located = 1;
+}
 
-    make_cache_dirs(g_cache_dir);
+static unsigned long long hash_bytes(unsigned long long h, const void *p,
+                                      size_t n) {
+    const unsigned char *b = p;
+    for (size_t i = 0; i < n; i++) {
+        h ^= b[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void compute_cache_dir(void);
+
+/* The runtime slot of THIS compiler: the runtime prefix is a function
+   of the siluc1 binary, and LTO bitcode is readable only by the libLTO
+   of the clang that built it - so the slot is named by both. A build
+   from another worktree (another siluc1) or another clang gets a slot
+   of its own and cannot rebuild this one under a running link. */
+static void compute_slot_dir(void) {
+    if (g_slot_ready) return;
+    set_exe_dir();
+    compute_cache_dir();
+    unsigned long long h = 1469598103934665603ULL;
+    FILE *f = fopen(g_siluc1, "rb");
+    if (f) {
+        char buf[65536];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, f)) > 0)
+            h = hash_bytes(h, buf, n);
+        fclose(f);
+    } else {
+        h = hash_bytes(h, "no siluc1", 9);
+    }
+    /* the clang identity: the LTO cache is compiler-identity sensitive
+       (a conda env's LLVM vs Apple's - the linker's libLTO cannot read
+       the other's bitcode) */
+    const char *ver_argv[] = { "clang", "--version", NULL };
+    char *ver = NULL;
+    if (run_capture(ver_argv, NULL, &ver, NULL) == 0 && ver) {
+        h = hash_bytes(h, ver, strcspn(ver, "\n"));
+        free(ver);
+    } else {
+        h = hash_bytes(h, "no clang", 8);
+    }
+    snprintf(g_slot_dir, sizeof g_slot_dir, "%s/rt-%016llx",
+             g_cache_dir, h);
+    g_slot_ready = 1;
+}
+
+static int run_compile(int argc, char **argv) {
+    const char *src = NULL, *out = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) out = argv[++i];
+        else if (strcmp(argv[i], "--object") == 0) g_object_mode = 1;
+        else if (strcmp(argv[i], "--no-lto") == 0) g_no_lto = 1;
+        else if (argv[i][0] != '-') src = argv[i];
+    }
+    if (!src || !out) {
+        fprintf(stderr, "usage: siluc file.si -o output [--object] [--no-lto]\n");
+        return 2;
+    }
+
+    /* locate siluc1 next to this driver, and this compiler's slot */
+    set_exe_dir();
+    const char *siluc1 = g_siluc1;
+    compute_slot_dir();
+    make_cache_dirs(g_slot_dir);
 
     char rt_ll_path[4096], rt_o_path[4096], rt_syms_path[4096];
-    snprintf(rt_ll_path, sizeof rt_ll_path, "%s/rt.ll", g_cache_dir);
+    snprintf(rt_ll_path, sizeof rt_ll_path, "%s/rt.ll", g_slot_dir);
     /* separate objects per link mode: LTO bitcode cannot link in a
        plain -O2 link and vice versa */
     char rt_nolto_path[4096];
-    snprintf(rt_nolto_path, sizeof rt_nolto_path, "%s/rt-nolto.o", g_cache_dir);
-    snprintf(rt_o_path, sizeof rt_o_path, "%s/%s", g_cache_dir,
+    snprintf(rt_nolto_path, sizeof rt_nolto_path, "%s/rt-nolto.o", g_slot_dir);
+    snprintf(rt_o_path, sizeof rt_o_path, "%s/%s", g_slot_dir,
              g_no_lto ? "rt-nolto.o" : "rt.o");
-    snprintf(rt_syms_path, sizeof rt_syms_path, "%s/rt.syms", g_cache_dir);
+    snprintf(rt_syms_path, sizeof rt_syms_path, "%s/rt.syms", g_slot_dir);
 
     struct stat st;
     /* rt.o must PAIR with rt.ll: a --no-lto run refreshes rt.ll
-       without touching rt.o, and a cache built by a different clang
-       (e.g. a conda env's LLVM vs Apple's) produces bitcode the
-       linker's libLTO cannot read. Both checks fold into have_rt. */
+       without touching rt.o. (The clang identity is in the slot's
+       name, so bitcode from another clang never sits in this slot.) */
     struct stat st_ll, st_o;
     int have_rt = stat(rt_ll_path, &st_ll) == 0
         && stat(rt_o_path, &st_o) == 0
-        && st_o.st_mtime >= st_ll.st_mtime
-        && clang_stamp_matches(g_cache_dir);
+        && st_o.st_mtime >= st_ll.st_mtime;
 
     /* 1. compile: siluc1 < src > full.ll (cwd = src's dir for imports) */
     char *full_ll;
@@ -563,11 +592,11 @@ static int run_compile(int argc, char **argv) {
     /* 3. rebuild rt.o when needed: internal globals cannot survive
           the module boundary, so clang sees a visibility-lifted copy.
           Write to per-PID temp paths and rename into place so parallel
-          siluc invocations never read a half-written rt.o or rt.clang. */
+          siluc invocations never read a half-written rt.o. */
     if (!have_rt) {
         char lifted_path[4096], rt_o_tmp[4096];
         snprintf(lifted_path, sizeof lifted_path, "%s/rt-lifted.%ld.ll",
-                 g_cache_dir, (long)getpid());
+                 g_slot_dir, (long)getpid());
         snprintf(rt_o_tmp, sizeof rt_o_tmp, "%s.%ld.o", rt_o_path,
                  (long)getpid());
         FILE *lf = fopen(lifted_path, "w");
@@ -591,7 +620,6 @@ static int run_compile(int argc, char **argv) {
         }
         unlink(lifted_path);
         rename(rt_o_tmp, rt_o_path);
-        write_clang_stamp(g_cache_dir);
     }
 
     /* 4. split user body (skip header lines before the first
@@ -875,6 +903,8 @@ static int run_compile(int argc, char **argv) {
  */
 
 static void compute_cache_dir(void) {
+    /* the base of the cache; the compiler's own slot is computed on
+       top of it by compute_slot_dir */
     const char *home = getenv("HOME");
     const char *xdg = getenv("XDG_CACHE_HOME");
     if (xdg && *xdg)
@@ -999,7 +1029,7 @@ static void fnv1a64_feed_file_id(unsigned long long *h, const char *path) {
    of different source fails the mtime test) */
 static int build_cache_hit(const char *hash, const char *out) {
     char log_path[4096];
-    snprintf(log_path, sizeof log_path, "%s/builds.log", g_cache_dir);
+    snprintf(log_path, sizeof log_path, "%s/builds.log", g_slot_dir);
     FILE *f = fopen(log_path, "r");
     if (!f) return 0;
     char line[8192];
@@ -1027,7 +1057,7 @@ static void build_cache_record(const char *hash, const char *out) {
     struct stat st;
     if (stat(out, &st) != 0) return;
     char log_path[4096];
-    snprintf(log_path, sizeof log_path, "%s/builds.log", g_cache_dir);
+    snprintf(log_path, sizeof log_path, "%s/builds.log", g_slot_dir);
     FILE *f = fopen(log_path, "a");
     if (!f) return;
     fprintf(f, "%s %ld %s\n", hash, (long)st.st_mtime, out);
@@ -1152,8 +1182,13 @@ static void serve_teardown(void) {
 
 static int serve_mode(void) {
     compute_cache_dir();
-    make_cache_dirs(g_cache_dir);
-    snprintf(g_sock_path, sizeof g_sock_path, "%s/silucd.sock", g_cache_dir);
+    /* the daemon serves with the siluc1 next to it: its socket sits in
+       that compiler's slot, so a client of another worktree (another
+       slot) never reaches a daemon that would build with a compiler
+       that is not its own */
+    compute_slot_dir();
+    make_cache_dirs(g_slot_dir);
+    snprintf(g_sock_path, sizeof g_sock_path, "%s/silucd.sock", g_slot_dir);
 
     struct sockaddr_un addr;
     if (!sock_addr_of(&addr, g_sock_path)) {
@@ -1182,7 +1217,7 @@ static int serve_mode(void) {
        when it passes 512KB */
     {
         char log_path[4096];
-        snprintf(log_path, sizeof log_path, "%s/builds.log", g_cache_dir);
+        snprintf(log_path, sizeof log_path, "%s/builds.log", g_slot_dir);
         struct stat lst;
         if (stat(log_path, &lst) == 0 && lst.st_size > 512 * 1024) {
             char *all = read_all(log_path, NULL);
@@ -1259,7 +1294,7 @@ static const char *resolve_self(void) {
    the daemon REPORTED a compile error, -1 to fall through to the
    direct path (no daemon reachable) */
 static int try_forward(const char *src_abs, const char *out) {
-    snprintf(g_sock_path, sizeof g_sock_path, "%s/silucd.sock", g_cache_dir);
+    snprintf(g_sock_path, sizeof g_sock_path, "%s/silucd.sock", g_slot_dir);
     struct sockaddr_un addr;
     if (!sock_addr_of(&addr, g_sock_path)) {
         /* never connect to a cut-down name (see sock_addr_of): the
@@ -1387,9 +1422,11 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--serve") == 0) want_serve = 1;
         else if (argv[i][0] != '-') src = argv[i];
     }
+    set_exe_dir();
     if (want_serve) return serve_mode();
 
     compute_cache_dir();
+    compute_slot_dir();
     if (src && out && g_object_mode == 0 && g_no_lto == 0
             && getenv("SILUC_DAEMON")) {
         /* resolve src AND out against the cwd exactly like

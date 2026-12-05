@@ -116,9 +116,12 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   测试 `tests/test_dynamic_semantics.py`（334 格）、`test_ir_invariants.py`
   +40。**仍开着**：None 作为动态操作数（`len(None)`、`None + 1`、方法
   调用）段错误——空指针入口检查是用户裁决项；`None < 1` 静默答 False。
-  **并行工作树须知**：siluc 驱动缓存在 `~/.cache` 下是单槽，别的树换了
-  运行时会让本树电池报假 `link failed`——每棵树用私有 `XDG_CACHE_HOME`；
-  `tools/wasm_gates.sh` 用固定的 /tmp 文件名，同一时刻只能有一棵树跑。
+  **并行工作树须知**：siluc 驱动的运行时缓存槽已改为按内容分槽
+  （`~/.cache/silu-runtime/driver/rt-<key>/`，key = siluc1 字节 + clang
+  版本行的哈希；daemon socket 与 builds.log 都在槽内）——不同编译器/不同
+  clang 不再互踩；旧驱动仍写槽外的 `rt.ll`/`rt.o`。稳妥起见并行门禁仍
+  建议每棵树私有 `XDG_CACHE_HOME`；`tools/wasm_gates.sh` 用固定的 /tmp
+  文件名，同一时刻只能有一棵树跑。
 - **ASan 门禁扩充（2026-12-06，STATUS §四）**：真 ASan 下新增五个
   模块——MUST_PANIC 程序、探针电池里被接受的全部程序、前缀中没有门禁
   程序到达的运行时函数的到达程序、C 后端（ir2c）的输出、以及"每个
@@ -585,9 +588,11 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
 1. **$PY312 = `/opt/homebrew/Caskroom/miniforge/base/envs/py312/bin/python3`**
    ——pytest、diff_harness、selfhost_build、`-m silu build` 全用它。
 2. `cargo` 不在默认 PATH：`export PATH="$HOME/.cargo/bin:$PATH"`。
-3. siluc 驱动的运行时缓存 `~/.cache/silu-runtime/driver/`（带内容校验 +
-   clang 身份戳；conda LLVM 与 Apple clang 的 LTO 位码互不兼容，缓存失配
-   自动重建；怀疑异常可整目录删）。
+3. siluc 驱动的运行时缓存 `~/.cache/silu-runtime/driver/rt-<key>/`
+   （2026-12-06 起按内容分槽：key = siluc1 二进制字节 + clang 版本行的
+   FNV-1a，每个编译器构建/每个 clang 一个槽，`rt.ll`/`rt.o`/`builds.log`/
+   daemon socket 都在槽内；conda LLVM 与 Apple clang 的 LTO 位码互不
+   兼容，所以 clang 身份在 key 里；怀疑异常可整目录删）。
 4. pytest 全量失败**先定向重跑再下结论**：定向重跑全绿的多为二进制
    重建竞态；但**定向重跑仍红的才是真回归**（当前工作树就有 1 个：
    见最上方"当前状态锚点"）。

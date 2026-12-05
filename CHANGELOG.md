@@ -5,6 +5,18 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+The siluc driver's runtime cache has one slot per compiler. One slot
+(~/.cache/silu-runtime/driver) served every worktree and every compiler
+on the machine; a build from a worktree with another runtime rebuilt it
+under the first one's feet, and the probe battery then reported
+`siluc: link failed` on a compiler that was fine. The --serve daemon
+had the same shape - its socket sat in the shared slot, so a client of
+another worktree reached whatever daemon was listening. The slot is
+now named by what holds it, a hash of the siluc1 binary's bytes and the
+clang version line; rt.ll, rt.o, builds.log and the daemon socket live
+in it. Two pins in tests/test_siluc_driver_memory.py (both red on the
+old driver) hold the contracts.
+
 The fast CI job was red from 8b1b94e on, for a reason the gates
 could not see: a fresh checkout has no `siluc1`, and the ASan gates'
 self-hosted plane ran it straight away. Until then the six strict pins

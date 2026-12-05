@@ -34,6 +34,7 @@ The daemon tests drive a private `siluc --serve` on a cache home under
 already too deep for that on macOS.
 """
 
+import glob
 import os
 import shutil
 import socket
@@ -215,8 +216,56 @@ def _short_dir(prefix):
     return tempfile.mkdtemp(prefix="siluc-drv-" + prefix + "-", dir="/tmp")
 
 
-def _sock(cache):
-    return os.path.join(cache, "silu-runtime", "driver", "silucd.sock")
+_KEYS = {}
+
+
+def _slot_key(driver):
+    """The name of the runtime slot a driver computes for its own
+    toolchain - the same FNV-1a as compute_slot_dir() in
+    tools/siluc_main.c: the siluc1 binary's bytes, then the clang
+    version line. A mirror on purpose: if the driver's key changes,
+    every test that finds a socket or a cache file through it fails."""
+    siluc1 = os.path.join(os.path.dirname(driver), "siluc1")
+    try:
+        st = os.stat(siluc1)
+        stamp = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        stamp = None
+    hit = _KEYS.get((driver, stamp))
+    if hit:
+        return hit
+    h = 1469598103934665603
+
+    def mix(data):
+        nonlocal h
+        for b in data:
+            h = ((h ^ b) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+
+    if stamp is None:
+        mix(b"no siluc1")
+    else:
+        with open(siluc1, "rb") as fh:
+            mix(fh.read())
+    ver = subprocess.run(["clang", "--version"], capture_output=True,
+                         text=True, timeout=60)
+    if ver.returncode == 0 and ver.stdout:
+        mix(ver.stdout.split("\n", 1)[0].encode())
+    else:
+        mix(b"no clang")
+    key = "%016x" % h
+    _KEYS[(driver, stamp)] = key
+    return key
+
+
+def _slot(cache, driver):
+    """The runtime slot of this driver's toolchain under `cache`:
+    rt.ll / rt.o / builds.log / the daemon socket live in it."""
+    return os.path.join(cache, "silu-runtime", "driver",
+                        "rt-" + _slot_key(driver))
+
+
+def _sock(cache, driver):
+    return os.path.join(_slot(cache, driver), "silucd.sock")
 
 
 def _env(cache, **extra):
@@ -300,7 +349,8 @@ class Daemon:
     SILUC_DAEMON=1."""
 
     def __init__(self, driver, cache):
-        self.driver, self.cache, self.sock = driver, cache, _sock(cache)
+        self.driver, self.cache = driver, cache
+        self.sock = _sock(cache, driver)
         self.log = open(cache + ".log", "w", encoding="utf-8")
         self.proc = subprocess.Popen([driver, "--serve"], env=_env(cache),
                                      stdout=subprocess.DEVNULL,
@@ -435,7 +485,7 @@ def test_cached_runtime_that_is_a_fifo_is_rebuilt(toolchain, real_cache,
     out = str(tmp_path / "prog")
     assert _drive(toolchain, src, out, real_cache).returncode == 0
 
-    rt_ll = os.path.join(real_cache, "silu-runtime", "driver", "rt.ll")
+    rt_ll = os.path.join(_slot(real_cache, toolchain.driver), "rt.ll")
     rt_o = rt_ll[:-3] + ".o"
     os.remove(rt_ll)
     os.mkfifo(rt_ll)
@@ -471,8 +521,11 @@ def test_daemon_survives_a_signal_that_interrupts_select(toolchain):
                        # the driver source under test, then the repo copy
                        "-I", os.path.dirname(DRIVER_SRC),
                        "-I", os.path.join(REPO, "tools"))
-    run = subprocess.run([harness, _sock(cache)], env=_env(cache),
-                         capture_output=True, text=True, timeout=120)
+    # the harness IS the daemon (it runs the driver's serve loop), so
+    # its slot is keyed by the siluc1 next to the harness: there is none
+    run = subprocess.run(
+        [harness, _sock(cache, os.path.join(toolchain.root, "eintr"))],
+        env=_env(cache), capture_output=True, text=True, timeout=120)
     _clean(run)
     assert run.returncode == 42, run.stderr[-2000:]
 
@@ -482,7 +535,7 @@ def test_serve_refuses_a_socket_path_that_does_not_fit(toolchain, tmp_path):
     cut to fit: the daemon bound another name than the one it logged
     and unlinked at teardown."""
     xdg = os.path.join(toolchain.root, "x" * 120)
-    sock = _sock(xdg)
+    sock = _sock(xdg, toolchain.driver)
     assert len(sock) > 108
     proc = subprocess.Popen([toolchain.driver, "--serve"], env=_env(xdg),
                             stdout=subprocess.DEVNULL,
@@ -504,7 +557,7 @@ def test_client_does_not_forward_to_a_truncated_socket_path(toolchain,
     auto-start a daemon - on the cut-down name. It now says why and
     compiles directly."""
     xdg = os.path.join(toolchain.root, "x" * 120)
-    sock = _sock(xdg)
+    sock = _sock(xdg, toolchain.driver)
     src = tmp_path / "t.si"
     src.write_text('print("Hello")\n')
     out = str(tmp_path / "prog")
@@ -547,9 +600,9 @@ def test_daemon_reply_without_a_verdict_fails_loudly(toolchain, tmp_path):
     was killed, or the receive timeout expired) is not a compile-error
     report: the client says what happened and fails."""
     cache = os.path.join(toolchain.root, "mute-cache")
-    os.makedirs(os.path.dirname(_sock(cache)))
+    os.makedirs(os.path.dirname(_sock(cache, toolchain.driver)))
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    srv.bind(_sock(cache))
+    srv.bind(_sock(cache, toolchain.driver))
     srv.listen(1)
 
     def fake_daemon():
@@ -568,6 +621,73 @@ def test_daemon_reply_without_a_verdict_fails_loudly(toolchain, tmp_path):
     assert "silucd: some diagnostic" in r.stderr
     assert "without a verdict" in r.stderr, r.stderr
     assert not os.path.exists(out)
+
+
+def _slots(cache):
+    return sorted(glob.glob(os.path.join(cache, "silu-runtime", "driver",
+                                         "rt-*")))
+
+
+def test_runtime_slots_are_one_per_compiler(toolchain, tmp_path):
+    """One runtime slot served every worktree and every compiler on the
+    machine. A build from a tree with another runtime rebuilt it under
+    the first one's feet - a probe battery that ran next to it reported
+    `siluc: link failed` on a compiler that was fine. The slot is named
+    by what holds it: two compilers on one cache home get a slot each,
+    and a build with one leaves the other's runtime object alone."""
+    one = _stub_toolchain(toolchain, "slot-one", STUB_SYMBOLS)
+    two = _stub_toolchain(toolchain, "slot-two",
+                          STUB_SYMBOLS + "\n# another compiler\n")
+    cache = os.path.join(toolchain.root, "shared-cache")
+    src = tmp_path / "t.si"
+    src.write_text("pass\n")
+    r = _drive(one, src, str(tmp_path / "p1"), cache)
+    assert r.returncode == 0, r.stderr
+    assert _slots(cache) == [_slot(cache, one.driver)], _slots(cache)
+    rt_o = os.path.join(_slot(cache, one.driver), "rt.o")
+    before = os.stat(rt_o).st_mtime_ns
+
+    r = _drive(two, src, str(tmp_path / "p2"), cache)
+    assert r.returncode == 0, r.stderr
+    assert _slots(cache) == sorted([_slot(cache, one.driver),
+                                    _slot(cache, two.driver)])
+    assert os.stat(rt_o).st_mtime_ns == before, \
+        "the first compiler's runtime object was rebuilt by the second"
+    # the single-slot files of the old layout are not written any more
+    assert not glob.glob(os.path.join(cache, "silu-runtime", "driver",
+                                      "rt.*"))
+
+    # and the first toolchain still finds its own, untouched
+    r = _drive(one, src, str(tmp_path / "p3"), cache)
+    assert r.returncode == 0, r.stderr
+    assert os.stat(rt_o).st_mtime_ns == before
+
+
+def test_a_daemon_serves_only_its_own_toolchain(toolchain, tmp_path):
+    """The daemon socket sat in the shared slot: a client of another
+    worktree reached whatever daemon was listening and was built with
+    that worktree's compiler. The socket is in the toolchain's slot, so
+    two toolchains can serve side by side on one cache home - each
+    client reaches the daemon that builds with its own compiler."""
+    one = _stub_toolchain(toolchain, "daemon-one", STUB_SYMBOLS)
+    two = _stub_toolchain(toolchain, "daemon-two",
+                          STUB_SYMBOLS + "\n# another compiler\n")
+    cache = os.path.join(toolchain.root, "shared-daemon-cache")
+    src = tmp_path / "t.si"
+    src.write_text("pass\n")
+    d1 = Daemon(one.driver, cache)
+    d2 = None
+    try:
+        d2 = Daemon(two.driver, cache)
+        assert d1.sock != d2.sock
+        r1 = d1.client(src, str(tmp_path / "p1"))
+        r2 = d2.client(src, str(tmp_path / "p2"))
+        assert r1.returncode == 0 and "built" in r1.stdout, r1.stderr
+        assert r2.returncode == 0 and "built" in r2.stdout, r2.stderr
+    finally:
+        d1.stop()
+        if d2 is not None:
+            d2.stop()
 
 
 def _write_module(app, stem, text):
