@@ -156,7 +156,8 @@ REACHERS = [
 ]
 
 # The one program that SHOULD reach pyobj_fn_self - a bound method
-# taken as a value. It reaches nothing today: the call answers None.
+# taken as a value. It reaches nothing today: the call does not reach
+# the method (the pin below says what it answers instead).
 BOUND_METHOD = (
     "bound_method_funcref",
     "class C:\n    n: int\n\n"
@@ -200,6 +201,20 @@ def _stdin(pid, io_stdin):
 CASES = [(pid, plane) for pid, _s, _i, planes in gate_programs()
          for plane in planes]
 
+# The two programs with an answer pin below. The pin says their answer
+# is still wrong; for the memory-safety half a loud refusal is as good
+# as a right answer - a compiler that refuses the program refuses it
+# safely - so for these the plain build may exit non-zero, but only by
+# explaining itself: exit status 1 and a last line on stdout, the shape
+# tools/probe_battery.py calls PANIC. A signal is never that.
+PINNED = ("reach/" + BOUND_METHOD[0], "reach/extern_c_str_argument")
+
+
+def _explains_itself(plain):
+    rc, out = plain
+    lines = out.splitlines()
+    return rc == 1 and bool(lines) and bool(lines[-1].strip())
+
 
 @pytest.mark.parametrize("pid,plane", CASES,
                          ids=[p + "[" + pl + "]" for p, pl in CASES])
@@ -209,7 +224,11 @@ def test_reacher_is_memory_safe(built, pid, plane):
     result, plain = ap.verdict(asan_binary, plain_binary, stdin)
     assert result.kind is None, "%s: %s\n%s" % (
         pid, result.summary, result.stderr[-3000:])
-    assert plain[0] == 0 and plain[1], "%s: the plain build %r" % (pid, plain)
+    if pid in PINNED:
+        assert (plain[0] == 0 and plain[1]) or _explains_itself(plain), (
+            "%s[%s]: the plain build %r" % (pid, plane, plain))
+    else:
+        assert plain[0] == 0 and plain[1], "%s: the plain build %r" % (pid, plain)
     assert (result.returncode, result.stdout) == plain, (
         "%s[%s]: instrumented run %r, plain %r" % (
             pid, plane, (result.returncode, result.stdout), plain))
@@ -246,11 +265,13 @@ EXTERN_C_REASON = (
     "the documented twin trap; _type_text(pt) is the twin-safe form")
 
 BOUND_METHOD_REASON = (
-    "a bound method taken as a value and called answers None with exit "
-    "code 0 on both compiled planes (interpreter and CPython: 4): the "
-    "funcref dispatch has no table entry whose first parameter is the "
-    "instance, so the call falls through to a null box; pyobj_fn_self "
-    "is therefore reachable from no program")
+    "a bound method taken as a value and called does not answer 4 on "
+    "either compiled plane (interpreter and CPython: 4): the funcref "
+    "dispatch has no table entry whose first parameter is the "
+    "instance, so the call does not reach the method - it answered "
+    "None with exit code 0 when this was pinned (2026-12-05), and a "
+    "loud `TypeError: object is not callable` would be the same wrong "
+    "answer; pyobj_fn_self is therefore reachable from no program")
 
 
 def _stdout(built, pid, plane, io_stdin):

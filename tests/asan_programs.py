@@ -132,6 +132,36 @@ def compile_cells(cells, cwd=None):
     return out
 
 
+def compile_accepted(cells, cwd=None):
+    """(modules, refused) over [(pid, src bytes, stdin, planes)]: like
+    compile_cells, but a plane that produces no module for a program is
+    reported - refused[(pid, plane)] is its last words - instead of
+    raising. For the programs that are allowed to end at compile time
+    (a refusal is a loud failure): there the gate skips those cells and
+    shows the message, and says so if ever too many of them appear."""
+    ids = [pid for pid, _src, _stdin, _planes in cells]
+    assert len(set(ids)) == len(ids), "duplicate program ids: %s" % sorted(
+        {i for i in ids if ids.count(i) > 1})
+
+    def one(job):
+        pid, plane, src = job
+        try:
+            return pid, plane, plane_ll(plane, src, cwd), None
+        except PlaneRefused as exc:
+            return pid, plane, None, str(exc)
+
+    jobs = [(pid, plane, src) for pid, src, _stdin, planes in cells
+            for plane in planes]
+    modules, refused = {}, {}
+    with ThreadPoolExecutor(max_workers=WORKERS) as ex:
+        for pid, plane, ll, why in ex.map(one, jobs):
+            if ll is None:
+                refused[(pid, plane)] = why
+            else:
+                modules.setdefault(pid, {})[plane] = ll
+    return modules, refused
+
+
 def build_plain(ll_text, workdir):
     """The uninstrumented build of the same module, the way the probe
     battery's siluc1 plane links it."""
@@ -152,13 +182,11 @@ def build_pair(ll_text, workdir):
     return asan_run.build(ll_text, workdir), build_plain(ll_text, workdir)
 
 
-def build_cells(cells):
-    """{(pid, plane): (workdir, asan binary, plain binary)} - every cell
-    of every program, compiled and both builds made, in parallel.
-    PlaneRefused / AsanSetupError propagate (a gate that can refuse a
-    program compiles it one at a time first, with plane_ll); on any
-    failure every build product made so far is removed."""
-    modules = compile_cells(cells)
+def build_modules(modules):
+    """{(pid, plane): (workdir, asan binary, plain binary)} - every
+    module of {pid: {plane: text}}, both builds made, in parallel.
+    AsanSetupError propagates; on any failure every build product made
+    so far is removed."""
     jobs = [((pid, plane), ll) for pid, planes in modules.items()
             for plane, ll in planes.items()]
     made = []
@@ -183,6 +211,15 @@ def build_cells(cells):
         raise
     finally:
         ex.shutdown(wait=False)
+
+
+def build_cells(cells):
+    """{(pid, plane): (workdir, asan binary, plain binary)} - every cell
+    of every program, compiled and both builds made, in parallel.
+    PlaneRefused / AsanSetupError propagate (a gate that can refuse a
+    program compiles it one at a time first, with plane_ll; one that
+    expects refusals starts with compile_accepted)."""
+    return build_modules(compile_cells(cells))
 
 
 def discard(built):

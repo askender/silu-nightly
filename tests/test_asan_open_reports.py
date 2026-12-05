@@ -27,7 +27,9 @@ The contract is the one the language promises for an invalid program:
 a loud, explained, non-zero exit - never a report, never a signal. A
 compile-time refusal counts (the gate then has nothing to build). The
 pins are strict: the fix turns them red (XPASS) until the pin is
-dropped, and the dropped pin leaves a normal gate test behind.
+dropped. Dropping = setting the entry's last column to None: the
+program stays in the gate as an ordinary test, so the path that used
+to crash keeps running under the sanitizer.
 """
 
 import tempfile
@@ -53,7 +55,7 @@ UPDATE_ARITY = (
     "(args_node[:arg_count] truncation / null fill).")
 
 # (id, source, first frame of today's report, what CPython answers,
-#  why it is open)
+#  why it is open - None once fixed: the entry is then an ordinary test)
 OPEN = [
     ("update_without_argument",
      "d = {'a': 1}\nd.update()\n",
@@ -87,8 +89,17 @@ OPEN = [
      NONE_FAMILY),
 ]
 
-PINS = [pytest.param(*case, marks=pytest.mark.xfail(strict=True, reason=case[4]),
-                     id=case[0]) for case in OPEN]
+def _pin(case):
+    """An OPEN entry as a test case: xfail(strict) while the last
+    column says why, an ordinary test once it is None."""
+    if case[4] is None:
+        return pytest.param(*case, id=case[0])
+    return pytest.param(*case,
+                        marks=pytest.mark.xfail(strict=True, reason=case[4]),
+                        id=case[0])
+
+
+PINS = [_pin(case) for case in OPEN]
 
 
 @pytest.fixture(scope="module")
