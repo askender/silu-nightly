@@ -57,6 +57,10 @@ def ensure_siluc1():
 
 
 def selfhosted_ll(src_bytes, cwd=None):
+    # a fresh checkout has no siluc1 (CI's fast job meets this module
+    # first): build it from source when missing or older - an mtime
+    # check once the binary is current
+    ensure_siluc1()
     r = subprocess.run([SILUC1], input=src_bytes, capture_output=True,
                        cwd=cwd or REPO, timeout=1800)
     if r.returncode != 0 or not r.stdout:

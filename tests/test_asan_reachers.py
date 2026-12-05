@@ -271,7 +271,8 @@ def _stdout(built, pid, plane, io_stdin):
 
 
 @pytest.mark.parametrize("plane", BOTH)
-@pytest.mark.xfail(strict=True, reason=BOUND_METHOD_REASON)
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason=BOUND_METHOD_REASON)
 def test_bound_method_funcref_answers_the_method(built, plane):
     assert _stdout(built, "reach/" + BOUND_METHOD[0], plane, built[1]) == b"4\n"
 

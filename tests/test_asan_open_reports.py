@@ -95,7 +95,13 @@ def _pin(case):
     if case[4] is None:
         return pytest.param(*case, id=case[0])
     return pytest.param(*case,
-                        marks=pytest.mark.xfail(strict=True, reason=case[4]),
+                        # raises: only the report itself is "still
+                        # open" - a missing binary or a failed build
+                        # is an error (on CI the six pins were xfailed
+                        # by a FileNotFoundError and nobody saw it)
+                        marks=pytest.mark.xfail(strict=True,
+                                               raises=AssertionError,
+                                               reason=case[4]),
                         id=case[0])
 
 

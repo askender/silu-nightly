@@ -5,6 +5,22 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+The fast CI job was red from 8b1b94e on, for a reason the gates
+could not see: a fresh checkout has no `siluc1`, and the ASan gates'
+self-hosted plane ran it straight away. Until then the six strict pins
+of test_asan_open_reports.py turned that FileNotFoundError into six
+"still failing" results - on CI the programs had never run. The plane
+now builds the binary when it is missing or older than its sources,
+and every strict pin (open reports, reachers, ir2c) counts only an
+AssertionError as "still open": a missing binary or a failed build is
+an error. Checked by deleting `siluc1` locally and running the module.
+
+On the self-hosted plane a str argument to an extern C function was
+passed as the rawstr handle instead of a NUL-terminated copy
+(strlen("hello") answered 1): _emit_c_extern_call compared str(pt)
+with "i8*", which is always "None" in the flat twin. _type_text, the
+twin-safe form, is used; the ASan pin is an ordinary test now.
+
 The wasm backend answers CPython where it used to answer numbers. An
 audit of 581 small programs (silu_fe -> wasm_backend -> wat2wasm ->
 node) against CPython found 152 that printed something else with exit

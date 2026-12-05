@@ -1718,6 +1718,19 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **CI fast 作业自 8b1b94e 起红的根因（2026-12-06）**：全新 checkout 没有
+  `siluc1`，ASan 门禁的自举平面直接调用它 → FileNotFoundError；而
+  `test_asan_open_reports.py` 的六个 strict 钉把这六个错误都算成"仍未修"
+  ——**CI 上这些程序从来没真跑过**（7a77b4b/9d83f95 的绿是假的）。
+  dynsem 删掉一枚钉后错误才显形。修法：`tests/asan_programs.py` 的
+  `selfhosted_ll` 先 `ensure_siluc1()`；所有 strict 钉加
+  `raises=AssertionError`——只有断言失败才算"仍未修"，缺二进制/构建失败
+  是真错误。本地验证：删掉 `siluc1` 再跑该模块（1 passed / 5 xfailed，
+  二进制被按需重建）。**教训**：strict xfail 钉不加 `raises=` 会吞掉
+  基础设施错误；"CI 绿"要看日志里钉住的测试是否真的执行过。
+  同批修：自举平面上传给 extern C 函数的 str 实参曾是 rawstr 句柄
+  （`strlen("hello")` 答 1）——`_emit_c_extern_call` 的 `str(pt)` 改
+  `_type_text(pt)`（asanx 发现的孪生陷阱），对应钉已删。
 - [x] **wasm 后端重做类型推断（2026-12-06，557e584）**：581 个审计探针在旧后端上
   **152 个静默错答案**（`["a","b"][1]` 打指针、`[1.5][0]` 打位模式、
   `xs + ys` 是两个指针相加、`""`/`[]` 为真、元组赋值/`del`/`print(end=)`

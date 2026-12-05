@@ -224,7 +224,8 @@ def test_known_overread_in_c_is_reported(tmp_path):
 
 
 def _case(case):
-    marks = [pytest.mark.xfail(strict=True, reason=OPEN_C[case])] if case in OPEN_C else []
+    marks = [pytest.mark.xfail(strict=True, raises=AssertionError,
+                              reason=OPEN_C[case])] if case in OPEN_C else []
     return pytest.param(case, id=case, marks=marks)
 
 
