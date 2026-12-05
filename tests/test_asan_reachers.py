@@ -1,0 +1,272 @@
+"""Reachers: small programs for runtime functions no other gate ran.
+
+tests/test_runtime_reachability.py holds the invariant that every
+function of the runtime prefix is reachable from at least one program
+of the ASan gates. When the invariant was built (2026-12-05) 46 of the
+237 functions were reachable from no gate program even with the panic
+and probe-battery programs added: the boxed bit operations, the
+str-ordering comparisons against literals, every `read_*`/`file_exists`
+builtin, the dict "counting idiom" probe, the typed-list `clear`, the
+Json float/bool unwrappers, ... Each program below exists to run a few
+of them (the `reaches` column says which, and a test holds the claim to
+the emitted module). They are memory-safety A/B runs like the rest of
+the gates: no report, same bytes as the uninstrumented build.
+
+SLOW LAYER: four times the cost of one ASan gate cell per program (two
+planes, two builds), so the CI `fast` job ignores it; the `gates` job
+and the full local pytest run it.
+
+Two wrong answers turned up while writing the reachers. They are not
+memory-safety findings and their root causes are converter arms outside
+the runtime emitters, so they are pinned strict here rather than fixed:
+the pins flip to red (XPASS) the moment someone fixes them.
+"""
+
+import pytest
+
+from tests import asan_programs as ap  # noqa: E402
+
+BOTH = ("conv", "pyll")
+
+# (id, source, stdin, reaches). `reaches` lists the runtime functions
+# the program exists for - each was reachable from no gate program
+# before this module; at least one listed plane must reach each.
+REACHERS = [
+    ("boxed_arithmetic",
+     "def arith(a: object, b: object) -> None:\n"
+     "    print(a // b, a / b, a & b, a | b, a ^ b, a << b, a >> b, a ** b)\n"
+     "    print(a >= b, a <= b, a > b, a < b, a == b, a != b)\n\n"
+     "o: object = 6\np: object = 2\narith(o, p)\n"
+     "x = 7\ny = 2\n"
+     "print(x // y, x / y, x & y, x | y, x ^ y, x << y, x >> y, x ** y)\n",
+     b"",
+     ("pyobj_floordiv", "pyobj_truediv", "pyobj_bitand", "pyobj_bitor",
+      "pyobj_bitxor", "pyobj_shl", "pyobj_shr", "pyobj_pow", "pyobj_ge")),
+    # bf698e1 rewrote the three bit operations two days before this
+    # module existed; nothing could run them under a sanitizer
+    ("boxed_methods",
+     "def methods(xs: object, s: object) -> None:\n"
+     "    ys = xs.copy()\n    xs.reverse()\n    xs.insert(0, 9)\n"
+     "    print(ys, xs)\n    print(s.isalpha(), s.isdigit(), s.isspace())\n\n"
+     'methods([1, 2], "ab")\n'
+     "t = {1, 2, 3}\nt.discard(1)\nprint(t)\n",
+     b"",
+     ("list_copy", "list_insert", "list_reverse", "pyobj_copy_dispatch",
+      "pyobj_set_discard")),
+    ("typed_str_classify",
+     't: str = "abc"\nu: str = "123"\nw: str = " \\t"\n'
+     "print(t.isalpha(), u.isalpha(), w.isalpha())\n"
+     "print(t.isdigit(), u.isdigit(), w.isdigit())\n"
+     "print(t.isspace(), u.isspace(), w.isspace())\n",
+     b"", ("rawstr_isspace",)),
+    ("typed_list_clear",
+     "li: list[int] = [1, 2, 3]\nli.clear()\nprint(li, len(li))\n"
+     'ls: list[str] = ["a", "b"]\nls.clear()\nprint(ls, len(ls))\n'
+     "lf: list[float] = [1.5]\nlf.clear()\nprint(lf, len(lf))\n",
+     b"", ("rawlist_clear", "rawlist_str_clear")),
+    # "take a literal's NUL-terminated bytes and compare" is where
+    # over-reads gather
+    ("str_order",
+     "def lt(a: str, b: str) -> int:\n    return 1 if a < b else 0\n\n"
+     'x: str = "abc"\ny: str = "abd"\n'
+     "print(x < y, x > y, x <= y, x >= y, x == y, x != y)\n"
+     'print(x < "abd", x > "aba", x >= "abc", lt(x, y))\n',
+     b"", ("rawstr_cmp", "rawstr_cmp_cstr")),
+    ("slice_as_dict_key",
+     'd: dict[str, int] = {"ab": 1, "cd": 2}\ns: str = "xaby"\n'
+     "print(d[s[1:3]])\nd[s[1:3]] = 5\nprint(d)\n",
+     b"", ("rawstr_slice_parts",)),
+    # the file read reallocs its buffer; stdin is read to EOF. The path
+    # of the file to read arrives on stdin's first line (a temporary
+    # file the fixture writes), the rest is the text read_stdin() sees
+    ("io_builtins",
+     "p: str = input()\ns: str = read_stdin()\nprint(len(s), s)\n"
+     "t: str = read_file(p)\nprint(len(t), t)\n"
+     'print(file_exists(p), file_exists(p + "/nope"))\n',
+     None,  # (b"path\nline one\nline two\n": the fixture writes the file)
+     ("pyobj_read_stdin", "pyobj_read_file", "silu_path_exists")),
+    # an instance crossing into the dynamic world: the box carries the
+    # class id, isinstance reads it back
+    ("instance_box",
+     "class P:\n    x: int\n    name: str\n\n"
+     'p = P(1, "a")\nprint(p.x, p.name)\n'
+     "o: object = p\nprint(isinstance(o, P), isinstance(o, list))\n"
+     "xs = [p, P(2, \"b\")]\nprint(len(xs), xs[0].x)\n"
+     'q = P(3, "c")\nq.x = 9\nprint(q.x, p.name)\n',
+     b"", ("pyobj_instance_cid", "pyobj_make_instance")),
+    # a boxed bool handed to a bool parameter
+    ("unbox_bool",
+     "def flag(b: bool) -> int:\n    return 1 if b else 0\n\n"
+     "o: object = True\nprint(flag(o), flag(False))\n"
+     "f: object = False\nprint(flag(f), flag(3 > 2))\n",
+     b"", ("unbox_bool",)),
+    ("json_float_and_bool",
+     "n: int = 3\nx: float = 2.5\nb: bool = True\ns: str = \"hi\"\n"
+     "a: list[Json] = [json_int(n), json_float(x)]\n"
+     'o: dict[str, Json] = {"k": json_bool(False)}\n'
+     "v: Json = json_float(x)\nw: Json = json_bool(b)\nt: Json = json_str(s)\n"
+     "print(json_tag(v), json_float(v), json_tag(w), json_bool(w))\n"
+     "print(json_tag(t), json_str(t), json_tag(json_list(a)[0]), "
+     "json_int(json_list(a)[0]))\n"
+     'print(json_tag(json_dict(o)["k"]), json_bool(json_dict(o)["k"]))\n',
+     b"", ("json_unwrap_float", "json_unwrap_bool")),
+    # a str argument to an extern C function crosses as a NUL-terminated
+    # copy (rawstr_to_cstr). The self-hosted plane does not make that
+    # copy today - see the pin below - so only the Python plane reaches
+    # the function
+    ("extern_c_str_argument",
+     "from c import strlen\n\ns: str = \"hello\"\nprint(strlen(s))\n",
+     b"", ("rawstr_to_cstr",)),
+    ("dynamic_index_and_values",
+     "l = [7, 9, 7]\nprint(l.index(9), l.index(7))\n"
+     'd = {"a": 1, "b": 2}\nvs = d.values()\nprint(vs)\n'
+     "for v in d.values():\n    print(v)\nks = d.keys()\nprint(ks)\n",
+     b"", ("list_index", "dict_values_rt")),
+    # a typed list[float] handed to a function that appends to it: the
+    # grown box is converted back into the slot
+    ("float_list_writeback",
+     "def grow(xs) -> int:\n    xs.append(9.5)\n    return 0\n\n"
+     "lf: list[float] = [1.5, 2.5]\ngrow(lf)\nprint(lf)\n",
+     b"", ("pylist_to_rawlist_f64",)),
+    # d[k] = d.get(k, 0) + n: one entry probe instead of get + set
+    ("dict_counting_idiom",
+     "d: dict[int, int] = {1: 1}\ne: dict[str, int] = {\"a\": 1}\nk = 5\n"
+     "d[k] = d.get(k, 0) + 10\nd[1] = d.get(1, 0) + 10\n"
+     'e["z"] = e.get("z", 0) + 3\ne["a"] = e.get("a", 0) + 3\nprint(d, e)\n',
+     b"", ("rawdict_int_entry", "rawdict_int_slotof",
+           "rawdict_str_entry", "rawdict_str_slotof")),
+    # a str that reaches isalpha() as a box read out of a dynamic list
+    ("boxed_str_predicates",
+     "def p1(o: object) -> bool:\n    return o.isalpha()\n\n"
+     "def p2(o: object) -> bool:\n    return o.isdigit()\n\n"
+     "def p3(o: object) -> bool:\n    return o.isspace()\n\n"
+     'o: object = "ab"\nprint(o.isalpha(), o.isdigit(), o.isspace())\n'
+     'print(p1("ab"), p2("12"), p3(" "))\n'
+     'print("ab".isalpha(), "12".isdigit(), " ".isspace())\n'
+     'x = "ab"\nprint(x.isalpha(), x.isdigit(), x.isspace())\n'
+     'xs = ["ab", "12"]\nprint(xs[0].isalpha(), xs[1].isdigit())\n',
+     b"", ("str_isalpha", "str_isdigit", "str_isspace")),
+    # a `pos: list[int]` parameter whose every use is pos[0] is a
+    # promoted scalar cursor, seeded from the list's first element
+    ("promoted_cursor",
+     "def skip(s: str, pos: list[int]) -> int:\n    pos[0] += 1\n"
+     "    return pos[0]\n\n"
+     'print(skip("abc", [0]), skip("abc", [5]))\n',
+     b"", ("rawlist_get",)),
+]
+
+# The one program that SHOULD reach pyobj_fn_self - a bound method
+# taken as a value. It reaches nothing today: the call answers None.
+BOUND_METHOD = (
+    "bound_method_funcref",
+    "class C:\n    n: int\n\n"
+    "    def twice(self, x: int) -> int:\n        return x * 2\n\n"
+    "c = C(21)\nf = c.twice\nprint(f(2))\n",
+    b"", ())
+
+IO_TEXT = b"line one\nline two\n"
+
+
+def gate_programs(io_stdin=b""):
+    """(id, source bytes, stdin, planes): the reachers, plus the bound
+    method program. `io_stdin` is what io_builtins reads (the test
+    fixture builds it; the reachability invariant passes nothing)."""
+    out = []
+    for pid, src, _stdin, _reaches in REACHERS + [BOUND_METHOD]:
+        stdin = io_stdin if pid == "io_builtins" else b""
+        out.append(("reach/" + pid, src.encode("utf-8"), stdin, BOTH))
+    return out
+
+
+@pytest.fixture(scope="module")
+def io_stdin(tmp_path_factory):
+    """stdin of io_builtins: the path of a small file, then its text."""
+    path = tmp_path_factory.mktemp("reach") / "data.txt"
+    path.write_bytes(b"data\n")
+    return str(path).encode("utf-8") + b"\n" + IO_TEXT
+
+
+@pytest.fixture(scope="module")
+def built(io_stdin):
+    pairs = ap.build_cells(gate_programs(io_stdin))
+    yield pairs, io_stdin
+    ap.discard(pairs)
+
+
+def _stdin(pid, io_stdin):
+    return io_stdin if pid == "reach/io_builtins" else b""
+
+
+CASES = [(pid, plane) for pid, _s, _i, planes in gate_programs()
+         for plane in planes]
+
+
+@pytest.mark.parametrize("pid,plane", CASES,
+                         ids=[p + "[" + pl + "]" for p, pl in CASES])
+def test_reacher_is_memory_safe(built, pid, plane):
+    _work, asan_binary, plain_binary = built[0][(pid, plane)]
+    stdin = _stdin(pid, built[1])
+    result, plain = ap.verdict(asan_binary, plain_binary, stdin)
+    assert result.kind is None, "%s: %s\n%s" % (
+        pid, result.summary, result.stderr[-3000:])
+    assert plain[0] == 0 and plain[1], "%s: the plain build %r" % (pid, plain)
+    assert (result.returncode, result.stdout) == plain, (
+        "%s[%s]: instrumented run %r, plain %r" % (
+            pid, plane, (result.returncode, result.stdout), plain))
+
+
+@pytest.mark.parametrize("pid,src,stdin,reaches", REACHERS,
+                         ids=[r[0] for r in REACHERS])
+def test_reacher_reaches_what_it_exists_for(built, pid, src, stdin, reaches):
+    """The claim in the table holds on the emitted modules, so the
+    table cannot rot into programs that reach nothing (runtime_reach's
+    table over these cells is the authoritative check; this one names
+    the program)."""
+    got = set()
+    for plane in BOTH:
+        got |= ap.reached(plane, src.encode("utf-8"))
+    missing = sorted(set(reaches) - got)
+    assert not missing, "%s no longer reaches %s" % (pid, missing)
+
+
+# --- pins: wrong answers the reachers uncovered ------------------------
+# Not memory-safety findings. Both root causes are converter arms
+# outside the runtime emitters (where another workstream was editing at
+# the time), so they are pinned, not fixed. Strict: the fix turns them
+# red until the pin is dropped - and the bound-method fix also makes
+# tests/test_runtime_reachability.py flag pyobj_fn_self as STALE.
+
+EXTERN_C_REASON = (
+    "self-hosted plane: a str argument to an extern C function is "
+    "passed as the rawstr HANDLE (16-byte [byte len][cp len] header + "
+    "data), not a NUL-terminated copy, so libc reads the header: "
+    "strlen('hello') answers 1 (Python plane and interpreter: 5). "
+    "silu/typed_codegen.py _emit_c_extern_call compares str(pt) against "
+    "'i8*' / 'double'; in the flat twin str(type) is always 'None' - "
+    "the documented twin trap; _type_text(pt) is the twin-safe form")
+
+BOUND_METHOD_REASON = (
+    "a bound method taken as a value and called answers None with exit "
+    "code 0 on both compiled planes (interpreter and CPython: 4): the "
+    "funcref dispatch has no table entry whose first parameter is the "
+    "instance, so the call falls through to a null box; pyobj_fn_self "
+    "is therefore reachable from no program")
+
+
+def _stdout(built, pid, plane, io_stdin):
+    _work, _asan, plain_binary = built[0][(pid, plane)]
+    return ap.run_plain(plain_binary, _stdin(pid, io_stdin))[1]
+
+
+@pytest.mark.parametrize("plane", BOTH)
+@pytest.mark.xfail(strict=True, reason=BOUND_METHOD_REASON)
+def test_bound_method_funcref_answers_the_method(built, plane):
+    assert _stdout(built, "reach/" + BOUND_METHOD[0], plane, built[1]) == b"4\n"
+
+
+@pytest.mark.parametrize("plane", [
+        pytest.param("conv", marks=pytest.mark.xfail(
+            strict=True, reason=EXTERN_C_REASON)),
+        "pyll"])
+def test_extern_c_receives_a_nul_terminated_str(built, plane):
+    assert _stdout(built, "reach/extern_c_str_argument", plane, built[1]) == b"5\n"

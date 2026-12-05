@@ -5,6 +5,44 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+The sanitizer gates cover what they had never run. Under a real
+AddressSanitizer there were two gates - the runtime's semantic cells
+and the compiler binary itself - and nothing ran the paths that fail,
+the probe battery's programs, the C backend's output, or 77 of the 237
+functions of the runtime prefix (every read_* builtin, the boxed bit
+operations, the Json unwrappers, the typed-list clear, ...). A gate
+vouches only for the code its programs reach. Five modules join;
+tests/asan_programs.py is the one definition of "the program text of
+plane P" and of the plain build each is compared with.
+test_asan_panics: the MUST_PANIC programs die by their own panic, same
+bytes as the plain build. test_asan_battery: every probe the compiled
+plane accepts. test_asan_reachers: small programs for the functions
+nothing else reached. test_asan_ir2c: the C backend's output, the
+benchmarks and the leads. test_runtime_reachability: the invariant
+that every runtime function is reachable from a program the gates run
+(`python3 tools/runtime_reach.py` prints the table; a patch that adds
+a runtime function turns it red until a reacher runs it). On 55c0f4f:
+615 passed, 115 skipped (all "this plane refuses the probe"), 13
+xfailed over the seven ASan/reachability modules and the three
+invariant modules, no report. Four of the new modules are the slow
+layer (CI `gates` job); the fast job keeps test_asan_runtime and
+test_asan_open_reports.
+
+test_asan_open_reports pins the reports that are OPEN on today's
+compiler - six programs of two lines or fewer, each minimised by hand.
+Five share one cause: None is a NULL pyobj*, and the boxed runtime
+reads the tag word of its receiver or argument before it checks for
+one (SEGV on address 0x0); `x: str = None` is the same family one
+layer up - the converter stores None into a typed str slot. The sixth
+is `d.update()`: the boxed method map pads the missing argument with
+null and the runtime reads it. A compile-time refusal counts as fixed.
+The pins are strict, so the fix turns them red until the pin is
+dropped.
+
+CI: the fast job's timeout goes from 30 to 45 minutes (it stood at
+26.5 on 2026-12-05), the gates job's from 60 to 90 for the ASan slow
+layer.
+
 The probe battery compares the planes of one probe with each other,
 not only each with CPython. PARITY: on every probe both converters
 accept, the .ll of siluc1 and of the Rust converter is compared with

@@ -1,0 +1,125 @@
+"""ASan reports that are open on main, pinned - FAST layer (twelve
+tiny builds, about ten seconds of CPU).
+
+Every other gate here is green. This one holds the programs that make
+a real AddressSanitizer report on today's compiler and must keep doing
+so visibly: a report that is not pinned is a report nobody owns. Each
+was found on 2026-12-05 while widening the gates and minimised by hand
+to two lines or fewer.
+
+None of the root causes is a runtime emitter, so none was fixed here:
+
+- five programs share one cause: `None` is a NULL `pyobj*`, and the
+  boxed runtime reads the tag word of its receiver or argument before
+  it checks for one (`SEGV on unknown address 0x0`, first frame in the
+  table). The fix is an entry check on every pointer-taking runtime
+  function with a loud TypeError - the "null pointer entry check" item
+  of reference/STATUS.md, a user decision that touches four
+  implementations. `x: str = None` is the same family one layer up: the
+  converter stores None into a typed str slot.
+- `d.update()` is the converter's argument handling, not the runtime:
+  the boxed method map pads a missing argument with null and the
+  runtime reads it (silu/typed_call.py, the `args_node[:arg_count]`
+  truncation / null fill that also turns six other wrong-arity calls
+  into silent wrong answers).
+
+The contract is the one the language promises for an invalid program:
+a loud, explained, non-zero exit - never a report, never a signal. A
+compile-time refusal counts (the gate then has nothing to build). The
+pins are strict: the fix turns them red (XPASS) until the pin is
+dropped, and the dropped pin leaves a normal gate test behind.
+"""
+
+import tempfile
+
+import pytest
+
+from tests import asan_programs as ap  # noqa: E402
+
+PLANE = "conv"
+
+NONE_FAMILY = (
+    "`None` is a NULL pyobj* and the boxed runtime reads a tag word "
+    "before it checks for one (SEGV on address 0x0). Fix = an entry "
+    "check on every pointer-taking runtime function with a loud "
+    "TypeError, the null-pointer entry-check item of "
+    "reference/STATUS.md (four implementations); for the typed str slot "
+    "a compile-time refusal of `x: str = None`.")
+
+UPDATE_ARITY = (
+    "the boxed method map pads a missing argument with null and the "
+    "runtime reads it (SEGV on address 0x0 in dict_update). Fix = the "
+    "argument-count check at the single entry of silu/typed_call.py "
+    "(args_node[:arg_count] truncation / null fill).")
+
+# (id, source, first frame of today's report, what CPython answers,
+#  why it is open)
+OPEN = [
+    ("update_without_argument",
+     "d = {'a': 1}\nd.update()\n",
+     "dict_update + 32 (reads the null source dict)",
+     "TypeError: update expected at least 1 argument, got 0",
+     UPDATE_ARITY),
+    ("str_slot_holds_none",
+     "x: str = None\nprint(len(x))\n",
+     "main + 32 (len of the typed slot loads the header of a null handle)",
+     "TypeError: object of type 'NoneType' has no len()",
+     NONE_FAMILY),
+    ("subscript_none",
+     "o: object = None\nprint(o[0])\n",
+     "pyobj_subscript + 12 (tag word of a null receiver)",
+     "TypeError: 'NoneType' object is not subscriptable",
+     NONE_FAMILY),
+    ("add_none",
+     "print(None + 1)\n",
+     "pyobj_add + 28 (tag word of a null operand)",
+     "TypeError: unsupported operand type(s) for +: 'NoneType' and 'int'",
+     NONE_FAMILY),
+    ("iterate_none",
+     "for c in None:\n    print(c)\n",
+     "pyobj_iter_keys + 32 (tag word of a null iterable)",
+     "TypeError: 'NoneType' object is not iterable",
+     NONE_FAMILY),
+    ("method_on_none",
+     "print(None.upper())\n",
+     "main + 28 (the receiver's tag word, inlined)",
+     "AttributeError: 'NoneType' object has no attribute 'upper'",
+     NONE_FAMILY),
+]
+
+PINS = [pytest.param(*case, marks=pytest.mark.xfail(strict=True, reason=case[4]),
+                     id=case[0]) for case in OPEN]
+
+
+@pytest.fixture(scope="module")
+def state():
+    """{id: (workdir, asan binary, plain binary) or None for a
+    compile-time refusal - an acceptable end state, not an error."""
+    out = {}
+    for pid, src, _frame, _cpython, _why in OPEN:
+        try:
+            ll = ap.plane_ll(PLANE, src.encode("utf-8"))
+        except ap.PlaneRefused:
+            out[pid] = None
+            continue
+        work = tempfile.mkdtemp(prefix="silu_asan_open_")
+        out[pid] = (work,) + ap.build_pair(ll, work)
+    yield out
+    for value in out.values():
+        if value is not None:
+            ap.remove_quietly(value[0])
+
+
+@pytest.mark.parametrize("pid,src,frame,cpython,why", PINS)
+def test_invalid_program_fails_loudly_not_by_report(state, pid, src, frame,
+                                                    cpython, why):
+    built = state[pid]
+    if built is None:
+        return  # refused at compile time: nothing left to check
+    result, plain = ap.verdict(built[1], built[2])
+    assert result.kind is None, "%s: %s (%s)\n%s" % (
+        pid, result.summary, frame, result.stderr[-3000:])
+    assert plain[0] not in (0, None) and plain[1], (
+        "%s: the plain build must explain itself (CPython: %s); got %r"
+        % (pid, cpython, plain))
+    assert (result.returncode, result.stdout) == plain

@@ -95,6 +95,18 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
 
 ## 当前状态锚点（2026-12-06 核对）
 
+- **ASan 门禁扩充（2026-12-06，STATUS §四）**：真 ASan 下新增五个
+  模块——MUST_PANIC 程序、探针电池里被接受的全部程序、前缀中没有门禁
+  程序到达的运行时函数的到达程序、C 后端（ir2c）的输出、以及"每个
+  运行时函数都可从门禁程序到达"的不变量（`tools/runtime_reach.py`）；
+  `tests/asan_programs.py` 是各门禁共用的程序定义。55c0f4f 上
+  615 passed / 115 skipped / 13 xfailed、0 报告。**未修的内存安全问题钉
+  在 `tests/test_asan_open_reports.py`**（strict xfail：None 是 NULL
+  pyobj*、装箱运行时先读 tag 字再判空；`x: str = None`；`d.update()`
+  缺参补 null）——修好即红，同时删钉。CI：fast 作业超时 30→45 分钟、
+  gates 作业 60→90。**合入须知**：给前缀加运行时函数的补丁会让
+  `test_runtime_reachability` 变红——在 `tests/test_asan_reachers.py`
+  补到达程序，或带证据加 allowlist。
 - **电池即语料（2026-12-06，STATUS §四）**：探针电池新增两个跨平面判定，
   基线多两节（`parity`、`panicmsg`），只许缩短。①**PARITY**：siluc1 与
   silu-conv 都接受的每个探针，两份 .ll 用 ll 门禁同一把尺子比（只遮

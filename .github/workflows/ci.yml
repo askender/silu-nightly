@@ -25,7 +25,10 @@ jobs:
     # and belong to the slow layer, run locally before tagging or via
     # workflow_dispatch below.
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 2026-12-06: 30 -> 45. The job had grown to 26.5 of its 30 minutes
+    # (2369 passed in 1595 s on 908692d); a timeout would read as a red
+    # CI with no failing test in the log.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -38,6 +41,16 @@ jobs:
       - name: Lint (ruff, F403/F405 exempted in pyproject)
         run: ruff check silu/ tools/
       - name: Fast tests
+        # The ASan slow layer (test_asan_reachers/panics/battery/ir2c)
+        # compiles and runs hundreds of sanitizer builds - about four
+        # CPU-minutes on the development machine, far more on a 2-vCPU
+        # runner. test_runtime_reachability is static, but in this job
+        # the three modules it sums up are ignored, so it would have to
+        # compile their ~200 cells itself (about 84 s of children CPU
+        # on the development machine). This job was at 26.5 of its 30
+        # minutes before any of them existed (2026-12-05: 2369 passed
+        # in 1595 s). What stays here: test_asan_runtime and
+        # test_asan_open_reports.
         run: >
           pytest tests/ -q -x
           --ignore=tests/test_selfhost_fixed_point.py
@@ -50,6 +63,11 @@ jobs:
           --ignore=tests/test_selfhost_m3.py
           --ignore=tests/test_selfhost_m4.py
           --ignore=tests/test_asan_compiler.py
+          --ignore=tests/test_asan_reachers.py
+          --ignore=tests/test_asan_panics.py
+          --ignore=tests/test_asan_battery.py
+          --ignore=tests/test_asan_ir2c.py
+          --ignore=tests/test_runtime_reachability.py
 
   gates:
     # The slow layer: the byte-identity self-hosting gates. Requires
@@ -57,7 +75,9 @@ jobs:
     # `gh workflow run ci.yml -f gates=true` or via the Actions UI.
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.gates)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # 2026-12-06: 60 -> 90, the day the ASan slow layer (four modules,
+    # hundreds of sanitizer builds on a 2-vCPU runner) joined this job.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -68,6 +88,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e . pytest pytest-cov
       - name: Self-hosting gates (fixed points + parity, subprocess coverage)
+        # The ASan slow layer rides here too: the compiler itself under
+        # the sanitizer, and (test_asan_reachers/panics/battery/ir2c)
+        # the runtime functions nothing else reached, the MUST_PANIC
+        # paths, the probe battery's accepted programs and the C
+        # backend's output. test_runtime_reachability comes last: it
+        # reuses the cells the four modules before it compiled.
         run: >
           pytest tests/test_selfhost_fixed_point.py
           tests/test_pipeline_fixed_point.py
@@ -78,7 +104,12 @@ jobs:
           tests/test_selfhost_m2.py
           tests/test_selfhost_m3.py
           tests/test_selfhost_m4.py
-          tests/test_asan_compiler.py -q --cov=silu --cov-report=term
+          tests/test_asan_compiler.py
+          tests/test_asan_reachers.py
+          tests/test_asan_panics.py
+          tests/test_asan_battery.py
+          tests/test_asan_ir2c.py
+          tests/test_runtime_reachability.py -q --cov=silu --cov-report=term
 
   wasm:
     # The WASM layer: shim + run + backend + corpus + wat2wasm gates.

@@ -1718,6 +1718,26 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **ASan 门禁扩充（2026-12-06，asanx 代理补丁；主会话在 55c0f4f 上
+  验证后合入）**：新增 `test_asan_panics` / `test_asan_battery` /
+  `test_asan_reachers` / `test_asan_ir2c` / `test_runtime_reachability`
+  五个模块与 `tests/asan_programs.py`、`tools/runtime_reach.py`，
+  `test_asan_runtime.py` 改为共用同一份程序定义。55c0f4f 上：七个
+  ASan/可达性模块 + 三个不变量模块 **615 passed / 115 skipped（全是"该
+  平面拒绝此探针"）/ 13 xfailed，0 报告**，约 12 分钟；
+  `tools/gates.sh --no-pytest` 全绿。CI：fast 作业超时 30→45 分钟
+  （12-05 已到 26.5），gates 作业 60→90（ASan 慢层入内）。
+  **钉住的未修内存安全问题**（`tests/test_asan_open_reports.py`，
+  strict xfail，修好即变红、需同时删钉）：None 是 NULL pyobj*、装箱
+  运行时先读 tag 字再判空（5 个两行程序 SEGV on address 0x0）；
+  `x: str = None` 把 None 存进 typed str 槽；`d.update()` 缺参被补
+  null 后读。**待办**：空指针入口检查（四个实现同步——既有的用户
+  裁决项）；`d.update()` 的实参数量检查归 calls 代理的单一入口。
+  **合入须知**：任何给前缀加运行时函数的补丁都会让
+  `test_runtime_reachability` 变红（新函数没有门禁程序能到达）——
+  要么在 `tests/test_asan_reachers.py` 补一个到达程序，要么带证据
+  加进 allowlist；ir2c 补丁落地后 `test_asan_ir2c.py` 里"ir2c 拒绝"
+  的跳过会变成真跑。
 - [x] **电池即语料（2026-12-06，batteryparity 代理）**：`tools/probe_battery.py`
   新增 PARITY（siluc1 与 silu-conv 都接受的探针，两份 .ll 逐字节比）与
   PANICMSG（五个编译平面的失败文本一致）两个判定，基线多 `parity`（31）
@@ -1780,11 +1800,8 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   - `batteryparity`（电池即语料）：`tools/probe_battery.py` 加 PARITY /
     PANICMSG 判定与基线（+3 个文件）；代理停在"测试侧修正（恒等断言、
     五平面单消息用例、真实计数器）"。
-  - `asanx`（ASan 门禁扩充）：新文件 `tests/asan_programs.py`、
-    `test_asan_battery.py`、`test_asan_ir2c.py`、`test_asan_open_reports.py`、
-    `test_asan_panics.py`、`test_asan_reachers.py`、
-    `test_runtime_reachability.py`、`tools/runtime_reach.py`；代理停在
-    "把'从未写入的堆字节'检测子做成运行时门禁的常驻对照"。
+  - `asanx`（ASan 门禁扩充）：**已合入主树（2026-12-06）**，见本节
+    首条；最终补丁 10 个文件，全是测试/CI 层。
   - `frontends2`（三前端一致）：只动了 `selfhost/silu_fe.si` 与
     `reference/rust/src/main.rs`（+1128/−361），代理停在"应用 unescape
     的编辑"；`for xs[0] in`、链式比较、importer 线索未知。
