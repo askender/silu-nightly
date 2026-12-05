@@ -9868,6 +9868,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             if not in_callee and node[1] in self.static_funcs:
                 refs.add(node[1])
             return
+        if node[0] == "funcref" and len(node) >= 2 and isinstance(node[1], str):
+            # a nested function lifted to module level, named as a value
+            if node[1] in self.static_funcs:
+                refs.add(node[1])
+            return
         for i in range(len(node)):
             child = node[i]
             if isinstance(child, (list, tuple)):
@@ -11528,9 +11533,22 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             return (OBJ, null_obj)
 
         if op == "funcref":
+            # a nested function referenced as a VALUE (the front end
+            # lifted it to module level): resolved like a module function
+            # named as a value - dynamic-ABI targets ride as themselves,
+            # static ones as their PObj-ABI thunk. Looking in the
+            # dynamic table alone refused every annotated nested def
+            # (an unannotated lambda happened to pass)
             mangled = node[1]
             fn = self.functions.get(mangled)
             if fn is None:
+                fn = self._static_thunks.get(mangled)
+            if fn is None:
+                if mangled in self.static_funcs:
+                    raise NotImplementedError(
+                        f"'{mangled}' used as a value (call it or access "
+                        "a member)"
+                    )
                 raise NameError(f"funcref to unknown function '{mangled}'")
             return ("func:" + mangled, fn)
 
@@ -12382,7 +12400,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 and value_node[0] == "funcref"
             ):
                 mangled = value_node[1]
-                if mangled not in self.functions:
+                if (
+                    mangled not in self.functions
+                    and mangled not in self.static_funcs
+                ):
                     raise NameError(
                         f"funcref to unknown function '{mangled}'"
                     )

@@ -1595,10 +1595,14 @@ impl Parser {
             match t.text.as_str() {
                 "lambda" => {
                     self.nxt();
-                    let mut lparams = vec![Val::s(&self.expect_kind(TokKind::Name).text)];
-                    while self.cur().kind == TokKind::Op && self.cur().text == "," {
-                        self.nxt();
+                    // `lambda: expr` has no parameters
+                    let mut lparams: Vec<Val> = Vec::new();
+                    if !self.at(":") {
                         lparams.push(Val::s(&self.expect_kind(TokKind::Name).text));
+                        while self.cur().kind == TokKind::Op && self.cur().text == "," {
+                            self.nxt();
+                            lparams.push(Val::s(&self.expect_kind(TokKind::Name).text));
+                        }
                     }
                     self.expect(":");
                     let lbody = self.parse_expr_nt();
@@ -2216,21 +2220,446 @@ fn fe_rewrite_aliases(node: &Val, alias_names: &[String], alias_exports: &Export
 
 // ---------- nested def / lambda hoisting ----------
 
-struct HG {
-    prefix: String,
+// ---------- nested def / lambda hoisting ----------
+
+/// One function's view while its body is rewritten: `mangled` prefixes
+/// the nested defs it declares and ren_src / ren_dst map their source
+/// names to it (all of them, before the body is walked - a sibling may
+/// be called ahead of its def). `bound` is what the function itself
+/// binds, `outer` the same for every enclosing function: a free name of
+/// a nested function that is in `outer` is a capture, whatever else it
+/// is at module level.
+#[derive(Clone, Default)]
+struct HScope {
+    mangled: String,
+    bound: Vec<String>,
+    outer: Vec<String>,
     ren_src: Vec<String>,
     ren_dst: Vec<String>,
-    counter: i64,
-    locals: Vec<String>,
 }
 
-fn hg_lookup(g: &HG, name: &str) -> String {
-    for (i, s) in g.ren_src.iter().enumerate() {
-        if s == name {
-            return g.ren_dst[i].clone();
+fn hoist_error(msg: &str) -> ! {
+    eprintln!("{}", msg);
+    std::process::exit(1);
+}
+
+fn hs_rename(scope: &HScope, name: &str) -> String {
+    // the mangled name this scope declared for its nested def `name`
+    // ("" when it declares none)
+    scope.ren_src.iter().position(|s| s == name)
+        .map(|i| scope.ren_dst[i].clone()).unwrap_or_default()
+}
+
+fn hoist_lookup(scopes: &[HScope], name: &str) -> String {
+    // the mangled name of the nested def `name`, innermost function
+    // first: `b` inside `a` is a's `b`, never a sibling's
+    scopes.iter().rev().map(|s| hs_rename(s, name))
+        .find(|m| !m.is_empty()).unwrap_or_default()
+}
+
+fn hs_enclosing(cur: &HScope, comp: &[String]) -> Vec<String> {
+    // what encloses a nested function declared in scope `cur`: everything
+    // `cur` encloses, everything `cur` binds, and the comprehension
+    // targets in lexical effect (`comp`)
+    let mut out = cur.outer.clone();
+    out.extend(cur.bound.iter().cloned());
+    out.extend(comp.iter().cloned());
+    out
+}
+
+fn hoist_stmt_lists(st: &Val) -> Vec<Val> {
+    // the statement lists directly inside one statement: the bodies of
+    // if/while/for/with and of every match case - never those of a
+    // nested def, which belong to the function it declares
+    let mut out = Vec::new();
+    if !st.is_node() { return out; }
+    let n = st.len();
+    match st.head() {
+        "if" if n >= 4 => { out.push(st.get(2)); out.push(st.get(3)); }
+        "while" if n >= 3 => {
+            out.push(st.get(2));
+            if n > 3 { out.push(st.get(3)); }
+        }
+        "for" if n >= 4 => {
+            out.push(st.get(3));
+            if n > 4 { out.push(st.get(4)); }
+        }
+        "with" if n >= 3 => out.push(st.get(2)),
+        "match" if n >= 3 => {
+            for cs in body_list(&st.get(2)) {
+                if cs.is_node() && cs.len() > 3 { out.push(cs.get(3)); }
+            }
+        }
+        _ => {}
+    }
+    out.retain(|v| matches!(v, Val::List(_)) && !v.is_node());
+    out
+}
+
+fn hoist_target_names(target: &Val, out: &mut Vec<String>) {
+    // names an assignment, loop or `with ... as` target binds
+    if let Some(t) = target.str_or() { out.push(t); return; }
+    if !target.is_node() { return; }
+    let op = target.head();
+    if op == "name" && target.len() >= 2 {
+        if let Some(nm) = target.get(1).str_or() { out.push(nm); }
+    } else if op == "tuple" || op == "tuple_unpack" {
+        for part in body_list(&target.get(1)) { hoist_target_names(&part, out); }
+    }
+}
+
+fn hoist_pattern_names(pattern: &Val, out: &mut Vec<String>) {
+    // names a match pattern captures (`case [p, q]`, `case Pt(x=dx)`):
+    // every ("match_as", _, name) in it
+    if pattern.is_scalar() { return; }
+    if pattern.is_node() && pattern.head() == "match_as" && pattern.len() >= 3 {
+        if let Some(nm) = pattern.get(2).str_or() { out.push(nm); }
+    }
+    for child in body_list(pattern) {
+        if matches!(child, Val::List(_)) { hoist_pattern_names(&child, out); }
+    }
+}
+
+fn hoist_collect_bound(stmts: &Val, sink: &mut Vec<String>) {
+    // names the function binds anywhere in its own (function-wide)
+    // scope: assignment, loop and `with ... as` targets, match captures.
+    // Comprehension targets are not among them - they are scoped to the
+    // comprehension, which hoist_rec tracks lexically
+    for st in body_list(stmts) {
+        if !st.is_node() { continue; }
+        let op = st.head();
+        if op == "assign" || op == "ann_assign" || op == "aug_assign" {
+            hoist_target_names(&st.get(1), sink);
+        } else if op == "tuple_assign" {
+            for t in body_list(&st.get(1)) { hoist_target_names(&t, sink); }
+        } else if op == "for" || op == "c_for" {
+            hoist_target_names(&st.get(1), sink);
+        } else if op == "with" {
+            for item in body_list(&st.get(1)) {
+                if item.len() >= 2 { hoist_target_names(&item.get(1), sink); }
+            }
+        } else if op == "match" {
+            for cs in body_list(&st.get(2)) {
+                if cs.is_node() && cs.len() >= 2 {
+                    hoist_pattern_names(&cs.get(1), sink);
+                }
+            }
+        }
+        for lst in hoist_stmt_lists(&st) { hoist_collect_bound(&lst, sink); }
+    }
+}
+
+fn hoist_comprehension_names(node: &Val, out: &mut Vec<String>) {
+    // comprehension targets in a function body: bound where they stand,
+    // so never a free name of the function owning the comprehension
+    if node.is_scalar() { return; }
+    if node.is_node() && matches!(node.head(), "list_comp" | "set_comp" | "dict_comp") {
+        for gen in body_list(&node.get(2)) {
+            if gen.len() > 0 { hoist_target_names(&gen.get(0), out); }
         }
     }
-    String::new()
+    for child in body_list(node) {
+        if matches!(child, Val::List(_)) { hoist_comprehension_names(&child, out); }
+    }
+}
+
+fn hoist_bound_names(params: &Val, body: &Val) -> Vec<String> {
+    // everything a function binds: its parameters and every name its
+    // body assigns, loops over, opens with or captures in a match
+    let mut bound = Vec::new();
+    for p in body_list(params) {
+        if let Some(nm) = p.str_or() { bound.push(nm); }
+    }
+    hoist_collect_bound(body, &mut bound);
+    bound
+}
+
+fn hoist_unique(taken: &mut Vec<String>, global_names: &[String], mangled: &str) {
+    // a hoisted function shares the module's name space: a name a
+    // module-level def, class or global already uses would be defined twice
+    if hg_in_list(global_names, mangled) || hg_in_list(taken, mangled) {
+        hoist_error(&format!(
+            "M4 hoist error: nested function name '{}' collides with a module-level name after mangling; rename the function or its enclosing function",
+            mangled));
+    }
+    taken.push(mangled.to_string());
+}
+
+fn hoist_declare(stmts: &Val, scope: &mut HScope, taken: &mut Vec<String>,
+                 global_names: &[String]) {
+    // register the nested defs a function declares, before its body is
+    // walked: a sibling may be called ahead of its def. A name declared
+    // twice in one function is refused - a call between the two defs
+    // means the first function, one after them the second, and no
+    // single module-level name stands for both
+    for st in body_list(stmts) {
+        if !st.is_node() { continue; }
+        let op = st.head();
+        if op == "class_def" {
+            // its methods would be nested defs of this function; no
+            // backend has a local class
+            hoist_error(&format!(
+                "M4 hoist error: class '{}' is defined inside a function, which is not supported; define it at module level",
+                st.get(1).as_str()));
+        }
+        if op == "func_def" {
+            let name = st.get(1).as_str();
+            if hg_in_list(&scope.ren_src, &name) {
+                hoist_error(&format!(
+                    "M4 hoist error: nested function '{}' is defined twice in the same function; give each definition its own name",
+                    name));
+            }
+            let mangled = format!("{}__{}", scope.mangled, name);
+            hoist_unique(taken, global_names, &mangled);
+            scope.ren_src.push(name);
+            scope.ren_dst.push(mangled);
+        }
+        for lst in hoist_stmt_lists(&st) {
+            hoist_declare(&lst, scope, taken, global_names);
+        }
+    }
+}
+
+// returns None where the spec returns None (nested func_def consumed).
+// `scopes` is the chain of enclosing function scopes (innermost last),
+// `comp` the comprehension targets in lexical effect.
+#[allow(clippy::too_many_arguments)]
+fn hoist_rec(node: &Val, scopes: &Vec<HScope>, comp: &[String], hoisted: &mut Vec<Val>,
+             outers: &mut Vec<Vec<String>>, taken: &mut Vec<String>,
+             global_names: &[String], counter: &mut i64) -> Option<Val> {
+    if node.is_scalar() {
+        return Some(node.clone());
+    }
+    let mut op = "";
+    if node.is_node() {
+        op = node.head();
+    }
+    let cur = scopes.last().cloned().unwrap_or_default();
+    if op == "func_def" {
+        // nested def: hoist under the name its scope declared for it
+        let mangled = hs_rename(&cur, &node.get(1).as_str());
+        let mut inner = HScope {
+            mangled: mangled.clone(),
+            bound: hoist_bound_names(&node.get(2), &node.get(3)),
+            outer: hs_enclosing(&cur, comp),
+            ren_src: Vec::new(),
+            ren_dst: Vec::new(),
+        };
+        hoist_declare(&node.get(3), &mut inner, taken, global_names);
+        let mut chain = scopes.clone();
+        chain.push(inner.clone());
+        let body = hoist_rec(&node.get(3), &chain, &[], hoisted, outers, taken,
+                             global_names, counter).unwrap_or(Val::List(vec![]));
+        let exp_flag = if node.len() > 6 { node.get(6) } else { Val::Null };
+        if !matches!(exp_flag, Val::Null) {
+            hoisted.push(Val::node("func_def", vec![Val::s(&mangled), node.get(2),
+                                                    body, node.get(4), node.get(5), exp_flag]));
+        } else {
+            hoisted.push(Val::node("func_def", vec![Val::s(&mangled), node.get(2),
+                                                    body, node.get(4), node.get(5)]));
+        }
+        outers.push(inner.outer);
+        return None;
+    }
+    if op == "lambda" {
+        *counter += 1;
+        let mangled2 = format!("{}__L{}", cur.mangled, counter);
+        hoist_unique(taken, global_names, &mangled2);
+        if hoist_mentions(&node.get(2), "self") {
+            hoist_error("M4 hoist error: lambda capturing 'self' is not supported; use a nested def");
+        }
+        let inner = HScope {
+            mangled: mangled2.clone(),
+            bound: hoist_bound_names(&node.get(1), &Val::List(vec![])),
+            outer: hs_enclosing(&cur, comp),
+            ren_src: Vec::new(),
+            ren_dst: Vec::new(),
+        };
+        let mut chain = scopes.clone();
+        chain.push(inner.clone());
+        let lbody = hoist_rec(&node.get(2), &chain, &[], hoisted, outers, taken,
+                              global_names, counter).unwrap_or(Val::Null);
+        let params = node.get(1);
+        let annos: Vec<Val> = body_list(&params).iter().map(|_| Val::Null).collect();
+        hoisted.push(Val::node("func_def", vec![Val::s(&mangled2), params,
+                                                Val::List(vec![ns2("return", lbody)]),
+                                                Val::List(annos), Val::Null]));
+        outers.push(inner.outer);
+        return Some(ns2("funcref", Val::s(&mangled2)));
+    }
+    if op == "list_comp" || op == "set_comp" || op == "dict_comp" {
+        // a target is bound, not read: it stays as written and joins the
+        // names in lexical effect for what follows it (the iterable of a
+        // later generator sees the earlier targets, the ifs their own)
+        let mut seen: Vec<String> = comp.to_vec();
+        let mut gens: Vec<Val> = Vec::new();
+        for gen in body_list(&node.get(2)) {
+            let iterv = hoist_rec(&gen.get(1), scopes, &seen, hoisted, outers, taken,
+                                  global_names, counter).unwrap_or(Val::Null);
+            let mut names = seen.clone();
+            hoist_target_names(&gen.get(0), &mut names);
+            let mut ifs: Vec<Val> = Vec::new();
+            for c in body_list(&gen.get(2)) {
+                ifs.push(hoist_rec(&c, scopes, &names, hoisted, outers, taken,
+                                   global_names, counter).unwrap_or(Val::Null));
+            }
+            gens.push(Val::List(vec![gen.get(0), iterv, Val::List(ifs)]));
+            seen = names;
+        }
+        let elt = hoist_rec(&node.get(1), scopes, &seen, hoisted, outers, taken,
+                            global_names, counter).unwrap_or(Val::Null);
+        return Some(Val::node(op, vec![elt, Val::List(gens)]));
+    }
+    if op == "call" {
+        let callee = node.get(1);
+        if callee.is_node() && callee.head() == "name" {
+            let m2 = hoist_lookup(scopes, &callee.get(1).as_str());
+            if !m2.is_empty() {
+                let mut new_args2: Vec<Val> = Vec::new();
+                for a in body_list(&node.get(2)) {
+                    new_args2.push(hoist_rec(&a, scopes, comp, hoisted, outers, taken,
+                                             global_names, counter).unwrap_or(Val::Null));
+                }
+                return Some(Val::node("call", vec![ns2("name", Val::s(&m2)),
+                                                   Val::List(new_args2), node.get(3)]));
+            }
+        }
+    }
+    if op == "name" {
+        let nm3 = node.get(1).as_str();
+        let m4 = hoist_lookup(scopes, &nm3);
+        if !m4.is_empty() && !hg_in_list(&cur.bound, &nm3) {
+            // a hoisted function referenced as a VALUE (passed as an
+            // argument): the mangled funcref node. A name the function
+            // ALSO binds is a local that shadows the nested def and
+            // reads the local slot instead
+            return Some(ns2("funcref", Val::s(&m4)));
+        }
+    }
+    if node.is_node() {
+        let mut out3 = vec![Val::s(op)];
+        for c in body_list(node).into_iter().skip(1) {
+            out3.push(hoist_rec(&c, scopes, comp, hoisted, outers, taken,
+                                global_names, counter).unwrap_or(Val::Null));
+        }
+        return Some(Val::List(out3));
+    }
+    let mut out4: Vec<Val> = Vec::new();
+    for c in body_list(node) {
+        if let Some(r2) = hoist_rec(&c, scopes, comp, hoisted, outers, taken,
+                                    global_names, counter) {
+            out4.push(r2);
+        }
+    }
+    Some(Val::List(out4))
+}
+
+fn hoist_def(func_def: &Val, cls_name: &str, is_method: bool,
+             global_names: &[String], taken: &mut Vec<String>, extra: &mut Vec<Val>) -> Val {
+    let mut prefix = func_def.get(1).as_str();
+    if !cls_name.is_empty() {
+        prefix = format!("{}__{}", cls_name, func_def.get(1).as_str());
+    }
+    let mut top = HScope {
+        mangled: prefix.clone(),
+        bound: hoist_bound_names(&func_def.get(2), &func_def.get(3)),
+        outer: Vec::new(),
+        ren_src: Vec::new(),
+        ren_dst: Vec::new(),
+    };
+    hoist_declare(&func_def.get(3), &mut top, taken, global_names);
+    let mut hoisted: Vec<Val> = Vec::new();
+    let mut outers: Vec<Vec<String>> = Vec::new();
+    let scopes = vec![top];
+    let mut counter = 0i64;
+    let new_body = hoist_rec(&func_def.get(3), &scopes, &[], &mut hoisted, &mut outers,
+                             taken, global_names, &mut counter)
+        .unwrap_or(Val::List(vec![]));
+
+    let mut needing: Vec<String> = Vec::new();
+    for h in &hoisted {
+        if hoist_mentions(&h.get(3), "self") {
+            needing.push(h.get(1).as_str());
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for h2 in &hoisted {
+            let mangled = h2.get(1).as_str();
+            if !hg_in_list(&needing, &mangled)
+                && hoist_calls_one_of(&h2.get(3), &needing) {
+                    needing.push(mangled);
+                    changed = true;
+                }
+        }
+    }
+
+    let mut final_defs: Vec<Val> = Vec::new();
+    for (h3, outer) in hoisted.iter().zip(outers.iter()) {
+        let mut h3v = h3.clone();
+        let mangled2 = h3.get(1).as_str();
+        let mut body2 = h3.get(3);
+        let params = h3.get(2);
+        let annos2 = h3.get(4);
+        if hg_in_list(&needing, &mangled2) {
+            body2 = hoist_insert_self(&body2, &needing);
+            let cls_anno = if !cls_name.is_empty() {
+                ns2("name", Val::s(cls_name))
+            } else {
+                Val::Null
+            };
+            let mut new_params = vec![Val::s("self")];
+            for pv in body_list(&params) {
+                new_params.push(pv);
+            }
+            let mut new_annos = vec![cls_anno];
+            for av in body_list(&annos2) {
+                new_annos.push(av);
+            }
+            h3v = Val::node("func_def", vec![Val::s(&mangled2), Val::List(new_params),
+                                             body2, Val::List(new_annos), h3.get(5)]);
+        }
+        let mut free: Vec<String> = Vec::new();
+        hoist_free_names(&h3v.get(3), &mut free);
+        // the function's own names: parameters, everything it binds, its
+        // comprehension targets, self, and any sibling hoisted name
+        // (calls carry mangled names)
+        let mut own = hoist_bound_names(&h3v.get(2), &h3v.get(3));
+        hoist_comprehension_names(&h3v.get(3), &mut own);
+        own.push("self".to_string());
+        for hn in &hoisted {
+            own.push(hn.get(1).as_str());
+        }
+        // a name of an enclosing function is a capture even when a module
+        // global shares it: in the source it means the enclosing local
+        let mut bad = free.iter().find(|f| !hg_in_list(&own, f) && hg_in_list(outer, f))
+            .cloned();
+        if bad.is_none() {
+            bad = free.iter()
+                .find(|f| !hg_in_list(&own, f) && !hg_in_list(global_names, f)).cloned();
+        }
+        if let Some(fname) = bad {
+            hoist_error(&format!(
+                "M4 hoist error: nested function '{}' captures '{}'; pass it as a parameter",
+                mangled2, fname));
+        }
+        final_defs.push(h3v);
+    }
+
+    let mut new_body = new_body;
+    if is_method && !needing.is_empty() {
+        new_body = hoist_insert_self(&new_body, &needing);
+    }
+    for f2 in final_defs {
+        extra.push(f2);
+    }
+    if func_def.len() > 6 {
+        return Val::node("func_def", vec![func_def.get(1), func_def.get(2), new_body,
+                                          func_def.get(4), func_def.get(5), func_def.get(6)]);
+    }
+    Val::node("func_def", vec![func_def.get(1), func_def.get(2), new_body,
+                               func_def.get(4), func_def.get(5)])
 }
 
 fn hoist_mentions(node: &Val, name: &str) -> bool {
@@ -2252,85 +2681,6 @@ fn hoist_calls_one_of(node: &Val, names: &[String]) -> bool {
             }
     }
     body_list(node).iter().any(|c| hoist_calls_one_of(c, names))
-}
-
-fn hoist_collect_locals(node: &Val, out: &mut Vec<String>) {
-    if !matches!(node, Val::List(_)) { return; }
-    if node.len() >= 2 && node.is_node() {
-        let op = node.head();
-        if (op == "assign" || op == "ann_assign" || op == "aug_assign")
-            && node.get(1).str_or().is_some()
-        {
-            out.push(node.get(1).as_str());
-        } else if op == "tuple_assign" {
-            for target in body_list(&node.get(1)) {
-                if let Some(t) = target.str_or() {
-                    out.push(t);
-                } else if target.is_node() && target.len() >= 2
-                    && target.head() == "name" && target.get(1).str_or().is_some()
-                {
-                    out.push(target.get(1).as_str());
-                }
-            }
-        } else if op == "for" || op == "c_for" {
-            let target2 = node.get(1);
-            if let Some(t) = target2.str_or() {
-                out.push(t);
-            } else if target2.is_node() && target2.len() >= 2
-                && target2.head() == "name" && target2.get(1).str_or().is_some()
-            {
-                out.push(target2.get(1).as_str());
-            } else if target2.is_node() && target2.len() >= 2
-                && target2.head() == "tuple_unpack"
-            {
-                for name in body_list(&target2.get(1)) {
-                    out.push(name.as_str());
-                }
-            }
-        } else if op == "func_def" {
-            out.push(node.get(1).as_str());
-            return;
-        }
-    }
-    if let Val::List(items) = node {
-        for c in items {
-            if matches!(c, Val::List(_)) {
-                hoist_collect_locals(c, out);
-            }
-        }
-    }
-}
-
-fn hoist_collect_assigned(stmts: &Val, sink: &mut Vec<String>) {
-    let items = body_list(stmts);
-    for st in &items {
-        if !st.is_node() || st.len() == 0 {
-            continue;
-        }
-        let op = st.head();
-        if op == "assign" || op == "ann_assign" || op == "aug_assign" {
-            let tgt = st.get(1);
-            if let Some(t) = tgt.str_or() {
-                sink.push(t);
-            } else if tgt.is_node() && tgt.len() >= 2 && tgt.head() == "name" {
-                sink.push(tgt.get(1).as_str());
-            }
-        } else if op == "for" && st.len() >= 2 {
-            let t = st.get(1);
-            if let Some(x) = t.str_or() {
-                sink.push(x);
-            } else if t.is_node() && t.len() >= 2 && t.head() == "name" {
-                sink.push(t.get(1).as_str());
-            }
-            let body = if st.len() > 3 { st.get(3) } else { Val::List(vec![]) };
-            hoist_collect_locals(&body, sink);
-        } else if op == "if" && st.len() >= 4 {
-            hoist_collect_locals(&st.get(2), sink);
-            hoist_collect_locals(&st.get(3), sink);
-        } else if op == "while" && st.len() >= 3 {
-            hoist_collect_locals(&st.get(2), sink);
-        }
-    }
 }
 
 fn hoist_free_names(node: &Val, out: &mut Vec<String>) {
@@ -2375,190 +2725,6 @@ fn hoist_insert_self(body: &Val, needing: &[String]) -> Val {
     Val::List(out)
 }
 
-// returns None where the spec returns None (nested func_def consumed)
-fn hoist_rec(node: &Val, g: &mut HG, hoisted: &mut Vec<Val>) -> Option<Val> {
-    if node.is_scalar() {
-        return Some(node.clone());
-    }
-    let mut op = "";
-    if node.is_node() {
-        op = node.head();
-    }
-    if op == "func_def" {
-        let mangled = format!("{}__{}", g.prefix, node.get(1).as_str());
-        g.ren_src.push(node.get(1).as_str());
-        g.ren_dst.push(mangled.clone());
-        let bodyv = node.get(3);
-        let body_opt = hoist_rec(&bodyv, g, hoisted);
-        let body = body_opt.unwrap_or(Val::List(vec![]));
-        let exp_flag = if node.len() > 6 { node.get(6) } else { Val::Null };
-        if !matches!(exp_flag, Val::Null) {
-            hoisted.push(Val::node("func_def", vec![Val::s(&mangled), node.get(2),
-                                                    body, node.get(4), node.get(5), exp_flag]));
-        } else {
-            hoisted.push(Val::node("func_def", vec![Val::s(&mangled), node.get(2),
-                                                    body, node.get(4), node.get(5)]));
-        }
-        return None;
-    }
-    if op == "lambda" {
-        g.counter += 1;
-        let mangled2 = format!("{}__L{}", g.prefix, g.counter);
-        if hoist_mentions(&node.get(2), "self") {
-            eprintln!("M4 hoist error: lambda capturing 'self' is not supported; use a nested def");
-            std::process::exit(1);
-        }
-        let lbody = hoist_rec(&node.get(2), g, hoisted).unwrap_or(Val::Null);
-        let params = node.get(1);
-        let annos: Vec<Val> = body_list(&params).iter().map(|_| Val::Null).collect();
-        hoisted.push(Val::node("func_def", vec![Val::s(&mangled2), params,
-                                                Val::List(vec![ns2("return", lbody)]),
-                                                Val::List(annos), Val::Null]));
-        return Some(ns2("funcref", Val::s(&mangled2)));
-    }
-    if op == "call" {
-        let callee = node.get(1);
-        if callee.is_node() && callee.head() == "name" {
-            let m2 = hg_lookup(g, &callee.get(1).as_str());
-            if !m2.is_empty() {
-                let mut new_args2: Vec<Val> = Vec::new();
-                for a in body_list(&node.get(2)) {
-                    new_args2.push(hoist_rec(&a, g, hoisted).unwrap_or(Val::Null));
-                }
-                return Some(Val::node("call", vec![ns2("name", Val::s(&m2)),
-                                                   Val::List(new_args2), node.get(3)]));
-            }
-        }
-    }
-    if op == "name" {
-        let nm3 = node.get(1).as_str();
-        let m4 = hg_lookup(g, &nm3);
-        if !m4.is_empty() && !hg_in_list(&g.locals, &nm3) {
-            return Some(ns2("funcref", Val::s(&m4)));
-        }
-    }
-    if node.is_node() {
-        let mut out3 = vec![Val::s(op)];
-        for c in body_list(node).into_iter().skip(1) {
-            out3.push(hoist_rec(&c, g, hoisted).unwrap_or(Val::Null));
-        }
-        return Some(Val::List(out3));
-    }
-    let mut out4: Vec<Val> = Vec::new();
-    for c in body_list(node) {
-        if let Some(r2) = hoist_rec(&c, g, hoisted) {
-            out4.push(r2);
-        }
-    }
-    Some(Val::List(out4))
-}
-
-fn hoist_def(func_def: &Val, cls_name: &str, is_method: bool,
-             global_names: &[String], extra: &mut Vec<Val>) -> Val {
-    let mut prefix = func_def.get(1).as_str();
-    if !cls_name.is_empty() {
-        prefix = format!("{}__{}", cls_name, func_def.get(1).as_str());
-    }
-    let mut g_locals: Vec<String> = Vec::new();
-    hoist_collect_assigned(&func_def.get(3), &mut g_locals);
-    let mut g = HG {
-        prefix: prefix.clone(),
-        ren_src: Vec::new(),
-        ren_dst: Vec::new(),
-        counter: 0,
-        locals: g_locals,
-    };
-    let mut hoisted: Vec<Val> = Vec::new();
-    let new_body = hoist_rec(&func_def.get(3), &mut g, &mut hoisted)
-        .unwrap_or(Val::List(vec![]));
-
-    let mut needing: Vec<String> = Vec::new();
-    for h in &hoisted {
-        if hoist_mentions(&h.get(3), "self") {
-            needing.push(h.get(1).as_str());
-        }
-    }
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for h2 in &hoisted {
-            let mangled = h2.get(1).as_str();
-            if !hg_in_list(&needing, &mangled)
-                && hoist_calls_one_of(&h2.get(3), &needing) {
-                    needing.push(mangled);
-                    changed = true;
-                }
-        }
-    }
-
-    let mut final_defs: Vec<Val> = Vec::new();
-    for h3 in &hoisted {
-        let mut h3v = h3.clone();
-        let mangled2 = h3.get(1).as_str();
-        let mut body2 = h3.get(3);
-        let params = h3.get(2);
-        let annos2 = h3.get(4);
-        if hg_in_list(&needing, &mangled2) {
-            body2 = hoist_insert_self(&body2, &needing);
-            let cls_anno = if !cls_name.is_empty() {
-                ns2("name", Val::s(cls_name))
-            } else {
-                Val::Null
-            };
-            let mut new_params = vec![Val::s("self")];
-            for pv in body_list(&params) {
-                new_params.push(pv);
-            }
-            let mut new_annos = vec![cls_anno];
-            for av in body_list(&annos2) {
-                new_annos.push(av);
-            }
-            h3v = Val::node("func_def", vec![Val::s(&mangled2), Val::List(new_params),
-                                             body2, Val::List(new_annos), h3.get(5)]);
-        }
-        let mut free: Vec<String> = Vec::new();
-        hoist_free_names(&h3v.get(3), &mut free);
-        let mut allowed: Vec<String> = global_names.to_vec();
-        for nn in &needing {
-            allowed.push(nn.clone());
-        }
-        for pv2 in body_list(&h3v.get(2)) {
-            allowed.push(pv2.as_str());
-        }
-        allowed.push("self".to_string());
-        let mut own_locals: Vec<String> = Vec::new();
-        hoist_collect_locals(&h3v.get(3), &mut own_locals);
-        for ln in &own_locals {
-            allowed.push(ln.clone());
-        }
-        for hn in &hoisted {
-            allowed.push(hn.get(1).as_str());
-        }
-        for fname in &free {
-            if !hg_in_list(&allowed, fname) {
-                eprintln!("M4 hoist error: nested function '{}' captures '{}'; pass it as a parameter",
-                          mangled2, fname);
-                std::process::exit(1);
-            }
-        }
-        final_defs.push(h3v);
-    }
-
-    let mut new_body = new_body;
-    if is_method && !needing.is_empty() {
-        new_body = hoist_insert_self(&new_body, &needing);
-    }
-    for f2 in final_defs {
-        extra.push(f2);
-    }
-    if func_def.len() > 6 {
-        return Val::node("func_def", vec![func_def.get(1), func_def.get(2), new_body,
-                                          func_def.get(4), func_def.get(5), func_def.get(6)]);
-    }
-    Val::node("func_def", vec![func_def.get(1), func_def.get(2), new_body,
-                               func_def.get(4), func_def.get(5)])
-}
-
 const BUILTIN_GLOBALS: &[&str] = &[
     "len", "range", "str", "int", "float", "bool", "print", "fmt", "min",
     "max", "abs", "input", "enumerate", "isinstance", "read_stdin",
@@ -2581,11 +2747,14 @@ fn hoist_module(modv: &Val) -> Val {
         }
     }
 
+    // mangled names used anywhere in the module: hoisted functions
+    // share the module's name space
+    let mut taken: Vec<String> = Vec::new();
     let mut out: Vec<Val> = Vec::new();
     for st in &stmts {
         if st.is_node() && st.head() == "func_def" {
             let mut extra: Vec<Val> = Vec::new();
-            out.push(hoist_def(st, "", false, &global_names, &mut extra));
+            out.push(hoist_def(st, "", false, &global_names, &mut taken, &mut extra));
             for e in extra {
                 out.push(e);
             }
@@ -2597,7 +2766,7 @@ fn hoist_module(modv: &Val) -> Val {
                 if mm.is_node() && mm.head() == "func_def" {
                     let mparams = body_list(&mm.get(2));
                     let is_m = !mparams.is_empty() && mparams[0].as_str() == "self";
-                    new_members.push(hoist_def(&mm, &cls_name, is_m, &global_names, &mut extra2));
+                    new_members.push(hoist_def(&mm, &cls_name, is_m, &global_names, &mut taken, &mut extra2));
                 } else {
                     new_members.push(mm);
                 }

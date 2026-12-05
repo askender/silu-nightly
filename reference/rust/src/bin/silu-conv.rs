@@ -1404,6 +1404,55 @@ fn has_fn_slot(n: &str) -> bool {
         || fn_ty_of(n).is_some()
 }
 
+/// The module-level, name-keyed registries, as they stand between
+/// functions. A function-local binding under a module global's name is
+/// registered in these very tables while its function is converted (the
+/// readers inside the function are guarded by `has_fn_slot`); they are
+/// put back when the function ends, so no later function sees the local:
+/// a list local named like a module int had every later reader of the
+/// global load a list header where the int is.
+#[derive(Clone, Default)]
+struct ModuleNames {
+    strs: Vec<String>,
+    lists: Vec<String>,
+    dicts: Vec<String>,
+    dict_keys: Vec<(String, String)>,
+    dict_vals: Vec<(String, String)>,
+    jsons: Vec<String>,
+    floats: Vec<String>,
+    pyobjs: Vec<String>,
+    global_ty: Vec<(String, String)>,
+    list_elem: Vec<(String, String)>,
+}
+
+fn module_names() -> ModuleNames {
+    ModuleNames {
+        strs: STR_SLOTS.with(|t| t.borrow().clone()),
+        lists: LST_SLOTS.with(|t| t.borrow().clone()),
+        dicts: DCT_SLOTS.with(|t| t.borrow().clone()),
+        dict_keys: DCT_KEYS.with(|t| t.borrow().clone()),
+        dict_vals: DCT_VALS.with(|t| t.borrow().clone()),
+        jsons: JSON_SLOTS.with(|t| t.borrow().clone()),
+        floats: F_SLOTS.with(|t| t.borrow().clone()),
+        pyobjs: PY_SLOTS.with(|t| t.borrow().clone()),
+        global_ty: GLOBAL_TY.with(|t| t.borrow().clone()),
+        list_elem: LST_ELEM.with(|t| t.borrow().clone()),
+    }
+}
+
+fn restore_module_names(m: ModuleNames) {
+    STR_SLOTS.with(|t| *t.borrow_mut() = m.strs);
+    LST_SLOTS.with(|t| *t.borrow_mut() = m.lists);
+    DCT_SLOTS.with(|t| *t.borrow_mut() = m.dicts);
+    DCT_KEYS.with(|t| *t.borrow_mut() = m.dict_keys);
+    DCT_VALS.with(|t| *t.borrow_mut() = m.dict_vals);
+    JSON_SLOTS.with(|t| *t.borrow_mut() = m.jsons);
+    F_SLOTS.with(|t| *t.borrow_mut() = m.floats);
+    PY_SLOTS.with(|t| *t.borrow_mut() = m.pyobjs);
+    GLOBAL_TY.with(|t| *t.borrow_mut() = m.global_ty);
+    LST_ELEM.with(|t| *t.borrow_mut() = m.list_elem);
+}
+
 /// Whether the function being converted holds a slot for `name`: a
 /// parameter, or a local it declared (FN_ALLOCAS lists every local).
 fn is_fn_local(name: &str) -> bool {
@@ -5470,11 +5519,13 @@ fn convert_func(fd: &Val) -> String {
         "pyobj".to_string()
     } else { rty };
 
+    // whatever this function registers under a module global's name
+    // stays inside it (restored at its end)
+    let saved_names = module_names();
     FN_I.with(|f| *f.borrow_mut() = Vec::new());
     FN_F.with(|f| *f.borrow_mut() = Vec::new());
     FN_L.with(|f| *f.borrow_mut() = Vec::new());
     FN_PY.with(|f| *f.borrow_mut() = Vec::new());
-    PY_SLOTS.with(|f| f.borrow_mut().retain(|n| is_declared(n)));
     FN_D.with(|f| *f.borrow_mut() = Vec::new());
     FN_TY.with(|y| *y.borrow_mut() = Vec::new());
     FN_S.with(|y| *y.borrow_mut() = Vec::new());
@@ -5789,6 +5840,7 @@ fn convert_func(fd: &Val) -> String {
         }
     }
     IN_FN.with(|v| *v.borrow_mut() = false);
+    restore_module_names(saved_names);
 
     // allocas: LOCALS reversed first, then PARAMS reversed (spectral)
     let mut alloca_lines = String::new();

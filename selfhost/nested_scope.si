@@ -1,0 +1,79 @@
+# Nested functions under Rust nested-item semantics, the shapes that
+# used to go wrong silently:
+#   - two nested functions may each declare an inner function of the
+#     same name (both were lifted to ONE module-level name: the second
+#     definition won, `a() + c()` answered 4 instead of 3)
+#   - a nested function may carry the name of the function that
+#     encloses it (both landed on one name: the inner call recursed
+#     into itself and never returned)
+#   - a sibling nested function may be called ahead of its def (the
+#     call fell through to a module-level function of the same name)
+#   - a sibling's own local of a global's name hides nothing
+#   - a nested def may be the only statement of a loop body
+# (Methods with nested functions - the self-prepend rule - live in
+# tests/test_nested_defs.py: the Rust oracle has no method base for them.)
+
+
+def b() -> int:
+    return 100
+
+
+def outer() -> int:
+    def a() -> int:
+        def b() -> int:
+            return 1
+
+        return b() + 10
+
+    def c() -> int:
+        def b() -> int:
+            return 2
+
+        return b() + 20
+
+    return a() + c()
+
+
+def chain() -> int:
+    def chain() -> int:
+        return 1
+
+    return chain()
+
+
+def ahead() -> int:
+    def first() -> int:
+        return second() + 100
+
+    def second() -> int:
+        return 7
+
+    return first()
+
+
+n = 1
+
+
+def locals_of_their_own() -> int:
+    def a() -> int:
+        n = 5
+        return n
+
+    def reads_the_global() -> int:
+        return n
+
+    return a() + reads_the_global()
+
+
+def loop_body() -> int:
+    for x in [1, 2]:
+        def constant() -> int:
+            return 7
+    return constant()
+
+
+print(outer(), b())
+print(chain())
+print(ahead())
+print(locals_of_their_own(), n)
+print(loop_body())

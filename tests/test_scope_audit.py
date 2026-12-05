@@ -17,8 +17,8 @@ can't silently hide a violation):
    without a matching save (i.e. every write outside the generators
    runs while no function body is being converted - approximated by
    requiring generators to be the only copy sites).
-3. nested_hoist's funcref rewrite must keep its locals shadow guard
-   (_collect_assigned_names consulted before rewriting).
+(nested_hoist's funcref rewrite keeps its locals shadow guard - that
+one is pinned behaviourally in tests/test_nested_hoist.py.)
 """
 
 import ast
@@ -147,44 +147,39 @@ def test_function_generators_scope_every_copied_table():
             )
 
 
+def _calls(method, attr):
+    return [
+        n for n in ast.walk(method)
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Attribute)
+        and n.func.attr == attr
+    ]
+
+
 def test_generators_drop_rebound_inherited_entries():
-    """Both generators must clear inherited entries for names the
-    body rebinds (params included) on the class-hint/kind tables."""
+    """Both generators clear inherited entries for names the body
+    rebinds (params included) on the class-hint/kind tables, through the
+    one helper that collects the rebound names and pops them."""
     src = os.path.join(REPO, "silu/typed_codegen.py")
-    for name, method in _method_sources(src, "TypedCodegen"):
-        if name not in ("_generate_typed_function_body",
-                        "_generate_dynamic_function_body"):
-            continue
-        calls = [
-            n for n in ast.walk(method)
-            if isinstance(n, ast.Call)
-            and isinstance(n.func, ast.Attribute)
-            and n.func.attr == "_collect_rebound_names"
-        ]
-        assert calls, (
-            f"{name}: no _collect_rebound_names call - inherited "
-            "class hints for rebound names would leak in"
-        )
-        # the drop loop must reference the collected set
-        src_text = ast.get_source_segment(
-            open(src).read(), method
-        ) or ""
-        assert ".pop(" in src_text, (
-            f"{name}: rebound set collected but never used to pop"
-        )
-
-
-def test_nested_hoist_keeps_shadow_guard():
-    """The funcref rewrite must skip locally-bound names."""
-    path = os.path.join(REPO, "silu/nested_hoist.py")
-    text = open(path).read()
-    assert "_collect_assigned_names(body, group.locals)" in text, (
-        "nested_hoist: the locals-shadow guard was removed - hoisted "
-        "function names colliding with locals hijack every use"
+    methods = dict(_method_sources(src, "TypedCodegen"))
+    forget = methods.get("_forget_module_bindings")
+    assert forget is not None, "the shared scope-entry helper was renamed?"
+    assert _calls(forget, "_collect_rebound_names"), (
+        "_forget_module_bindings: no _collect_rebound_names call - "
+        "inherited class hints for rebound names would leak in"
     )
-    assert 'if node[1] in getattr(group, "locals", ())' in text, (
-        "nested_hoist: the rewrite no longer consults group.locals"
-    )
+    # the drop loop must pop every name-keyed table a local answers from
+    forget_text = ast.get_source_segment(open(src).read(), forget) or ""
+    for table in ("_var_class", "_list_elem_class", "var_kinds", "variables"):
+        assert f"self.{table}.pop(" in forget_text, (
+            f"_forget_module_bindings never pops {table}"
+        )
+    for name in ("_generate_typed_function_body",
+                 "_generate_dynamic_function_body"):
+        assert _calls(methods[name], "_forget_module_bindings"), (
+            f"{name}: enters a function body without forgetting the "
+            "module bindings of the names it rebinds"
+        )
 
 
 def test_no_unguarded_name_keyed_table_writes_at_module_scope():

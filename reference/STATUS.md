@@ -1718,6 +1718,22 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **嵌套函数按词法作用域链提升 + Rust 神谕注册表跨函数污染
+  （2026-12-06）**：详见 AGENTS.md 状态锚点首条与 CHANGELOG。三个
+  前端同形重写 hoist（先登记后改写、路径 mangling、按外层链判捕获；
+  语料 IR 字节不变，新钉板 `selfhost/nested_scope.si`）；`funcref`
+  双表解析（带注解嵌套函数作为值）；零参 lambda；Rust 神谕
+  `ModuleNames` 快照/恢复（7 个 CRASH 形状 → MATCH）；修 eb4ea95
+  引入的红测试 `test_generators_drop_rebound_inherited_entries`。
+  探针留档 `/tmp/augidx/scope/h/`（h1–h46）与
+  `/tmp/augidx/scope/poison/gen.py`（跨函数污染族 23 形状；剩下 9 个
+  是 rs 神谕既有 bail：bool/set/`list[int]` 注解局部量、对象 for
+  目标、enumerate、函数内 pass）。**rs 神谕仍 bail 的形状**：带嵌套
+  函数的方法（`method base type`）、funcref 表达式、bool/set 局部量、
+  函数内 pass。**待办**：三个前端的内建名表不一致（Python
+  `_BUILTIN_NAMES` 34 项，孪生 29 项——嵌套函数引用 `getattr` 等
+  时 Python 接受、孪生报 captures）；主树 6ca462c/19b9d16 没有全量
+  pytest 结论（那次后台 gates 在会话中断时被终止）。
 - [x] **wasm 层接进本地门禁（2026-12-05）**：push 触发的 CI 只跑
   `fast`，wasm 作业只在 schedule / dispatch / tag 时跑——"本地全绿 +
   CI wasm 红"出现过两次。新增 `tools/wasm_gates.sh`（CI wasm 作业的
@@ -1726,10 +1742,15 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   node / wat2wasm / `~/wasi-sdk` 时明确 SKIP（`--wasm` 下算 FAIL）。
   门禁会把 `wasm/build.py web` 改写的 `wasm/web/BUILD_INFO.txt` 还原，
   不弄脏工作树。aa3a9e2 上八步全绿。
-- [ ] **六个并行子代理的半成品（2026-12-05 14:40 被 5 小时用量上限
-  中断，均未提交、未出报告）**。工作树都在 `/Users/askender/aix1/silu-wt/`
-  （基线 aa3a9e2），未提交改动已另存为 `<name>_wip2.patch` 与
-  `<name>_wip2.status`。续跑优先用原代理（SendMessage，上下文还在），
+- [ ] **六个并行子代理（calls / batteryparity / asanx / frontends2 /
+  dynsem / ir2c；2026-12-05 14:40 被 5 小时用量上限中断，21:55 起在
+  6ca462c 的工作树上续跑，均未提交、未出报告）**。工作树都在
+  `/Users/askender/aix1/silu-wt/`，续跑前的未提交改动另存为
+  `<name>_wip2.patch` 与 `<name>_wip2.status`。合入时注意：
+  `silu_fe.si` / `main.rs` 的 hoist 段、lambda 解析，`silu-conv.rs`
+  的 `convert_func` 入口/出口，`typed_codegen.py` 的 funcref 三处，
+  `test_semantics_vs_cpython.py` 的两个表尾——2026-12-06 的嵌套函数
+  提交都动过。续跑优先用原代理（SendMessage，上下文还在），
   否则按补丁在新工作树上接手；**每个都要重新跑
   `tools/gates.sh --no-pytest` + 受影响 pytest，逐个单独提交**。
   - `calls`（方法实参数量单一入口）：`_BUILTIN_ARITY/_METHOD_ARITY`

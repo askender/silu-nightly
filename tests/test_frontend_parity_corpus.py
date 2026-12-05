@@ -39,6 +39,9 @@ def _corpus():
         # a function-local binding shadows a same-named module global
         # with a slot and a kind of its own
         os.path.join(REPO, "selfhost", "scope_shadow.si"),
+        # nested functions: a path-mangled name per enclosing function,
+        # siblings resolved ahead of their def
+        os.path.join(REPO, "selfhost", "nested_scope.si"),
     ]
     return files
 
@@ -123,5 +126,5 @@ def test_frontend_corpus_parity():
     # concat_chain + the P9 char-pair pin + list_ops + pop_clear +
     # dict_ops + record_global + dict_local + str_methods + dict_str
     # ) + calc + ir_interp + silu_fe + flat converter + float_edge
-    # + comp_unpack + aug_order + scope_shadow
-    assert checked == 33
+    # + comp_unpack + aug_order + scope_shadow + nested_scope
+    assert checked == 34

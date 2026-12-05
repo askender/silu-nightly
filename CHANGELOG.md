@@ -5,6 +5,55 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Nested functions get a name per enclosing function, and a capture is
+a capture even under a module global of the same name. The hoist pass
+(silu/nested_hoist.py and its twins in selfhost/silu_fe.si and
+reference/rust/src/main.rs) lifted every nested def of one outer
+function to `<outer>__<name>`: two siblings each declaring an inner
+`b` collided on `outer__b` - the second definition won, so `a() + c()`
+answered 4 instead of 3 on pybuild and siluc1 (clang refused the Rust
+plane's duplicate), and a nested function named like its enclosing one
+called itself forever. A sibling called ahead of its def was not
+renamed and fell through to a module-level function of the same name
+(108 instead of 8). The capture check also excused every free name a
+module global carried: under `n = 1`, a nested function reading the
+enclosing function's local `n` read the global (2 instead of 6, all
+three planes; the interpreter was right). The pass now walks a chain
+of lexical scopes: each function registers the nested defs it declares
+before its body is rewritten, names are mangled per enclosing function
+(`outer__a__b`), and a free name bound anywhere up the chain is a
+capture, whatever else it is at module level. A nested def declared
+twice in one function and a lifted name colliding with a module-level
+name are refused; a class defined inside a function names the reason
+instead of failing later with "call to unknown function". Comprehension
+and loop targets are bindings, never rewritten to a funcref. Corpus IR
+is byte-identical (no corpus file nests deeper than one level). New
+pin selfhost/nested_scope.si: ir 36/36, ll 35/35.
+
+A nested def referenced as a value compiles. The three funcref
+lookups consulted the dynamic-ABI function table only, so every
+annotated nested def was refused with "funcref to unknown function"
+- an unannotated lambda happened to pass. They resolve like a module
+function named as a value (static targets ride as their PObj-ABI
+thunk). The self-hosted and Rust front ends parse a zero-parameter
+lambda (`f = lambda: 7`), which used to be a parse error there while
+the python front end accepted it.
+
+The Rust converter no longer lets a function-local registration leak
+into the module registries. A list, dict or object local (or an object
+parameter) named like a module global of another kind was registered in
+the module-level name tables while its function was converted, and
+every later reader of the global took the local's kind: under `g = 1`,
+a function with a local `g = [1, 2]` made the next function's `g + 1`
+load a list header where the int is (the generated program
+segfaulted; the python and self-hosted planes were right). The module
+registries are saved at function entry and restored at its exit.
+
+tests/test_scope_audit.py follows the shared scope-entry helper again:
+eb4ea95 moved the drop of rebound names into
+_forget_module_bindings and left the source-level audit looking for it
+inside the generators (red from eb4ea95 to 19b9d16).
+
 reference/diff_harness.py names the function for a differing .ll file:
 the enclosing function, its line, how many lines differ, and whether
 the texts are the same once anonymous slot numbers are ignored (one

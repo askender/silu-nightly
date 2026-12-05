@@ -3,17 +3,24 @@
 Both front ends (silu/ir_generator.py and selfhost/silu_fe.si) run this
 pass over the finished module IR:
 
-- a nested ``def`` lifts to module level under a path-mangled name
-  (``Class__outer__inner`` / ``outer__inner``)
+- a nested ``def`` lifts to module level under a path-mangled name - one
+  segment per enclosing function (``Class__outer__inner``, and
+  ``outer__a__b`` for ``b`` inside ``a`` inside ``outer``) - so two
+  functions may share a source name as long as they are not declared
+  twice in one function; a ``lambda`` becomes a hoisted one-statement
+  function named ``<enclosing>__L<n>`` and the lambda expression itself
+  becomes a ``("funcref", name)`` node (a function reference as a value)
 - nested functions never capture enclosing locals - referencing one is an
-  error (pass it as a parameter instead); the single sanctioned binding
-  is ``self``: a hoisted function that touches ``self`` directly or by
-  calling one that does gets ``self`` prepended (annotated with the
-  class), and every call site in the group passes ``self`` along
-- a ``lambda`` becomes a hoisted one-statement function; the lambda
-  expression itself becomes a ``("funcref", name)`` node (a function
-  reference as a value)
-- direct calls to hoisted names are rewritten to the mangled names
+  error (pass it as a parameter instead), also when a module global
+  happens to carry the same name: the name means the enclosing
+  function's local, which a module-level function cannot see. The single
+  sanctioned binding is ``self``: a hoisted function that touches
+  ``self`` directly or by calling one that does gets ``self`` prepended
+  (annotated with the class), and every call site in the group passes
+  ``self`` along
+- direct calls to hoisted names are rewritten to the mangled names; the
+  nested defs of a function are all known before its body is walked, so
+  a sibling may be called ahead of its def
 
 The pass is pure tree rewriting: backends only ever see module-level
 func_defs, plain direct calls, and funcref nodes.
@@ -38,7 +45,8 @@ _BUILTIN_NAMES = {
 
 
 class HoistError(Exception):
-    """A nested function captures locals or a lambda needs self."""
+    """A nested function captures locals, repeats a name, or a lambda
+    needs self."""
 
 
 def _is_node(x):
@@ -78,51 +86,97 @@ def _calls_one_of(node, names):
     return any(_calls_one_of(c, names) for c in node if isinstance(c, (list, tuple)))
 
 
-def _collect_locals(node, out):
-    """Names assigned within a function body: assign/ann_assign/
-    aug_assign targets (bare strings), for-loop targets, and nested
-    def names. These are the function's own locals, never captures."""
+def _stmt_lists(st):
+    """The statement lists directly inside one statement: the bodies of
+    if/while/for/with and of every match case. Never those of a nested
+    def, which belong to the function it declares."""
+    if not _is_node(st):
+        return []
+    op = st[0]
+    if op == "if" and len(st) >= 4:
+        return [st[2], st[3]]
+    if op == "while" and len(st) >= 3:
+        return [st[2]] + ([st[3]] if len(st) > 3 else [])
+    if op == "for" and len(st) >= 4:
+        return [st[3]] + ([st[4]] if len(st) > 4 else [])
+    if op == "with" and len(st) >= 3:
+        return [st[2]]
+    if op == "match" and len(st) >= 3 and isinstance(st[2], (list, tuple)):
+        return [c[3] for c in st[2] if _is_node(c) and len(c) > 3]
+    return []
+
+
+def _target_names(target, out):
+    """Names an assignment, loop or ``with ... as`` target binds."""
+    if isinstance(target, str):
+        out.add(target)
+        return
+    if not _is_node(target):
+        return
+    if target[0] == "name" and len(target) >= 2 and isinstance(target[1], str):
+        out.add(target[1])
+    elif target[0] in ("tuple", "tuple_unpack"):
+        for part in target[1] if isinstance(target[1], (list, tuple)) else ():
+            _target_names(part, out)
+
+
+def _pattern_names(pattern, out):
+    """Names a match pattern captures (`case [p, q]`, `case Pt(x=dx)`):
+    every ("match_as", _, name) in it."""
+    if not isinstance(pattern, (list, tuple)):
+        return
+    if (
+        _is_node(pattern)
+        and pattern[0] == "match_as"
+        and len(pattern) >= 3
+        and isinstance(pattern[2], str)
+    ):
+        out.add(pattern[2])
+    for child in pattern:
+        if isinstance(child, (list, tuple)):
+            _pattern_names(child, out)
+
+
+def _collect_assigned_names(stmts, sink):
+    """Names the function binds anywhere in its own (function-wide)
+    scope: assignment, loop and ``with ... as`` targets, match captures.
+    Comprehension targets are not among them - Python scopes those to
+    the comprehension, which _rec tracks lexically."""
+    for st in stmts if isinstance(stmts, (list, tuple)) else []:
+        if not _is_node(st):
+            continue
+        op = st[0]
+        if op in ("assign", "ann_assign", "aug_assign"):
+            _target_names(st[1], sink)
+        elif op == "tuple_assign":
+            for target in st[1] if isinstance(st[1], (list, tuple)) else ():
+                _target_names(target, sink)
+        elif op == "for":
+            _target_names(st[1], sink)
+        elif op == "with" and isinstance(st[1], (list, tuple)):
+            for item in st[1]:
+                if isinstance(item, (list, tuple)) and len(item) >= 2:
+                    _target_names(item[1], sink)
+        elif op == "match" and isinstance(st[2], (list, tuple)):
+            for case in st[2]:
+                if _is_node(case) and len(case) >= 2:
+                    _pattern_names(case[1], sink)
+        for lst in _stmt_lists(st):
+            _collect_assigned_names(lst, sink)
+
+
+def _comprehension_names(node, out):
+    """Comprehension targets in a function body: bound where they stand,
+    so never a free name of the function owning the comprehension."""
     if not isinstance(node, (list, tuple)):
         return
-    if len(node) >= 2 and isinstance(node[0], str):
-        op = node[0]
-        if op in ("assign", "ann_assign", "aug_assign") and isinstance(node[1], str):
-            out.add(node[1])
-        elif op == "tuple_assign" and len(node) >= 2:
-            for target in node[1]:
-                if isinstance(target, str):
-                    out.add(target)
-                elif (
-                    isinstance(target, (list, tuple))
-                    and len(target) >= 2
-                    and target[0] == "name"
-                    and isinstance(target[1], str)
-                ):
-                    out.add(target[1])
-        elif op in ("for", "c_for") and len(node) >= 4:
-            target = node[1]
-            if isinstance(target, str):
-                out.add(target)
-            elif (
-                isinstance(target, (list, tuple))
-                and len(target) == 2
-                and target[0] == "name"
-                and isinstance(target[1], str)
-            ):
-                out.add(target[1])
-            elif (
-                isinstance(target, (list, tuple))
-                and len(target) >= 2
-                and target[0] == "tuple_unpack"
-            ):
-                for name in target[1]:
-                    out.add(name)
-        elif op == "func_def":
-            out.add(node[1])
-            return
-    for c in node:
-        if isinstance(c, (list, tuple)):
-            _collect_locals(c, out)
+    if _is_node(node) and node[0] in ("list_comp", "set_comp", "dict_comp"):
+        for gen in node[2] if isinstance(node[2], (list, tuple)) else ():
+            if isinstance(gen, (list, tuple)) and gen:
+                _target_names(gen[0], out)
+    for child in node:
+        if isinstance(child, (list, tuple)):
+            _comprehension_names(child, out)
 
 
 def _free_names(node, out):
@@ -141,57 +195,96 @@ def _free_names(node, out):
             _free_names(c, out)
 
 
-def _collect_assigned_names(stmts, sink):
-    """Names the function body itself binds (assignments, for targets,
-    ann/aug assigns). A nested def's name can be shadowed by such a
-    local - uses after the rebinding read the local slot, not the
-    hoisted function."""
-    for st in stmts if isinstance(stmts, (list, tuple)) else []:
-        if not isinstance(st, (list, tuple)) or not st:
-            continue
-        op = st[0]
-        if op in ("assign", "ann_assign", "aug_assign"):
-            if isinstance(st[1], str):
-                sink.add(st[1])
-            elif (
-                isinstance(st[1], (list, tuple))
-                and len(st[1]) >= 2
-                and st[1][0] == "name"
-            ):
-                sink.add(st[1][1])
-        elif op == "for" and len(st) >= 2:
-            t = st[1]
-            if isinstance(t, str):
-                sink.add(t)
-            elif (
-                isinstance(t, (list, tuple))
-                and len(t) >= 2
-                and t[0] == "name"
-            ):
-                sink.add(t[1])
-            _collect_locals(st[3] if len(st) > 3 else [], sink)
-        elif op == "if" and len(st) >= 4:
-            _collect_locals(st[2], sink)
-            _collect_locals(st[3], sink)
-        elif op == "while" and len(st) >= 3:
-            _collect_locals(st[2], sink)
+def _bound_names(params, body):
+    """Everything a function binds: its parameters and every name its
+    body assigns, loops over, opens with or captures in a match."""
+    bound = set(params) if isinstance(params, (list, tuple)) else set()
+    _collect_assigned_names(body, bound)
+    return bound
+
+
+class _Scope:
+    """One function's view while its body is rewritten.
+
+    ``mangled`` prefixes the nested defs declared here and ``renames``
+    maps their source names to it - all of them, before the body is
+    walked. ``bound`` is what the function itself binds and ``outer`` the
+    same for every enclosing function: a free name of a nested function
+    that is in ``outer`` is a capture, whatever else it is at module
+    level.
+    """
+
+    def __init__(self, mangled, bound, outer):
+        self.mangled = mangled
+        self.bound = bound
+        self.outer = outer
+        self.renames = {}
 
 
 class _Group:
     """One outer function's hoisting context."""
 
-    def __init__(self, prefix, cls_name, is_method, global_names):
+    def __init__(self, prefix, cls_name, is_method, global_names, taken):
         self.prefix = prefix
         self.cls_name = cls_name
         self.is_method = is_method
-        self.globals = global_names
-        self.renames = {}      # source name -> mangled
-        self.hoisted = []      # module-level func_def nodes
+        self.global_names = global_names
+        self.taken = taken          # mangled names used anywhere in the module
+        self.hoisted = []           # module-level func_def nodes
+        self.outers = []            # per hoisted node: the _Scope.outer it was given
         self.counter = 0
 
-    def fresh(self, base):
-        self.counter += 1
-        return "%s__%s%d" % (self.prefix, base, self.counter)
+
+def _unique(group, mangled):
+    """A hoisted function shares the module's name space: a name a
+    module-level def, class or global already uses would be defined
+    twice."""
+    if mangled in group.global_names or mangled in group.taken:
+        raise HoistError(
+            "nested function name '%s' collides with a module-level name "
+            "after mangling; rename the function or its enclosing function"
+            % mangled
+        )
+    group.taken.add(mangled)
+
+
+def _declare(stmts, scope, group):
+    """Register the nested defs a function declares, before its body is
+    walked: a sibling may be called ahead of its def. A name declared
+    twice in one function is refused - a call between the two defs means
+    the first function, one after them the second, and no single
+    module-level name stands for both."""
+    for st in stmts if isinstance(stmts, (list, tuple)) else []:
+        if not _is_node(st):
+            continue
+        if st[0] == "class_def":
+            # its methods would be nested defs of this function; no
+            # backend has a local class
+            raise HoistError(
+                "class '%s' is defined inside a function, which is not "
+                "supported; define it at module level" % st[1]
+            )
+        if st[0] == "func_def":
+            name = st[1]
+            if name in scope.renames:
+                raise HoistError(
+                    "nested function '%s' is defined twice in the same "
+                    "function; give each definition its own name" % name
+                )
+            mangled = "%s__%s" % (scope.mangled, name)
+            _unique(group, mangled)
+            scope.renames[name] = mangled
+        for lst in _stmt_lists(st):
+            _declare(lst, scope, group)
+
+
+def _lookup(scopes, name):
+    """The mangled name of the nested def `name`, innermost function
+    first: `b` inside `a` is a's `b`, never a sibling's."""
+    for scope in reversed(scopes):
+        if name in scope.renames:
+            return scope.renames[name]
+    return None
 
 
 def hoist_module(module):
@@ -203,11 +296,12 @@ def hoist_module(module):
         elif _is_node(stmt) and stmt[0] in ("assign", "ann_assign") and isinstance(stmt[1], str):
             global_names.add(stmt[1])
 
+    taken = set()
     out = []
     for stmt in module[1]:
         if _is_node(stmt) and stmt[0] == "func_def":
             extra = []
-            out.append(_hoist_def(stmt, None, False, global_names, extra))
+            out.append(_hoist_def(stmt, None, False, global_names, taken, extra))
             out.extend(extra)  # right after the parent: registration order
         elif _is_node(stmt) and stmt[0] == "class_def":
             cls = stmt[1]
@@ -216,7 +310,7 @@ def hoist_module(module):
             for m in stmt[3]:
                 if _is_node(m) and m[0] == "func_def":
                     is_method = len(m[2]) > 0 and m[2][0] == "self"
-                    body.append(_hoist_def(m, cls, is_method, global_names, extra))
+                    body.append(_hoist_def(m, cls, is_method, global_names, taken, extra))
                 else:
                     body.append(m)
             out.append((stmt[0], stmt[1], stmt[2], tuple(body)))
@@ -226,18 +320,13 @@ def hoist_module(module):
     return (module[0], tuple(out))
 
 
-def _hoist_def(func_def, cls_name, is_method, global_names, extra):
+def _hoist_def(func_def, cls_name, is_method, global_names, taken, extra):
     """Hoist one (possibly method) def; append results to extra."""
     prefix = ("%s__%s" % (cls_name, func_def[1])) if cls_name else func_def[1]
-    group = _Group(prefix, cls_name, is_method, global_names)
-
-    _name, _params, body, _annos, _ret = (
-        func_def[1], func_def[2], func_def[3], func_def[4],
-        func_def[5] if len(func_def) > 5 else None,
-    )
-    group.locals = set()
-    _collect_assigned_names(body, group.locals)
-    new_body = _rec(body, group)
+    group = _Group(prefix, cls_name, is_method, global_names, taken)
+    top = _Scope(prefix, _bound_names(func_def[2], func_def[3]), set())
+    _declare(func_def[3], top, group)
+    new_body = _rec(func_def[3], [top], set(), group)
 
     # transitive self-need fixpoint over the whole group
     needs = {}
@@ -256,7 +345,7 @@ def _hoist_def(func_def, cls_name, is_method, global_names, extra):
     needing = {m for m, v in needs.items() if v}
 
     final = []
-    for h in group.hoisted:
+    for h, outer in zip(group.hoisted, group.outers):
         mangled = h[1]
         body2 = _insert_self_calls(h[3], needing) if mangled in needing else h[3]
         if mangled in needing:
@@ -268,22 +357,23 @@ def _hoist_def(func_def, cls_name, is_method, global_names, extra):
                 (cls_anno,) + tuple(h[4]),
                 h[5] if len(h) > 5 else None,
             )
-        else:
-            h = h[0:3] + (body2,) + h[4:]
         # capture check: free names must be globals, params, the
         # function's own locals, self, or sibling hoisted names within
-        # the same group (calls already renamed to mangled names)
-        own_locals = set()
-        _collect_locals(h[3], own_locals)
-        bound = set(h[2]) | own_locals | {"self"} | {g[1] for g in group.hoisted}
+        # the same group (calls already renamed to mangled names). A
+        # name of an enclosing function is a capture even when a module
+        # global shares it: in the source it means the enclosing local
+        bound = _bound_names(h[2], h[3])
+        _comprehension_names(h[3], bound)
+        bound |= {"self"} | {g[1] for g in group.hoisted}
         free = set()
         _free_names(h[3], free)
-        bad = free - bound - global_names
+        unbound = free - bound
+        bad = sorted(unbound & outer) or sorted(unbound - group.global_names)
         if bad:
             raise HoistError(
                 "nested function '%s' captures enclosing variable(s) "
                 "%s; pass them as parameters (Rust nested-item "
-                "semantics: no captures)" % (mangled, sorted(bad))
+                "semantics: no captures)" % (mangled, bad)
             )
         final.append(h)
 
@@ -293,76 +383,98 @@ def _hoist_def(func_def, cls_name, is_method, global_names, extra):
     return func_def[0:3] + (new_body,) + func_def[4:]
 
 
-def _rec(node, group):
+def _rec(node, scopes, comp, group):
     """Rewrite one statement list / expression tree in place.
 
     A tuple with a string head is an IR node; any other list/tuple is a
     statement/argument sequence (rebuilt, Nones from extracted defs
-    dropped)."""
+    dropped). `scopes` is the chain of enclosing function scopes
+    (innermost last) and `comp` the comprehension targets in lexical
+    effect at this point."""
     if isinstance(node, (list, tuple)):
         if len(node) > 0 and isinstance(node[0], str):
             pass  # IR node - fall through to the opcode dispatch below
         else:
             items = []
             for x in node:
-                r = _rec(x, group)
+                r = _rec(x, scopes, comp, group)
                 if r is not None:
                     items.append(r)
             return tuple(items) if isinstance(node, tuple) else items
     if not _is_node(node):
         return node
     op = node[0]
+    scope = scopes[-1]
 
     if op == "func_def":
-        # nested def: hoist (its own body is rewritten in the same group)
-        mangled = "%s__%s" % (group.prefix, node[1])
-        group.renames[node[1]] = mangled
-        body = _rec(node[3], group)
+        # nested def: hoist under the name its scope declared for it
+        mangled = scope.renames[node[1]]
+        inner = _Scope(
+            mangled, _bound_names(node[2], node[3]),
+            scope.outer | scope.bound | comp,
+        )
+        _declare(node[3], inner, group)
+        body = _rec(node[3], scopes + [inner], set(), group)
         group.hoisted.append(
             ("func_def", mangled, node[2], body, node[4],
              node[5] if len(node) > 5 else None)
         )
+        group.outers.append(inner.outer)
         return None  # removed from the enclosing statement list
 
     if op == "lambda":
-        mangled = group.fresh("L")
+        group.counter += 1
+        mangled = "%s__L%d" % (scope.mangled, group.counter)
+        _unique(group, mangled)
         if _mentions_name(node[2], "self"):
             raise HoistError(
                 "lambda capturing 'self' is not supported; use a nested def"
             )
-        body = _rec(node[2], group)
+        inner = _Scope(
+            mangled, set(node[1]),
+            scope.outer | scope.bound | comp,
+        )
+        lbody = _rec(node[2], scopes + [inner], set(), group)
         group.hoisted.append(
-            ("func_def", mangled, node[1], (("return", body),),
+            ("func_def", mangled, node[1], (("return", lbody),),
              tuple(None for _ in node[1]), None)
         )
+        group.outers.append(inner.outer)
         return ("funcref", mangled)
 
-    if (
-        op == "call"
-        and isinstance(node[1], (list, tuple))
-        and len(node[1]) == 2
-        and node[1][0] == "name"
-        and node[1][1] in group.renames
-    ):
-        mangled = group.renames[node[1][1]]
-        args = tuple(_rec(a, group) for a in node[2])
-        return ("call", ("name", mangled), args, node[3])
+    if op in ("list_comp", "set_comp", "dict_comp"):
+        # a target is bound, not read: it stays as written and joins the
+        # names in lexical effect for what follows it (the iterable of a
+        # later generator sees the earlier targets, the ifs their own)
+        seen = set(comp)
+        gens = []
+        for gen in node[2] if isinstance(node[2], (list, tuple)) else ():
+            iterv = _rec(gen[1], scopes, seen, group)
+            names = set(seen)
+            _target_names(gen[0], names)
+            conds = gen[2] if len(gen) > 2 and isinstance(gen[2], (list, tuple)) else ()
+            ifs = tuple(_rec(c, scopes, names, group) for c in conds)
+            gens.append((gen[0], iterv, ifs))
+            seen = names
+        return (op, _rec(node[1], scopes, seen, group), tuple(gens))
 
-    if (
-        op == "name"
-        and isinstance(node[1], str)
-        and node[1] in group.renames
-    ):
+    if op == "call" and _is_node(node[1]) and node[1][0] == "name":
+        mangled = _lookup(scopes, node[1][1])
+        if mangled is not None:
+            args = tuple(_rec(a, scopes, comp, group) for a in node[2])
+            return ("call", ("name", mangled), args, node[3])
+
+    if op == "name" and isinstance(node[1], str):
         # a hoisted function referenced as a VALUE (passed as an
         # argument): point at the mangled name; the typed backend
-        # resolves funcref values statically. A name the body ALSO
-        # assigns is a local that shadows the function - uses read
-        # the local slot, never the funcref
-        if node[1] in getattr(group, "locals", ()):
-            return node
-        return ("funcref", group.renames[node[1]])
+        # resolves funcref values statically. A name the function ALSO
+        # binds is a local that shadows the nested def - uses read the
+        # local slot, never the funcref
+        mangled = _lookup(scopes, node[1])
+        if mangled is not None and node[1] not in scope.bound:
+            return ("funcref", mangled)
 
-    return tuple(_rec(x, group) for x in node)
+    return tuple(_rec(x, scopes, comp, group) for x in node)
 
 
 def _insert_self_calls(body, needing):

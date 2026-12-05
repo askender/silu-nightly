@@ -115,6 +115,82 @@ PROGRAMS = [
         "print(C(4).n + md())\n",
         "46\n",
     ),
+    # two siblings each declare an inner function of the same name (both
+    # were lifted to ONE module-level name: 4 instead of 3)
+    (
+        "def outer() -> int:\n"
+        "    def a() -> int:\n"
+        "        def b() -> int:\n"
+        "            return 1\n"
+        "        return b()\n"
+        "    def c() -> int:\n"
+        "        def b() -> int:\n"
+        "            return 2\n"
+        "        return b()\n"
+        "    return a() + c()\n\n"
+        "print(outer())\n",
+        "3\n",
+    ),
+    # a nested function named like the one enclosing it (both landed on
+    # one name: the inner call recursed into itself, forever)
+    (
+        "def a() -> int:\n"
+        "    def a() -> int:\n"
+        "        return 1\n"
+        "    return a()\n\n"
+        "print(a())\n",
+        "1\n",
+    ),
+    # a sibling nested function called ahead of its def, under a
+    # module-level function of the same name (the call reached the
+    # module function: 108)
+    (
+        "def b() -> int:\n"
+        "    return 100\n\n"
+        "def outer() -> int:\n"
+        "    def first() -> int:\n"
+        "        return b() + second()\n"
+        "    def second() -> int:\n"
+        "        return 7\n"
+        "    def b() -> int:\n"
+        "        return 1\n"
+        "    return first()\n\n"
+        "print(outer())\n",
+        "8\n",
+    ),
+    # a sibling's own local of a global's name hides nothing
+    (
+        "n = 1\n\n"
+        "def outer() -> int:\n"
+        "    def a() -> int:\n"
+        "        n = 5\n"
+        "        return n\n"
+        "    def reads_the_global() -> int:\n"
+        "        return n\n"
+        "    return a() + reads_the_global()\n\n"
+        "print(outer(), n)\n",
+        "6 1\n",
+    ),
+    # a nested def as a value: an annotated one was refused ("funcref to
+    # unknown function" - only the unannotated lambda happened to work)
+    (
+        "def outer() -> int:\n"
+        "    def b() -> int:\n"
+        "        return 1\n"
+        "    f = b\n"
+        "    return f()\n\n"
+        "print(outer())\n",
+        "1\n",
+    ),
+    # a lambda without parameters (the self-hosted and Rust front ends
+    # refused to parse it)
+    (
+        "def outer() -> int:\n"
+        "    f = lambda: 7\n"
+        "    return f()\n\n"
+        "print(outer())\n",
+        "7\n",
+    ),
     # nested def referring only to module globals (no capture)
     (
         "K: int = 10\n\n"

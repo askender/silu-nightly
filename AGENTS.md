@@ -68,10 +68,10 @@ tools/gates.sh --no-pytest --wasm            # 再加 wasm 层（约 2 分钟）
                                              #   wat2wasm、~/wasi-sdk，缺了明确报 SKIP
 python3 tools/regen_rust_prefix.py            # 改运行时发射器后重生成 rs 前缀快照（--check 只校验）
 export PATH="$HOME/.cargo/bin:$PATH"        # cargo 常不在默认 PATH
-$PY312 reference/diff_harness.py ir fe rustfe    # 前端 IR 平面，35/35
-$PY312 reference/diff_harness.py ir fe pyir      # 自举前端 vs Python 前端，35/35
-$PY312 reference/diff_harness.py ll conv rustconv # 完整 .ll 平面，34/34
-$PY312 reference/diff_harness.py ll conv pyll     # 自举转换器 vs Python 转换器，34/34
+$PY312 reference/diff_harness.py ir fe rustfe    # 前端 IR 平面，36/36
+$PY312 reference/diff_harness.py ir fe pyir      # 自举前端 vs Python 前端，36/36
+$PY312 reference/diff_harness.py ll conv rustconv # 完整 .ll 平面，35/35
+$PY312 reference/diff_harness.py ll conv pyll     # 自举转换器 vs Python 转换器，35/35
 $PY312 -m pytest tests/test_asan_runtime.py -q   # 内存安全门禁（真 ASan，约 1 分钟）
 $PY312 -m pytest tests/test_asan_compiler.py -q  # 编译器自身跑真 ASan（慢层，约 3 分钟）
 $PY312 tools/probe_battery.py                 # 探针电池：265 个真 Python 程序 × 6 平面对拍
@@ -92,9 +92,44 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
 ——门禁不会再跑在陈旧二进制上。**lint 属于门禁**：`tests/test_lint.py`
 跑的就是 CI 的那条 ruff 命令，pytest 全绿即蕴含 ruff 干净。
 
-## 当前状态锚点（2026-12-05 核对）
+## 当前状态锚点（2026-12-06 核对）
 
-- **作用域：函数局部量不继承模块全局（2026-12-05，STATUS §四首条）**：
+- **嵌套函数按词法作用域链提升 + Rust 神谕注册表跨函数污染（2026-12-06，
+  STATUS §四首条）**：提升 pass（`silu/nested_hoist.py` 及 `silu_fe.si`、
+  `main.rs` 两个孪生）过去把一个外层函数里的**所有**嵌套函数都命名为
+  `<外层>__<名字>`：两个并列嵌套函数各有内层 `b` 时撞成同一个
+  `outer__b`（后者覆盖前者：`a() + c()` 答 4 应 3，pybuild/siluc1 静默；
+  Rust 平面 clang 重复定义）；与外层同名的嵌套函数调用到自己（死循环）；
+  先调用后定义的兄弟函数没被改名，落到同名模块级函数（108 应 8）；捕获
+  判定对"恰有同名模块全局"的自由名一律放行 → 嵌套函数静默读成全局
+  （`n = 1` 下读外层局部 `n`：得 2 应 6，三个编译平面同错，解释器对）。
+  现按作用域链工作：每个函数先登记自己声明的嵌套函数再改写、名字按
+  外层链逐级拼接（`outer__a__b`）、沿外层链任何一层绑定的名字都算
+  捕获。同一函数里同名嵌套函数定义两次、提升名与模块级名字相撞、
+  函数内定义类——一律响亮拒绝。**语料 IR 逐字节不变**（语料没有两层
+  以上嵌套）；新钉板 `selfhost/nested_scope.si`（ir 36/36、ll 35/35）。
+  连带：① `funcref` 节点三处解析只查动态 ABI 函数表 → 带注解的嵌套
+  函数作为值被拒 "funcref to unknown function"（无注解 lambda 恰好
+  能用），改为与"模块函数名作为值"同一规则（静态目标走 PObj-ABI
+  thunk）；② 自举/Rust 前端不认零参 lambda（`f = lambda: 7`）——已补；
+  ③ **Rust 神谕跨函数注册表污染**：函数内登记 list/dict/pyobj 局部量
+  或对象形参时也推进**模块级**注册表，下一个函数读同名全局时按被污染
+  的种类取值——`g = 1` 下某函数有局部 `g = [1, 2]`，其后任何函数的
+  `g + 1` 都把 int 当 list 头 load（生成的程序段错误；pybuild/siluc1
+  正确；不需要嵌套函数即可触达）→ `convert_func` 入口快照、出口恢复
+  模块级名字注册表（`ModuleNames`），7 个 CRASH 形状转为 MATCH；
+  ④ 修主树 HEAD 的红测试 `test_generators_drop_rebound_inherited_entries`
+  （eb4ea95 把弹出逻辑收进 `_forget_module_bindings` 后源码级审计没
+  跟上，红到 19b9d16）。**教训**：(a) "同名即同一个"的扁平改名表在
+  有任何嵌套结构时都会撞——改名必须带词法作用域；(b) 判"是不是捕获"
+  看的是外层链有没有绑定，不能看模块里有没有同名全局；(c) 神谕里
+  凡是"函数内也往模块表里 push"的注册表都要在函数边界恢复——
+  `retain(is_declared)` 挡不住与已声明全局同名的局部量；(d) 全量
+  gates 的 pytest 层没跑完就没有结论：主树 6ca462c 的那次后台运行
+  在会话中断时被终止，红测试因此多活了三个提交。**rs 神谕字母表
+  缺口**（一律 bail）：带嵌套函数的方法（method base type）、funcref
+  表达式、bool/set 局部量、函数内 `pass`。
+- **作用域：函数局部量不继承模块全局（2026-12-05，STATUS §四）**：
   Python 平面在函数入口只弹出"重新绑定名字"的实例种类，保留标量种类
   → 局部量沿用模块全局的表示：`n = 1` 下的函数局部 `n = "x"` 使
   `len(n)` 得 **0**（静默错答案，pybuild/siluc/siluc1 同错）、`n = 2.5`
@@ -564,6 +599,30 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   "赋值过且无局部槽"的名字走 auto-decl 臂——新增"造全局"的特例臂
   （Json 元素、list[str] 字面量、`w = vocab[k]`）时必须带 IN_FN 分支。
   钉板 `selfhost/scope_shadow.si`。
+- **嵌套函数按词法作用域链提升**（`silu/nested_hoist.py`，孪生在
+  `silu_fe.si` 的 hoist 段与 `main.rs` 的 hoist 段，三处同形）：每个
+  函数作用域 = `[mangled, bound, outer, ren_src, ren_dst]`——`ren_*`
+  是它自己声明的嵌套函数（**进函数体先登记完再改写**，兄弟函数可以
+  先调用后定义），`bound` 是它自己绑定的名字（参数、赋值/循环/with
+  目标、match 捕获；**不含**推导式目标），`outer` 是外层各函数
+  `bound` 之并（加上此刻在词法作用内的推导式目标）。名字 =
+  `父作用域 mangled + "__" + 源名`（`outer__a__b`；lambda 为
+  `…__L<n>`，计数器按组）。自由名若是嵌套函数自己的（参数、绑定、
+  推导式目标、self、本组提升名）则无事；否则只要落在 `outer` 里就是
+  捕获——**与模块里有没有同名全局无关**；再不然必须是模块全局。
+  推导式/循环目标节点是绑定不是读取，不改写成 funcref。同一函数里
+  同名嵌套函数定义两次、提升名与模块级名字相撞、函数内定义类——
+  HoistError。新增"绑定名字"的语句种类（新的目标语法、新的捕获式
+  模式）要同时进 `_target_names`/`_pattern_names`/`_stmt_lists`
+  三个收集器与两个孪生。钉板 `selfhost/nested_scope.si`、单测
+  `tests/test_nested_hoist.py`。
+- **Rust 神谕的模块级名字注册表在函数边界恢复**：
+  `STR/LST/DCT/JSON/F/PY_SLOTS`、`DCT_KEYS/VALS`、`GLOBAL_TY`、
+  `LST_ELEM` 在函数内也会被 push（读的一方靠 `has_fn_slot` 挡），
+  `convert_func` 入口 `module_names()` 快照、出口
+  `restore_module_names`。新增"按名字登记种类"的模块级表必须加进
+  这两个函数，否则下一个函数会按上一个函数局部量的种类读同名全局
+  （探针族 `/tmp/augidx/scope/poison/gen.py`，23 个形状）。
 - **增强赋值目标在前**：`obj[k] op= v` 的发射顺序固定为 obj → key →
   当前值（含判界/缺键检查——越界、缺键在右值之前触发）→ 右值 →
   运算 → 存储；`_conv_aug_assign` 的五个下标臂各自在当前值之后才转换
@@ -595,6 +654,16 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
 ## 已知坑
 
 - `cargo` 不在默认 PATH（见上 export）。
+- **源码级审计测试要跟着重构走**：`tests/test_scope_audit.py`、
+  `tests/test_ir_invariants.py` 按文本/AST 找具体的调用点——eb4ea95
+  把两个生成器的弹出逻辑收进 `_forget_module_bindings` 后它红了三个
+  提交才被发现。重构被审计的代码时，同一提交里跑这两个文件。
+- **rs 神谕不支持带嵌套函数的方法**（`method base type` bail）：方法 +
+  嵌套函数的形状留在 `tests/test_nested_defs.py`（六后端，不含 Rust），
+  别放进语料钉板或 `MATCH_CPYTHON` 语义钉。
+- **`silu_fe.si` 自己要过 Rust 神谕**：新写的前端代码别把属性表达式
+  （`g.globals`）直接当 `list[str]` 形参的实参（`call list arg` bail）
+  ——用参数逐层传递。
 - 仓库根有不少历史遗留实验文件（`.attic/`、`aok*/`、`c_for*` 等），
   与当前链路无关，不要试图"清理"它们。
 - CLAUDE.md 描述的是早期纯解释器时代，已过时；以本文件为准。

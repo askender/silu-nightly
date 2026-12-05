@@ -580,12 +580,12 @@ class TypedCallMixin:
             # indirect call through a funcref local: resolve the
             # target statically (the slot itself is never read)
             mangled = self._funcref_var[func_name]
-            fn = self.functions.get(mangled)
+            static = self.static_funcs.get(mangled)
+            fn = static[2] if static is not None else self.functions.get(mangled)
             if fn is None:
                 raise NameError(
                     f"funcref to unknown function '{mangled}'"
                 )
-            static = self.static_funcs.get(mangled)
             if static is not None:
                 param_kinds, ret_kind = static[0], static[1]
             else:

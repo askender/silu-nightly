@@ -24,6 +24,7 @@ PROGRAMS = sorted(glob.glob(f"{REPO}/benchmarks/*.si")) + [
     f"{REPO}/selfhost/comp_unpack.si",
     f"{REPO}/selfhost/aug_order.si",
     f"{REPO}/selfhost/scope_shadow.si",
+    f"{REPO}/selfhost/nested_scope.si",
 ]
 
 # IEEE-754 boundary doubles: every special class plus seeded random bit

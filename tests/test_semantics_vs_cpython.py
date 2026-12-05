@@ -541,6 +541,43 @@ MATCH_CPYTHON = [
     ("parameter_shadows_global",
      "n = 5\ndef f(n: int) -> int:\n    n = n + 1\n    return n\n"
      "print(f(1), n)\n"),
+    # --- nested functions: every one was lifted to ONE name per outer
+    # function, so two inner functions of the same name collided (the
+    # second definition won: 4 instead of 3) and a nested function named
+    # like its enclosing one recursed into itself forever
+    ("nested_siblings_share_an_inner_name",
+    "def outer() -> int:\n"
+    "    def a() -> int:\n"
+    "        def b() -> int:\n"
+    "            return 1\n"
+    "        return b()\n"
+    "    def c() -> int:\n"
+    "        def b() -> int:\n"
+    "            return 2\n"
+    "        return b()\n"
+    "    return a() + c()\n\n"
+     "print(outer())\n"),
+    ("nested_named_like_its_enclosing_function",
+     "def a() -> int:\n    def a() -> int:\n        return 1\n"
+     "    return a()\n\nprint(a())\n"),
+    # a sibling called ahead of its def was not renamed: the call fell
+    # through to a module-level function of the same name (108 vs 8)
+    ("nested_sibling_called_ahead_of_its_def",
+     "def b() -> int:\n    return 100\n\n"
+     "def outer() -> int:\n    def first() -> int:\n"
+     "        return b() + second()\n    def second() -> int:\n"
+     "        return 7\n    def b() -> int:\n        return 1\n"
+     "    return first()\n\nprint(outer())\n"),
+    # a sibling's own local of a global's name hides nothing
+    ("nested_sibling_local_leaves_the_global_alone",
+     "n = 1\n\ndef outer() -> int:\n    def a() -> int:\n        n = 5\n"
+     "        return n\n    def reads_the_global() -> int:\n"
+     "        return n\n    return a() + reads_the_global()\n\n"
+     "print(outer(), n)\n"),
+    ("nested_def_is_the_only_statement_of_a_loop_body",
+     "def outer() -> int:\n    for x in [1, 2]:\n"
+     "        def constant() -> int:\n            return 7\n"
+     "    return constant()\n\nprint(outer())\n"),
 ]
 
 # CPython has no implicit record constructor, so these Silu programs are
@@ -790,6 +827,26 @@ MUST_REJECT = [
     ("aug_assign_reads_local_before_its_assignment",
      "n = 1\ndef f() -> int:\n    n = n + 1\n    return n\nprint(f(), n)\n",
      "is read before it is assigned"),
+    # --- a nested function that reads a binding of the function around
+    # it must be refused also when a module global carries the same
+    # name: the lifted function used to read the global (2 instead of 6)
+    ("nested_function_captures_under_a_global_name",
+     "n = 1\ndef outer(k: int) -> int:\n    n = k\n"
+     "    def inner() -> int:\n        return n + 1\n    return inner()\n"
+     "print(outer(5), n)\n", "captures"),
+    # a lambda closing over a comprehension variable (the comprehension's
+    # `x`, never the module global)
+    ("lambda_captures_a_comprehension_variable",
+     "x = 9\ndef outer(xs) -> int:\n    fs = [(lambda: x) for x in xs]\n"
+     "    return fs[0]()\nprint(outer([1, 2]), x)\n", "captures"),
+    # two nested defs of one name in one function: a call between them
+    # means the first, one after them the second - no single lifted name
+    # stands for both (they used to overwrite each other: 4 instead of 3)
+    ("nested_function_declared_twice",
+     "def outer() -> int:\n    def b() -> int:\n        return 1\n"
+     "    x = b()\n    def b() -> int:\n        return 2\n"
+     "    return x + b()\nprint(outer())\n",
+     "is defined twice in the same function"),
 ]
 
 
