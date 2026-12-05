@@ -7371,7 +7371,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         fn = self.functions[cname]
         vals = []
         for tv, pt in zip(arg_tvs, param_types):
-            pt_text = str(pt)
+            # _type_text, not str(): in the flat twin a Type's str() is
+            # always "None", so a str argument was never recognised and
+            # went to the C function as the rawstr HANDLE (strlen read
+            # the 16-byte header)
+            pt_text = _type_text(pt)
             if pt_text == "double":
                 vals.append(self._coerce(tv, F64)[1])
             elif pt_text == "i8*":

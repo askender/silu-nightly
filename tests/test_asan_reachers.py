@@ -207,7 +207,7 @@ CASES = [(pid, plane) for pid, _s, _i, planes in gate_programs()
 # safely - so for these the plain build may exit non-zero, but only by
 # explaining itself: exit status 1 and a last line on stdout, the shape
 # tools/probe_battery.py calls PANIC. A signal is never that.
-PINNED = ("reach/" + BOUND_METHOD[0], "reach/extern_c_str_argument")
+PINNED = ("reach/" + BOUND_METHOD[0],)
 
 
 def _explains_itself(plain):
@@ -255,15 +255,6 @@ def test_reacher_reaches_what_it_exists_for(built, pid, src, stdin, reaches):
 # red until the pin is dropped - and the bound-method fix also makes
 # tests/test_runtime_reachability.py flag pyobj_fn_self as STALE.
 
-EXTERN_C_REASON = (
-    "self-hosted plane: a str argument to an extern C function is "
-    "passed as the rawstr HANDLE (16-byte [byte len][cp len] header + "
-    "data), not a NUL-terminated copy, so libc reads the header: "
-    "strlen('hello') answers 1 (Python plane and interpreter: 5). "
-    "silu/typed_codegen.py _emit_c_extern_call compares str(pt) against "
-    "'i8*' / 'double'; in the flat twin str(type) is always 'None' - "
-    "the documented twin trap; _type_text(pt) is the twin-safe form")
-
 BOUND_METHOD_REASON = (
     "a bound method taken as a value and called does not answer 4 on "
     "either compiled plane (interpreter and CPython: 4): the funcref "
@@ -285,9 +276,9 @@ def test_bound_method_funcref_answers_the_method(built, plane):
     assert _stdout(built, "reach/" + BOUND_METHOD[0], plane, built[1]) == b"4\n"
 
 
-@pytest.mark.parametrize("plane", [
-        pytest.param("conv", marks=pytest.mark.xfail(
-            strict=True, reason=EXTERN_C_REASON)),
-        "pyll"])
+@pytest.mark.parametrize("plane", BOTH)
 def test_extern_c_receives_a_nul_terminated_str(built, plane):
+    # pinned as an open wrong answer until 2026-12-06: the self-hosted
+    # plane passed the rawstr handle (strlen answered 1) because
+    # _emit_c_extern_call compared str(pt) with "i8*" - the twin trap
     assert _stdout(built, "reach/extern_c_str_argument", plane, built[1]) == b"5\n"
