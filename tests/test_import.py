@@ -394,7 +394,8 @@ def _alias_module(tmp_path):
 
 def test_import_as_alias(tmp_path):
     """`import m as a` binds a second alias for attribute rewriting
-    (front end only: the self-hosted fe parser does not accept `as`)."""
+    (all three front ends parse it; the IR is compared in
+    tests/test_frontend_malformed.py)."""
     _alias_module(tmp_path)
     main = _write(tmp_path, "main.si", (
         "import leafx as lx\n\n"

@@ -4,7 +4,8 @@
 expands its own imports, and inlines its top-level statements at the
 import position. References `foo.X` rewrite to the plain name `X`.
 `from foo import a, b` inlines the same way and leaves a/b directly
-usable; `import foo as f` aliases.
+usable; `import foo as f` aliases. `from foo import a as b` is
+rejected: inlining binds a under its own name, never the alias.
 
 Imports nested inside function/class bodies (Python's deferred-import
 syntax) hoist to compile time the same way: the module inlines at
@@ -52,22 +53,36 @@ def _resolve_import_node(node, base_dir: str, seen: set, stack: tuple,
     to inline for resolved modules; replacement is the node to keep at
     the original position (None when every spec resolved, i.e. the
     import is fully consumed - nested callers substitute pass)."""
+    if isinstance(node, ast.ImportFrom) and not (
+            node.level == 0 and node.module == "c"):
+        # `from m import x as y`: inlining leaves x under its own name,
+        # so the alias y is never bound. The alias used to be dropped
+        # here and in the self-hosted and Rust front ends alike - all
+        # three emitted a use of an unknown `y` and the program failed
+        # downstream. Silu has no renaming from-import; the three front
+        # ends reject it. The one that honors an alias is the external
+        # C-ABI form, `from c import fn as a`.
+        if any(a.asname is not None for a in node.names):
+            raise SyntaxError(
+                "'from ... import ... as ...' is not part of Silu "
+                f"(line {getattr(node, 'lineno', '?')})")
     if isinstance(node, ast.Import):
         specs = [(a.name, a.asname or a.name, None) for a in node.names]
     elif isinstance(node, ast.ImportFrom) and node.level == 0:
-        specs = [(node.module, a.name, a.name) for a in node.names]
+        # third slot: the alias a kept node has to carry onwards
+        specs = [(node.module, a.name, a.asname) for a in node.names]
     else:
         return [], node
     remaining = []
     spliced = []
-    for module_name, alias, _from_names in specs:
+    for module_name, alias, source_alias in specs:
         if not module_name or "." in module_name:
-            remaining.append((module_name, alias))
+            remaining.append((module_name, alias, source_alias))
             continue
         path = os.path.join(base_dir, module_name + ".si")
         if not os.path.exists(path):
             # a builtin/foreign module: leave the import
-            remaining.append((module_name, alias))
+            remaining.append((module_name, alias, source_alias))
             continue
         path = os.path.abspath(path)
         if path in stack:
@@ -96,11 +111,17 @@ def _resolve_import_node(node, base_dir: str, seen: set, stack: tuple,
     if isinstance(node, ast.Import):
         node.names = [
             ast.alias(name=m, asname=(a if a != m else None))
-            for m, a in remaining
+            for m, a, _source_alias in remaining
         ]
     else:
+        # keep the alias. `from c import fn as f` always lands here (c is
+        # never a .si module) and the backends bind f; rebuilt without
+        # it, the IR declared fn under its own name and every use of f
+        # was an unknown name - in the interpreter and in every compiled
+        # plane, while the self-hosted and Rust front ends bound f.
         node.names = [
-            ast.alias(name=a, asname=None) for _m, a in remaining
+            ast.alias(name=a, asname=source_alias)
+            for _m, a, source_alias in remaining
         ]
     return spliced, node
 

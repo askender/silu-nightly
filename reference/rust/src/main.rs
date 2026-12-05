@@ -87,7 +87,28 @@ struct Lexer { src: Vec<char>, pos: usize, line: i64, col: i64, depth: i64 }
 
 impl Lexer {
     fn new(src: &str) -> Lexer {
-        Lexer { src: src.chars().collect(), pos: 0, line: 1, col: 0, depth: 0 }
+        // universal newlines, like CPython's source reader (and the
+        // python front end's text-mode read): CRLF and a lone CR are one
+        // LF. A CR left in place is no whitespace to this lexer: it
+        // lexed as an operator, so every CRLF file died with "expected
+        // end of line" and a CR-only file vanished into one unterminated
+        // token (an empty module, exit 0).
+        let raw: Vec<char> = src.chars().collect();
+        let mut cps: Vec<char> = Vec::with_capacity(raw.len());
+        let mut i = 0usize;
+        while i < raw.len() {
+            let c = raw[i];
+            if c == '\r' {
+                cps.push('\n');
+                if i + 1 < raw.len() && raw[i + 1] == '\n' {
+                    i += 1;
+                }
+            } else {
+                cps.push(c);
+            }
+            i += 1;
+        }
+        Lexer { src: cps, pos: 0, line: 1, col: 0, depth: 0 }
     }
     fn peek_cp(&self) -> i64 {
         if self.pos >= self.src.len() { -1 } else { self.src[self.pos] as i64 }
@@ -147,26 +168,14 @@ impl Lexer {
             let qb = self.peek2_cp();
             self.advance();
             self.advance();
-            let startb = self.pos;
-            while self.pos < self.src.len() && self.peek_cp() != qb {
-                if self.peek_cp() == 92 { self.advance(); }
-                self.advance();
-            }
-            let rawb = self.slice(startb, self.pos);
-            self.advance();
+            let rawb = self.scan_quoted(qb, line, "bytes");
             return Token { kind: TokKind::Bytes, text: rawb, line, col };
         }
         if (c == 102 || c == 70) && (self.peek2_cp() == 34 || self.peek2_cp() == 39) {
             let q0 = self.peek2_cp();
             self.advance();
             self.advance();
-            let startf = self.pos;
-            while self.pos < self.src.len() && self.peek_cp() != q0 {
-                if self.peek_cp() == 92 { self.advance(); }
-                self.advance();
-            }
-            let rawf = self.slice(startf, self.pos);
-            self.advance();
+            let rawf = self.scan_quoted(q0, line, "f-string");
             return Token { kind: TokKind::FStr, text: rawf, line, col };
         }
         if self.is_name_start_cp(c) {
@@ -245,22 +254,19 @@ impl Lexer {
                     if self.peek_cp() == 92 { self.advance(); }
                     self.advance();
                 }
-                let text = self.slice(start, self.pos);
-                if closed {
-                    self.advance();
-                    self.advance();
-                    self.advance();
+                // the closing triple quote is mandatory: without this
+                // check the rest of the file became the constant
+                if !closed {
+                    lex_error(line, "unterminated triple-quoted string literal");
                 }
+                let text = self.slice(start, self.pos);
+                self.advance();
+                self.advance();
+                self.advance();
                 return Token { kind: TokKind::Str, text, line, col };
             }
             let q = self.advance();
-            let start = self.pos;
-            while self.pos < self.src.len() && self.peek_cp() != q {
-                if self.peek_cp() == 92 { self.advance(); }
-                self.advance();
-            }
-            let text = self.slice(start, self.pos);
-            self.advance();
+            let text = self.scan_quoted(q, line, "string");
             return Token { kind: TokKind::Str, text, line, col };
         }
         // operators: longest match first
@@ -294,6 +300,35 @@ impl Lexer {
         let text = self.slice(self.pos - 1, self.pos);
         Token { kind: TokKind::Op, text, line, col }
     }
+
+    // body of a single-quoted literal (', ", b', f"): runs to the
+    // closing quote, which has to come before the end of the line -
+    // CPython's "unterminated string literal". Running on to EOF used to
+    // swallow the rest of the file into one constant (`s = "abc` /
+    // `print(1)` parsed as a string named s).
+    fn scan_quoted(&mut self, q: i64, line: i64, what: &str) -> String {
+        let start = self.pos;
+        while self.pos < self.src.len() && self.peek_cp() != q {
+            if self.peek_cp() == 10 {
+                lex_error(line, &format!("unterminated {} literal", what));
+            }
+            if self.peek_cp() == 92 { self.advance(); }
+            self.advance();
+        }
+        if self.pos >= self.src.len() {
+            lex_error(line, &format!("unterminated {} literal", what));
+        }
+        let text = self.slice(start, self.pos);
+        self.advance(); // closing quote
+        text
+    }
+}
+
+fn lex_error(line: i64, msg: &str) -> ! {
+    // the lexer has no token to blame yet: the literal's first line is
+    // the position; same exit path as fe_error
+    eprintln!("silu-fe error line {}: {}", line, msg);
+    std::process::exit(1);
 }
 
 fn tokenize(src: &str) -> Vec<Token> {
@@ -328,6 +363,11 @@ fn unescape(s: &str) -> String {
         if ch == '\\' && i + 1 < n {
             let nxt = src[i + 1];
             match nxt {
+                // backslash-newline is a line continuation: nothing
+                // remains of either character (CPython). Both used to be
+                // kept, so "a\<newline>b" was the four characters
+                // a \ newline b on this front end and silu_fe
+                '\n' => { i += 2; }
                 'n' => { out.push('\n'); i += 2; }
                 't' => { out.push('\t'); i += 2; }
                 'r' => { out.push('\r'); i += 2; }
@@ -516,6 +556,15 @@ impl Parser {
         }
         self.nxt()
     }
+    // a delimiter test: only an Op token matches. A literal whose TEXT
+    // equals a delimiter is a value - `xs = ["]"]` is a one-element
+    // list and `t = (1, ")")` a two-element tuple. Comparing the text
+    // alone read the literal as the closing bracket ("expected ']', got
+    // ']'" on a legal program).
+    fn at(&self, text: &str) -> bool {
+        let t = self.cur();
+        t.kind == TokKind::Op && t.text == text
+    }
     fn at_end(&self) -> bool { self.cur().kind == TokKind::End }
 
     fn parse_module(&mut self) -> Val {
@@ -525,6 +574,16 @@ impl Parser {
             if t.kind == TokKind::Nl {
                 self.nxt();
                 continue;
+            }
+            if t.col != 0 {
+                // every block has ended by the time the module level sees
+                // a statement again, so anything but column 0 is a dedent
+                // to a column no open block owns (CPython: "unindent does
+                // not match any outer indentation level" / "unexpected
+                // indent"). It used to parse as a module-level statement
+                // - a method that left its class this way became a free
+                // function with a `self` parameter, silently.
+                fe_error("unexpected indent", &t);
             }
             let st = self.parse_stmt();
             if st.is_node() && st.head() == "export_stmt" {
@@ -634,12 +693,16 @@ impl Parser {
             let mut pairs: Vec<Val> = Vec::new();
             loop {
                 let nm = self.expect_kind(TokKind::Name).text;
-                let asn = if self.accept("as") {
-                    Val::s(&self.expect_kind(TokKind::Name).text)
-                } else {
-                    Val::Null
-                };
-                pairs.push(Val::List(vec![Val::s(&nm), asn]));
+                // `from m import x as y`: expansion inlines the module and
+                // leaves x under its own name, so the alias y is never
+                // bound. It used to parse and vanish - the IR called an
+                // unknown `y`. Silu has no renaming from-import; the one
+                // that honors an alias is the C-ABI form above.
+                if self.accept("as") {
+                    let t = self.cur();
+                    fe_error("'from ... import ... as ...' is not part of Silu", &t);
+                }
+                pairs.push(Val::List(vec![Val::s(&nm), Val::Null]));
                 if !self.accept(",") { break; }
             }
             self.expect_nl();
@@ -670,6 +733,7 @@ impl Parser {
     }
 
     fn parse_func_def(&mut self, exported: bool) -> Val {
+        let head = self.cur();
         self.expect("def");
         let name = self.expect_kind(TokKind::Name).text;
         self.expect("(");
@@ -692,7 +756,7 @@ impl Parser {
             ret_anno = self.parse_annotation();
         }
         self.expect(":");
-        let body = self.parse_block();
+        let body = self.parse_block(head.col);
         if exported {
             return Val::node("func_def", vec![Val::s(&name), Val::List(params), body,
                                               Val::List(annos), ret_anno, Val::s("export")]);
@@ -725,6 +789,7 @@ impl Parser {
     }
 
     fn parse_class_def(&mut self) -> Val {
+        let head = self.cur();
         self.expect("class");
         let name = self.expect_kind(TokKind::Name).text;
         let mut bases: Vec<String> = Vec::new();
@@ -736,7 +801,7 @@ impl Parser {
             self.expect(")");
         }
         self.expect(":");
-        let body = self.parse_block();
+        let body = self.parse_block(head.col);
         if bases.len() == 1 && bases[0] == "Enum" {
             let mut members: Vec<Val> = Vec::new();
             for stmt in body_list(&body) {
@@ -758,7 +823,19 @@ impl Parser {
         Val::node("class_def", vec![Val::s(&name), Val::List(vec![]), body])
     }
 
-    fn parse_block(&mut self) -> Val {
+    // the statements of a block, up to the dedent. This lexer has no
+    // INDENT/DEDENT tokens: the column of each statement's first token
+    // stands in for them, by CPython's rules:
+    //  - the first statement sits right of the header's column (else
+    //    "expected an indented block") and fixes the block's column;
+    //  - every further statement sits exactly there (further right is
+    //    "unexpected indent"), or further left, which ends the block -
+    //    the enclosing block (or the module level, column 0) then checks
+    //    that column against its own. Accepting any column >= the first
+    //    used to merge mis-indented lines into the block, or let a
+    //    dedent to no open block's column start a new statement one
+    //    level out.
+    fn parse_block(&mut self, head_col: i64) -> Val {
         self.expect_nl();
         let mut stmts: Vec<Val> = Vec::new();
         let mut base_col: Option<i64> = None;
@@ -769,10 +846,16 @@ impl Parser {
                 continue;
             }
             if base_col.is_none() {
+                if t.col <= head_col {
+                    fe_error("expected an indented block", &t);
+                }
                 base_col = Some(t.col);
             }
             if t.col < base_col.unwrap() {
                 break;
+            }
+            if t.col > base_col.unwrap() {
+                fe_error("unexpected indent", &t);
             }
             let st = self.parse_stmt();
             if st.is_node() && st.head() == "export_stmt" {
@@ -783,6 +866,11 @@ impl Parser {
                 stmts.push(st);
             }
         }
+        if base_col.is_none() {
+            // the source ends right after the header: no statement at all
+            let t = self.cur();
+            fe_error("expected an indented block", &t);
+        }
         Val::List(stmts)
     }
 
@@ -791,7 +879,7 @@ impl Parser {
         self.expect("if");
         let test = self.parse_expr_nt();
         self.expect(":");
-        let body = self.parse_block();
+        let body = self.parse_block(if_col);
         let mut orelse = Val::List(vec![]);
         let t = self.cur();
         if t.kind == TokKind::Kw && t.text == "elif" && t.col == if_col {
@@ -802,7 +890,7 @@ impl Parser {
         } else if t.kind == TokKind::Kw && t.text == "else" && t.col == if_col {
             self.nxt();
             self.expect(":");
-            orelse = self.parse_block();
+            orelse = self.parse_block(if_col);
         }
         Val::node("if", vec![test, body, orelse])
     }
@@ -810,7 +898,7 @@ impl Parser {
     fn parse_if_tail(&mut self, if_col: i64) -> Val {
         let test = self.parse_expr_nt();
         self.expect(":");
-        let body = self.parse_block();
+        let body = self.parse_block(if_col);
         let mut orelse = Val::List(vec![]);
         let t = self.cur();
         if t.kind == TokKind::Kw && t.text == "elif" && t.col == if_col {
@@ -821,20 +909,22 @@ impl Parser {
         } else if t.kind == TokKind::Kw && t.text == "else" && t.col == if_col {
             self.nxt();
             self.expect(":");
-            orelse = self.parse_block();
+            orelse = self.parse_block(if_col);
         }
         Val::node("if", vec![test, body, orelse])
     }
 
     fn parse_while(&mut self) -> Val {
+        let head_w = self.cur();
         self.expect("while");
         let test = self.parse_expr_nt();
         self.expect(":");
-        let body = self.parse_block();
+        let body = self.parse_block(head_w.col);
         Val::node("while", vec![test, body])
     }
 
     fn parse_for(&mut self) -> Val {
+        let head_f = self.cur();
         self.expect("for");
         let first = self.expect_kind(TokKind::Name).text;
         let mut target = ns2("name", Val::s(&first));
@@ -849,7 +939,7 @@ impl Parser {
         self.expect("in");
         let iter_expr = self.parse_expr();
         self.expect(":");
-        let body = self.parse_block();
+        let body = self.parse_block(head_f.col);
         Val::node("for", vec![target, iter_expr, body, Val::List(vec![])])
     }
 
@@ -862,7 +952,7 @@ impl Parser {
         let mut names = vec![ns2("name", Val::s(&self.expect_kind(TokKind::Name).text))];
         while self.cur().kind == TokKind::Op && self.cur().text == "," {
             self.nxt();
-            if paren && self.cur().text == ")" { break; }
+            if paren && self.at(")") { break; }
             names.push(ns2("name", Val::s(&self.expect_kind(TokKind::Name).text)));
         }
         if paren { self.expect(")"); }
@@ -903,11 +993,19 @@ impl Parser {
             if t.kind != TokKind::Name || t.text != "case" {
                 break;
             }
+            // the case clauses are one block of their own (parse_block's
+            // rules): right of the `match`, all in one column
             if base_col.is_none() {
+                if t.col <= t0.col {
+                    fe_error("expected an indented block", &t);
+                }
                 base_col = Some(t.col);
             }
             if t.col < base_col.unwrap() {
                 break;
+            }
+            if t.col > base_col.unwrap() {
+                fe_error("unexpected indent", &t);
             }
             self.nxt();
             let pattern = self.parse_pattern();
@@ -916,13 +1014,17 @@ impl Parser {
                 guard = self.parse_expr_nt();
             }
             self.expect(":");
-            let body = self.parse_block();
+            let body = self.parse_block(t.col);
             cases.push(Val::node("match_case", vec![pattern, guard, body]));
+        }
+        if base_col.is_none() {
+            let t = self.cur();
+            fe_error("expected at least one 'case' block", &t);
         }
         Val::node("match", vec![subject, Val::List(cases)])
     }
 
-    fn parse_fstring(&mut self, raw: &str) -> Val {
+    fn parse_fstring(&mut self, raw: &str, tok: &Token) -> Val {
         let raw_chars: Vec<char> = raw.chars().collect();
         let mut parts: Vec<Val> = Vec::new();
         let mut lit = String::new();
@@ -936,6 +1038,10 @@ impl Parser {
             } else if ch == '}' && i + 1 < n && raw_chars[i + 1] == '}' {
                 lit.push('}');
                 i += 2;
+            } else if ch == '}' {
+                // CPython 3.12: "f-string: single '}' is not allowed". It
+                // used to become literal text
+                fe_error("f-string: single '}' is not allowed", tok);
             } else if ch == '{' {
                 if !lit.is_empty() {
                     parts.push(ns2("const", Val::s(&unescape(&lit))));
@@ -945,9 +1051,38 @@ impl Parser {
                 while j < n && raw_chars[j] != '}' {
                     j += 1;
                 }
+                // CPython 3.12: "f-string: '{' was never closed". The
+                // expression used to run to the end of the literal
+                if j >= n {
+                    fe_error("f-string: '{' was never closed", tok);
+                }
                 let expr_src: String = raw_chars[i + 1..j].iter().collect();
-                let mut sub_parser = Parser::new(tokenize(&expr_src));
+                let sub_toks = tokenize(&expr_src);
+                // mirror silu_fe.parse_fstring / the python front end:
+                // format specs and conversions are unsupported - LOUD,
+                // never silently dropped. A depth-0 ":" is a spec, a
+                // depth-0 "!" a conversion; ":" inside [] () {} is a
+                // slice/call/lambda and stays legal. This front end used
+                // to parse just the leading expression: f"{x:.2f}" and
+                // f"{x!r}" came out as fmt(x).
+                let mut depth: i64 = 0;
+                for st in &sub_toks {
+                    if st.kind == TokKind::Op {
+                        if st.text == "(" || st.text == "[" || st.text == "{" {
+                            depth += 1;
+                        } else if st.text == ")" || st.text == "]" || st.text == "}" {
+                            depth -= 1;
+                        } else if depth == 0 && (st.text == ":" || st.text == "!") {
+                            fe_error("f-string format specs/conversions are not supported", tok);
+                        }
+                    }
+                }
+                let mut sub_parser = Parser::new(sub_toks);
                 parts.push(sub_parser.parse_expr());
+                if sub_parser.cur().kind != TokKind::End {
+                    // f"{x=}" lexes as Name '=' - silently dropped once
+                    fe_error("f-string expression has trailing tokens (the {x=} debug form is not supported)", tok);
+                }
                 i = j + 1;
             } else {
                 lit.push(ch);
@@ -1313,20 +1448,27 @@ impl Parser {
     }
 
     fn parse_mul(&mut self) -> Val {
-        let mut left = self.parse_pow();
+        let mut left = self.parse_unary();
         while self.cur().kind == TokKind::Op
             && ["*", "/", "//", "%"].contains(&self.cur().text.as_str())
         {
             let op = self.nxt().text;
-            left = Val::node(&op, vec![left, self.parse_pow()]);
+            left = Val::node(&op, vec![left, self.parse_unary()]);
         }
         left
     }
 
+    // Python grammar: power ::= postfix ["**" unary] and u_expr ::=
+    // power | "-" u_expr. Unary binds LOOSER than ** on the left
+    // (-2 ** 2 is -(2 ** 2), CPython agrees) and the ** right operand
+    // goes through unary (2 ** -2 reaches the pow with a ["-", 2]
+    // exponent). The old chain fed parse_unary into the pow BASE: -2 **
+    // 2 parsed as (-2) ** 2, a different program than silu_fe and the
+    // python front end compile.
     fn parse_pow(&mut self) -> Val {
-        let base = self.parse_unary();
+        let base = self.parse_postfix();
         if self.accept("**") {
-            return Val::node("**", vec![base, self.parse_pow()]);
+            return Val::node("**", vec![base, self.parse_unary()]);
         }
         base
     }
@@ -1352,7 +1494,7 @@ impl Parser {
             self.nxt();
             return ns2("~", self.parse_unary());
         }
-        self.parse_postfix()
+        self.parse_pow()
     }
 
     fn parse_postfix(&mut self) -> Val {
@@ -1363,6 +1505,7 @@ impl Parser {
                 let mut kwargs: Vec<Val> = Vec::new();
                 while !(self.cur().kind == TokKind::Op && self.cur().text == ")") {
                     if self.cur().kind == TokKind::Name
+                        && self.toks[self.pos + 1].kind == TokKind::Op
                         && self.toks[self.pos + 1].text == "="
                     {
                         let k = self.nxt().text;
@@ -1380,13 +1523,12 @@ impl Parser {
                     let lo = Val::Null;
                     let mut hi = Val::Null;
                     let mut step = Val::Null;
-                    if self.cur().text != ":" && self.cur().text != "]" {
+                    if !self.at(":") && !self.at("]") {
                         hi = self.parse_expr_nt();
                     }
-                    if self.accept(":")
-                        && self.cur().text != "]" {
-                            step = self.parse_expr_nt();
-                        }
+                    if self.accept(":") && !self.at("]") {
+                        step = self.parse_expr_nt();
+                    }
                     self.expect("]");
                     node = Val::node("subscript",
                                      vec![node, Val::node("slice", vec![lo, hi, step])]);
@@ -1395,7 +1537,7 @@ impl Parser {
                     if self.cur().kind == TokKind::Op && self.cur().text == "," {
                         let mut kitems = vec![index];
                         while self.accept(",") {
-                            if self.cur().text == "]" { break; }
+                            if self.at("]") { break; }
                             kitems.push(self.parse_expr_nt());
                         }
                         index = ns2("tuple", Val::List(kitems));
@@ -1404,13 +1546,12 @@ impl Parser {
                         let lo2 = index;
                         let mut hi2 = Val::Null;
                         let mut step2 = Val::Null;
-                        if self.cur().text != ":" && self.cur().text != "]" {
+                        if !self.at(":") && !self.at("]") {
                             hi2 = self.parse_expr_nt();
                         }
-                        if self.accept(":")
-                            && self.cur().text != "]" {
-                                step2 = self.parse_expr_nt();
-                            }
+                        if self.accept(":") && !self.at("]") {
+                            step2 = self.parse_expr_nt();
+                        }
                         self.expect("]");
                         node = Val::node("subscript",
                                          vec![node, Val::node("slice", vec![lo2, hi2, step2])]);
@@ -1444,7 +1585,7 @@ impl Parser {
         }
         if t.kind == TokKind::FStr {
             self.nxt();
-            return self.parse_fstring(&t.text);
+            return self.parse_fstring(&t.text, &t);
         }
         if t.kind == TokKind::Name {
             self.nxt();
@@ -1486,7 +1627,7 @@ impl Parser {
             if self.accept(",") {
                 let mut items = vec![first];
                 loop {
-                    if self.cur().text == ")" { break; }
+                    if self.at(")") { break; }
                     items.push(self.parse_expr_nt());
                     if !self.accept(",") { break; }
                 }
@@ -1498,7 +1639,7 @@ impl Parser {
         }
         if self.accept("[") {
             let mut items: Vec<Val> = Vec::new();
-            if self.cur().text != "]" {
+            if !self.at("]") {
                 items.push(self.parse_expr_nt());
                 let t = self.cur();
                 if t.kind == TokKind::Kw && t.text == "for" {
@@ -1523,7 +1664,7 @@ impl Parser {
                     ]);
                 }
                 while self.accept(",") {
-                    if self.cur().text == "]" { break; }
+                    if self.at("]") { break; }
                     items.push(self.parse_expr_nt());
                 }
             }
@@ -1531,7 +1672,7 @@ impl Parser {
             return ns2("list", Val::List(items));
         }
         if self.accept("{") {
-            if self.cur().text == "}" {
+            if self.at("}") {
                 self.nxt();
                 return ns2("dict", Val::List(vec![]));
             }
@@ -1562,7 +1703,7 @@ impl Parser {
                 }
                 let mut items = vec![Val::List(vec![k, v])];
                 while self.accept(",") {
-                    if self.cur().text == "}" { break; }
+                    if self.at("}") { break; }
                     let k2 = self.parse_expr_nt();
                     self.expect(":");
                     let v2 = self.parse_expr_nt();
@@ -1594,7 +1735,7 @@ impl Parser {
             }
             let mut items = vec![k];
             while self.accept(",") {
-                if self.cur().text == "}" { break; }
+                if self.at("}") { break; }
                 items.push(self.parse_expr_nt());
             }
             self.expect("}");
@@ -1657,15 +1798,28 @@ fn fe_drop_tail(xs: &[Val]) -> Vec<Val> {
 }
 
 fn fe_collect_exports(stmts: &[Val]) -> Vec<String> {
+    // the module names `import m` rewrites `m.X` for. The python front
+    // end collects them from the ast (every def/class and every Name
+    // assign target); this IR-level twin has to agree with it:
+    // `class C(Enum)` is an enum_def node here, and `A = B = 3` one
+    // multi_assign holding two assigns.
     let mut out = Vec::new();
     for st in stmts {
         if st.is_node() {
             let op = st.head();
-            if op == "func_def" || op == "class_def" {
+            if op == "func_def" || op == "class_def" || op == "enum_def" {
                 out.push(st.get(1).as_str());
             } else if op == "assign" || op == "ann_assign" {
                 if let Some(name) = st.get(1).str_or() {
                     out.push(name);
+                }
+            } else if op == "multi_assign" {
+                for sub in body_list(&st.get(1)) {
+                    if sub.is_node() {
+                        if let Some(name) = sub.get(1).str_or() {
+                            out.push(name);
+                        }
+                    }
                 }
             }
         }

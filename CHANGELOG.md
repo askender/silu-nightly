@@ -5,6 +5,41 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+The three front ends (`selfhost/silu_fe.si`, `silu/importer.py`, the Rust
+`silu-fe`) now agree on malformed source, and the two hand-written ones
+stopped accepting some of it. Every item was reproduced on all three before
+the change (`tests/test_frontend_malformed.py`, 132 tests, 61 red on the
+old code); the 75 `.si` files in the repository give the same IR and the
+same output as before.
+- Delimiters were matched by token text alone, so a literal whose text is
+  `]`, `)`, `}` or `:` closed the bracket: `xs = [1, "]"]` failed with
+  `expected ']', got ']'`. One `Parser.at()` with a kind check replaces
+  the thirteen bare comparisons.
+- The self-hosted front end mutated the caller's import stack and undid
+  it by rebinding a local name, so a diamond import died with a bogus
+  "import cycle". Children now expand against a copy.
+- `from m import x as y` dropped the alias `y` in all three front ends and
+  the program failed downstream on an unknown name. Inlining cannot bind
+  a rename, so the three reject it; the C-ABI form `from c import fn as f`
+  keeps its alias in the Python front end (the interpreter and the
+  compiled planes bound `fn` and failed on `f`).
+- An unterminated single-quoted literal ran to the end of the file and
+  swallowed the rest of the program into the constant; an unterminated
+  triple quote, and an f-string with a lone `}` or an unclosed `{`, were
+  accepted too. All are errors now.
+- A CRLF file failed with `expected end of line`; a CR-only file silently
+  became an empty module. Both front ends apply universal newlines.
+- Indentation was not checked: a method indented two columns too little
+  silently left its class and became a top-level function with a `self`
+  parameter. Blocks follow CPython's rules.
+- Rust only: `-2 ** 2` parsed as `(-2) ** 2`; f-string format specs and
+  conversions were dropped; `"a\<newline>b"` kept both characters.
+Left as loud differences: single-line blocks (`if x: print(1)`) are
+accepted by the Python front end and the interpreter and rejected by the
+self-hosted and Rust front ends; an empty file is an error for the Python
+front end and an empty module for the other two; a tab is one column in
+the hand-written front ends and eight in CPython.
+
 Fixed eight more wrong answers in the typed codegen, each reproduced
 against CPython before the change:
 - `for c in s: ... continue` never advanced: the string loop had no

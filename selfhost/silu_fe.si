@@ -131,26 +131,14 @@ class Lexer:
             qb: int = self.peek2_cp(cps)
             self.advance(cps)
             self.advance(cps)
-            startb: int = self.pos
-            while self.pos < len(cps) and self.peek_cp(cps) != qb:
-                if self.peek_cp(cps) == 92:
-                    self.advance(cps)
-                self.advance(cps)
-            rawb: str = self.text(cps, startb, self.pos)
-            self.advance(cps)
+            rawb: str = self.scan_quoted(cps, qb, line, "bytes")
             return Token(TokKind.BYTES, rawb, line, col)
         if (c == 102 or c == 70) and (self.peek2_cp(cps) == 34 or self.peek2_cp(cps) == 39):
             # f-string: 'f' + quote ... quote, raw text (braces intact)
             q0: int = self.peek2_cp(cps)
             self.advance(cps)
             self.advance(cps)
-            startf: int = self.pos
-            while self.pos < len(cps) and self.peek_cp(cps) != q0:
-                if self.peek_cp(cps) == 92:
-                    self.advance(cps)
-                self.advance(cps)
-            rawf: str = self.text(cps, startf, self.pos)
-            self.advance(cps)  # closing quote
+            rawf: str = self.scan_quoted(cps, q0, line, "f-string")
             return Token(TokKind.FSTR, rawf, line, col)
         if self.is_name_start_cp(c):
             start: int = self.pos
@@ -226,20 +214,17 @@ class Lexer:
                     if self.peek_cp(cps) == 92:
                         self.advance(cps)
                     self.advance(cps)
+                # the closing triple quote is mandatory: without this
+                # check the rest of the file became the constant
+                if not closed:
+                    fe_lex_error("unterminated triple-quoted string literal", line)
                 text: str = self.text(cps, start, self.pos)
-                if closed:
-                    self.advance(cps)
-                    self.advance(cps)
-                    self.advance(cps)
+                self.advance(cps)
+                self.advance(cps)
+                self.advance(cps)
                 return Token(TokKind.STR, text, line, col)
             q: int = self.advance(cps)
-            start: int = self.pos
-            while self.pos < len(cps) and self.peek_cp(cps) != q:
-                if self.peek_cp(cps) == 92:
-                    self.advance(cps)
-                self.advance(cps)
-            text: str = self.text(cps, start, self.pos)
-            self.advance(cps)  # closing quote
+            text = self.scan_quoted(cps, q, line, "string")
             return Token(TokKind.STR, text, line, col)
         # operators: longest match first
         two: str = self.text(cps, self.pos, self.pos + 2)
@@ -267,12 +252,56 @@ class Lexer:
             self.depth -= 1
         return Token(TokKind.OP, self.text(cps, self.pos - 1, self.pos), line, col)
 
+    def scan_quoted(self, cps: list[int], q: int, line: int, what: str) -> str:
+        # body of a single-quoted literal (', ", b', f"): runs to the
+        # closing quote, which has to come before the end of the line -
+        # CPython's "unterminated string literal". Running on to EOF
+        # used to swallow the rest of the file into one constant
+        # (`s = "abc` / `print(1)` parsed as a string named s).
+        start: int = self.pos
+        while self.pos < len(cps) and self.peek_cp(cps) != q:
+            if self.peek_cp(cps) == 10:
+                fe_lex_error("unterminated " + what + " literal", line)
+            if self.peek_cp(cps) == 92:
+                self.advance(cps)
+            self.advance(cps)
+        if self.pos >= len(cps):
+            fe_lex_error("unterminated " + what + " literal", line)
+        text: str = self.text(cps, start, self.pos)
+        self.advance(cps)  # closing quote
+        return text
+
+
+def fe_lex_error(msg: str, line: int) -> None:
+    # the lexer has no token to blame yet: the literal's first line is
+    # the position; same exit path as Parser.error
+    print("M4 error line", line, ":", msg)
+    raise SystemExit(1)
+
 
 def src_cps(src: str) -> list[int]:
-    # the one-time O(n) materialization every lexer user starts with
-    cps: list[int] = []
+    # the one-time O(n) materialization every lexer user starts with -
+    # with universal newlines, like CPython's source reader (and the
+    # python front end's text-mode read): CRLF and a lone CR are one LF.
+    # A CR left in place is no whitespace to this lexer: it lexed as an
+    # operator, so every CRLF file died with "expected end of line" and
+    # a CR-only file vanished into one unterminated token (an empty
+    # module, exit 0).
+    raw: list[int] = []
     for ch in src:
-        cps.append(ord(ch))
+        raw.append(ord(ch))
+    cps: list[int] = []
+    i: int = 0
+    n: int = len(raw)
+    while i < n:
+        c: int = raw[i]
+        if c == 13:
+            cps.append(10)
+            if i + 1 < n and raw[i + 1] == 10:
+                i += 1
+        else:
+            cps.append(c)
+        i += 1
     return cps
 
 
@@ -316,7 +345,13 @@ def unescape(s: str) -> str:
         ch: str = chr(cps[i])
         if ch == "\\" and i + 1 < n:
             nxt: str = chr(cps[i + 1])
-            if nxt == "n":
+            if nxt == "\n":
+                # backslash-newline is a line continuation: nothing
+                # remains of either character (CPython). Both used to be
+                # kept, so "a\<newline>b" was the four characters
+                # a \ newline b on this front end and the Rust one
+                i += 2
+            elif nxt == "n":
                 out.append("\n")
                 i += 2
             elif nxt == "t":
@@ -488,6 +523,15 @@ class Parser:
             self.error("expected token kind " + str(kind), t)
         return self.nxt()
 
+    def at(self, text: str) -> bool:
+        # a delimiter test: only an OP token matches. A literal whose
+        # TEXT equals a delimiter is a value - `xs = ["]"]` is a
+        # one-element list and `t = (1, ")")` a two-element tuple.
+        # Comparing the text alone read the literal as the closing
+        # bracket ("expected ']', got ']'" on a legal program).
+        t: Token = self.cur()
+        return t.kind == TokKind.OP and t.text == text
+
     def error(self, msg: str, tok: Token) -> None:
         print("M4 error line", tok.line, ":", msg)
         raise SystemExit(1)
@@ -502,6 +546,15 @@ class Parser:
             if t.kind == TokKind.NL:
                 self.nxt()
                 continue
+            if t.col != 0:
+                # every block has ended by the time the module level sees
+                # a statement again, so anything but column 0 is a dedent
+                # to a column no open block owns (CPython: "unindent does
+                # not match any outer indentation level" / "unexpected
+                # indent"). It used to parse as a module-level statement
+                # - a method that left its class this way became a free
+                # function with a `self` parameter, silently.
+                self.error("unexpected indent", t)
             st = self.parse_stmt()
             if hoist_is_node(st) and dyn_head(st) == "export_stmt":
                 stmts.append(["line", dyn_get(st, 1)])
@@ -607,10 +660,14 @@ class Parser:
             pairs = []
             while True:
                 n = self.expect_kind(TokKind.NAME).text
-                asn2 = None
+                # `from m import x as y`: expansion inlines the module and
+                # leaves x under its own name, so the alias y is never
+                # bound. It used to parse and vanish - the IR called an
+                # unknown `y`. Silu has no renaming from-import; the one
+                # that honors an alias is the C-ABI form above.
                 if self.accept("as"):
-                    asn2 = self.expect_kind(TokKind.NAME).text
-                pairs.append([n, asn2])
+                    self.error("'from ... import ... as ...' is not part of Silu", self.cur())
+                pairs.append([n, None])
                 if not self.accept(","):
                     break
             self.expect_nl()
@@ -633,6 +690,7 @@ class Parser:
         return ["import", pairs]
 
     def parse_func_def(self, exported: bool) -> object:
+        head: Token = self.cur()
         self.expect("def")
         name = self.expect_kind(TokKind.NAME).text
         self.expect("(")
@@ -653,7 +711,7 @@ class Parser:
         if self.accept("->"):
             ret_anno = self.parse_annotation()
         self.expect(":")
-        body = self.parse_block()
+        body = self.parse_block(head.col)
         if exported:
             return ["func_def", name, params, body, annos, ret_anno, "export"]
         return ["func_def", name, params, body, annos, ret_anno]
@@ -683,6 +741,7 @@ class Parser:
         return ["name", name]
 
     def parse_class_def(self) -> object:
+        head: Token = self.cur()
         self.expect("class")
         name = self.expect_kind(TokKind.NAME).text
         bases = []
@@ -693,7 +752,7 @@ class Parser:
                     break
             self.expect(")")
         self.expect(":")
-        body = self.parse_block()
+        body = self.parse_block(head.col)
         # enum: exactly one base named Enum
         if len(bases) == 1 and bases[0] == "Enum":
             members = []
@@ -711,19 +770,22 @@ class Parser:
             self.error("inheritance not supported", self.cur())
         return ["class_def", name, (), body]
 
-    def parse_block(self) -> object:
-        # expect NL, INDENT, stmt+, DEDENT (DEDENT handled by caller via
-        # matching indentation; we approximate by consuming statements
-        # until dedent token - simplified: parse until a NL with lower
-        # indentation is seen, but this lexer has no indentation tokens.
-        # Simplified: rely on parse_stmt stopping at block end via the
-        # fact that the caller checks indentation - here we just consume
-        # until an END/DEDENT-like condition.
+    def parse_block(self, head_col: int) -> object:
+        # the statements of a block, up to the dedent. This lexer has no
+        # INDENT/DEDENT tokens: the column of each statement's first
+        # token stands in for them, by CPython's rules:
+        #  - the first statement sits right of the header's column
+        #    (else "expected an indented block") and fixes the block's
+        #    column;
+        #  - every further statement sits exactly there (further right
+        #    is "unexpected indent"), or further left, which ends the
+        #    block - the enclosing block (or the module level, column 0)
+        #    then checks that column against its own. Accepting any
+        #    column >= the first used to merge mis-indented lines into
+        #    the block, or let a dedent to no open block's column start
+        #    a new statement one level out.
         self.expect_nl()
         stmts = []
-        # Simplified block parsing: read until indentation decreases below
-        # the block's opening level. We track the column of the block's
-        # first statement; every statement at a smaller column ends it.
         base_col = None
         while not self.at_end():
             t = self.cur()
@@ -731,9 +793,13 @@ class Parser:
                 self.nxt()
                 continue
             if base_col is None:
+                if t.col <= head_col:
+                    self.error("expected an indented block", t)
                 base_col = t.col
             if t.col < base_col:
                 break
+            if t.col > base_col:
+                self.error("unexpected indent", t)
             st = self.parse_stmt()
             if hoist_is_node(st) and dyn_head(st) == "export_stmt":
                 stmts.append(["line", dyn_get(st, 1)])
@@ -741,6 +807,9 @@ class Parser:
             else:
                 stmts.append(["line", t.line])
                 stmts.append(st)
+        if base_col is None:
+            # the source ends right after the header: no statement at all
+            self.error("expected an indented block", self.cur())
         return stmts
 
     def parse_if(self) -> object:
@@ -751,7 +820,7 @@ class Parser:
         self.expect("if")
         test = self.parse_expr_nt()
         self.expect(":")
-        body = self.parse_block()
+        body = self.parse_block(if_col)
         orelse = []
         t = self.cur()
         if t.kind == TokKind.KW and t.text == "elif" and t.col == if_col:
@@ -762,7 +831,7 @@ class Parser:
         elif t.kind == TokKind.KW and t.text == "else" and t.col == if_col:
             self.nxt()
             self.expect(":")
-            orelse = self.parse_block()
+            orelse = self.parse_block(if_col)
         return ["if", test, body, orelse]
 
     def parse_if_tail(self, if_col: int) -> object:
@@ -770,7 +839,7 @@ class Parser:
         # elif/else continues the chain in its orelse
         test = self.parse_expr_nt()
         self.expect(":")
-        body = self.parse_block()
+        body = self.parse_block(if_col)
         orelse = []
         t = self.cur()
         if t.kind == TokKind.KW and t.text == "elif" and t.col == if_col:
@@ -780,7 +849,7 @@ class Parser:
         elif t.kind == TokKind.KW and t.text == "else" and t.col == if_col:
             self.nxt()
             self.expect(":")
-            orelse = self.parse_block()
+            orelse = self.parse_block(if_col)
         return ["if", test, body, orelse]
 
     def reject_loop_else(self, head: Token, what: str) -> None:
@@ -796,7 +865,7 @@ class Parser:
         self.expect("while")
         test = self.parse_expr_nt()
         self.expect(":")
-        body = self.parse_block()
+        body = self.parse_block(head_w.col)
         self.reject_loop_else(head_w, "while")
         return ["while", test, body]
 
@@ -814,7 +883,7 @@ class Parser:
         self.expect("in")
         iter_expr = self.parse_expr()
         self.expect(":")
-        body = self.parse_block()
+        body = self.parse_block(head_f.col)
         self.reject_loop_else(head_f, "for")
         return ["for", target, iter_expr, body, []]
 
@@ -829,7 +898,7 @@ class Parser:
         names = [["name", self.expect_kind(TokKind.NAME).text]]
         while self.cur().kind == TokKind.OP and self.cur().text == ",":
             self.nxt()
-            if paren and self.cur().text == ")":
+            if paren and self.at(")"):
                 break
             names.append(["name", self.expect_kind(TokKind.NAME).text])
         if paren:
@@ -869,18 +938,26 @@ class Parser:
                 continue
             if t.kind != TokKind.NAME or t.text != "case":
                 break
+            # the case clauses are one block of their own (parse_block's
+            # rules): right of the `match`, all in one column
             if base_col is None:
+                if t.col <= t0.col:
+                    self.error("expected an indented block", t)
                 base_col = t.col
             if t.col < base_col:
                 break
+            if t.col > base_col:
+                self.error("unexpected indent", t)
             self.nxt()
             pattern = self.parse_pattern()
             guard = None
             if self.accept("if"):
                 guard = self.parse_expr_nt()
             self.expect(":")
-            body = self.parse_block()
+            body = self.parse_block(t.col)
             cases.append(["match_case", pattern, guard, body])
+        if base_col is None:
+            self.error("expected at least one 'case' block", self.cur())
         return ["match", subject, cases]
 
     def parse_fstring(self, raw: str, tok: Token) -> object:
@@ -903,6 +980,10 @@ class Parser:
             elif ch == "}" and i + 1 < n and chr(cps[i + 1]) == "}":
                 lit.append("}")
                 i += 2
+            elif ch == "}":
+                # CPython 3.12: "f-string: single '}' is not allowed". It
+                # used to become literal text
+                self.error("f-string: single '}' is not allowed", tok)
             elif ch == "{":
                 if "".join(lit) != "":
                     parts.append(["const", unescape("".join(lit))])
@@ -910,6 +991,10 @@ class Parser:
                 j: int = i + 1
                 while j < n and chr(cps[j]) != "}":
                     j += 1
+                # CPython 3.12: "f-string: '{' was never closed". The
+                # expression used to run to the end of the literal
+                if j >= n:
+                    self.error("f-string: '{' was never closed", tok)
                 expr_buf: list[str] = []
                 k: int = i + 1
                 while k < j:
@@ -1314,7 +1399,11 @@ class Parser:
                 args = []
                 kwargs = []
                 while not (self.cur().kind == TokKind.OP and self.cur().text == ")"):
-                    if self.cur().kind == TokKind.NAME and self.toks[self.pos + 1].text == "=":
+                    if (
+                        self.cur().kind == TokKind.NAME
+                        and self.toks[self.pos + 1].kind == TokKind.OP
+                        and self.toks[self.pos + 1].text == "="
+                    ):
                         k = self.nxt().text
                         self.expect("=")
                         kwargs.append((k, self.parse_expr_nt()))
@@ -1330,10 +1419,10 @@ class Parser:
                     lo = None
                     hi = None
                     step = None
-                    if self.cur().text != ":" and self.cur().text != "]":
+                    if not self.at(":") and not self.at("]"):
                         hi = self.parse_expr_nt()
                     if self.accept(":"):
-                        if self.cur().text != "]":
+                        if not self.at("]"):
                             step = self.parse_expr_nt()
                     self.expect("]")
                     node = ["subscript", node, ["slice", lo, hi, step]]
@@ -1343,7 +1432,7 @@ class Parser:
                         # tuple subscript key: d[a, b]
                         kitems = [index]
                         while self.accept(","):
-                            if self.cur().text == "]":
+                            if self.at("]"):
                                 break
                             kitems.append(self.parse_expr_nt())
                         index = ["tuple", kitems]
@@ -1351,10 +1440,10 @@ class Parser:
                         lo2 = index
                         hi2 = None
                         step2 = None
-                        if self.cur().text != ":" and self.cur().text != "]":
+                        if not self.at(":") and not self.at("]"):
                             hi2 = self.parse_expr_nt()
                         if self.accept(":"):
-                            if self.cur().text != "]":
+                            if not self.at("]"):
                                 step2 = self.parse_expr_nt()
                         self.expect("]")
                         node = ["subscript", node, ["slice", lo2, hi2, step2]]
@@ -1415,7 +1504,7 @@ class Parser:
                 # trailing comma allowed anywhere: (a,), (a, b,), ...
                 items = [first]
                 while True:
-                    if self.cur().text == ")":
+                    if self.at(")"):
                         break
                     items.append(self.parse_expr_nt())
                     if not self.accept(","):
@@ -1426,7 +1515,7 @@ class Parser:
             return first
         if self.accept("["):
             items = []
-            if self.cur().text != "]":
+            if not self.at("]"):
                 items.append(self.parse_expr_nt())
                 # list comprehension: [elt for target in iter (if cond)*]
                 t = self.cur()
@@ -1449,14 +1538,14 @@ class Parser:
                     return ["list_comp", items[0],
                             [[target, iter_expr, conds]]]
                 while self.accept(","):
-                    if self.cur().text == "]":
+                    if self.at("]"):
                         break
                     items.append(self.parse_expr_nt())
             self.expect("]")
             return ["list", items]
         if self.accept("{"):
             items = []
-            if self.cur().text == "}":
+            if self.at("}"):
                 # {} is always the empty dict, never a set
                 self.nxt()
                 return ["dict", []]
@@ -1483,7 +1572,7 @@ class Parser:
                             [[target, iter_expr, conds]]]
                 items.append((k, v))
                 while self.accept(","):
-                    if self.cur().text == "}":
+                    if self.at("}"):
                         break
                     k = self.parse_expr_nt()
                     self.expect(":")
@@ -1511,7 +1600,7 @@ class Parser:
             # set literal: {e, e, ...}
             items.append(k)
             while self.accept(","):
-                if self.cur().text == "}":
+                if self.at("}"):
                     break
                 items.append(self.parse_expr_nt())
             self.expect("}")
@@ -1555,15 +1644,24 @@ def fe_drop_tail(xs: object) -> object:
 
 
 def fe_collect_exports(stmts: object) -> object:
+    # the module names `import m` rewrites `m.X` for. The python front
+    # end collects them from the ast (every def/class and every Name
+    # assign target); this IR-level twin has to agree with it:
+    # `class C(Enum)` is an enum_def node here, and `A = B = 3` one
+    # multi_assign holding two assigns.
     out = []
     for i, st in enumerate(stmts):
         if hoist_is_node(st):
             op: object = dyn_head(st)
-            if op == "func_def" or op == "class_def":
+            if op == "func_def" or op == "class_def" or op == "enum_def":
                 out.append(dyn_get(st, 1))
             elif op == "assign" or op == "ann_assign":
                 if isinstance(dyn_get(st, 1), str):
                     out.append(dyn_get(st, 1))
+            elif op == "multi_assign":
+                for j, sub in enumerate(dyn_get(st, 1)):
+                    if hoist_is_node(sub) and isinstance(dyn_get(sub, 1), str):
+                        out.append(dyn_get(sub, 1))
     return out
 
 
@@ -1588,12 +1686,21 @@ def fe_expand_imports(mod: object, seen: list[str], stack: list[str], alias_name
                         raise SystemExit(1)
                     if not hg_in_list(seen, path):
                         seen.append(path)
-                        stack.append(path)
+                        # the child expands against a COPY of the ancestor
+                        # stack with this module appended (fe_load_splice's
+                        # discipline). Appending to the caller's list and
+                        # undoing it by rebinding (`stack = fe_drop_tail
+                        # (stack)`) left the append in the caller's object:
+                        # after `import a` (a itself importing z) the caller
+                        # went on with [a.si, ...], so a later import that
+                        # touched a.si again - a diamond, or `import a as
+                        # a2` - died with a bogus "import cycle".
+                        nstack: list[str] = fe_copy_str_list(stack)
+                        nstack.append(path)
                         sub_src: str = read_file(path)
                         sub_parser: Parser = Parser(tokenize(sub_src), 0)
                         sub_mod = sub_parser.parse_module()
-                        sub_mod = fe_expand_imports(sub_mod, seen, stack, alias_names, alias_exports)
-                        stack = fe_drop_tail(stack)
+                        sub_mod = fe_expand_imports(sub_mod, seen, nstack, alias_names, alias_exports)
                         for k, sst in enumerate(dyn_get(sub_mod, 1)):
                             out.append(sst)
                         sub_exports = fe_collect_exports(dyn_get(sub_mod, 1))
@@ -1627,12 +1734,14 @@ def fe_expand_imports(mod: object, seen: list[str], stack: list[str], alias_name
                     raise SystemExit(1)
                 if not hg_in_list(seen, fpath):
                     seen.append(fpath)
-                    stack.append(fpath)
+                    # copy + append, never mutate the caller's stack: the
+                    # import branch above explains why
+                    fnstack: list[str] = fe_copy_str_list(stack)
+                    fnstack.append(fpath)
                     fsrc: str = read_file(fpath)
                     fparser: Parser = Parser(tokenize(fsrc), 0)
                     fmod_ir = fparser.parse_module()
-                    fmod_ir = fe_expand_imports(fmod_ir, seen, stack, alias_names, alias_exports)
-                    stack = fe_drop_tail(stack)
+                    fmod_ir = fe_expand_imports(fmod_ir, seen, fnstack, alias_names, alias_exports)
                     for k2, fst in enumerate(dyn_get(fmod_ir, 1)):
                         out.append(fst)
                     fexports = fe_collect_exports(dyn_get(fmod_ir, 1))

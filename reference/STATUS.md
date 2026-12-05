@@ -1718,6 +1718,32 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **三个前端对畸形源码的一致性（2026-12-05，子代理实现、主会话
+  合并）**：`selfhost/silu_fe.si`、`silu/importer.py`、Rust `silu-fe` 现在
+  对畸形源码给出一致的拒绝，两个手写前端不再接受其中一部分。逐条先在
+  三前端上复现：①分隔符只比文本，字面量 `"]"`、`")"`、`"}"`、`":"` 被
+  当成右括号（合法程序被 sh/rs 拒绝）→ 统一入口 `Parser.at()` 带 kind
+  检查，替换 13 处裸比较；②sh 的导入栈对调用方的列表 `append` 后用
+  重绑定局部名"撤销"，菱形导入假报 "import cycle" → 子模块对拷贝展开；
+  ③`from m import x as y` 三前端都丢别名、下游报未知名字 → 三前端一致
+  响亮拒绝（内联导入绑不了改名）；`from c import fn as f` 在 importer
+  里保留别名（此前 pybuild/解释器绑的是 `fn`）；④未终止的单引号字面量
+  吞掉文件余下内容、三引号未闭合与 f-string 单个 `}` 被接受 → 报错；
+  ⑤CRLF 文件 `expected end of line`、纯 CR 文件静默变空模块 → 通用换行；
+  ⑥缩进不校验（少缩两格的方法静默逃出类）→ CPython 规则；⑦仅 rs：
+  `-2 ** 2` 优先级、f-string 格式说明被静默丢弃、反斜杠换行。新门禁
+  `tests/test_frontend_malformed.py` 132 项（修前代码 61 项变红）；全仓
+  75 个 `.si` 文件修前修后 IR 与输出零差异；子代理 worktree 上四条
+  harness 33/33×2、32/32×2，全量 pytest 2,181 通过/2 跳过。文档：
+  `docs/python_differences.md` §6 补"源码文本"一节与三条表行。
+- [ ] **待用户裁决的前端差异（子代理报告）**：单行块 `if x: print(1)`
+  （CPython 与 py 前端接受，sh/rs 拒绝——要么 py 也拒绝，要么两个手写
+  前端实现）；空文件（py 报错，sh/rs 空模块）；tab 缩进列数（手写前端
+  当 1 列，CPython 当 8 列；全仓 `.si` 无 tab）；py 接受而 sh/rs 拒绝的
+  其它形状都是响亮拒绝：`yield`/`yield from`、`from os import *`、
+  相邻字符串拼接、反斜杠语句续行、`**=`/`>>=`/`|=`/`@=`、星号实参、
+  `f(**d)`、多重 `for` 推导式、花括号 f-string 表达式；`~` 反之（py 的
+  IR 生成器拒绝，sh/rs 接受）。
 - [x] **主编译器错答案第二批（2026-12-04，八项，全部先对拍 CPython
   复现再修）**：①`for c in s: … continue` 死循环——字符串循环没有
   增量块，`continue` 直接跳回条件块；补 `siter_incr`（py + rs 同步）。
