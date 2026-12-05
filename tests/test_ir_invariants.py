@@ -19,6 +19,11 @@ in the compiler runtime or text emitter:
      (its out-parameter escapes into a call, so no optimizer removes it).
      Pinned on the whole corpus, on a program nesting every loop slot
      inside another loop, and at the source level.
+  7. Writes into the shared single-code-point pool (`c = s[0]; c += "x"`
+     rewrote the pool entry, so every later "x" printed as "cx"): the two
+     runtime writers build a fresh block for an immortal target, the
+     callers keep the pointer rawstr_append answers, and a reused str
+     buffer drops its code-point-offset cache entry before it changes.
 """
 
 import ast
@@ -535,3 +540,131 @@ def test_user_codegen_touches_list_items_only_through_the_checked_slot():
         f"{stray} address a typed list's items directly; an unchecked gep "
         "with the raw index is how `l[-1] += v` wrote in front of the array "
         "- go through _inline_list_slot")
+
+
+# --- pooled single code points ------------------------------------------
+# `c = s[0]` stores a block of the shared single-code-point pool in an
+# owned str slot (cap < 0 marks it immortal). Two runtime writers used to
+# write such a block in place: rawstr_append (`c += "x"` rewrote the pool
+# entry, so every later "x" printed as "cx") and rawlist_str_copy_into
+# (`c = words[i]` realloc'd a static buffer). Both build a fresh block
+# now, which only holds if rawstr_append's callers keep the pointer it
+# answers; and copy_into drops the destination's code-point-offset cache
+# entry before overwriting it (a same-shaped replacement, "aé" -> "éa",
+# validated the old entry and sliced at the old boundaries).
+
+def _toks(line):
+    return [t.rstrip(",") for t in line.split()]
+
+
+def _runtime_block(runtime_ir, fname, label):
+    for name, blocks in _parse_functions(runtime_ir):
+        if name == fname:
+            return dict(blocks)[label]
+    raise AssertionError(f"{fname} lost its {label} block")
+
+
+def _fresh_names(lines):
+    """SSA names (without llvmlite's quotes) produced from this block's
+    own struct allocation."""
+    fresh, grew = set(), True
+    while grew:
+        grew = False
+        for ln in lines:
+            name, _, rhs = ln.strip().partition(" = ")
+            if not rhs:
+                continue
+            used = {u[1:-1] for u in re.findall(r'%("[^"]+")', rhs)}
+            if '= call i8* @"malloc"(i64 32)' in ln or fresh & used:
+                grew = grew or name[2:-1] not in fresh
+                fresh.add(name[2:-1])
+    return fresh
+
+
+def test_runtime_appends_copy_a_pooled_block_instead_of_writing_it(runtime_ir):
+    entry = _runtime_block(runtime_ir, "rawstr_append", "entry")
+    # the capacity test is the branch's own operand: no store stands
+    # between the two on either side of the copy-on-write fork
+    cap_test = [i for i, ln in enumerate(entry) if "icmp slt i64" in ln]
+    assert len(cap_test) == 1, entry
+    test, branch = _toks(entry[cap_test[0]]), _toks(entry[cap_test[0] + 1])
+    assert test[-1] == "0", entry
+    assert branch[:5] == ["br", "i1", test[0], "label", '%"copy_on_write"'], branch
+
+    cow = _runtime_block(runtime_ir, "rawstr_append", "copy_on_write")
+    assert not [ln for ln in cow if '"realloc"' in ln], cow
+    fresh = _fresh_names(cow)
+    # every store lands in the block's own allocation, never in the
+    # receiver, and that fresh block is the answer
+    stores = [_toks(ln) for ln in cow if ln.startswith("  store")]
+    assert len(stores) == 4, cow
+    assert all(ln[-1][2:-1] in fresh for ln in stores), (stores, fresh)
+    ret = _toks(cow[-1])
+    assert ret[:2] == ["ret", "i8*"] and ret[2][2:-1] in fresh, ret
+    assert _runtime_block(runtime_ir, "rawstr_append", "append_done") == [
+        '  ret i8* %".1"']
+
+
+def test_runtime_copies_into_a_pooled_slot_build_a_fresh_block(runtime_ir):
+    owned = _runtime_block(runtime_ir, "rawlist_str_copy_into", "owned")
+    # a negative capacity (the pool) is the branch's own operand
+    test, branch = (_toks(ln) for ln in owned[-2:])
+    assert test[1:4] == ["=", "icmp", "slt"] and test[-1] == "0", owned
+    assert branch[:5] == ["br", "i1", test[0], "label", '%"fresh"'], owned
+    fit = _runtime_block(runtime_ir, "rawlist_str_copy_into", "fit")
+    # the reused block's cache entry goes before its first byte changes
+    assert fit[0].startswith('  call void @"cpoff_purge"(i8* '), fit
+
+
+# `c = s[0]` then both narrow windows, on a function-local and a global
+# str slot: the append may answer a block other than the slot's own
+APPEND_SLOT_SHAPES = """\
+def f(s: str) -> str:
+    c: str = s[0]
+    c += "x"
+    c = c + "y"
+    return c
+
+g: str = "ab"
+h: str = g[1]
+h += "z"
+h = h + "w"
+print(f("abc"), h)
+"""
+
+
+def _appends_not_stored_back(ll_text, runtime_names):
+    """(appends on a str slot, `fn::block: line -> next line` for each
+    one whose answer is not stored into the slot it was loaded from)."""
+    out, seen = [], 0
+    load_re = re.compile(r'^\s*%"([^"]+)" = load i8\*, i8\*\* (.+)$')
+    call_re = re.compile(
+        r'^\s*%"([^"]+)" = call i8\* @"rawstr_append"\(i8\* %"([^"]+)", ')
+    for fname, blocks in _parse_functions(ll_text):
+        if fname in runtime_names:
+            continue
+        for lbl, lines in blocks:
+            slot_of = {}
+            for i, ln in enumerate(lines):
+                m = load_re.match(ln)
+                if m:
+                    slot_of[m.group(1)] = m.group(2)
+                    continue
+                m = call_re.match(ln)
+                if not m or m.group(2) not in slot_of:
+                    continue
+                seen += 1
+                nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
+                if nxt != f'store i8* %"{m.group(1)}", i8** {slot_of[m.group(2)]}':
+                    out.append(f"{fname}::{lbl}: {ln.strip()} -> {nxt}")
+    return seen, out
+
+
+def test_an_append_on_a_str_slot_keeps_the_buffer_it_answers(runtime_names):
+    seen, stray = _appends_not_stored_back(
+        _user_ll(APPEND_SLOT_SHAPES), runtime_names - {"main"})
+    assert seen == 4, f"shape program lost its slot appends: {seen}"
+    assert not stray, (
+        f"{stray}: rawstr_append answers the buffer that holds the result "
+        "- the slot's own unless it held a pooled single character; a "
+        "caller that keeps the loaded pointer loses the appended text")

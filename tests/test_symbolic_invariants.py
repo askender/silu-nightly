@@ -201,7 +201,10 @@ class TestRawstrAppendInvariant:
     """rawstr_append, emitted in _emit_rawstr_core (typed_codegen):
     new_len = old_len + add_len; needs_room = new_len > old_cap;
     doubled = old_cap * 2; new_cap = doubled >= new_len ? doubled
-    : new_len. The struct is {len, cap, data}, slots exclusive-owner."""
+    : new_len. The struct is {len, cap, data}, slots exclusive-owner.
+    The model's domain is an owned block (cap >= 0); a negative capacity
+    marks a pooled single code point, which the copy-on-write entry path
+    never writes."""
 
     def _model(self, old_len, old_cap, add_len):
         new_len = old_len + add_len

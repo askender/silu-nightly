@@ -3168,10 +3168,15 @@ fn conv_assign(b: &mut FnB, st: &Val) {
             let slot = if is_local_s(&name) { format!("%\"{}\"", name) }
                        else { format!("@\"{}\"", name) };
             b.line(format!("  %\"{}\" = load i8*, i8** {}", l, slot));
-            b.silent(); // rawstr_append
+            // the append answers the buffer that holds the result - the
+            // slot's own, unless it held a pooled single character
+            // (`c = s[0]; c = c + "x"` builds a fresh one)
+            let gr = b.nx();
             b.line(format!(
-                "  call void @\"rawstr_append\"(i8* %\"{}\", i8* %\"{}\", i64 {})",
-                l, g, blen));
+                "  %\"{}\" = call i8* @\"rawstr_append\"(i8* %\"{}\", i8* %\"{}\", i64 {})",
+                gr, l, g, blen));
+            b.silent();
+            b.line(format!("  store i8* %\"{}\", i8** {}", gr, slot));
         } else if rhs.head() == "+" && rhs.get(1).head() == "name"
             && rhs.get(1).get(1).str_of() == name
             && is_str_expr(&rhs.get(2)) {
@@ -3199,10 +3204,12 @@ fn conv_assign(b: &mut FnB, st: &Val) {
             b.line(format!("  %\"{}\" = load i8*, i8** %\"{}\"", data, gd));
             let l = b.nx();
             b.line(format!("  %\"{}\" = load i8*, i8** {}", l, slot));
-            b.silent();
+            let gr = b.nx();
             b.line(format!(
-                "  call void @\"rawstr_append\"(i8* %\"{}\", i8* %\"{}\", i64 %\"{}\")",
-                l, data, len));
+                "  %\"{}\" = call i8* @\"rawstr_append\"(i8* %\"{}\", i8* %\"{}\", i64 %\"{}\")",
+                gr, l, data, len));
+            b.silent();
+            b.line(format!("  store i8* %\"{}\", i8** {}", gr, slot));
             if owned {
                 b.silent();
                 b.line(format!("  call void @\"rawstr_free\"(i8* {})", r));
@@ -9994,10 +10001,14 @@ fn eval_mod(b: &mut FnB, e: &Val, fslots: &[String]) -> Typed {
                 b.line(format!(
                     "  %\"{}\" = getelementptr [{} x i8], [{} x i8]* @\"{}\", i32 0, i32 0",
                     g, blen + 1, blen + 1, gname));
+                // a strbuf owns a private buffer, so the append's answer
+                // is the pointer passed in. The numbered call is the one
+                // slot the void call used to take; the statement layer's
+                // null-result slot follows on its own
+                let gr = b.nx();
                 b.line(format!(
-                    "  call void @\"rawstr_append\"(i8* %\"{}\", i8* %\"{}\", i64 {})",
-                    ld, g, blen));
-                b.silent(); // stmt-layer null-result slot (fill .18)
+                    "  %\"{}\" = call i8* @\"rawstr_append\"(i8* %\"{}\", i8* %\"{}\", i64 {})",
+                    gr, ld, g, blen));
                 return Typed::Pyo("null".into());
             }
             bail("push const");
@@ -10019,10 +10030,10 @@ fn eval_mod(b: &mut FnB, e: &Val, fslots: &[String]) -> Typed {
             gd, bc));
         let data = b.nx();
         b.line(format!("  %\"{}\" = load i8*, i8** %\"{}\"", data, gd));
+        let gr = b.nx();
         b.line(format!(
-            "  call void @\"rawstr_append\"(i8* %\"{}\", i8* %\"{}\", i64 %\"{}\")",
-            ld, data, len));
-        b.silent(); // stmt-layer null-result slot
+            "  %\"{}\" = call i8* @\"rawstr_append\"(i8* %\"{}\", i8* %\"{}\", i64 %\"{}\")",
+            gr, ld, data, len));
         return Typed::Pyo("null".into());
     }
     if e.head() == "call" && e.get(1).head() == "attribute"
@@ -10082,10 +10093,10 @@ fn eval_mod(b: &mut FnB, e: &Val, fslots: &[String]) -> Typed {
                         b.line(format!(
                             "  %\"{}\" = getelementptr [{} x i8], [{} x i8]* @\"{}\", i32 0, i32 0",
                             g, blen + 1, blen + 1, gname));
+                        let gr = b.nx();
                         b.line(format!(
-                            "  call void @\"rawstr_append\"(i8* %\"{}\", i8* %\"{}\", i64 {})",
-                            ld, g, blen));
-                        b.silent();
+                            "  %\"{}\" = call i8* @\"rawstr_append\"(i8* %\"{}\", i8* %\"{}\", i64 {})",
+                            gr, ld, g, blen));
                         return Typed::Pyo("null".into());
                     }
                     bail("field push lit");

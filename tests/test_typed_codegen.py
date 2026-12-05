@@ -8,6 +8,7 @@ dynamic runtime for unannotated code.
 
 import ast
 import json
+import re
 
 from silu.ir_generator import SiluIRGenerator
 from silu.typed_codegen import TypedCodegen
@@ -23,6 +24,23 @@ def _main_body(llvm_ir: str) -> str:
     """The main() body only - the runtime library legitimately calls
     pyobj_* functions internally (list_sum, pyobj_add itself, ...)."""
     return llvm_ir.split('define i32 @"main"')[1]
+
+
+_APPEND_THEN_STORE = re.compile(
+    r'  %("[^"]+") = call i8\* @"rawstr_append"\((.*)\)\n'
+    r'  store i8\* %\1, i8\*\* (.+)\n')
+
+
+def _appends_stored_back(main_body):
+    """Every rawstr_append in the body, with the slot its answer goes
+    back into: the append returns the buffer that holds the result."""
+    found = []
+    for m in _APPEND_THEN_STORE.finditer(main_body):
+        receiver = re.match(r'i8\* %("[^"]+")', m.group(2)).group(1)
+        load = f'  %{receiver} = load i8*, i8** {m.group(3)}\n'
+        assert load in main_body, (m.group(0), load)
+        found.append(m.group(3))
+    return found
 
 
 class TestTypedCodegen:
@@ -519,15 +537,17 @@ class TestInferredScalarKinds:
 class TestRawStr:
     def test_annotated_str_is_raw(self):
         """s: str builds a raw {len, cap, data} slot; appends skip the
-        PyObject runtime entirely."""
+        PyObject runtime entirely and answer the buffer the slot must
+        hold (its own, unless it held a pooled single character)."""
         llvm_ir = _convert(
             's: str = "a"\ns = s + "b"\ns += "c"\n'
             "t: str = s\nprint(s, t, len(s))\n"
         )
         main = _main_body(llvm_ir)
 
-        assert 'define void @"rawstr_append"' in llvm_ir
-        assert 'call void @"rawstr_append"' in main
+        assert 'define i8* @"rawstr_append"' in llvm_ir
+        assert len(_appends_stored_back(main)) == 2
+        assert 'call void @"rawstr_append"' not in main
         assert 'call {i32, i8*}* @"pyobj_add"' not in main
         assert '@"s" = global i8*' in llvm_ir
 
@@ -559,7 +579,7 @@ class TestRawStr:
         main = _main_body(llvm_ir)
 
         assert '@"u" = global i8*' in llvm_ir
-        assert 'call void @"rawstr_append"' in main
+        assert len(_appends_stored_back(main)) == 1
         assert 'call {i32, i8*}* @"pyobj_add"' not in main
         assert _run_main(llvm_ir) == "zzzzz 5\n"
 

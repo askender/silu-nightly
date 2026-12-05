@@ -1416,6 +1416,14 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: unknown function: set"
     },
+    "pin/match/str_pool_through_a_parameter/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: expr_i64 type"
+    },
+    "pin/match/str_slot_holding_a_pooled_character/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: expr_i64 type"
+    },
     "pin/match/str_valued_dict_as_parameter/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: call arg type"

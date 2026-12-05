@@ -5,6 +5,35 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+A single code point read out of a string (`c = s[0]`) is a block of a
+shared pool, and the compiled planes wrote into that block on two paths.
+Both gave wrong bytes on `siluc`, `pybuild`, `siluc1` and the Rust oracle
+and are fixed at the root (runtime prefix 487,785 B):
+- `c += "x"` and `c = c + "x"` appended in place: the pool entry was
+  reallocated and rewritten, so every later `"x"` printed as `"cx"`
+  (`print(c, "x", s[0])` gave `ax x ax`; CPython gives `ax x a`).
+  `rawstr_append` never writes an immortal block (cap < 0) now: it builds
+  a fresh one and returns the buffer that holds the result - the slot's
+  own in every other case - and both narrow-window sites store that answer
+  back into the slot. The strbuf `push` sites keep a private buffer.
+- `w = words[i]` into a slot that held a pooled character went through the
+  buffer-reuse path and reallocated a static buffer (`hello a hello x`
+  where CPython prints `hello a a x`). `rawlist_str_copy_into` treats an
+  immortal destination like a null one and allocates.
+Found on the way: the same buffer-reuse copy overwrote a block that had a
+code-point-offset cache entry. The entry validates on (pointer, byte
+length, code-point count), so after `words = ["aé", "éa"]; w: str =
+words[0]; w[1]; w = words[1]` the stale entry still matched, `w[1]` sliced
+at the old boundary, and the program printed bytes that are not UTF-8. The
+reuse path purges the entry before the first byte changes.
+`tests/test_semantics_vs_cpython.py` pins the four shapes on both compiled
+planes and the interpreter (376 tests); `tests/test_ir_invariants.py`
+holds the copy-on-write fork, the fresh destination and the store-back on
+the IR (83 tests; the three new rules are red on the old code). The probe
+battery decoded a plane's output as strict UTF-8, so a plane printing such
+bytes crashed the gate instead of getting a DIFF cell; undecodable bytes
+are escaped now.
+
 The three front ends (`selfhost/silu_fe.si`, `silu/importer.py`, the Rust
 `silu-fe`) now agree on malformed source, and the two hand-written ones
 stopped accepting some of it. Every item was reproduced on all three before

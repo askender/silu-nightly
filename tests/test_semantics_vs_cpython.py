@@ -485,6 +485,27 @@ MATCH_CPYTHON = [
     # tuple(xs) built a list box and printed as one
     ("tuple_constructor",
      "t = tuple([1, 2])\nprint(t, len(t), t[0], tuple())\n"),
+    # a single code point read out of a str is a shared pool block:
+    # `c += "x"` rewrote the pool entry, turning every later "x" into "cx"
+    ("str_slot_holding_a_pooled_character",
+     's = "abc"\nc: str = s[0]\nc += "x"\nprint(c, "x", s[0])\n'
+     'd = "def"\ne: str = d[1]\ne = e + "z"\nprint(e, "z", d[1])\n'),
+    # the same pool through a str parameter and a non-ASCII pool entry
+    ("str_pool_through_a_parameter",
+     "def f(x: str) -> str:\n    x += '!'\n    return x\n"
+     "s = 'héllo'\nprint(f(s[0]), s[0], f(s[1]), s[1], '!')\n"),
+    # a pooled slot reassigned from a list element: the buffer-reuse
+    # copier used to realloc the pool entry's buffer
+    ("pooled_slot_reassigned_from_a_list",
+     'words = ["hello", "world", "x"]\ns = "abc"\nw: str = s[0]\n'
+     'w = words[0]\nprint(w, s[0], words[2])\nw = words[2]\n'
+     'print(w == "x", w, s[0])\n'),
+    # buffer reuse on reassignment kept a code-point-offset cache entry
+    # that validates on (pointer, byte length, cp count): a same-shaped
+    # replacement ("aé" -> "éa") sliced at the old boundaries
+    ("str_slot_reassigned_same_shape",
+     'words = ["aé", "éa"]\nw: str = words[0]\nprint(w[1])\nw = words[1]\n'
+     'print(w[1], w, len(w))\nw = words[0]\nprint(w[1], w)\n'),
 ]
 
 # CPython has no implicit record constructor, so these Silu programs are

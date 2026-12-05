@@ -2175,19 +2175,30 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         rr_out = self._build_rawstr(rb, rr_total, rr_total, rr_buf, rr_cp)
         rb.ret(rb.bitcast(rr_out, i8p))
 
-        # void rawstr_append(i8* s, i8* data, i64 len)
-        # Grow in place with doubling. `data` may point into s's own
-        # buffer (`s = s + s` appends s to itself) and realloc is then
-        # free to release the buffer the copy below reads from, so that
-        # case grows by allocate + copy instead and releases the old
-        # buffer only after the appended bytes are in. Correct for any
-        # arguments, the way memmove is against memcpy.
+        # i8* rawstr_append(i8* s, i8* data, i64 len) - returns the
+        # buffer that now holds the result: `s` itself, except for an
+        # immortal block. Grow in place with doubling. `data` may point
+        # into s's own buffer (`s = s + s` appends s to itself) and
+        # realloc is then free to release the buffer the copy below reads
+        # from, so that case grows by allocate + copy instead and releases
+        # the old buffer only after the appended bytes are in. Correct for
+        # any arguments, the way memmove is against memcpy.
+        #
+        # An immortal block (cap < 0) is the shared single-code-point
+        # pool: `c = s[0]` stores a pool entry in an owned slot, and
+        # `c += "x"` used to realloc its buffer and rewrite the shared
+        # struct, turning every later "x" into "cx" (and the next
+        # rebinding freed the pool entry). Such a target is never
+        # written: the result is built fresh and returned, so the caller
+        # must keep the returned pointer, not the one it passed.
         self.rawstr_append = ir.func_(
             self.module,
-            ir.FunctionType(ir.VoidType(), [i8p, i8p, i64], False), 'rawstr_append',
+            ir.FunctionType(i8p, [i8p, i8p, i64], False), 'rawstr_append',
 
         )
         entry = self.rawstr_append.append_basic_block("entry")
+        cow_block = self.rawstr_append.append_basic_block("copy_on_write")
+        owned_block = self.rawstr_append.append_basic_block("owned")
         grow_block = self.rawstr_append.append_basic_block("grow")
         move_block = self.rawstr_append.append_basic_block("grow_move")
         realloc_block = self.rawstr_append.append_basic_block("grow_realloc")
@@ -2205,6 +2216,35 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         builder.store(null_i8p, stale_ptr)
         old_len = _rawstr_load_len(builder, struct_ptr)
         old_cap = builder.load(_struct_gep(builder, struct_ptr, 1))
+        builder.cbranch(
+            builder.icmp_signed("<", old_cap, zero64), cow_block, owned_block
+        )
+
+        builder.position_at_end(cow_block)
+        old_data = _rawstr_load_data(builder, struct_ptr)
+        total = builder.add(old_len, add_len_arg)
+        buffer = builder.call(self.malloc, [total])
+        builder.call(
+            self.memcpy,
+            [buffer, old_data, old_len, ir.const_(ir.IntType(1), 0)],
+        )
+        builder.call(
+            self.memcpy,
+            [
+                builder.gep(buffer, [old_len]),
+                data_arg,
+                add_len_arg,
+                ir.const_(ir.IntType(1), 0),
+            ],
+        )
+        total_cp = builder.add(
+            _rawstr_load_cp(builder, struct_ptr),
+            builder.call(self.rawutf8_cp_count, [data_arg, add_len_arg]),
+        )
+        fresh = self._build_rawstr(builder, total, total, buffer, total_cp)
+        builder.ret(builder.bitcast(fresh, i8p))
+
+        builder.position_at_end(owned_block)
         new_len = builder.add(old_len, add_len_arg)
         needs_room = builder.icmp_signed(">", new_len, old_cap)
         builder.cbranch(needs_room, grow_block, copy_block)
@@ -2271,7 +2311,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         builder.branch(done_block)
 
         builder.position_at_end(done_block)
-        builder.ret_void()
+        builder.ret(s_arg)
 
         # i1 rawstr_eq(i8* a, i8* b)
         self.rawstr_eq = ir.func_(
@@ -3718,7 +3758,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         builder.position_at_end(rp_lsep)
         a_now = builder.load(rp_acc)
         seg_now = builder.load(rp_seg)
-        # rawstr_append mutates the accumulator in place (void return)
+        # the accumulator is a fresh rawstr_new_copy block, so the
+        # append's answer is a_now itself (a pooled block would answer
+        # a fresh one)
         builder.call(self.rawstr_append, [
             a_now,
             builder.gep(s_data, [seg_now]),
@@ -4066,8 +4108,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         # String::clone_from's shape): bounds like rawlist_str_get,
         # then copy the borrowed element into DST's existing buffer
         # when capacity permits; realloc only on a genuine grow. A
-        # null dst (fresh slot) allocates. Steady state in a read
-        # loop: zero heap traffic.
+        # null dst (fresh slot) allocates, and so does an immortal
+        # dst (cap < 0: a pooled single code point, never written).
+        # Steady state in a read loop: zero heap traffic.
         self.rawlist_str_copy_into = ir.func_(
             self.module,
             ir.FunctionType(i8p, [i8p, i64, i8p], False),
@@ -4079,6 +4122,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         ok_block = self.rawlist_str_copy_into.append_basic_block("ok")
         error_block = self.rawlist_str_copy_into.append_basic_block("index_error")
         fresh_block = self.rawlist_str_copy_into.append_basic_block("fresh")
+        owned_block = self.rawlist_str_copy_into.append_basic_block("owned")
         fit_block = self.rawlist_str_copy_into.append_basic_block("fit")
         grow_block = self.rawlist_str_copy_into.append_basic_block("grow")
         copy_block = self.rawlist_str_copy_into.append_basic_block("copy")
@@ -4128,6 +4172,21 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 ir.const_(ir.IntType(64), 0),
             ),
             fresh_block,
+            owned_block,
+        )
+
+        builder.position_at_end(owned_block)
+        dst_s = builder.bitcast(
+            dst_arg, ir.PointerType(self.rawstr_struct_type)
+        )
+        # an immortal block is the shared single-code-point pool
+        # (`c = s[0]` then `c = words[i]`): never written, so it is a
+        # fresh allocation like a null destination
+        builder.cbranch(
+            builder.icmp_signed(
+                "<", builder.load(_struct_gep(builder, dst_s, 1)), zero64
+            ),
+            fresh_block,
             fit_block,
         )
 
@@ -4148,6 +4207,12 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         builder.ret(builder.bitcast(fresh_s, i8p))
 
         builder.position_at_end(fit_block)
+        # the block's content is replaced below: drop its code-point
+        # offset cache entry first. The entry is keyed on (pointer, byte
+        # length, cp count), so it would still validate for a
+        # same-shaped replacement ("aé" -> "éa") and slice at the old
+        # boundaries
+        builder.call(self.cpoff_purge, [dst_arg])
         dst_s = builder.bitcast(
             dst_arg, ir.PointerType(self.rawstr_struct_type)
         )
@@ -8498,6 +8563,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 data, length, arg_temp = self._rawstr_append_operand(
                     args_node[0]
                 )
+                # a strbuf always owns a private buffer, so the append's
+                # answer is s_ptr itself (only a pooled single character
+                # answers another block, and no strbuf slot holds one)
                 self.current_builder.call(
                     self.rawstr_append, [s_ptr, data, length]
                 )
@@ -12500,13 +12568,17 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             # grows that case by copy, never realloc.
             data_ptr, byte_len, temp = self._rawstr_append_operand(value_node[2])
             slot_value = self._load_var(target)[1]
-            self.current_builder.call(
+            # the append returns the buffer that holds the result: the
+            # slot's own, unless the slot held a pooled single character
+            # (`c = s[0]; c = c + "x"`) - then a fresh one
+            grown = self.current_builder.call(
                 self.rawstr_append, [slot_value, data_ptr, byte_len]
             )
+            self.current_builder.store(grown, self.variables[target])
             if temp is not None:
                 self.current_builder.call(self.rawstr_free, [temp])
             self._declare_var(target, RAWSTR)
-            return (RAWSTR, slot_value)
+            return (RAWSTR, grown)
         if (
             annotation_kind in RAWLIST_KINDS
             and isinstance(value_node, list)
@@ -12941,12 +13013,15 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             else:
                 data_ptr, byte_len, temp = self._rawstr_append_operand_tv(right_tv)
             slot_value = self._load_var(target_name)[1]
-            self.current_builder.call(
+            # as above: keep the buffer the append returns, not the one
+            # passed in (a pooled single character is never written)
+            grown = self.current_builder.call(
                 self.rawstr_append, [slot_value, data_ptr, byte_len]
             )
+            self.current_builder.store(grown, self.variables[target_name])
             if temp is not None:
                 self.current_builder.call(self.rawstr_free, [temp])
-            return (RAWSTR, slot_value)
+            return (RAWSTR, grown)
         current = self._load_var(target_name)
         result = self._typed_binop(bin_op, current, right_tv)
         coerced = self._coerce(result, self.var_kinds[target_name])

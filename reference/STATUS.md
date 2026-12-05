@@ -1718,6 +1718,34 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **字符池污染 + 复用缓冲的陈旧码点偏移缓存（2026-12-05）**：
+  `c = s[0]` 存进 str 槽的是共享单码点池块（`cap < 0`），两条运行时
+  路径曾原地改写它，`siluc`/`pybuild`/`siluc1`/rust 四个编译平面同错
+  （干净 HEAD 上 6 个探针全红，修后六平面全 MATCH）：①`s = s + rhs` /
+  `s += rhs` 窄窗走 `rawstr_append` 原地追加，池块被 realloc 后改写，
+  程序里此后每个 `"x"` 都打印成 `"cx"` → 运行时改为写时复制并
+  **返回持有结果的缓冲**（`i8*(i8* s, i8* data, i64 len)`），两个
+  窄窗发射点把返回值存回槽位（strbuf `push` 缓冲私有，忽略返回值）；
+  rs 镜像五处发射点（两处槽位窄窗带 store、三处 push 带编号调用、
+  原后的 `b.silent()` 删除——那个 silent 其实就是 void 调用占的槽）；
+  ②`w = words[i]` 复用槽位缓冲的 `rawlist_str_copy_into` 对不朽目标
+  realloc 静态缓冲 → 不朽目标当 null 目标新分配。**顺带抓获**：同一
+  复用路径覆盖内容时不清码点偏移缓存，缓存按（指针、字节长、码点
+  数）校验，`["aé", "éa"]` 同形替换命中陈旧表项，`w[1]` 按旧边界
+  切片、输出非法 UTF-8 → 复用路径开头 `cpoff_purge`。前缀
+  485,853→487,785B，ll 32/32×2。钉板：语义门禁 +4（376）、
+  `test_ir_invariants.py` +3（83，旧代码上三条全红）、
+  `test_typed_codegen.py` 两处旧文本断言改为"调用后必须存回"。
+  **工具缺口**：探针电池用严格 UTF-8 解码平面输出，平面打印非法
+  UTF-8 时电池在捕获处崩溃而不是报 DIFF → `errors="backslashreplace"`。
+  **已知未动**：rs 神谕对"名字目标 str `+=`"仍响亮 bail（字母表缺口，
+  电池基线新增两条 REJECT 条目）；ir2c 在电池外仍有两处（探针存
+  `/Users/askender/aix1/silu-wt/ir2c_leads/`）：字典字面量里引用模块级
+  str 全局（`{"k": s[2]}`）产出未声明的 `v_s`（BADCODE）；
+  `t = [s[1], s[2]]; u: str = t[0]; u += "!"` 打印垃圾字节（DIFF）。
+  **环境提示**：`~/.cache/silu-selfhost` 全局缓存按 mtime 判新旧且被
+  所有 worktree 共用——在旧 worktree 里跑 `test_pipeline_fixed_point`
+  会拿别的新树产物来比而假红。
 - [x] **三个前端对畸形源码的一致性（2026-12-05，子代理实现、主会话
   合并）**：`selfhost/silu_fe.si`、`silu/importer.py`、Rust `silu-fe` 现在
   对畸形源码给出一致的拒绝，两个手写前端不再接受其中一部分。逐条先在

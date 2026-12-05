@@ -7594,7 +7594,7 @@ done:
   ret i8* %".39"
 }
 
-define void @"rawstr_append"(i8* %".1", i8* %".2", i64 %".3")
+define i8* @"rawstr_append"(i8* %".1", i8* %".2", i64 %".3")
 {
 entry:
   %".5" = bitcast i8* %".1" to {i64, i64, i8*, i64}*
@@ -7604,61 +7604,88 @@ entry:
   %".8" = load i64, i64* %".7"
   %".9" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".5", i32 0, i32 1
   %".10" = load i64, i64* %".9"
-  %".11" = add i64 %".8", %".3"
-  %".12" = icmp sgt i64 %".11", %".10"
-  br i1 %".12", label %"grow", label %"do_append"
+  %".11" = icmp slt i64 %".10", 0
+  br i1 %".11", label %"copy_on_write", label %"owned"
+copy_on_write:
+  %".13" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".5", i32 0, i32 2
+  %".14" = load i8*, i8** %".13"
+  %".15" = add i64 %".8", %".3"
+  %".16" = call i8* @"malloc"(i64 %".15")
+  call void @"llvm.memcpy.p0i8.p0i8.i64"(i8* %".16", i8* %".14", i64 %".8", i1 0)
+  %".18" = getelementptr i8, i8* %".16", i64 %".8"
+  call void @"llvm.memcpy.p0i8.p0i8.i64"(i8* %".18", i8* %".2", i64 %".3", i1 0)
+  %".20" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".5", i32 0, i32 3
+  %".21" = load i64, i64* %".20"
+  %".22" = call i64 @"rawutf8_cp_count"(i8* %".2", i64 %".3")
+  %".23" = add i64 %".21", %".22"
+  %".24" = call i8* @"malloc"(i64 32)
+  %".25" = bitcast i8* %".24" to {i64, i64, i8*, i64}*
+  %".26" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".25", i32 0, i32 0
+  store i64 %".15", i64* %".26"
+  %".28" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".25", i32 0, i32 1
+  store i64 %".15", i64* %".28"
+  %".30" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".25", i32 0, i32 2
+  store i8* %".16", i8** %".30"
+  %".32" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".25", i32 0, i32 3
+  store i64 %".23", i64* %".32"
+  %".34" = bitcast {i64, i64, i8*, i64}* %".25" to i8*
+  ret i8* %".34"
+owned:
+  %".36" = add i64 %".8", %".3"
+  %".37" = icmp sgt i64 %".36", %".10"
+  br i1 %".37", label %"grow", label %"do_append"
 grow:
-  %".14" = mul i64 %".10", 2
-  %".15" = icmp sge i64 %".14", %".11"
-  %".16" = select  i1 %".15", i64 %".14", i64 %".11"
-  %".17" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".5", i32 0, i32 2
-  %".18" = load i8*, i8** %".17"
-  %".19" = ptrtoint i8* %".18" to i64
-  %".20" = ptrtoint i8* %".2" to i64
-  %".21" = icmp sge i64 %".20", %".19"
-  %".22" = add i64 %".19", %".10"
-  %".23" = icmp slt i64 %".20", %".22"
-  %".24" = and i1 %".21", %".23"
-  br i1 %".24", label %"grow_move", label %"grow_realloc"
+  %".39" = mul i64 %".10", 2
+  %".40" = icmp sge i64 %".39", %".36"
+  %".41" = select  i1 %".40", i64 %".39", i64 %".36"
+  %".42" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".5", i32 0, i32 2
+  %".43" = load i8*, i8** %".42"
+  %".44" = ptrtoint i8* %".43" to i64
+  %".45" = ptrtoint i8* %".2" to i64
+  %".46" = icmp sge i64 %".45", %".44"
+  %".47" = add i64 %".44", %".10"
+  %".48" = icmp slt i64 %".45", %".47"
+  %".49" = and i1 %".46", %".48"
+  br i1 %".49", label %"grow_move", label %"grow_realloc"
 grow_move:
-  %".26" = call i8* @"malloc"(i64 %".16")
-  call void @"llvm.memcpy.p0i8.p0i8.i64"(i8* %".26", i8* %".18", i64 %".8", i1 0)
-  %".28" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".5", i32 0, i32 1
-  store i64 %".16", i64* %".28"
-  %".30" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".5", i32 0, i32 2
-  store i8* %".26", i8** %".30"
-  store i8* %".18", i8** %"app_stale"
+  %".51" = call i8* @"malloc"(i64 %".41")
+  call void @"llvm.memcpy.p0i8.p0i8.i64"(i8* %".51", i8* %".43", i64 %".8", i1 0)
+  %".53" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".5", i32 0, i32 1
+  store i64 %".41", i64* %".53"
+  %".55" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".5", i32 0, i32 2
+  store i8* %".51", i8** %".55"
+  store i8* %".43", i8** %"app_stale"
   br label %"do_append"
 grow_realloc:
-  %".34" = call i8* @"realloc"(i8* %".18", i64 %".16")
-  %".35" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".5", i32 0, i32 1
-  store i64 %".16", i64* %".35"
-  %".37" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".5", i32 0, i32 2
-  store i8* %".34", i8** %".37"
+  %".59" = call i8* @"realloc"(i8* %".43", i64 %".41")
+  %".60" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".5", i32 0, i32 1
+  store i64 %".41", i64* %".60"
+  %".62" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".5", i32 0, i32 2
+  store i8* %".59", i8** %".62"
   br label %"do_append"
 do_append:
-  %".40" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".5", i32 0, i32 2
-  %".41" = load i8*, i8** %".40"
-  %".42" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".5", i32 0, i32 0
-  %".43" = load i64, i64* %".42"
-  %".44" = getelementptr i8, i8* %".41", i64 %".43"
-  call void @"llvm.memcpy.p0i8.p0i8.i64"(i8* %".44", i8* %".2", i64 %".3", i1 0)
-  %".46" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".5", i32 0, i32 0
-  store i64 %".11", i64* %".46"
-  %".48" = call i64 @"rawutf8_cp_count"(i8* %".2", i64 %".3")
-  %".49" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".5", i32 0, i32 3
-  %".50" = load i64, i64* %".49"
-  %".51" = add i64 %".50", %".48"
-  %".52" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".5", i32 0, i32 3
-  store i64 %".51", i64* %".52"
-  %".54" = load i8*, i8** %"app_stale"
-  %".55" = icmp eq i8* %".54", null
-  br i1 %".55", label %"append_done", label %"free_moved"
+  %".65" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".5", i32 0, i32 2
+  %".66" = load i8*, i8** %".65"
+  %".67" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".5", i32 0, i32 0
+  %".68" = load i64, i64* %".67"
+  %".69" = getelementptr i8, i8* %".66", i64 %".68"
+  call void @"llvm.memcpy.p0i8.p0i8.i64"(i8* %".69", i8* %".2", i64 %".3", i1 0)
+  %".71" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".5", i32 0, i32 0
+  store i64 %".36", i64* %".71"
+  %".73" = call i64 @"rawutf8_cp_count"(i8* %".2", i64 %".3")
+  %".74" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".5", i32 0, i32 3
+  %".75" = load i64, i64* %".74"
+  %".76" = add i64 %".75", %".73"
+  %".77" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".5", i32 0, i32 3
+  store i64 %".76", i64* %".77"
+  %".79" = load i8*, i8** %"app_stale"
+  %".80" = icmp eq i8* %".79", null
+  br i1 %".80", label %"append_done", label %"free_moved"
 free_moved:
-  call void @"free"(i8* %".54")
+  call void @"free"(i8* %".79")
   br label %"append_done"
 append_done:
-  ret void
+  ret i8* %".1"
 }
 
 define i1 @"rawstr_eq"(i8* %".1", i8* %".2")
@@ -10036,8 +10063,8 @@ rp_lsep:
   %".32" = load i64, i64* %"rp_eseg"
   %".33" = getelementptr i8, i8* %".9", i64 %".32"
   %".34" = sub i64 %".22", %".32"
-  call void @"rawstr_append"(i8* %".31", i8* %".33", i64 %".34")
-  call void @"rawstr_append"(i8* %".31", i8* %".4", i64 %".5")
+  %".35" = call i8* @"rawstr_append"(i8* %".31", i8* %".33", i64 %".34")
+  %".36" = call i8* @"rawstr_append"(i8* %".31", i8* %".4", i64 %".5")
   store i64 %".22", i64* %"rp_eseg"
   br label %"rp_ladv"
 rp_ladv:
@@ -10053,8 +10080,8 @@ rp_lapp:
   %".46" = load i64, i64* %"rp_eseg"
   %".47" = getelementptr i8, i8* %".9", i64 %".46"
   %".48" = sub i64 %".11", %".46"
-  call void @"rawstr_append"(i8* %".45", i8* %".47", i64 %".48")
-  call void @"rawstr_append"(i8* %".45", i8* %".4", i64 %".5")
+  %".49" = call i8* @"rawstr_append"(i8* %".45", i8* %".47", i64 %".48")
+  %".50" = call i8* @"rawstr_append"(i8* %".45", i8* %".4", i64 %".5")
   ret i8* %".45"
 rp_lfin:
   %".52" = load i8*, i8** %"rp_eacc"
@@ -10137,7 +10164,7 @@ esc_named:
   store i8 92, i8* %".35"
   %".37" = getelementptr i8, i8* %".7", i32 1
   store i8 %".34", i8* %".37"
-  call void @"rawstr_append"(i8* %".1", i8* %".7", i64 2)
+  %".39" = call i8* @"rawstr_append"(i8* %".1", i8* %".7", i64 2)
   br label %"esc_adv"
 esc_hex_chk:
   %".27" = icmp ult i8 %".14", 32
@@ -10161,11 +10188,11 @@ esc_hex:
   %".54" = load i8, i8* %".53"
   %".55" = getelementptr i8, i8* %".7", i32 3
   store i8 %".54", i8* %".55"
-  call void @"rawstr_append"(i8* %".1", i8* %".7", i64 4)
+  %".57" = call i8* @"rawstr_append"(i8* %".1", i8* %".7", i64 4)
   br label %"esc_adv"
 esc_plain:
   %".59" = getelementptr i8, i8* %".2", i64 %".10"
-  call void @"rawstr_append"(i8* %".1", i8* %".59", i64 1)
+  %".60" = call i8* @"rawstr_append"(i8* %".1", i8* %".59", i64 1)
   br label %"esc_adv"
 esc_adv:
   %".62" = load i64, i64* %"esc_i"
@@ -10184,7 +10211,7 @@ ra_entry:
   br i1 %".4", label %"ra_null", label %"ra_dispatch"
 ra_null:
   %".6" = getelementptr [5 x i8], [5 x i8]* @"str.None", i32 0, i32 0
-  call void @"rawstr_append"(i8* %".1", i8* %".6", i64 4)
+  %".7" = call i8* @"rawstr_append"(i8* %".1", i8* %".6", i64 4)
   ret void
 ra_dispatch:
   %".9" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 0
@@ -10200,7 +10227,7 @@ ra_scalar:
   %".18" = getelementptr {i32, i8*}, {i32, i8*}* %".15", i32 0, i32 1
   %".19" = load i8*, i8** %".18"
   %".20" = zext i32 %".17" to i64
-  call void @"rawstr_append"(i8* %".1", i8* %".19", i64 %".20")
+  %".21" = call i8* @"rawstr_append"(i8* %".1", i8* %".19", i64 %".20")
   ret void
 ra_str:
   %".23" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 1
@@ -10215,10 +10242,10 @@ ra_str:
   %".32" = select  i1 %".31", i8 34, i8 39
   %"ra_open" = alloca i8
   store i8 %".32", i8* %"ra_open"
-  call void @"rawstr_append"(i8* %".1", i8* %"ra_open", i64 1)
+  %".34" = call i8* @"rawstr_append"(i8* %".1", i8* %"ra_open", i64 1)
   call void @"rawstr_repr_escape"(i8* %".1", i8* %".30", i64 %".28", i1 %".31")
   store i8 %".32", i8* %"ra_open"
-  call void @"rawstr_append"(i8* %".1", i8* %"ra_open", i64 1)
+  %".37" = call i8* @"rawstr_append"(i8* %".1", i8* %"ra_open", i64 1)
   ret void
 ra_list:
   %".39" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 1
@@ -10229,7 +10256,7 @@ ra_list:
   %".44" = getelementptr {i64, i64, {i32, i8*}**}, {i64, i64, {i32, i8*}**}* %".41", i32 0, i32 2
   %".45" = load {i32, i8*}**, {i32, i8*}*** %".44"
   %".46" = getelementptr [2 x i8], [2 x i8]* @"str._5b", i32 0, i32 0
-  call void @"rawstr_append"(i8* %".1", i8* %".46", i64 1)
+  %".47" = call i8* @"rawstr_append"(i8* %".1", i8* %".46", i64 1)
   %"ra_li" = alloca i64
   store i64 0, i64* %"ra_li"
   br label %"ra_lcond"
@@ -10242,7 +10269,7 @@ ra_tuple:
   %".72" = getelementptr {i64, i64, {i32, i8*}**}, {i64, i64, {i32, i8*}**}* %".69", i32 0, i32 2
   %".73" = load {i32, i8*}**, {i32, i8*}*** %".72"
   %".74" = getelementptr [2 x i8], [2 x i8]* @"str._28", i32 0, i32 0
-  call void @"rawstr_append"(i8* %".1", i8* %".74", i64 1)
+  %".75" = call i8* @"rawstr_append"(i8* %".1", i8* %".74", i64 1)
   %"ra_ti" = alloca i64
   store i64 0, i64* %"ra_ti"
   br label %"ra_tcond"
@@ -10265,7 +10292,7 @@ ra_dict:
   %".117" = getelementptr {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}, {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}* %".104", i32 0, i32 4
   %".118" = load [0 x {{i32, i8*}*, {i32, i8*}*}]*, [0 x {{i32, i8*}*, {i32, i8*}*}]** %".117"
   %".119" = getelementptr [2 x i8], [2 x i8]* @"str._7b", i32 0, i32 0
-  call void @"rawstr_append"(i8* %".1", i8* %".119", i64 1)
+  %".120" = call i8* @"rawstr_append"(i8* %".1", i8* %".119", i64 1)
   %"ra_di" = alloca i64
   %"ra_dn" = alloca i64
   store i64 0, i64* %"ra_di"
@@ -10291,7 +10318,7 @@ ra_fall:
   %".193" = getelementptr {i32, i8*}, {i32, i8*}* %".190", i32 0, i32 1
   %".194" = load i8*, i8** %".193"
   %".195" = zext i32 %".192" to i64
-  call void @"rawstr_append"(i8* %".1", i8* %".194", i64 %".195")
+  %".196" = call i8* @"rawstr_append"(i8* %".1", i8* %".194", i64 %".195")
   ret void
 ra_lcond:
   %".50" = load i64, i64* %"ra_li"
@@ -10302,7 +10329,7 @@ ra_lbody:
   br i1 %".53", label %"ra_lelem", label %"ra_lsep"
 ra_lsep:
   %".55" = getelementptr [3 x i8], [3 x i8]* @"str._2c_20", i32 0, i32 0
-  call void @"rawstr_append"(i8* %".1", i8* %".55", i64 2)
+  %".56" = call i8* @"rawstr_append"(i8* %".1", i8* %".55", i64 2)
   br label %"ra_lelem"
 ra_lelem:
   %".58" = getelementptr {i32, i8*}*, {i32, i8*}** %".45", i64 %".50"
@@ -10313,7 +10340,7 @@ ra_lelem:
   br label %"ra_lcond"
 ra_ldone:
   %".64" = getelementptr [2 x i8], [2 x i8]* @"str._5d", i32 0, i32 0
-  call void @"rawstr_append"(i8* %".1", i8* %".64", i64 1)
+  %".65" = call i8* @"rawstr_append"(i8* %".1", i8* %".64", i64 1)
   ret void
 ra_tcond:
   %".78" = load i64, i64* %"ra_ti"
@@ -10324,7 +10351,7 @@ ra_tbody:
   br i1 %".81", label %"ra_telem", label %"ra_tsep"
 ra_tsep:
   %".83" = getelementptr [3 x i8], [3 x i8]* @"str._2c_20", i32 0, i32 0
-  call void @"rawstr_append"(i8* %".1", i8* %".83", i64 2)
+  %".84" = call i8* @"rawstr_append"(i8* %".1", i8* %".83", i64 2)
   br label %"ra_telem"
 ra_telem:
   %".86" = getelementptr {i32, i8*}*, {i32, i8*}** %".73", i64 %".78"
@@ -10338,13 +10365,13 @@ ra_tdone:
   br i1 %".92", label %"ra_tone", label %"ra_tout"
 ra_tone:
   %".94" = getelementptr [2 x i8], [2 x i8]* @"str._2c", i32 0, i32 0
-  call void @"rawstr_append"(i8* %".1", i8* %".94", i64 1)
+  %".95" = call i8* @"rawstr_append"(i8* %".1", i8* %".94", i64 1)
   %".96" = getelementptr [2 x i8], [2 x i8]* @"str._29", i32 0, i32 0
-  call void @"rawstr_append"(i8* %".1", i8* %".96", i64 1)
+  %".97" = call i8* @"rawstr_append"(i8* %".1", i8* %".96", i64 1)
   ret void
 ra_tout:
   %".99" = getelementptr [2 x i8], [2 x i8]* @"str._29", i32 0, i32 0
-  call void @"rawstr_append"(i8* %".1", i8* %".99", i64 1)
+  %".100" = call i8* @"rawstr_append"(i8* %".1", i8* %".99", i64 1)
   ret void
 ra_dcond:
   %".124" = load i64, i64* %"ra_di"
@@ -10367,12 +10394,12 @@ ra_dskip:
   br label %"ra_dcond"
 ra_dsep:
   %".135" = getelementptr [3 x i8], [3 x i8]* @"str._2c_20", i32 0, i32 0
-  call void @"rawstr_append"(i8* %".1", i8* %".135", i64 2)
+  %".136" = call i8* @"rawstr_append"(i8* %".1", i8* %".135", i64 2)
   br label %"ra_dkv"
 ra_dkv:
   call void @"pyobj_repr_append"(i8* %".1", {i32, i8*}* %".129")
   %".139" = getelementptr [3 x i8], [3 x i8]* @"str._3a_20", i32 0, i32 0
-  call void @"rawstr_append"(i8* %".1", i8* %".139", i64 2)
+  %".140" = call i8* @"rawstr_append"(i8* %".1", i8* %".139", i64 2)
   %".141" = getelementptr {{i32, i8*}*, {i32, i8*}*}, {{i32, i8*}*, {i32, i8*}*}* %".127", i32 0, i32 1
   %".142" = load {i32, i8*}*, {i32, i8*}** %".141"
   call void @"pyobj_repr_append"(i8* %".1", {i32, i8*}* %".142")
@@ -10381,15 +10408,15 @@ ra_dkv:
   br label %"ra_dskip"
 ra_ddone:
   %".151" = getelementptr [2 x i8], [2 x i8]* @"str._7d", i32 0, i32 0
-  call void @"rawstr_append"(i8* %".1", i8* %".151", i64 1)
+  %".152" = call i8* @"rawstr_append"(i8* %".1", i8* %".151", i64 1)
   ret void
 ra_sempty:
   %".163" = getelementptr [6 x i8], [6 x i8]* @"str.set_28_29", i32 0, i32 0
-  call void @"rawstr_append"(i8* %".1", i8* %".163", i64 5)
+  %".164" = call i8* @"rawstr_append"(i8* %".1", i8* %".163", i64 5)
   ret void
 ra_snonempty:
   %".166" = getelementptr [2 x i8], [2 x i8]* @"str._7b", i32 0, i32 0
-  call void @"rawstr_append"(i8* %".1", i8* %".166", i64 1)
+  %".167" = call i8* @"rawstr_append"(i8* %".1", i8* %".166", i64 1)
   %"ra_si" = alloca i64
   store i64 0, i64* %"ra_si"
   br label %"ra_scond"
@@ -10402,7 +10429,7 @@ ra_sbody:
   br i1 %".173", label %"ra_selem", label %"ra_ssep"
 ra_ssep:
   %".175" = getelementptr [3 x i8], [3 x i8]* @"str._2c_20", i32 0, i32 0
-  call void @"rawstr_append"(i8* %".1", i8* %".175", i64 2)
+  %".176" = call i8* @"rawstr_append"(i8* %".1", i8* %".175", i64 2)
   br label %"ra_selem"
 ra_selem:
   %".178" = getelementptr {i32, i8*}*, {i32, i8*}** %".160", i64 %".170"
@@ -10413,7 +10440,7 @@ ra_selem:
   br label %"ra_scond"
 ra_sdone:
   %".184" = getelementptr [2 x i8], [2 x i8]* @"str._7d", i32 0, i32 0
-  call void @"rawstr_append"(i8* %".1", i8* %".184", i64 1)
+  %".185" = call i8* @"rawstr_append"(i8* %".1", i8* %".184", i64 1)
   ret void
 }
 
@@ -10592,52 +10619,59 @@ ok:
   %".32" = load i8*, i8** %".31"
   %".33" = ptrtoint i8* %".3" to i64
   %".34" = icmp eq i64 %".33", 0
-  br i1 %".34", label %"fresh", label %"fit"
+  br i1 %".34", label %"fresh", label %"owned"
 index_error:
   %".17" = getelementptr [36 x i8], [36 x i8]* @"str.IndexError_3a_20list_20index_20out_20of_20range", i32 0, i32 0
   call void @"silu_panic"(i8* %".17")
   unreachable
 fresh:
-  %".36" = call i8* @"malloc"(i64 %".28")
-  call void @"llvm.memcpy.p0i8.p0i8.i64"(i8* %".36", i8* %".32", i64 %".28", i1 0)
-  %".38" = call i8* @"malloc"(i64 32)
-  %".39" = bitcast i8* %".38" to {i64, i64, i8*, i64}*
-  %".40" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".39", i32 0, i32 0
-  store i64 %".28", i64* %".40"
-  %".42" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".39", i32 0, i32 1
-  store i64 %".28", i64* %".42"
-  %".44" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".39", i32 0, i32 2
-  store i8* %".36", i8** %".44"
-  %".46" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".39", i32 0, i32 3
-  store i64 %".30", i64* %".46"
-  %".48" = bitcast {i64, i64, i8*, i64}* %".39" to i8*
-  ret i8* %".48"
+  %".41" = call i8* @"malloc"(i64 %".28")
+  call void @"llvm.memcpy.p0i8.p0i8.i64"(i8* %".41", i8* %".32", i64 %".28", i1 0)
+  %".43" = call i8* @"malloc"(i64 32)
+  %".44" = bitcast i8* %".43" to {i64, i64, i8*, i64}*
+  %".45" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".44", i32 0, i32 0
+  store i64 %".28", i64* %".45"
+  %".47" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".44", i32 0, i32 1
+  store i64 %".28", i64* %".47"
+  %".49" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".44", i32 0, i32 2
+  store i8* %".41", i8** %".49"
+  %".51" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".44", i32 0, i32 3
+  store i64 %".30", i64* %".51"
+  %".53" = bitcast {i64, i64, i8*, i64}* %".44" to i8*
+  ret i8* %".53"
+owned:
+  %".36" = bitcast i8* %".3" to {i64, i64, i8*, i64}*
+  %".37" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".36", i32 0, i32 1
+  %".38" = load i64, i64* %".37"
+  %".39" = icmp slt i64 %".38", 0
+  br i1 %".39", label %"fresh", label %"fit"
 fit:
-  %".50" = bitcast i8* %".3" to {i64, i64, i8*, i64}*
-  %".51" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".50", i32 0, i32 1
-  %".52" = load i64, i64* %".51"
-  %".53" = icmp sge i64 %".52", %".28"
-  br i1 %".53", label %"copy", label %"grow"
+  call void @"cpoff_purge"(i8* %".3")
+  %".56" = bitcast i8* %".3" to {i64, i64, i8*, i64}*
+  %".57" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".56", i32 0, i32 1
+  %".58" = load i64, i64* %".57"
+  %".59" = icmp sge i64 %".58", %".28"
+  br i1 %".59", label %"copy", label %"grow"
 grow:
-  %".55" = mul i64 %".52", 2
-  %".56" = icmp sge i64 %".55", %".28"
-  %".57" = select  i1 %".56", i64 %".55", i64 %".28"
-  %".58" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".50", i32 0, i32 2
-  %".59" = load i8*, i8** %".58"
-  %".60" = call i8* @"realloc"(i8* %".59", i64 %".57")
-  %".61" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".50", i32 0, i32 2
-  store i8* %".60", i8** %".61"
-  %".63" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".50", i32 0, i32 1
-  store i64 %".57", i64* %".63"
+  %".61" = mul i64 %".58", 2
+  %".62" = icmp sge i64 %".61", %".28"
+  %".63" = select  i1 %".62", i64 %".61", i64 %".28"
+  %".64" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".56", i32 0, i32 2
+  %".65" = load i8*, i8** %".64"
+  %".66" = call i8* @"realloc"(i8* %".65", i64 %".63")
+  %".67" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".56", i32 0, i32 2
+  store i8* %".66", i8** %".67"
+  %".69" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".56", i32 0, i32 1
+  store i64 %".63", i64* %".69"
   br label %"copy"
 copy:
-  %".66" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".50", i32 0, i32 2
-  %".67" = load i8*, i8** %".66"
-  call void @"llvm.memcpy.p0i8.p0i8.i64"(i8* %".67", i8* %".32", i64 %".28", i1 0)
-  %".69" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".50", i32 0, i32 0
-  store i64 %".28", i64* %".69"
-  %".71" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".50", i32 0, i32 3
-  store i64 %".30", i64* %".71"
+  %".72" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".56", i32 0, i32 2
+  %".73" = load i8*, i8** %".72"
+  call void @"llvm.memcpy.p0i8.p0i8.i64"(i8* %".73", i8* %".32", i64 %".28", i1 0)
+  %".75" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".56", i32 0, i32 0
+  store i64 %".28", i64* %".75"
+  %".77" = getelementptr {i64, i64, i8*, i64}, {i64, i64, i8*, i64}* %".56", i32 0, i32 3
+  store i64 %".30", i64* %".77"
   ret i8* %".3"
 }
 

@@ -488,6 +488,15 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
 - **`rawstr_append` 对任意参数正确**：源字节可以落在目标自己的缓冲
   里（`s = s + s`），此时不 realloc 而是分配-拷贝，旧缓冲在追加拷贝
   完成之后才释放。调用方不需要再为自追加绕道 concat。
+- **单码点池块永不写**：`c = s[0]` 存进 str 槽的是共享池块
+  （`cap < 0`）。`rawstr_append(i8* s, i8* data, i64 len) -> i8*` 对它
+  拷贝出新块并**返回持有结果的缓冲**——`s = s + rhs` / `s += rhs`
+  两个窄窗必须把返回值存回槽位（strbuf `push` 的缓冲私有，可忽略；
+  rs 镜像同形：带编号的 `= call i8*` 占原 void 调用的那一个槽）。
+  `rawlist_str_copy_into` 把不朽目标当 null 目标新分配。新增"原地改写
+  rawstr 块"的运行时函数，先判 `cap < 0`。复用缓冲覆盖内容前先
+  `cpoff_purge`：码点偏移缓存按（指针、字节长、码点数）校验，同形
+  替换（`"aé"`→`"éa"`）会命中陈旧表项、按旧边界切片。
 - **列表下标只走两个共享入口**：判界只写 `_index_in_range`
   （`0 <= adj < len`，双侧——负下标先加长度，只测上界会放过
   `-97 < 3`）；内联读 / 写 / `l[i] += v` 只经 `_inline_list_slot`

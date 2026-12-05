@@ -77,9 +77,14 @@ Cell = namedtuple("Cell", "verdict detail")
 # ---------------------------------------------------------------- planes
 
 def _run(cmd, timeout, **kw):
-    """subprocess.run with capture, or None when it did not exit in time."""
+    """subprocess.run with capture, or None when it did not exit in time.
+
+    A plane that prints bytes which are not UTF-8 (a string sliced at
+    the wrong boundary) must come back as a DIFF cell: undecodable
+    bytes are shown escaped instead of raising inside the capture."""
     try:
         return subprocess.run(cmd, capture_output=True, text=True,
+                              errors="backslashreplace",
                               timeout=timeout, **kw)
     except subprocess.TimeoutExpired:
         return None
