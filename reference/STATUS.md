@@ -1718,6 +1718,16 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **电池即语料（2026-12-06，batteryparity 代理）**：`tools/probe_battery.py`
+  新增 PARITY（siluc1 与 silu-conv 都接受的探针，两份 .ll 逐字节比）与
+  PANICMSG（五个编译平面的失败文本一致）两个判定，基线多 `parity`（31）
+  与 `panicmsg`（4）两节，全部带原因；新测试
+  `tests/test_probe_battery.py`。**由此暴露的待办**：(1) `.ll` 运行时
+  除零文案（`silu/pyobj_runtime.py` 的 `//`/`%` 臂）与 CPython 不一致，
+  ir2c 是对的——四个平面同步修；(2) `KeyError` 文案不带键名；(3) rs
+  神谕的 `int()/float()` 标签分派未镜像（12 个探针）与形参推断差异
+  （5 个）——神谕字母表；(4) `pin/match/str_find_args_dynamic`：模块级
+  str 全局被重新赋值时 py 释放旧缓冲、rs 只存。
 - [x] **嵌套函数按词法作用域链提升 + Rust 神谕注册表跨函数污染
   （2026-12-06）**：详见 AGENTS.md 状态锚点首条与 CHANGELOG。三个
   前端同形重写 hoist（先登记后改写、路径 mangling、按外层链判捕获；

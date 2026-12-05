@@ -79,8 +79,13 @@ step "ll  conv vs rustconv"     "$PY" reference/diff_harness.py ll conv rustconv
 step "ll  conv vs pyll"         "$PY" reference/diff_harness.py ll conv pyll
 step "rust prefix snapshot"     "$PY" tools/regen_rust_prefix.py --check
 # the byte gates above prove the planes agree with each other; this one
-# runs 265 real Python programs on all six planes against CPython itself
-# (about 3 minutes; findings outside tools/probe_battery_baseline.json)
+# runs every probe (the semantics gate's pins and the exploratory probes)
+# on all six planes against CPython itself and adds two cross-plane checks
+# on every probe: both converters must emit the same .ll (the ll gate's
+# comparison, on the battery as corpus - `parity`) and the compiled
+# planes must report one failure with one text (`panicmsg`). Both lists
+# live in tools/probe_battery_baseline.json and may only shrink. The
+# summary line is its last: probes, cells, findings, both lists.
 step "probe battery (6 planes)" "$PY" tools/probe_battery.py
 # CI runs the wasm layer only on the weekly schedule, on demand and at
 # tags - never for a push - so it is run here (about 2 minutes). A full

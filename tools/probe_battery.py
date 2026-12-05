@@ -34,6 +34,18 @@ tools/probe_battery_baseline.json, or it is a finding:
 
 A cell that got better shows up as STALE and its entry goes.
 
+Two checks cut across the planes of one probe. Both are baselined like a
+cell, in a section of their own in the baseline file:
+
+  PARITY     both converters (siluc1, silu-conv) compiled the probe and
+             their .ll differ. This is the ll gate's comparison - until
+             now made on the ~32 corpus files only - made on every probe
+             both converters accept; the detail is the first line each
+             side has where they stop agreeing
+  PANICMSG   the probe failed at run time on two or more compiled planes
+             and they did not say the same thing (paths, addresses and
+             line numbers masked)
+
 The pinned programs come straight from the semantics gate
 (tests/test_semantics_vs_cpython.py), which runs them on two planes only;
 here they run on all six.
@@ -46,6 +58,7 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -68,10 +81,20 @@ ACCEPTED = {
     "interp": {"MATCH"},
 }
 
+# the checks that compare the planes of one probe with each other; each
+# is a section of the baseline file and a finding when it is not listed
+CROSS = ("parity", "panicmsg")
+# the planes that ran a binary the Silu compiler built (not the interpreter)
+COMPILED = ("siluc", "pybuild", "siluc1", "rust", "ir2c")
+# the two converters whose .ll the ll gate holds byte-identical
+CONVERTERS = ("siluc1", "rust")
+
 # key, kind, source, stdin
 Probe = namedtuple("Probe", "key kind src stdin")
-# verdict, one line of explanation
-Cell = namedtuple("Cell", "verdict detail")
+# verdict, one line of explanation, the .ll a converter plane produced
+# (None on the other planes) and the line a run that exited non-zero
+# explained itself with (None when it exited 0)
+Cell = namedtuple("Cell", "verdict detail ll msg", defaults=(None, None))
 
 
 # ---------------------------------------------------------------- planes
@@ -105,6 +128,16 @@ def _diff(got, want):
     return "same stdout, different exit code"
 
 
+def _explained(run, ref_out):
+    """The line a run that exited non-zero said last: what it printed
+    after the reference's output (the Silu runtimes), else its last line
+    on stderr (the C backend, a Python traceback). None on exit 0."""
+    if run.returncode == 0:
+        return None
+    tail = run.stdout[len(ref_out):] if run.stdout.startswith(ref_out) else ""
+    return _last(tail) or _last(run.stderr) or None
+
+
 def _executed(run, ref_rc, ref_out):
     """Verdict of a program the plane did run."""
     if run is None:
@@ -114,8 +147,9 @@ def _executed(run, ref_rc, ref_out):
                              f"after {len(run.stdout)} bytes of stdout; "
                              + _last(run.stderr))
     out, rc = run.stdout, run.returncode
+    how = _explained(run, ref_out)
     if rc == ref_rc and out == ref_out:
-        return Cell("MATCH", "")
+        return Cell("MATCH", "", msg=how)
     if rc == 0 and ref_rc == 0:
         return Cell("MATCH", "") if out == ref_out else Cell("DIFF", _diff(out, ref_out))
     if rc == 0:
@@ -127,12 +161,12 @@ def _executed(run, ref_rc, ref_out):
     while n < len(got) and n < len(want) and got[n] == want[n] and got[n].endswith("\n"):
         n += 1
     if got and n == len(got) - 1 and got[-1].strip():
-        return Cell("PANIC", got[-1].strip()[:200])
+        return Cell("PANIC", got[-1].strip()[:200], msg=got[-1].strip()[:200])
     # some planes explain themselves on stderr (the C backend does)
     if run.stderr.strip() and ref_out.startswith(out) \
             and (not out or out.endswith("\n")):
-        return Cell("PANIC", "stderr: " + _last(run.stderr))
-    return Cell("DIFF", _diff(out, ref_out) + f"; exit {rc}")
+        return Cell("PANIC", "stderr: " + _last(run.stderr), msg=_last(run.stderr))
+    return Cell("DIFF", _diff(out, ref_out) + f"; exit {rc}", msg=how)
 
 
 def _run_interp(path, stdin):
@@ -210,14 +244,16 @@ def plane_siluc1(path, wd, stdin, ref_rc, ref_out):
     r = _run([os.path.join(REPO, "siluc1")], 600, input=src, cwd=REPO)
     if _refused(r):
         return Cell("REJECT", _reject_detail(r))
-    return _via_llvm(r.stdout, wd, stdin, ref_rc, ref_out)
+    # the .ll is kept on the cell: the parity check compares it with the
+    # Rust converter's (the same text clang is about to compile)
+    return _via_llvm(r.stdout, wd, stdin, ref_rc, ref_out)._replace(ll=r.stdout)
 
 
 def plane_rust(path, wd, stdin, ref_rc, ref_out):
     r = _run([os.path.join(DEBUG, "silu-conv"), path], 600, cwd=REPO)
     if _refused(r):
         return Cell("REJECT", _reject_detail(r))
-    return _via_llvm(r.stdout, wd, stdin, ref_rc, ref_out)
+    return _via_llvm(r.stdout, wd, stdin, ref_rc, ref_out)._replace(ll=r.stdout)
 
 
 IR2C_BIN = None
@@ -255,6 +291,101 @@ PLANES = {
     "rust": plane_rust,
     "ir2c": plane_ir2c,
 }
+
+
+# ------------------------------------------------------ cross-plane checks
+
+def _ll_canonical():
+    """The ll gate's own definition of what is host noise in a .ll (the
+    target triple and datalayout lines, the tail newline), loaded from
+    reference/diff_harness.py rather than restated here: the battery's
+    comparison and the gate's cannot drift apart."""
+    path = os.path.join(REPO, "reference", "diff_harness.py")
+    spec = importlib.util.spec_from_file_location("diff_harness", path)
+    harness = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(harness)
+    return harness._canonical_ll
+
+
+_CANONICAL_LL = _ll_canonical()
+
+
+def _at(lines, i):
+    """The i-th line, or where the module ends before it."""
+    return lines[i].decode("utf-8", "replace")[:150] if i < len(lines) \
+        else "<end of module>"
+
+
+def _where(lines, i):
+    """The name of the function or global the i-th line of a .ll belongs to."""
+    for line in reversed(lines[:i + 1]):
+        if line.startswith((b"define", b"@")) and b'"' in line:
+            return line.split(b'"')[1].decode()
+    return "module header"
+
+
+def ll_divergence(a, b):
+    """None when two .ll texts build the same module, else where they stop
+    doing so: the function or global it happens in and the first line each
+    side has there.
+
+    Nothing but the host lines is masked. Slot numbers (%".N"), block
+    labels, local and global names are compared as written: the probes the
+    two converters agree on are identical down to those, and so is the ll
+    corpus, so a shifted slot number is a difference in the accounting,
+    not a name that legitimately differs - renaming it would hide exactly
+    what the byte gate is for.
+    """
+    if a == b:  # the common case: not even the host lines differ
+        return None
+    a, b = _CANONICAL_LL(a.encode()), _CANONICAL_LL(b.encode())
+    if a == b:
+        return None
+    a, b = a.split(b"\n"), b.split(b"\n")
+    i = next(k for k in range(max(len(a), len(b)))
+             if a[k:k + 1] != b[k:k + 1])
+    return f"@{_where(a, i)}: {_at(a, i)}  |  {_at(b, i)}"
+
+
+# what differs between two reports of one failure without making it a
+# different failure: the source line the .ll runtimes append, an address
+# in a report, the probe's own file under the masked temporary directory,
+# a line number inside a quoted location
+_PANIC_NOISE = (
+    (re.compile(r"\s*\(line \d+\)"), ""),
+    (re.compile(r"\b0x[0-9a-fA-F]+"), "<addr>"),
+    (re.compile(r"<tmp>/p\.\w+"), "<file>"),
+    (re.compile(r"\bline \d+\b"), "line N"),
+)
+
+
+def _norm_panic(msg):
+    for pattern, repl in _PANIC_NOISE:
+        msg = pattern.sub(repl, msg)
+    return msg.strip()
+
+
+def cross_plane(cells, planes):
+    """{check: (compared, detail)} - what the planes of one probe say about
+    each other; `detail` is None when they agree. A check is made only
+    when this run has the planes it needs (a subset of the planes cannot
+    lose a baseline entry it was never shown): `parity` needs both
+    converters to have compiled the probe, `panicmsg` every compiled
+    plane that failed it - two at the least, or there is nothing to
+    compare."""
+    out = {}
+    if set(CONVERTERS) <= set(planes):
+        a, b = (cells[p].ll for p in CONVERTERS)
+        if a is not None and b is not None:
+            out["parity"] = (True, ll_divergence(a, b))
+    if set(COMPILED) <= set(planes):
+        said = {p: cells[p].msg for p in COMPILED if cells[p].msg}
+        groups = {}
+        for plane, msg in said.items():
+            groups.setdefault(_norm_panic(msg), (msg, []))[1].append(plane)
+        out["panicmsg"] = (len(said) > 1, None if len(groups) < 2 else " | ".join(
+            f"[{' '.join(ps)}] {msg}" for msg, ps in groups.values()))
+    return out
 
 
 # ---------------------------------------------------------------- probes
@@ -1512,18 +1643,22 @@ def run_probe(probe, planes):
         # a compiler's refusal quotes the path it was given, and that
         # path holds this run's temporary directory: masked, so the same
         # refusal reads the same in the baseline on every run
-        cells = {name: cell._replace(detail=cell.detail.replace(td, "<tmp>"))
-                 for name, cell in cells.items()}
+        cells = {name: cell._replace(
+            detail=cell.detail.replace(td, "<tmp>"),
+            msg=cell.msg.replace(td, "<tmp>") if cell.msg else cell.msg)
+            for name, cell in cells.items()}
         return probe, (raw.returncode, raw.stdout), cells
 
 
 def judge(results, baseline, full):
     """Findings = cells outside their kind's contract that the baseline
-    does not explain, and baseline entries that no longer apply. Entries
-    are only presumed gone when every probe ran on every plane (full)."""
+    does not explain, and baseline entries that no longer apply - for the
+    cross-plane checks as for the cells. Entries are only presumed gone
+    when every probe ran on every plane (full)."""
     counters = {plane: Counter() for plane in PLANES}
+    cross = {what: Counter() for what in CROSS}
     findings = []
-    seen = set()
+    seen = {"cells": set(), **{what: set() for what in CROSS}}
     for probe, ref, cells in results:
         if ref is None:
             findings.append(("INVALID", probe.key, "",
@@ -1532,13 +1667,13 @@ def judge(results, baseline, full):
         for plane, cell in cells.items():
             counters[plane][cell.verdict] += 1
             key = f"{probe.key}/{plane}"
+            seen["cells"].add(key)
             if cell.verdict in ACCEPTED[probe.kind]:
-                if key in baseline:
+                if key in baseline["cells"]:
                     findings.append(("STALE", key, cell.verdict,
                                      "now acceptable, drop the entry", ""))
                 continue
-            seen.add(key)
-            entry = baseline.get(key)
+            entry = baseline["cells"].get(key)
             if entry is None:
                 findings.append(("NEW", key, cell.verdict, "not in baseline", cell.detail))
             elif entry["verdict"] != cell.verdict:
@@ -1547,23 +1682,40 @@ def judge(results, baseline, full):
             elif not entry.get("why"):
                 findings.append(("UNANNOTATED", key, cell.verdict,
                                  "baseline entry has no reason", cell.detail))
+        for what, (compared, detail) in cross_plane(cells, list(cells)).items():
+            if not compared:
+                continue
+            cross[what]["compared"] += 1
+            key = f"{probe.key}/{what}"
+            seen[what].add(key)
+            if detail is None:
+                cross[what]["agree"] += 1
+                if key in baseline[what]:
+                    findings.append(("STALE", key, "",
+                                     "the planes now agree, drop the entry", ""))
+                continue
+            cross[what]["diverge"] += 1
+            entry = baseline[what].get(key)
+            if entry is None:
+                findings.append(("NEW", key, what.upper(), "not in baseline", detail))
+            elif not entry.get("why"):
+                findings.append(("UNANNOTATED", key, what.upper(),
+                                 "baseline entry has no reason", detail))
     if full:
-        for key in sorted(set(baseline) - seen):
-            findings.append(("STALE", key, "",
-                             "probe or plane no longer reports it", ""))
-    return counters, findings
+        for section, keys in seen.items():
+            for key in sorted(set(baseline[section]) - keys):
+                findings.append(("STALE", key, "",
+                                 "probe or plane no longer reports it", ""))
+    return counters, cross, findings
 
 
-def report(results, counters, findings, planes, quiet):
+def report(results, counters, cross, findings, planes, quiet):
     width = max(len(p) for p in planes)
     head = "plane".ljust(width) + "".join(v.rjust(9) for v in VERDICTS)
     print(head)
     for plane in planes:
         print(plane.ljust(width)
               + "".join(str(counters[plane][v]).rjust(9) for v in VERDICTS))
-    print(f"{len(results)} probes x {len(planes)} planes; "
-          f"{sum(sum(c.values()) for c in counters.values())} cells; "
-          f"{len(findings)} findings")
     if findings and not quiet:
         print()
         for what, key, verdict, why, detail in findings:
@@ -1573,6 +1725,24 @@ def report(results, counters, findings, planes, quiet):
             print(line + f"  [{why}]")
             if detail:
                 print(f"{'':<14}{detail}")
+    # last, so that a gate printing the last line (tools/gates.sh) shows it
+    line = (f"{len(results)} probes x {len(planes)} planes; "
+            f"{sum(sum(c.values()) for c in counters.values())} cells; "
+            f"{len(findings)} findings")
+    for what, same, label in (("parity", "identical", "parity divergences"),
+                              ("panicmsg", "same text", "PANICMSG divergences")):
+        if not cross[what]["compared"]:
+            continue
+        n = cross[what]["diverge"]
+        unlisted = sum(1 for finding in findings
+                       if finding[1].endswith(f"/{what}") and finding[0] != "STALE")
+        text = f"{n} {label}"
+        if n:
+            text += (f" ({n - unlisted} baselined, {unlisted} not)" if unlisted
+                     else " (baselined)")
+        line += (f"; {what}: {cross[what]['compared']} compared, "
+                 f"{cross[what]['agree']} {same}, {text}")
+    print(line)
 
 
 def main():
@@ -1614,31 +1784,52 @@ def main():
 
     baseline = load_baseline()
     full = not args.grep and set(planes) == set(PLANES)
-    counters, findings = judge(results, baseline, full)
-    report(results, counters, findings, planes, args.quiet)
+    counters, cross, findings = judge(results, baseline, full)
+    report(results, counters, cross, findings, planes, args.quiet)
 
     if args.update_baseline:
-        # A refusal explains itself (the compiler's own message is the
-        # reason); any other accepted cell must get a reason by hand.
-        new, covered = {}, set()
-        for probe, _ref, cells in results:
-            for plane, cell in cells.items():
-                key = f"{probe.key}/{plane}"
-                covered.add(key)
-                if cell.verdict in ACCEPTED[probe.kind]:
-                    continue
-                old = baseline.get(key)
-                if cell.verdict == "REJECT":
-                    why = REJECT_REASON.get(plane, "loud: ") + cell.detail
-                else:
-                    same = old is not None and old["verdict"] == cell.verdict
-                    why = old["why"] if same else ""
-                new[key] = {"verdict": cell.verdict, "why": why}
-        new.update({k: v for k, v in baseline.items() if k not in covered})
+        new = updated(results, baseline)
         write_baseline(new)
-        todo = sum(1 for v in new.values() if not v.get("why"))
-        print(f"baseline rewritten: {len(new)} entries, {todo} without a reason")
+        todo = sum(1 for section in new.values() for v in section.values()
+                   if not v.get("why"))
+        sizes = ", ".join(f"{len(new[s])} {s}" for s in ("cells", *CROSS))
+        print(f"baseline rewritten: {sizes}; {todo} entries without a reason")
     return 1 if findings else 0
+
+
+def updated(results, baseline):
+    """The baseline as this run found it. A refusal explains itself (the
+    compiler's message is the reason); every other entry keeps its reason
+    only while the planes still report it, and has none otherwise - the
+    gate stays red until one is written. Entries that a run on a subset
+    of the planes could not observe stay as they are."""
+    new = {section: {} for section in ("cells", *CROSS)}
+    covered = {section: set() for section in new}
+    for probe, _ref, cells in results:
+        for plane, cell in cells.items():
+            key = f"{probe.key}/{plane}"
+            covered["cells"].add(key)
+            if cell.verdict in ACCEPTED[probe.kind]:
+                continue
+            old = baseline["cells"].get(key)
+            if cell.verdict == "REJECT":
+                why = REJECT_REASON.get(plane, "loud: ") + cell.detail
+            else:
+                same = old is not None and old["verdict"] == cell.verdict
+                why = old["why"] if same else ""
+            new["cells"][key] = {"verdict": cell.verdict, "why": why}
+        for what, (compared, detail) in cross_plane(cells, list(cells)).items():
+            if not compared:
+                continue
+            key = f"{probe.key}/{what}"
+            covered[what].add(key)
+            if detail is not None:
+                old = baseline[what].get(key)
+                new[what][key] = {"why": old.get("why", "") if old else ""}
+    for section in new:
+        new[section].update({k: v for k, v in baseline[section].items()
+                             if k not in covered[section]})
+    return new
 
 
 # how a recorded refusal reads: the compiler's own message, introduced
@@ -1650,23 +1841,35 @@ REJECT_REASON = {
 
 BASELINE_NOTE = (
     "Known, accepted non-MATCH cells of tools/probe_battery.py, one entry per "
-    "(probe/plane) with the reason it is accepted. A gate run is clean when "
-    "every cell is MATCH, is allowed by its probe's kind, or is listed here "
-    "with the same verdict. Edit with --update-baseline, then annotate every "
-    "entry that lost its reason."
+    "(probe/plane) with the reason it is accepted. Two sections hold the "
+    "checks that compare the planes of one probe with each other: `parity` "
+    "the probes whose .ll the two converters (siluc1, silu-conv) emit "
+    "differently, `panicmsg` the probes whose run-time failure the compiled "
+    "planes describe differently. A gate run is clean when every cell is "
+    "MATCH, is allowed by its probe's kind, or is listed here with the same "
+    "verdict, and every parity or panicmsg divergence is listed with its "
+    "reason - the lists may only shrink. Edit with --update-baseline, then "
+    "annotate every entry that lost its reason."
 )
 
 
 def load_baseline():
-    if not os.path.exists(BASELINE):
-        return {}
-    with open(BASELINE) as h:
-        return json.load(h)["cells"]
+    """The baseline file; a file from before a section existed reads as
+    having an empty one."""
+    doc = {}
+    if os.path.exists(BASELINE):
+        with open(BASELINE) as h:
+            doc = json.load(h)
+    for section in ("cells", *CROSS):
+        doc.setdefault(section, {})
+    return doc
 
 
-def write_baseline(cells):
+def write_baseline(doc):
+    sections = {name: dict(sorted(doc[name].items()))
+                for name in ("cells", *CROSS)}
     with open(BASELINE, "w") as h:
-        json.dump({"cells": dict(sorted(cells.items())), "note": BASELINE_NOTE},
+        json.dump({**sections, "note": BASELINE_NOTE},
                   h, indent=2, ensure_ascii=False)
         h.write("\n")
 

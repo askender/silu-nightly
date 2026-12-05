@@ -2085,5 +2085,114 @@
       "why": "loud: silu-conv: unsupported in R2 milestone: tuple_assign"
     }
   },
-  "note": "Known, accepted non-MATCH cells of tools/probe_battery.py, one entry per (probe/plane) with the reason it is accepted. A gate run is clean when every cell is MATCH, is allowed by its probe's kind, or is listed here with the same verdict. Edit with --update-baseline, then annotate every entry that lost its reason."
+  "parity": {
+    "float/special_values/parity": {
+      "why": "int()/float() of a box: py emits the num_string/num_tag dispatch (a numeric box is converted, not parsed), rs assumes a string and calls pystr_to_rawstr directly - right for this probe, every argument is a string; the dispatch is not mirrored (cfe6ddf)"
+    },
+    "flow/raise_systemexit/parity": {
+      "why": "raise SystemExit: rs emits a dead `ret i32 0` after the unreachable that ends main; py ends at the unreachable"
+    },
+    "func/early_return/parity": {
+      "why": "parameter inference: py types the parameter and the return from the call sites (i64 or rawstr i8*, alwaysinline), rs keeps both boxed - py's is the typed code, rs runs correctly boxed"
+    },
+    "func/implicit_none/parity": {
+      "why": "parameter inference: py types the parameter and the return from the call sites (i64 or rawstr i8*, alwaysinline), rs keeps both boxed - py's is the typed code, rs runs correctly boxed"
+    },
+    "func/nested_no_capture/parity": {
+      "why": "parameter inference: py types the parameter and the return from the call sites (i64 or rawstr i8*, alwaysinline), rs keeps both boxed - py's is the typed code, rs runs correctly boxed"
+    },
+    "func/string_params/parity": {
+      "why": "parameter inference: py types the parameter and the return from the call sites (i64 or rawstr i8*, alwaysinline), rs keeps both boxed - py's is the typed code, rs runs correctly boxed"
+    },
+    "io/input/parity": {
+      "why": "int(input()): py the tag dispatch, rs pystr_to_rawstr (input() answers a str); and n: py a boxed global (pyobj_mul), rs an i64 global"
+    },
+    "io/input_split/parity": {
+      "why": "`parts = line.split()`: py converts the rawlist to a boxed pylist (rawlist_str_to_pylist, pyobj_subscript, pyobj_print), rs keeps the typed rawlist (rawlist_str_get, printf %.*s); int(parts[1]): py the tag dispatch, rs pystr_to_rawstr"
+    },
+    "list/comparison/parity": {
+      "why": "print of a dynamic comparison: py prints the box pyobj_eq returns (pyobj_print), rs tests its truthiness (pyobj_truthy, select True/False) - same output while the runtime answers a bool box"
+    },
+    "misc/global_read_from_function/parity": {
+      "why": "module-level global: rs infers the typed slot, py keeps a boxed pyobj - same output, rs is the more specific inference"
+    },
+    "pin/match/float_parse_python_grammar/parity": {
+      "why": "int()/float() of a box: py emits the num_string/num_tag dispatch (a numeric box is converted, not parsed), rs assumes a string and calls pystr_to_rawstr directly - right for this probe, every argument is a string; the dispatch is not mirrored (cfe6ddf)"
+    },
+    "pin/match/float_repr_shortest_and_thresholds/parity": {
+      "why": "int()/float() of a box: py emits the num_string/num_tag dispatch (a numeric box is converted, not parsed), rs assumes a string and calls pystr_to_rawstr directly - right for this probe, every argument is a string; the dispatch is not mirrored (cfe6ddf)"
+    },
+    "pin/match/implicit_none_fallthrough/parity": {
+      "why": "parameter inference: py types the parameter and the return from the call sites (i64 or rawstr i8*, alwaysinline), rs keeps both boxed - py's is the typed code, rs runs correctly boxed"
+    },
+    "pin/match/int_parse_python_grammar/parity": {
+      "why": "int()/float() of a box: py emits the num_string/num_tag dispatch (a numeric box is converted, not parsed), rs assumes a string and calls pystr_to_rawstr directly - right for this probe, every argument is a string; the dispatch is not mirrored (cfe6ddf)"
+    },
+    "pin/match/long_loop_int_parse_stack/parity": {
+      "why": "int(\"42\") in the loop: py the tag dispatch, rs pystr_to_rawstr; and total: py a boxed global (pyobj_add), rs an i64 global (add)"
+    },
+    "pin/match/pooled_slot_reassigned_from_a_list/parity": {
+      "why": "`w = words[i]` into a str slot: py emits rawlist_str_copy_into and stores its answer back (db3a0a6), rs still rawlist_str_get + rawstr_free(old) + store - both run correctly, rawstr_free skips a pooled block; print of the character: py pyobj_print of the box, rs the typed printf %.*s"
+    },
+    "pin/match/repr_values_and_escapes/parity": {
+      "why": "print of a str-valued expression: py prints the box (pyobj_print), rs unpacks it (pystr_to_rawstr, header loads, printf %.*s) - same output, a shape py does not emit"
+    },
+    "pin/match/str_find_args_dynamic/parity": {
+      "why": "find/rfind/startswith/endswith with start/end: the same clamp, the rawstr header loads in another order (py blen, clen, data up front; rs data, clen, blen last) and rs writes `select i1` with one space where the module writes `select  i1`; `d = get()`: py frees the old buffer of the module-level str global before the store (load + rawstr_free), rs only stores"
+    },
+    "pin/match/str_find_args_multibyte/parity": {
+      "why": "find/rfind/startswith/endswith with start/end: the same clamp, the rawstr header loads in another order (py blen, clen, data up front; rs data, clen, blen last) and rs writes `select i1` with one space where the module writes `select  i1`"
+    },
+    "pin/match/str_find_start_end_args/parity": {
+      "why": "find/rfind/startswith/endswith with start/end: the same clamp, the rawstr header loads in another order (py blen, clen, data up front; rs data, clen, blen last) and rs writes `select i1` with one space where the module writes `select  i1`"
+    },
+    "pin/match/str_replace_empty_needle/parity": {
+      "why": "`x = \"abc\".replace(...)`: rs infers a rawstr global (rawstr_free of the old value, store, printf %.*s, len from the header), py a boxed pyobj (rawstr_to_pystr, pyobj_print, pyobj_len_raw)"
+    },
+    "pin/match/str_slot_reassigned_same_shape/parity": {
+      "why": "`w = words[i]` into a str slot: py emits rawlist_str_copy_into and stores its answer back (db3a0a6), rs still rawlist_str_get + rawstr_free(old) + store - both run correctly, rawstr_free skips a pooled block; print of the character: py pyobj_print of the box, rs the typed printf %.*s"
+    },
+    "pin/match/tuple_isinstance_and_eq/parity": {
+      "why": "print of a dynamic comparison: py prints the box pyobj_eq returns (pyobj_print), rs tests its truthiness (pyobj_truthy, select True/False) - same output while the runtime answers a bool box"
+    },
+    "pin/panic/float_invalid_literal/parity": {
+      "why": "int()/float() of a box: py emits the num_string/num_tag dispatch (a numeric box is converted, not parsed), rs assumes a string and calls pystr_to_rawstr directly - right for this probe, every argument is a string; the dispatch is not mirrored (cfe6ddf)"
+    },
+    "pin/panic/int_beyond_i64/parity": {
+      "why": "int()/float() of a box: py emits the num_string/num_tag dispatch (a numeric box is converted, not parsed), rs assumes a string and calls pystr_to_rawstr directly - right for this probe, every argument is a string; the dispatch is not mirrored (cfe6ddf)"
+    },
+    "pin/panic/int_float_text/parity": {
+      "why": "int()/float() of a box: py emits the num_string/num_tag dispatch (a numeric box is converted, not parsed), rs assumes a string and calls pystr_to_rawstr directly - right for this probe, every argument is a string; the dispatch is not mirrored (cfe6ddf)"
+    },
+    "pin/panic/int_invalid_literal/parity": {
+      "why": "int()/float() of a box: py emits the num_string/num_tag dispatch (a numeric box is converted, not parsed), rs assumes a string and calls pystr_to_rawstr directly - right for this probe, every argument is a string; the dispatch is not mirrored (cfe6ddf)"
+    },
+    "pin/panic/typed_list_index_miss_panics/parity": {
+      "why": "WRONG BYTES from rs: li.index(9) on a list[int] is dispatched to the str family (rawstr_to_pystr on the list pointer, then str_find) instead of rawlist_index_bits - it accepts a program and turns it into another one (hard constraint 3); mirror the list arm or bail"
+    },
+    "str/conversions/parity": {
+      "why": "int()/float() of a literal: py the tag dispatch, rs pystr_to_rawstr; print(str(x)): py pyobj_print of the box, rs the typed printf %.*s"
+    },
+    "str/of_containers/parity": {
+      "why": "print of a str-valued expression: py prints the box (pyobj_print), rs unpacks it (pystr_to_rawstr, header loads, printf %.*s) - same output, a shape py does not emit"
+    },
+    "str/unicode_case/parity": {
+      "why": "\"ß\".lower(): py calls str_lower on the box and prints it (pyobj_print); rs re-boxes the rawstr it took for the receiver checks (rawstr_to_pystr of pystr_to_rawstr) and prints the result with the typed printf %.*s"
+    }
+  },
+  "panicmsg": {
+    "misc/key_error/panicmsg": {
+      "why": "the C backend prints the class only (KeyError); the .ll planes say 'KeyError: key not found' (CPython names the key)"
+    },
+    "misc/zero_division_int/panicmsg": {
+      "why": "`a // b` with b = 0: the C backend has CPython's text ('integer division or modulo by zero'), the .ll runtime says 'division by zero' (pyobj_runtime.py: one message for every zero check)"
+    },
+    "pin/panic/pow_overflow_panics/panicmsg": {
+      "why": "a ** b overflowing: the C backend says 'integer exponentiation overflow', the .ll planes 'integer overflow in mul'"
+    },
+    "pin/panic/typed_list_index_miss_panics/panicmsg": {
+      "why": "WRONG on rs: the list.index miss panics 'substring not found' (str family, see the parity entry); the C backend says 'value is not in list', the .ll planes 'list.index(x): x not in list'"
+    }
+  },
+  "note": "Known, accepted non-MATCH cells of tools/probe_battery.py, one entry per (probe/plane) with the reason it is accepted. Two sections hold the checks that compare the planes of one probe with each other: `parity` the probes whose .ll the two converters (siluc1, silu-conv) emit differently, `panicmsg` the probes whose run-time failure the compiled planes describe differently. A gate run is clean when every cell is MATCH, is allowed by its probe's kind, or is listed here with the same verdict, and every parity or panicmsg divergence is listed with its reason - the lists may only shrink. Edit with --update-baseline, then annotate every entry that lost its reason."
 }

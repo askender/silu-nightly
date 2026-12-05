@@ -74,9 +74,10 @@ $PY312 reference/diff_harness.py ll conv rustconv # 完整 .ll 平面，35/35
 $PY312 reference/diff_harness.py ll conv pyll     # 自举转换器 vs Python 转换器，35/35
 $PY312 -m pytest tests/test_asan_runtime.py -q   # 内存安全门禁（真 ASan，约 1 分钟）
 $PY312 -m pytest tests/test_asan_compiler.py -q  # 编译器自身跑真 ASan（慢层，约 3 分钟）
-$PY312 tools/probe_battery.py                 # 探针电池：265 个真 Python 程序 × 6 平面对拍
-                                             #   CPython（约 3 分钟；-k/-p 取子集；偏离
-                                             #   tools/probe_battery_baseline.json 即红）
+$PY312 tools/probe_battery.py                 # 探针电池：语义门禁的钉 + 探索探针 × 6 平面对拍
+                                             #   CPython（约 3~8 分钟，看机器负载；-k/-p 取
+                                             #   子集；偏离 tools/probe_battery_baseline.json
+                                             #   即红）。末行摘要含 parity 与 panicmsg 清单
 ./siluc1 < benchmarks/fib.si > /tmp/ref.ll                  # Python 平面参考输出
 reference/rust/target/debug/silu-conv benchmarks/fib.si > /tmp/rust.ll
 cmp /tmp/ref.ll /tmp/rust.ll                # 前缀恒定，可整文件比
@@ -94,6 +95,21 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
 
 ## 当前状态锚点（2026-12-06 核对）
 
+- **电池即语料（2026-12-06，STATUS §四）**：探针电池新增两个跨平面判定，
+  基线多两节（`parity`、`panicmsg`），只许缩短。①**PARITY**：siluc1 与
+  silu-conv 都接受的每个探针，两份 .ll 用 ll 门禁同一把尺子比（只遮
+  target triple/datalayout；槽号、块标签、局部名、全局名原样比——实测
+  没有"合法不同"的名字，归一化槽号会藏掉记账漂移）。341 探针：83 个
+  两者都接受，52 一致、**31 分歧**（0 个纯槽号漂移；12 个 `int()/float()`
+  标签分派未镜像、5 个形参推断 py 有 rs 无、5 个 str 盒的打印形状、…，
+  逐条原因写在基线的 `parity` 节里）。②**PANICMSG**：五个编译平面的运行期
+  失败文本须一致；41 个探针中 **4 个不同**（基线 `panicmsg` 节）：`.ll`
+  运行时对 `//`/`%` 除零一律说 `division by zero`（CPython：`integer
+  division or modulo by zero` / `integer modulo by zero`，ir2c 是对的）、
+  `KeyError: key not found` vs `KeyError`、pow 溢出两种文案、以及 rs 把
+  `list.index` 按方法名派进 str 族（calls 线在修）。新分歧 = NEW（红），
+  修好 = STALE（红，`--update-baseline` 删条目）；电池末行即摘要。测试
+  `tests/test_probe_battery.py`。
 - **嵌套函数按词法作用域链提升 + Rust 神谕注册表跨函数污染（2026-12-06，
   STATUS §四首条）**：提升 pass（`silu/nested_hoist.py` 及 `silu_fe.si`、
   `main.rs` 两个孪生）过去把一个外层函数里的**所有**嵌套函数都命名为

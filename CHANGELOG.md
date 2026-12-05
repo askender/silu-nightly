@@ -5,6 +5,27 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+The probe battery compares the planes of one probe with each other,
+not only each with CPython. PARITY: on every probe both converters
+accept, the .ll of siluc1 and of the Rust converter is compared with
+the ll gate's own masking (the host's target lines) and nothing else
+- slot numbers, block labels and names are compared as written, since
+the probes the two agree on are identical down to those. Of 341
+probes, 83 are accepted by both: 52 identical, 31 divergent (twelve
+miss the int()/float() tag dispatch in the Rust converter, five differ
+in parameter inference, five in how a str-valued box is printed, ...).
+PANICMSG: when a probe fails at run time on two or more compiled
+planes they must say the same thing (line numbers, paths and addresses
+masked); 4 of 41 differ - the .ll runtimes say `division by zero` for
+every `//`/`%` by zero where CPython and ir2c name the operation,
+`KeyError: key not found` against `KeyError`, two pow-overflow texts,
+and the Rust converter's list.index landing in the str family. Both
+lists live in the baseline (sections `parity` and `panicmsg`), each
+entry with its reason; a new divergence is a finding, a fixed one goes
+stale until --update-baseline drops it. The battery's last line is its
+summary. tests/test_probe_battery.py covers the tool (47 tests; there
+was no battery coverage before).
+
 Nested functions get a name per enclosing function, and a capture is
 a capture even under a module global of the same name. The hoist pass
 (silu/nested_hoist.py and its twins in selfhost/silu_fe.si and
