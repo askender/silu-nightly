@@ -5,6 +5,26 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+A miscompile in the dynamic-to-typed list hand-off, found while
+compiling the wasm backend: a list literal of records passed to a
+`list[Rec]` parameter segfaulted on pybuild, siluc1 and siluc (the
+self-hosted wasm backend died at address 0x21 on its first
+`emit_stmt(g, jarr([...]))`). pylist_to_rawlist loaded the first word
+of every element's payload; an instance box's payload is a
+`{class_id, instance}` cell, so the callee received the class id and
+dereferenced 1 as a record. An instance box now yields the instance
+pointer, with the address chosen before the load (no over-read of an
+8-byte int cell). The Rust oracle already refused instance literals
+and picks the right converter; its prefix snapshot is regenerated.
+
+In the same arm: a list[str] literal passed to a dynamic-ABI callee
+went through the int unbox as well (the callee read each str box's
+payload for a rawstr: segfault). The dynamic-call arm now picks the
+unbox by kind, as the Rust oracle did. Pins:
+`instance_list_argument` (interpreter-referenced) and
+`str_list_literal_to_dynamic_callee` in
+tests/test_semantics_vs_cpython.py; both red on the previous code.
+
 The wasm backend after a second audit of 1,498 programs aimed at the
 new capabilities: 93 more wrong answers with exit 0 and 66 programs
 that should have raised, in 22 root causes. Three follow-ups take the

@@ -95,6 +95,12 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
 
 ## 当前状态锚点（2026-12-06 核对）
 
+- **动态→typed 列表交接的误编译（2026-12-06，STATUS §四）**：
+  `pylist_to_rawlist` 对实例盒读了 class id（被调方把 1 当记录解引用，
+  三个编译平面段错误；最小复现 = 记录列表字面量传 `list[Rec]` 形参）；
+  str 列表字面量给动态 ABI 被调方也曾走 int 解箱。已修并钉住。**测试
+  基建线索**：`_ensure_siluc1()` 只看 `selfhost/*.si` 的 mtime——只改
+  `silu/typed_*.py` 后要手动重建 `siluc1`，否则自举平面假绿。
 - **wasm 后端类型推断重做（2026-12-06，STATUS §四）**：581 个审计探针
   在旧后端上 152 个静默错答案（根因：模块级/函数级两套类型推断都默认
   落回 int）→ 一个类型函数、字面量按首元素定型、空字面量按首存定型、

@@ -578,6 +578,15 @@ MATCH_CPYTHON = [
      "def outer() -> int:\n    for x in [1, 2]:\n"
      "        def constant() -> int:\n            return 7\n"
      "    return constant()\n\nprint(outer())\n"),
+    # --- a list literal handed to a list[str] parameter of a dynamic-ABI
+    # callee crossed through the INT unbox: each str box's payload was
+    # read for a rawstr pointer and the first concat segfaulted (the Rust
+    # converter picked the str unbox and was right)
+    ("str_list_literal_to_dynamic_callee",
+     "def join(xs: list[str], extra) -> str:\n    r: str = ''\n"
+     "    for x in xs:\n        r = r + x\n"
+     "    return r + str(len(extra))\n\n"
+     "print(join(['ab', 'cd'], [1, 2]))\nprint(join(['e'], []))\n"),
 ]
 
 # CPython has no implicit record constructor, so these Silu programs are
@@ -619,6 +628,26 @@ MATCH_INTERPRETER = [
      "        i += 1\n    return total + st.kind\n\n"
      "ts: list[Tok] = [Tok(2, 'hit'), Tok(3, 'miss')]\n"
      "print(scan(ts, 2), scan(ts, 0))\n"),
+    # a list of records crossed into a list[Class] parameter through the
+    # int unbox: pylist_to_rawlist read the class id out of every instance
+    # box for its word and the callee dereferenced 1 as a record (SIGSEGV
+    # at 0x21, the id plus a field offset - the wasm backend's emit_stmt
+    # died on its first jarr([...]) call). A literal built at the call,
+    # one built for a recursive call, and a dynamic list held by a name
+    ("instance_list_argument",
+     "class JValue:\n    s: str\n    arr: list[JValue]\n\n"
+     "def jstr(v: str) -> JValue:\n    return JValue(v, None)\n\n"
+     "def jarr(items: list[JValue]) -> JValue:\n"
+     "    return JValue('', items)\n\n"
+     "def tag(node: JValue) -> str:\n    head: JValue = node.arr[0]\n"
+     "    return head.s\n\n"
+     "def widen(node: JValue, n: int) -> JValue:\n    if n == 0:\n"
+     "        return node\n"
+     "    grown: JValue = jarr([jstr(tag(node) + '!'), node.arr[0]])\n"
+     "    return widen(grown, n - 1)\n\n"
+     "a: JValue = jstr('a')\nprint(tag(jarr([a, jstr('bc')])))\n"
+     "print(tag(widen(jarr([jstr('x')]), 3)))\n"
+     "xs = [jstr('u'), jstr('v')]\nprint(tag(jarr(xs)))\n"),
 ]
 
 # (id, source, stdout before the failure, message fragment). CPython

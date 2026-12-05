@@ -989,7 +989,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         one32b = ir.const_(ir.IntType(32), 1)
 
         # i8* pylist_to_rawlist(PyObject* list) - unbox each element into
-        # a fresh raw array (ints only; other element types become 0)
+        # a fresh raw array: an int's value; an instance box rides as the
+        # pointer word (list[Class] shares this list[int] representation);
+        # any other element is read as the first 8 bytes of its payload,
+        # unchecked
         self.pylist_to_rawlist = ir.func_(
             self.module, ir.FunctionType(i8p, [pyobj_ptr], False), 'pylist_to_rawlist'
         )
@@ -1018,13 +1021,36 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
 
         builder.position_at_end(loop_body)
         elem = builder.load(builder.gep(items, [i_val]))
-        elem_tag = builder.load(  # noqa: F841 - documents the tag slot
+        elem_tag = builder.load(
             builder.gep(elem, [zero32b, zero32b])
         )
         elem_data = builder.load(
             builder.gep(elem, [zero32b, one32b])
         )
-        elem_i64 = builder.load(builder.bitcast(elem_data, ir.PointerType(i64)))
+        # An instance box (tag 6) wraps a {class_id, instance} cell: its
+        # word is the instance pointer, field 1. The plain load took
+        # field 0 - the class id - for the word, and the callee then read
+        # a record through it (a list[JValue] parameter built from
+        # [JValue(..)] handed emit_stmt the class id 1 as its node: fault
+        # at 0x21, the id plus the .s offset). The address is chosen
+        # BEFORE the load: an int's payload cell is 8 bytes.
+        word_slot = builder.select(
+            builder.icmp_signed(
+                "==", elem_tag, ir.const_(ir.IntType(32), 6)
+            ),
+            builder.bitcast(
+                builder.gep(
+                    builder.bitcast(
+                        elem_data,
+                        ir.PointerType(ir.LiteralStructType([i64, i8p])),
+                    ),
+                    [zero32b, one32b],
+                ),
+                ir.PointerType(i64),
+            ),
+            builder.bitcast(elem_data, ir.PointerType(i64)),
+        )
+        elem_i64 = builder.load(word_slot)
         builder.call(self.rawlist_push, [raw, elem_i64])
         builder.store(builder.add(i_val, one64), idx_ptr)
         builder.branch(loop_check)

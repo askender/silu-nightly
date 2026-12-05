@@ -1140,6 +1140,14 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: class default ctor: non-strbuf field"
     },
+    "pin/interp/instance_list_argument/ir2c": {
+      "verdict": "REJECT",
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: expected list argument, got none"
+    },
+    "pin/interp/instance_list_argument/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: list lit elem"
+    },
     "pin/interp/instance_slot_rebound_from_list_element/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: elem type"
@@ -1403,6 +1411,10 @@
     "pin/match/str_find_single_arg_forms/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: method base type"
+    },
+    "pin/match/str_list_literal_to_dynamic_callee/ir2c": {
+      "verdict": "REJECT",
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: len() unsupported on int"
     },
     "pin/match/str_loop_body_rebinds_iterated_name/rust": {
       "verdict": "REJECT",
@@ -2148,6 +2160,9 @@
     },
     "pin/match/str_find_start_end_args/parity": {
       "why": "find/rfind/startswith/endswith with start/end: the same clamp, the rawstr header loads in another order (py blen, clen, data up front; rs data, clen, blen last) and rs writes `select i1` with one space where the module writes `select  i1`"
+    },
+    "pin/match/str_list_literal_to_dynamic_callee/parity": {
+      "why": "`for x in xs` over the list[str] parameter of a dynamic-ABI callee: rs declares the range counter (`riter_idx`) before the loop target's slot, py after it, so every later slot number is one higher in py - the same instructions; the literal at the call site (pylist_to_rawlist_str) is identical"
     },
     "pin/match/str_replace_empty_needle/parity": {
       "why": "`x = \"abc\".replace(...)`: rs infers a rawstr global (rawstr_free of the old value, store, printf %.*s, len from the header), py a boxed pyobj (rawstr_to_pystr, pyobj_print, pyobj_len_raw)"

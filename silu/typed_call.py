@@ -1194,11 +1194,11 @@ class TypedCallMixin:
                     if arg_tv[0] in RAWLIST_KINDS:
                         boxed_args.append(arg_tv[1])
                     else:
+                        # the unbox picks its converter by kind: through
+                        # the int one a str list handed the callee each
+                        # str box's payload for a rawstr (segfault)
                         boxed_args.append(
-                            self.current_builder.call(
-                                self.pylist_to_rawlist,
-                                [self._box(arg_tv)],
-                            )
+                            self._coerce(arg_tv, expected)[1]
                         )
                 elif expected == RAWSTR and arg_tv[0] == RAWSTR:
                     # borrow, not copy: the callee treats str params

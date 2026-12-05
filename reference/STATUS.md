@@ -1718,6 +1718,26 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **动态→typed 列表交接的误编译（2026-12-06，miscompile 代理）**：
+  `pylist_to_rawlist` 对每个元素读 payload 的第一个字——实例盒的 payload
+  是 `{class_id, instance}` 单元，于是被调方拿到 class id、把 1 当记录
+  解引用（pybuild/siluc1/siluc 三个平面段错误；最小复现 17 行：记录
+  列表字面量传 `list[Rec]` 形参；这正是 wasm 后端当初
+  `emit_stmt(g, jarr([...]))` 崩在 0x21 的真因，不是"一名两类型"）。
+  现在实例盒给实例指针，地址在 load 之前用 select 选好（不越读 8 字节
+  的 int 单元）。同一条臂的第二个缺陷：str 列表字面量传给动态 ABI
+  被调方也走 int 解箱（Rust 神谕选了 str 解箱、是对的）→ 动态调用臂按
+  种类选解箱。钉：`instance_list_argument`（解释器参照）、
+  `str_list_literal_to_dynamic_callee`。前缀 488,785 B。
+  **代理转来的线索（未修）**：(1) `tests/test_semantics_vs_cpython.py`
+  的 `_ensure_siluc1()` 只在 `selfhost/*.si` 变化时重建——只改转换器
+  源码（`silu/typed_*.py`）后自举平面可能跑旧 `siluc1`，出过两次假绿
+  （= 构建新鲜度按内容哈希那条待办）；(2) Rust 神谕：未注解名字持有
+  list 传给 typed list 形参时段错误/产出坏码（把名字的槽当原生列表
+  load）；(3) ir2c：单字段记录类产出的 C 被 clang 拒；(4) `r: str =
+  r + extra`（`extra` 未注解、实参是 str）在编译平面被错拒
+  `TypeError: expected str`（CPython/解释器成功）；(5) 解箱边界上
+  str/float 盒的元素进 `list[int]` 仍不检查（与以前一样）。
 - [x] **CI fast 作业自 8b1b94e 起红的根因（2026-12-06）**：全新 checkout 没有
   `siluc1`，ASan 门禁的自举平面直接调用它 → FileNotFoundError；而
   `test_asan_open_reports.py` 的六个 strict 钉把这六个错误都算成"仍未修"

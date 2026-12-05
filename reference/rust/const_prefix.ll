@@ -6676,11 +6676,16 @@ p2r_body:
   %".19" = load i32, i32* %".18"
   %".20" = getelementptr {i32, i8*}, {i32, i8*}* %".17", i32 0, i32 1
   %".21" = load i8*, i8** %".20"
-  %".22" = bitcast i8* %".21" to i64*
-  %".23" = load i64, i64* %".22"
-  %".24" = call i64 @"rawlist_push"(i8* %".10", i64 %".23")
-  %".25" = add i64 %".13", 1
-  store i64 %".25", i64* %"p2r_i"
+  %".22" = icmp eq i32 %".19", 6
+  %".23" = bitcast i8* %".21" to {i64, i8*}*
+  %".24" = getelementptr {i64, i8*}, {i64, i8*}* %".23", i32 0, i32 1
+  %".25" = bitcast i8** %".24" to i64*
+  %".26" = bitcast i8* %".21" to i64*
+  %".27" = select  i1 %".22", i64* %".25", i64* %".26"
+  %".28" = load i64, i64* %".27"
+  %".29" = call i64 @"rawlist_push"(i8* %".10", i64 %".28")
+  %".30" = add i64 %".13", 1
+  store i64 %".30", i64* %"p2r_i"
   br label %"p2r_check"
 p2r_done:
   ret i8* %".10"
