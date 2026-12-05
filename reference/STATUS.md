@@ -1718,6 +1718,14 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **wasm 层接进本地门禁（2026-12-05）**：push 触发的 CI 只跑
+  `fast`，wasm 作业只在 schedule / dispatch / tag 时跑——"本地全绿 +
+  CI wasm 红"出现过两次。新增 `tools/wasm_gates.sh`（CI wasm 作业的
+  八步，约 2 分钟；`--missing` 报缺的工具链），`tools/gates.sh` 全量
+  模式默认跑，`--no-pytest --wasm` 单独加，`--no-wasm` 关；缺
+  node / wat2wasm / `~/wasi-sdk` 时明确 SKIP（`--wasm` 下算 FAIL）。
+  门禁会把 `wasm/build.py web` 改写的 `wasm/web/BUILD_INFO.txt` 还原，
+  不弄脏工作树。aa3a9e2 上八步全绿。
 - [ ] **六个并行子代理的半成品（2026-12-05 14:40 被 5 小时用量上限
   中断，均未提交、未出报告）**。工作树都在 `/Users/askender/aix1/silu-wt/`
   （基线 aa3a9e2），未提交改动已另存为 `<name>_wip2.patch` 与

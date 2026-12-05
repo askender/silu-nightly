@@ -5,6 +5,17 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+tools/gates.sh runs the wasm layer now (tools/wasm_gates.sh: the shim,
+run, backend, corpus, wat2wasm and compile gates of the CI wasm job).
+A push to main only triggers CI's fast job - the wasm job runs on the
+weekly schedule, on demand and at tags - so "all gates green" had
+twice hidden a red wasm layer. A full local run includes it; --wasm
+adds it to --no-pytest; without node, wabt or ~/wasi-sdk the line says
+SKIP (FAIL under --wasm). The gate puts the playground's committed
+size stamp back, so it never dirties the tree. On aa3a9e2: shim
+252/252, run 4/18 + 14 loud, backend 18/18, corpus 16/16, wat2wasm
+43/43, compile 30/30.
+
 A function-local binding no longer inherits the kind of the module
 global it shadows. Assignment inside a function makes the name local, as
 in Python, but the typed converter kept the module global's kind for it:

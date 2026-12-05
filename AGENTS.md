@@ -59,9 +59,13 @@
 
 ```bash
 cd <仓库根>                                  # 以下命令都必须在仓库根执行
-tools/gates.sh                               # 全门禁一条命令：ruff + IR/ll 四个平面 + 全量 pytest
-                                             #   + GitHub 上 HEAD 的 CI 结论；退出 0 才能称"全门禁绿"
-tools/gates.sh --no-pytest                   # 只跑平面门禁（秒~分钟级）
+tools/gates.sh                               # 全门禁一条命令：ruff + IR/ll 四个平面 + 探针电池
+                                             #   + wasm 层 + 全量 pytest + GitHub 上 HEAD 的 CI
+                                             #   结论；退出 0 才能称"全门禁绿"
+tools/gates.sh --no-pytest                   # 只跑平面门禁 + 电池（分钟级）
+tools/gates.sh --no-pytest --wasm            # 再加 wasm 层（约 2 分钟）：push 触发的 CI 不跑
+                                             #   wasm 作业，只有这里跑；需要 node、wabt 的
+                                             #   wat2wasm、~/wasi-sdk，缺了明确报 SKIP
 python3 tools/regen_rust_prefix.py            # 改运行时发射器后重生成 rs 前缀快照（--check 只校验）
 export PATH="$HOME/.cargo/bin:$PATH"        # cargo 常不在默认 PATH
 $PY312 reference/diff_harness.py ir fe rustfe    # 前端 IR 平面，35/35
@@ -120,8 +124,8 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   时，查询前先问"这个名字在本函数里有没有自己的槽"。**CI 认知更正**：
   push 触发的 CI 只跑 `fast`（ruff + 快层 pytest），`gates`（慢层）与
   `wasm` 作业只在 schedule / workflow_dispatch / tag 时跑——本地
-  `tools/gates.sh` 才是全量；wasm 层可用 `wasm/test_*.mjs` 本地补跑
-  （aa3a9e2 上全绿，约 2.5 分钟，需要 `~/wasi-sdk` 与 node）。
+  `tools/gates.sh` 才是全量；wasm 层已接进去（`tools/wasm_gates.sh`，
+  全量模式默认跑、`--no-pytest --wasm` 单独加、缺工具链明确报 SKIP）。
 - **字符池 + 解释器 + C 驱动 + 增强赋值顺序（2026-12-05，STATUS §四 前四条）**：
   ①**单码点池块永不写**（db3a0a6）：`c = s[0]; c += "x"` 把共享池块
   原地改写，此后每个 `"x"` 都成 `"cx"`（四个编译平面同错）→
@@ -147,6 +151,8 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   产物来比而假红；(d) "修前变红"要在**同一棵树的新解释器 + 旧转换器**
   上做（旧 work树里解释器也是旧的，两边同错会假绿）；(e) 语义门禁里
   新增的钉会进探针电池——ir2c 还错的形状先别钉，否则电池红。
+  **wasm 后端同错两个形状**（与 ir2c 线索 6/7 相同：函数内 `w = words[1]`
+  得垃圾长度、`for i in range(n)` 之后读循环变量 trap），见 STATUS §四。
 - **打磨轮全清单收口（2026-12-04，STATUS §3.39 / §四）**：v1.25.0 是
   最新已发 tag；main 领先 v1.25.0（是否发新 tag 由用户裁决）。
   **电池二轮 P1 清单 ①–⑪ + 同名二次 ann_assign + `dict[str,str].get(k)`

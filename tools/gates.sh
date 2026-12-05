@@ -2,11 +2,16 @@
 # One command = every gate, in CI order, with a single verdict line.
 #
 #   tools/gates.sh            ruff + IR planes + .ll planes + probe battery
-#                             + full pytest
+#                             + the wasm layer + full pytest
 #   tools/gates.sh --no-pytest  the planes and the battery only (minutes)
+#   tools/gates.sh --wasm       add the wasm layer to a --no-pytest run
+#   tools/gates.sh --no-wasm    leave the wasm layer out
 #
 # "All gates green" means this script exited 0 AND the CI run for the
 # pushed HEAD is green (it prints that run's conclusion at the end).
+# A push to main only triggers CI's fast job; the self-hosting gates run
+# here, and so does the wasm layer (tools/wasm_gates.sh - it needs node,
+# wabt and ~/wasi-sdk, and says SKIP, not PASS, without them).
 # The harness refreshes its own plane binaries; nothing here can pass on
 # a stale siluc1 / silu_fe.
 #
@@ -28,10 +33,13 @@ else
 fi
 
 RUN_PYTEST=1
+RUN_WASM=auto
 for arg in "$@"; do
     case "$arg" in
         --no-pytest) RUN_PYTEST=0 ;;
-        *) echo "usage: tools/gates.sh [--no-pytest]" >&2; exit 2 ;;
+        --wasm) RUN_WASM=1 ;;
+        --no-wasm) RUN_WASM=0 ;;
+        *) echo "usage: tools/gates.sh [--no-pytest] [--wasm|--no-wasm]" >&2; exit 2 ;;
     esac
 done
 
@@ -74,6 +82,23 @@ step "rust prefix snapshot"     "$PY" tools/regen_rust_prefix.py --check
 # runs 265 real Python programs on all six planes against CPython itself
 # (about 3 minutes; findings outside tools/probe_battery_baseline.json)
 step "probe battery (6 planes)" "$PY" tools/probe_battery.py
+# CI runs the wasm layer only on the weekly schedule, on demand and at
+# tags - never for a push - so it is run here (about 2 minutes). A full
+# run skips it only when the toolchain is absent, and says so; --wasm
+# makes a missing toolchain a failure
+if [ "$RUN_WASM" = 1 ] || { [ "$RUN_WASM" = auto ] && [ "$RUN_PYTEST" = 1 ]; }; then
+    if need=$(tools/wasm_gates.sh --missing); then
+        step "wasm (shim/run/backend/...)" tools/wasm_gates.sh
+    else
+        printf '%-34s' "wasm (shim/run/backend/...)"
+        if [ "$RUN_WASM" = 1 ]; then
+            echo "FAIL  not installed:$need"
+            fail=1
+        else
+            echo "SKIP  not installed:$need (the CI wasm job is not run for a push either)"
+        fi
+    fi
+fi
 if [ "$RUN_PYTEST" = 1 ]; then
     step "pytest (full)"        "$PY" -m pytest tests/ -q -p no:cacheprovider
 fi
