@@ -2527,6 +2527,9 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
                     fop = "f64.mul"
                 resx = "(i64.reinterpret_f64 (" + fop + " " + curf + " (local.get " + vf + ")))"
             else:
+                if is_number(g, elem(stmt, 3)) == 0:
+                    g.emit("(unreachable)")
+                    return 0
                 vl2: str = g.fresh()
                 g.emit("(local.set " + vl2 + " " + emit_expr(g, elem(stmt, 3)) + ")")
                 iop: str = "i64.add"
@@ -2543,6 +2546,36 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
             return 0
         tgt: str = "$" + elem_str(elem(stmt, 1), 1)
         op: str = elem_str(stmt, 2)
+        # what the operation is defined on, by the kinds of both operands
+        # (an int times a str was i64 arithmetic on a pointer)
+        tk: str = g.get_type(tgt)
+        vk: str = expr_type(g, elem(stmt, 3))
+        if is_list(tk) == 1:
+            # xs += ys and xs *= n: the lists of xs = xs + ys and
+            # xs = xs * n, bound back to the name
+            lv: str = "(local.get " + tgt + ")"
+            setk: str = "local.set"
+            if CTX[0] == 1 and tgt not in g.names and elem_str(elem(stmt, 1), 1) in GNAMES:
+                lv = "(global.get " + tgt + ")"
+                setk = "global.set"
+            if op == "+=" and vk == tk:
+                g.emit("(" + setk + " " + tgt + " (call $li_concat " + lv + " " + emit_expr(g, elem(stmt, 3)) + "))")
+            elif op == "*=" and (vk == "i" or vk == "b" or vk == ""):
+                g.emit("(" + setk + " " + tgt + " (call $li_repeat " + lv + " " + emit_expr(g, elem(stmt, 3)) + "))")
+            else:
+                g.emit("(unreachable)")
+            return 0
+        if is_dict(tk) == 1 or tk == "J" or tk == "N":
+            g.emit("(unreachable)")
+            return 0
+        if tk == "s":
+            # str += str, nothing else
+            if op != "+=" or fits_str_slot(g, elem(stmt, 3)) == 0:
+                g.emit("(unreachable)")
+                return 0
+        elif is_number(g, elem(stmt, 3)) == 0:
+            g.emit("(unreachable)")
+            return 0
         if CTX[0] == 1 and tgt not in g.names and elem_str(elem(stmt, 1), 1) in GNAMES:
             # module-level variable: read-modify-write the global
             gi: int = 0
@@ -2721,7 +2754,9 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
                 kw: JValue = elem(kwargs, ki)
                 kwn: str = elem_str(kw, 0)
                 if kwn == "flush":
-                    # output is unbuffered here: nothing to flush
+                    # output is unbuffered here: nothing to flush - the
+                    # argument still runs for its side effects
+                    g.emit("(drop " + emit_expr(g, elem(kw, 1)) + ")")
                     ki += 1
                     continue
                 if (kwn != "sep" and kwn != "end") or expr_type(g, elem(kw, 1)) != "s":
