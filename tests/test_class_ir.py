@@ -228,6 +228,20 @@ r.n = 2.5
             )
 
 
+    def test_none_is_never_a_str(self):
+        # the same words on every plane (converters: compile-time
+        # refusal / run-time TypeError; AST interpreter)
+        with pytest.raises(TypeError, match="None cannot be used as str"):
+            run_source(
+                """
+class Rec:
+    s: str
+
+r = Rec(None)
+"""
+            )
+
+
 class TestMethods:
     """self binding, field mutation inside methods, method inter-calls."""
 

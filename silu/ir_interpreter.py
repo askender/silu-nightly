@@ -959,9 +959,17 @@ class IRInterpreter:
         return None
 
     def _coerce_for_annotation(self, annotation: Any, value: Any) -> Any:
-        """Coerce a value to a field's annotated type (user contract)."""
+        """Coerce a value to a field's annotated type (user contract).
+
+        None passes every annotation but str: a str slot is never None
+        (the converters refuse the literal at compile time and panic at
+        run time, with the same words; the AST interpreter agrees)."""
         name = self._annotation_name(annotation)
-        if name is None or value is None:
+        if name is None:
+            return value
+        if value is None:
+            if name in ("str", "char*"):
+                raise TypeError("None cannot be used as str")
             return value
         if name == "int":
             # Reject lossy float->int truncation; int is an exact contract
