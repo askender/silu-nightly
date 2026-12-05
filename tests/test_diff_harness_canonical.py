@@ -46,3 +46,45 @@ def test_real_lines_outside_header_untouched():
 
 def test_trailing_newline_normalized():
     assert dh._canonical_ll(b"x\n") == dh._canonical_ll(b"x")
+
+
+def _two_functions():
+    return (
+        b'define i32 @main()\n{\nentry:\n'
+        b'  store i64 1, i64* @"__silu_line"\n'
+        b'  %".3" = call i64 @"f"()\n'
+        b'  store i64 %".3", i64* @"n"\n'
+        b'  ret i32 0\n}\n\n'
+        b'define internal i64 @"f"() alwaysinline\n{\nentry:\n'
+        b'  %".2" = call i64 @"g"()\n'
+        b'  ret i64 %".2"\n}\n\n'
+        b'@"n" = global i64 0\n'
+    )
+
+
+def test_locator_names_the_function_and_a_pure_renumbering():
+    a = _two_functions()
+    b = a.replace(b'  %".2" = call i64 @"g"()\n  ret i64 %".2"\n',
+                  b'  %".3" = call i64 @"g"()\n  ret i64 %".3"\n')
+    function, line, a_ctx, b_ctx, differing, renumbered = dh._locate_diff(a, b)
+    assert function == "f"
+    assert line == a[:a.index(b'  %".2"')].count(b"\n") + 1
+    assert (differing, renumbered) == (2, True)
+    assert b'  %".2" = call i64 @"g"()' in a_ctx
+    assert b'  %".3" = call i64 @"g"()' in b_ctx
+
+
+def test_locator_tells_a_real_difference_from_renumbering():
+    a = _two_functions()
+    b = a.replace(b'i64* @"n"', b'i64* @"m"')
+    function, _line, a_ctx, b_ctx, differing, renumbered = dh._locate_diff(a, b)
+    assert (function, differing, renumbered) == ("main", 1, False)
+    assert a_ctx[2].endswith(b'@"n"') and b_ctx[2].endswith(b'@"m"')
+
+
+def test_locator_reports_module_level_after_the_last_function():
+    a = _two_functions()
+    b = a.replace(b'@"n" = global i64 0', b'@"n" = global i64 7')
+    function, line, _a, _b, differing, renumbered = dh._locate_diff(a, b)
+    assert (function, differing, renumbered) == (None, 1, False)
+    assert line == a.count(b"\n")

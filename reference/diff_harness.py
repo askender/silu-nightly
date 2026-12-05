@@ -16,10 +16,12 @@ Usage:
 """
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import time
+from itertools import zip_longest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PY = sys.executable
@@ -134,6 +136,42 @@ def _canonical_ll(raw):
     return b"\n".join(out).rstrip(b"\n")
 
 
+_ANON_SLOT = re.compile(rb'%("\.\d+|\.\d+)')
+
+
+def _locate_diff(aout, bout, context=2):
+    """Where two .ll texts first differ, for a reader.
+
+    The first differing BYTE of a shifted slot number says nothing
+    about the shape. A reader wants the function, its line, how many
+    lines differ afterwards, and whether the texts are the same once
+    anonymous slot numbers are ignored (one slot added or dropped
+    renumbers everything after it). Returns (function, line number,
+    a context lines, b context lines, differing lines, renumbering
+    only)."""
+    a_lines, b_lines = aout.split(b"\n"), bout.split(b"\n")
+    shared = min(len(a_lines), len(b_lines))
+    first = next((i for i in range(shared) if a_lines[i] != b_lines[i]),
+                 shared)
+    function = None
+    # the nearest enclosing define, unless a function was closed first
+    # (globals follow the functions)
+    for line in reversed(a_lines[:first + 1]):
+        if line == b"}":
+            break
+        m = re.match(rb'define [^@]*@"?([^"(\s]+)', line)
+        if m:
+            function = m.group(1).decode("utf-8", "replace")
+            break
+    differing = sum(1 for x, y in zip_longest(a_lines, b_lines) if x != y)
+    renumbering_only = [
+        _ANON_SLOT.sub(b'%"."', ln) for ln in a_lines
+    ] == [_ANON_SLOT.sub(b'%"."', ln) for ln in b_lines]
+    lo = max(0, first - context)
+    return (function, first + 1, a_lines[lo:first + context + 1],
+            b_lines[lo:first + context + 1], differing, renumbering_only)
+
+
 def _ensure_planes(names, corpus):
     """Never gate on a stale plane binary.
 
@@ -244,12 +282,29 @@ def main():
         else:
             print(f"DIFF  {rel} ({dt:.1f}s): {len(aout)} vs "
                   f"{len(bout)} bytes")
-            for i, (x, y) in enumerate(zip(aout, bout)):
-                if x != y:
-                    print(f"  first diff at byte {i}: "
-                          f"{aout[max(0,i-40):i+40]!r}\n  vs           "
-                          f"{bout[max(0,i-40):i+40]!r}")
-                    break
+            if mode == "ll":
+                # the function, the line, how much differs - not just
+                # the first byte of a shifted slot number
+                function, line, a_ctx, b_ctx, differing, renumbered = (
+                    _locate_diff(aout, bout))
+                tail = (", the same text once anonymous slot numbers "
+                        "are ignored (a slot was added or dropped)"
+                        if renumbered else "")
+                print(f"  in function {function!r}, line {line}; "
+                      f"{differing} line(s) differ{tail}")
+                for x, y in zip(a_ctx, b_ctx):
+                    if x == y:
+                        print(f"        {x[:150].decode('utf-8', 'replace')}")
+                    else:
+                        print(f"  {a_name:>5}: {x[:150].decode('utf-8', 'replace')}")
+                        print(f"  {b_name:>5}: {y[:150].decode('utf-8', 'replace')}")
+            else:
+                for i, (x, y) in enumerate(zip(aout, bout)):
+                    if x != y:
+                        print(f"  first diff at byte {i}: "
+                              f"{aout[max(0,i-40):i+40]!r}\n  vs           "
+                              f"{bout[max(0,i-40):i+40]!r}")
+                        break
             fails += 1
     print(f"--- {a_name} vs {b_name} ({mode}): "
           f"{len(corpus) - fails}/{len(corpus)} identical ---")

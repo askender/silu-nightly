@@ -5,6 +5,13 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+reference/diff_harness.py names the function for a differing .ll file:
+the enclosing function, its line, how many lines differ, and whether
+the texts are the same once anonymous slot numbers are ignored (one
+slot added or dropped renumbers everything after it). The old report
+gave the first differing byte of a shifted slot number and 80 bytes
+around it.
+
 tools/gates.sh runs the wasm layer now (tools/wasm_gates.sh: the shim,
 run, backend, corpus, wat2wasm and compile gates of the CI wasm job).
 A push to main only triggers CI's fast job - the wasm job runs on the
