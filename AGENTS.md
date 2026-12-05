@@ -626,6 +626,13 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
 
 ## 隐式规约速查（详表见 reference/PROGRESS.md）
 
+- **方法表 shim 入口先验接收者标签**：每个"假定接收者种类"的方法表
+  shim 第一条指令是 `pyobj_require_tag`（`silu/pyobj_runtime.py`），静态
+  可知的错种类接收者与 None 字面量在编译期拒绝；内建与方法的实参数量
+  只有一张表（`silu/typed_helpers.py` 的 `_BUILTIN_ARITY` /
+  `_METHOD_ARITY` + `_check_arity`，Rust 神谕镜像一张）——别再在各个
+  发射点各自切参数列表（缺参补 None、多余实参丢弃曾是把段错误和错答案
+  的共同根因）。`tests/test_call_arity.py` 守护。
 调第二实现最容易踩的同类坑（全部差分实证）：
 
 - **槽位记账**：每条指令（含 void）消耗一个匿名槽，void 只是不打印；

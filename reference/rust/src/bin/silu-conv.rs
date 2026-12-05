@@ -178,6 +178,22 @@ fn is_class(n: &str) -> bool {
     CLASSES.with(|c| c.borrow().iter().any(|(k, _)| k == n))
 }
 
+/// str() with no argument: the empty string as a pystr box - a gep of
+/// the empty global, then create_str(ptr, 0); the Python plane's
+/// `_create_global_string("")` + create_str shape
+fn empty_pystr(b: &mut FnB) -> String {
+    let gname = add_str("");
+    let g = b.nx();
+    b.line(format!(
+        "  %\"{}\" = getelementptr [1 x i8], [1 x i8]* @\"{}\", i32 0, i32 0",
+        g, gname));
+    let c = b.nx();
+    b.line(format!(
+        "  %\"{}\" = call {{i32, i8*}}* @\"create_str\"(i8* %\"{}\", i32 0)",
+        c, g));
+    format!("%\"{}\"", c)
+}
+
 fn is_enum(n: &str) -> bool {
     ENUMS.with(|m| m.borrow().iter().any(|(k, _)| k == n))
 }
@@ -5400,6 +5416,99 @@ fn maybe_free_owned(b: &mut FnB, r: &str) {
     }
 }
 
+// Builtin call arity - the Python plane's tables, verbatim
+// (silu/typed_helpers.py _BUILTIN_ARITY / _METHOD_ARITY): name ->
+// (least, most) positional arguments the compiled planes implement
+// (method entries add the owner type).
+// Refused before a byte is emitted: this converter used to serve
+// whatever its own arm happened to read ("abc".upper(1) ran as upper(),
+// strbuf(x).to_str(1) as to_str()).
+const BUILTIN_ARITY: &[(&str, usize, usize)] = &[
+    ("len", 1, 1), ("chr", 1, 1), ("ord", 1, 1), ("repr", 1, 1),
+    ("input", 0, 0), ("read_stdin", 0, 0), ("isinstance", 2, 2),
+    ("file_exists", 1, 1), ("read_file", 1, 1), ("strbuf", 0, 1),
+    ("int", 1, 2), ("bool", 1, 1), ("float", 1, 1), ("str", 0, 1),
+    ("list", 0, 1), ("tuple", 0, 1), ("set", 0, 1), ("dict", 0, 1),
+    ("sum", 1, 2), ("sorted", 1, 1), ("all", 1, 1), ("zip", 2, 2),
+    ("json_tag", 1, 1), ("json_free", 1, 1), ("json_int", 1, 1),
+    ("json_float", 1, 1), ("json_bool", 1, 1), ("json_str", 1, 1),
+    ("json_list", 1, 1), ("json_dict", 1, 1),
+];
+// method -> (least, most, owner): the owner is the type CPython names
+// in the message when exactly one type owns the name ("list.append()",
+// "set.add()", "dict.keys()", "str.join()"); "" for a shared name.
+const METHOD_ARITY: &[(&str, usize, usize, &str)] = &[
+    ("append", 1, 1, "list"), ("reverse", 0, 0, "list"),
+    ("insert", 2, 2, ""),
+    ("count", 1, 1, ""), ("index", 1, 3, ""), ("pop", 0, 2, ""),
+    ("clear", 0, 0, ""), ("copy", 0, 0, ""), ("len", 0, 0, ""),
+    ("get", 1, 2, ""), ("setdefault", 1, 2, ""), ("update", 0, 1, ""),
+    ("keys", 0, 0, "dict"), ("values", 0, 0, "dict"),
+    ("items", 0, 0, "dict"),
+    ("__getitem__", 1, 1, ""), ("__setitem__", 2, 2, ""),
+    ("__delitem__", 1, 1, ""),
+    ("find", 1, 3, ""), ("rfind", 1, 3, ""), ("startswith", 1, 3, ""),
+    ("endswith", 1, 3, ""), ("split", 0, 1, ""), ("strip", 0, 0, ""),
+    ("replace", 2, 2, ""), ("join", 1, 1, "str"),
+    ("upper", 0, 0, ""), ("lower", 0, 0, ""), ("isdigit", 0, 0, ""),
+    ("isalpha", 0, 0, ""), ("isspace", 0, 0, ""),
+    ("add", 1, 1, "set"), ("discard", 1, 1, "set"),
+    ("remove", 1, 1, "set"),
+    ("push", 1, 1, ""), ("to_str", 0, 0, ""),
+];
+
+/// CPython's wording for a violated argument count (_arity_error)
+fn arity_error(name: &str, least: usize, most: usize, given: usize) -> String {
+    let label = format!("{}()", name);
+    if least == most {
+        if least == 0 {
+            return format!("{} takes no arguments ({} given)", label, given);
+        }
+        if least == 1 {
+            return format!("{} takes exactly one argument ({} given)",
+                label, given);
+        }
+        return format!("{} takes exactly {} arguments ({} given)",
+            label, least, given);
+    }
+    if given < least {
+        return format!("{} takes at least {} argument{} ({} given)", label,
+            least, if least == 1 { "" } else { "s" }, given);
+    }
+    format!("{} takes at most {} argument{} ({} given)", label, most,
+        if most == 1 { "" } else { "s" }, given)
+}
+
+/// The message refusing `given` arguments to `name`, or None when the
+/// count lies in the table's span (or the table does not list the name).
+/// Builtin entries are (name, least, most), method entries add the owner
+/// type CPython names in the message.
+fn arity_violation_dyn(table: &[(&str, usize, usize, &str)], name: &str,
+                       given: usize) -> Option<String> {
+    let &(_, least, most, owner) = table.iter().find(|(n, _, _, _)| *n == name)?;
+    if least <= given && given <= most { return None; }
+    let label = if owner.is_empty() { name.to_string() }
+                else { format!("{}.{}", owner, name) };
+    Some(arity_error(&label, least, most, given))
+}
+
+fn arity_violation(table: &[(&str, usize, usize)], name: &str, given: usize)
+    -> Option<String> {
+    let &(_, least, most) = table.iter().find(|(n, _, _)| *n == name)?;
+    if least <= given && given <= most { return None; }
+    Some(arity_error(name, least, most, given))
+}
+
+/// Some user class defines a method of this name: the call may be that
+/// method, whose own signature governs, so the builtin table steps
+/// aside (the Python plane's `_dyn_member_classes(name, True)`).
+fn class_defines_method(mname: &str) -> bool {
+    let suffix = format!("__{}", mname);
+    FN_SIGS.with(|s| s.borrow().iter().any(|(k, _, _)|
+        k.len() > suffix.len() && k.ends_with(&suffix)
+            && is_class(&k[..k.len() - suffix.len()])))
+}
+
 // module-level walk (main body). Returns fn_defs; globals land in TAIL.
 fn reject_unbound_calls(v: &Val) {
     if v.head() == "call" {
@@ -5419,9 +5528,9 @@ fn reject_unbound_calls(v: &Val) {
                     "keyword arguments on a call to '{}'", name));
             }
         }
+        let nargs = v.get(2).items().len();
         if v.get(1).head() == "name" {
             let fname = v.get(1).get(1).str_of();
-            let nargs = v.get(2).items().len();
             let known = FN_SIGS.with(|s| s.borrow().iter()
                 .find(|(k, _, _)| k == &fname)
                 .map(|(_, a, _)| a.len()));
@@ -5430,6 +5539,20 @@ fn reject_unbound_calls(v: &Val) {
                     bail(&format!(
                         "call to '{}' with {} args (expected {})",
                         fname, nargs, want));
+                }
+            } else if let Some(message) =
+                    arity_violation(BUILTIN_ARITY, &fname, nargs) {
+                bail(&message);
+            }
+        }
+        if v.get(1).head() == "attribute" {
+            // ONE gate for every builtin method call, the same table
+            // the Python plane consults
+            let mname = v.get(1).get(2).str_of();
+            if !class_defines_method(&mname) {
+                if let Some(message) =
+                        arity_violation_dyn(METHOD_ARITY, &mname, nargs) {
+                    bail(&message);
                 }
             }
         }
@@ -6472,6 +6595,10 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
         && e.get(1).get(1).str_of() == "str" {
         // str(int) in expression position: create_int + conv
         let ia = e.get(2).items();
+        if ia.is_empty() {
+            // str() is the empty string box (the Python plane's shape)
+            return Typed::PStr(empty_pystr(b));
+        }
         if ia.len() != 1 { bail("str arity"); }
         let v = eval_expr(b, &ia[0], slot_i, slot_f, fslots);
         let obj = to_pyobj(b, v);
@@ -7502,10 +7629,11 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
             if e.get(1).head() == "attribute" {
                 let base = e.get(1).get(1);
                 let mname = e.get(1).get(2).str_of();
-                if mname == "join" {
+                if mname == "join" && expr_class(&base).is_none() {
                     let args = e.get(2).items();
                     if args.len() != 1 { bail("join arity"); }
                     let sv = eval_expr(b, &base, slot_i, slot_f, fslots);
+                    require_str_receiver(&sv, &mname);
                     let owned = matches!(sv, Typed::PStr(_) | Typed::Pyo(_));
                     let sv_keep = sv.clone();
                     let sep = to_raw(b, sv);
@@ -7550,13 +7678,112 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                 // global gep + constant length; raw vars pass their
                 // buffer; the receiver's coercion temp dies after the
                 // call on both planes
+                // typed int-list index/count: the Python twin's
+                // _rawlist_elem_call - rawlist_index_bits / rawlist_count_bits
+                // over the element's machine word, and a missed index is
+                // the ValueError panic. A name receiver holding a typed
+                // list, int elements, one argument; anything else bails.
+                // (These two used to fall into the str family by name.)
+                if base.head() == "name"
+                    && (mname == "index" || mname == "count")
+                    && e.get(2).items().len() == 1 {
+                    let bn = base.get(1).str_of();
+                    let is_list_slot =
+                        FN_L.with(|t| t.borrow().iter().any(|(k, _)| k == &bn))
+                        || LST_SLOTS.with(|t| t.borrow().iter().any(|f| f == &bn));
+                    if is_list_slot {
+                        let elem = lst_elem_ty(&bn);
+                        if elem != "int" {
+                            bail(&format!("typed list {}() on {} elements in {}",
+                                mname, elem,
+                                CUR_FN.with(|f| f.borrow().clone())));
+                        }
+                        let l = b.nx();
+                        b.line(format!("  %\"{}\" = load i8*, i8** {}",
+                            l, lst_slot(&bn)));
+                        let av = eval_expr(b, &e.get(2).items()[0],
+                            slot_i, slot_f, fslots);
+                        let Typed::I64(a) = av else {
+                            bail(&format!("typed list {}() argument in {}: {:?}",
+                                mname,
+                                CUR_FN.with(|f| f.borrow().clone()), av));
+                        };
+                        let c = b.nx();
+                        b.line(format!(
+                            "  %\"{}\" = call i64 @\"rawlist_{}_bits\"(i8* %\"{}\", i64 {})",
+                            c, if mname == "index" { "index" } else { "count" },
+                            l, a));
+                        if mname == "count" {
+                            return Typed::I64(format!("%\"{}\"", c));
+                        }
+                        // the Python twin's _panic_if shape
+                        let neg = b.nx();
+                        b.line(format!(
+                            "  %\"{}\" = icmp slt i64 %\"{}\", 0", neg, c));
+                        let err_lbl = b.uniq_label("panic_bad");
+                        let ok_lbl = b.uniq_label("panic_ok");
+                        b.silent();
+                        b.line(format!(
+                            "  br i1 %\"{}\", label %\"{}\", label %\"{}\"",
+                            neg, err_lbl, ok_lbl));
+                        let eb = b.add_block(&err_lbl);
+                        b.emit_panic_body(eb,
+                            "ValueError: list.index(x): x not in list");
+                        let ob = b.add_block(&ok_lbl);
+                        b.pos(ob);
+                        return Typed::I64(format!("%\"{}\"", c));
+                    }
+                }
+                // ...on a STR receiver only. By name alone this arm read a
+                // list as a rawstr (`li.index(3)`: wrong bytes, a SIGSEGV
+                // for a typed list). A user-class instance's own method of
+                // the same name is the class's (the generic dispatch
+                // below); anything else that is not a str bails here.
                 let is_str_family = matches!(mname.as_str(), "strip" | "split"
                     | "replace" | "lower" | "upper" | "find" | "index"
                     | "rfind" | "startswith" | "endswith" | "isdigit"
-                    | "isalpha" | "isspace");
+                    | "isalpha" | "isspace")
+                    && expr_class(&base).is_none();
                 if is_str_family {
 
                 let sv = eval_expr(b, &base, slot_i, slot_f, fslots);
+                require_str_receiver(&sv, &mname);
+                // .index() on a dynamic receiver is the twin's tag
+                // dispatch (pyobj_index_dispatch: str -> substring, list
+                // or tuple -> element, decided by the tag inside); the
+                // str-only path below answered "TypeError: expected str"
+                // for a dynamic list
+                let dyn_index = mname == "index"
+                    && e.get(2).items().len() == 1
+                    && matches!(sv, Typed::Pyo(_));
+                if dyn_index {
+                    if let Typed::Pyo(o) = &sv {
+                        let item = &e.get(2).items()[0];
+                        let av = eval_expr(b, item, slot_i, slot_f, fslots);
+                        let apy = to_pyobj_expr(b, item, av);
+                        let c = b.nx();
+                        b.line(format!(
+                            "  %\"{}\" = call {{i32, i8*}}* @\"pyobj_index_dispatch\"({{i32, i8*}}* {}, {{i32, i8*}}* {})",
+                            c, o, apy));
+                        return Typed::Pyo(format!("%\"{}\"", c));
+                    }
+                }
+                // any other str method on a dynamic receiver carries the
+                // twin's receiver gate (pyobj_require_tag, tag 2 = str)
+                // BEFORE the unbox: None went through pystr_to_rawstr as
+                // "" and printed an empty line, a list answered the
+                // str unboxer's "expected str"
+                if let Typed::Pyo(o) = &sv {
+                    let gname = add_str(&mname);
+                    let g = b.nx();
+                    b.line(format!(
+                        "  %\"{}\" = getelementptr [{} x i8], [{} x i8]* @\"{}\", i32 0, i32 0",
+                        g, mname.len() + 1, mname.len() + 1, gname));
+                    b.silent();
+                    b.line(format!(
+                        "  call void @\"pyobj_require_tag\"({{i32, i8*}}* {}, i64 4, i8* %\"{}\")",
+                        o, g));
+                }
                 let owned = matches!(sv, Typed::PStr(_) | Typed::Pyo(_));
                 let sv_keep = sv.clone();
                 let s_ptr = to_raw(b, sv);
@@ -9216,6 +9443,18 @@ fn none_as_str(r: &str) {
 }
 
 #[track_caller]
+/// The receiver of a str-method arm must be a str: a raw str, a pooled
+/// str or a dynamic box (the latter is tag-checked at run time by
+/// pystr_to_rawstr). A list or a scalar reaching here used to be read
+/// as a rawstr - wrong bytes or a SIGSEGV - so it bails instead.
+fn require_str_receiver(sv: &Typed, mname: &str) {
+    if matches!(sv, Typed::Str(_) | Typed::PStr(_) | Typed::Pyo(_)) {
+        return;
+    }
+    bail(&format!("str method '{}' on a non-str receiver in {}",
+        mname, CUR_FN.with(|f| f.borrow().clone())));
+}
+
 fn to_raw(b: &mut FnB, t: Typed) -> String {
     // P9: an obj->rawstr coercion produces an owned fresh buffer; the
     // consuming concat frees it after copying. A PStr coercion stays
@@ -9229,6 +9468,13 @@ fn to_raw(b: &mut FnB, t: Typed) -> String {
         bail("None cannot be used as str");
     }
     match t {
+        // the None literal rode on through here as a null i8* and the
+        // rawstr shims dereferenced it ("abc".startswith(None):
+        // SIGSEGV); the twin refuses the literal too. The wording is
+        // the one the oracle's other None-as-str check uses.
+        Typed::Inst(r) if r == "null" => bail(&format!(
+            "None cannot be used as str in {}",
+            CUR_FN.with(|f| f.borrow().clone()))),
         Typed::Str(r) | Typed::Inst(r) => r,
         Typed::PStr(r) | Typed::Pyo(r) => {
             let rr = b.nx();
@@ -10772,6 +11018,10 @@ fn eval_mod(b: &mut FnB, e: &Val, fslots: &[String]) -> Typed {
         && e.get(1).get(1).str_of() == "str" {
         // str(int): create_int + pyobj_str_conv -> pystr
         let ia = e.get(2).items();
+        if ia.is_empty() {
+            // str() is the empty string box (the Python plane's shape)
+            return Typed::PStr(empty_pystr(b));
+        }
         if ia.len() != 1 { bail("str arity"); }
         let fs = F_SLOTS.with(|f| f.borrow().clone());
         let v = eval_expr(b, &ia[0],

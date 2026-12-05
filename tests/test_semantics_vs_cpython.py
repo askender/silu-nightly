@@ -669,8 +669,6 @@ MUST_PANIC = [
      "before\n", "ValueError"),
     ("tuple_unpack_arity_runtime",
      "a, b = [1, 2, 3]\n", "", "ValueError"),
-    ("count_on_a_non_container",
-     "d = 5\nprint(d.count(1))\n", "", "TypeError"),
     # --- mutating a dict or set under its own loop is a RuntimeError in
     # CPython. The compiled planes walked a stale snapshot (dynamic) or
     # freed arrays (typed). The check sits at the loop head, before the
@@ -777,8 +775,10 @@ MUST_REJECT = [
      "is not supported on str"),
     ("container_method_on_str_get", "s = 'ab'\nprint(s.get('a'))\n",
      "is not supported on str"),
+    # worded by the call-arity gate since it went in (CPython:
+    # "count() takes at least 1 argument (0 given)")
     ("str_count_arity", "s = 'ab'\nprint(s.count())\n",
-     "str.count() takes exactly one argument"),
+     "count() takes exactly one argument (0 given)"),
     ("typed_list_unsupported_method", "li: list[int] = [1, 2]\nli.sort()\n",
      "is not supported on rawlist_i64"),
     ("typed_str_dict_one_arg_get",
@@ -805,10 +805,26 @@ MUST_REJECT = [
     ("static_call_too_many_args",
      "def f(a: int) -> int:\n    return a\n\nprint(f(1, 2))\n",
      "call to 'f' with 2 args (expected 1)"),
+    # CPython's own wording since the call-arity table went in (every
+    # builtin and method call passes ONE gate, tests/test_call_arity.py)
     ("builtin_wrong_arity", "print(len(1, 2))\n",
-     "len() takes 1 argument(s) (2 given)"),
+     "len() takes exactly one argument (2 given)"),
     ("builtin_wrong_arity_zero", "print(len())\n",
-     "len() takes 1 argument(s) (0 given)"),
+     "len() takes exactly one argument (0 given)"),
+    ("builtin_len_of_a_static_int", "n = 7\nprint(len(n))\n",
+     "object of type 'int' has no len()"),
+    ("method_get_without_a_key", 'd = {"a": 1}\nprint(d.get())\n',
+     "get() takes at least 1 argument (0 given)"),
+    ("method_append_with_two_arguments", "xs = [1, 2]\nxs.append(2, 3)\n",
+     "list.append() takes exactly one argument (2 given)"),
+    ("str_method_on_a_static_int_receiver",
+     "def g():\n    r = 3\n    return r.upper()\n\nprint(g())\n",
+     "'int' object has no attribute 'upper'"),
+    # was a run-time panic ("TypeError: count() is not supported on this
+    # object"): the receiver's static kind is known, so it is refused
+    # before the program runs, in CPython's words
+    ("count_on_a_non_container",
+     "d = 5\nprint(d.count(1))\n", "'int' object has no attribute 'count'"),
     ("print_unknown_keyword", "print('a', file=None)\n",
      "does not support the keyword argument 'file'"),
     ("print_non_literal_separator", "n = '-'\nprint('a', 'b', sep=n)\n",

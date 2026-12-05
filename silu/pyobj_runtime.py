@@ -678,6 +678,7 @@ class PyobjRuntimeMixin:
 
     def _emit_case_fold(self, builder, func, to_upper, i32, i64, one32, one64, zero32, zero64):
         (obj_arg,) = func.args
+        self._require_tag(builder, obj_arg, 1 << 2, func.name[4:])
         data = builder.load(builder.gep(obj_arg, [zero32, one32]))
         str_struct = builder.bitcast(data, ir.PointerType(self.pyobj.string_type))
         length = builder.load(builder.gep(str_struct, [zero32, zero32]))
@@ -723,6 +724,7 @@ class PyobjRuntimeMixin:
             self.module, ir.FunctionType(pyobj_ptr, [pyobj_ptr], False), name
         )
         builder = ir.builder_(func.append_basic_block("entry"))
+        self._require_tag(builder, func.args[0], 1 << 2, name[4:])
         data = builder.load(builder.gep(func.args[0], [zero32, one32]))
         str_struct = builder.bitcast(
             data, ir.PointerType(self.pyobj.string_type)
@@ -787,6 +789,8 @@ class PyobjRuntimeMixin:
 
     def _emit_sub_search(self, builder, func, from_right, i32, i64, one32, one64, zero32, zero64):
         s_arg, sub_arg = func.args
+        self._require_tag(builder, s_arg, 1 << 2, func.name[4:])
+        self._str_arg(builder, sub_arg)
         s_len_raw, s_chars = self._pyobj_string_parts(builder, s_arg, zero32, one32)
         s_len = builder.sext(s_len_raw, i64)
         sub_len_raw, sub_chars = self._pyobj_string_parts(builder, sub_arg, zero32, one32)
@@ -852,6 +856,8 @@ class PyobjRuntimeMixin:
         (the match advances by the whole length, a miss by one). An
         empty sub matches at every position: codepoint length + 1."""
         s_arg, sub_arg = func.args
+        self._require_tag(builder, s_arg, 1 << 2, "count")
+        self._str_arg(builder, sub_arg)
         s_len_raw, s_chars = self._pyobj_string_parts(builder, s_arg, zero32, one32)
         s_len = builder.sext(s_len_raw, i64)
         sub_len_raw, sub_chars = self._pyobj_string_parts(builder, sub_arg, zero32, one32)
@@ -2280,6 +2286,9 @@ class PyobjRuntimeMixin:
         zero64 = ir.const_(i64, 0)
         one64 = ir.const_(i64, 1)
 
+        # every shim below opens with its receiver gate
+        self._create_receiver_gate()
+
         # create_list() is built in _create_pyobj_constructors so that
         # pyobj_add (list concatenation) can reference it.
 
@@ -2291,6 +2300,9 @@ class PyobjRuntimeMixin:
         do_append_block = self.list_append.append_basic_block("do_append")
         builder = ir.builder_(entry)
         list_arg, item_arg = self.list_append.args
+        # tags 4/8/9 = list, set, tuple: the three list-structured boxes
+        # share this append (set.add and tuple construction call it too)
+        self._require_tag(builder, list_arg, (1 << 4) | (1 << 8) | (1 << 9), "append")
         struct_ptr = self._load_list_struct(builder, list_arg)
         length = builder.load(builder.gep(struct_ptr, [zero32, zero32]))
         capacity = builder.load(builder.gep(struct_ptr, [zero32, one32]))
@@ -2529,8 +2541,11 @@ class PyobjRuntimeMixin:
         # a RAW result: len() feeds loop bounds (`while i < len(xs)`)
         # and subscripts almost exclusively, and the boxed form made
         # every iteration allocate one int box AND forced the compare
-        # through pyobj_lt (one bool box more). Unsupported tags give
-        # 0 (valid programs never reach them).
+        # through pyobj_lt (one bool box more). A value without a
+        # length panics with CPython's TypeError: len() of a dynamic
+        # int/float/bool/instance used to answer 0 (valid programs
+        # never reach this arm; a wrong program used to pass silently),
+        # and a None box dereferenced null.
         # private code point walkers (self-contained on purpose: this
         # creator runs during base __init__, before the rawstr family
         # defines rawutf8_cp_count / rawutf8_cp_offset)
@@ -2752,9 +2767,19 @@ class PyobjRuntimeMixin:
         str_block = self.pyobj_len_raw.append_basic_block("rlr_str")
         dict_check = self.pyobj_len_raw.append_basic_block("rlr_dict_chk")
         dict_block = self.pyobj_len_raw.append_basic_block("rlr_dict")
-        zero_block = self.pyobj_len_raw.append_basic_block("rlr_zero")
+        none_block = self.pyobj_len_raw.append_basic_block("rlr_none")
+        has_tag_block = self.pyobj_len_raw.append_basic_block("rlr_tag")
+        bad_block = self.pyobj_len_raw.append_basic_block("rlr_bad")
         builder = ir.builder_(entry)
         obj_arg = self.pyobj_len_raw.args[0]
+        builder.cbranch(
+            builder.icmp_signed("==", obj_arg, ir.const_(pyobj_ptr, None)),
+            none_block, has_tag_block,
+        )
+        builder.position_at_end(none_block)
+        self._emit_panic(builder, self._create_global_string_with_builder(
+            "TypeError: object of type 'NoneType' has no len()", builder))
+        builder.position_at_end(has_tag_block)
         tag = builder.load(builder.gep(obj_arg, [zero32, zero32]))
         is_list = builder.or_(
             builder.or_(
@@ -2788,7 +2813,7 @@ class PyobjRuntimeMixin:
         builder.position_at_end(dict_check)
         builder.cbranch(
             builder.icmp_signed("==", tag, ir.const_(i32, 5)),
-            dict_block, zero_block,
+            dict_block, bad_block,
         )
         builder.position_at_end(dict_block)
         dict_data = builder.load(builder.gep(obj_arg, [zero32, one32]))
@@ -2796,8 +2821,9 @@ class PyobjRuntimeMixin:
             dict_data, ir.PointerType(self.dict_struct_type)
         )
         builder.ret(builder.load(builder.gep(dict_struct_ptr, [zero32, zero32])))
-        builder.position_at_end(zero_block)
-        builder.ret(ir.const_(i64, 0))
+        builder.position_at_end(bad_block)
+        self._emit_panic(builder, self._create_global_string_with_builder(
+            "TypeError: object of this type has no len()", builder))
 
     def _create_list_and_str_method_runtime(self):
         """Runtime for list methods and string methods/equality."""
@@ -3199,6 +3225,7 @@ class PyobjRuntimeMixin:
         )
         builder = ir.builder_(self.list_reverse.append_basic_block("entry"))
         (list_arg,) = self.list_reverse.args
+        self._require_tag(builder, list_arg, 1 << 4, "reverse")
         struct_ptr, length, items = self._list_parts(
             builder, self.list_reverse, list_arg, "rev"
         )
@@ -3227,6 +3254,7 @@ class PyobjRuntimeMixin:
         )
         builder = ir.builder_(self.list_insert.append_basic_block("entry"))
         list_arg, index_arg, item_arg = self.list_insert.args
+        self._require_tag(builder, list_arg, 1 << 4, "insert")
         struct_ptr, length, items = self._list_parts(
             builder, self.list_insert, list_arg, "ins"
         )
@@ -3284,6 +3312,7 @@ class PyobjRuntimeMixin:
         )
         builder = ir.builder_(self.list_count.append_basic_block("entry"))
         list_arg, item_arg = self.list_count.args
+        self._require_tag(builder, list_arg, 1 << 4, "count")
         struct_ptr, length, items = self._list_parts(
             builder, self.list_count, list_arg, "cnt"
         )
@@ -3350,6 +3379,7 @@ class PyobjRuntimeMixin:
             self.module, ir.FunctionType(ir.VoidType(), [pyobj_ptr], False), 'list_clear'
         )
         builder = ir.builder_(self.list_clear.append_basic_block("entry"))
+        self._require_tag(builder, self.list_clear.args[0], 1 << 4, "clear")
         struct_ptr = self._load_list_struct(builder, self.list_clear.args[0])
         builder.store(zero64, builder.gep(struct_ptr, [zero32, zero32]))
         builder.ret_void()
@@ -3461,6 +3491,8 @@ class PyobjRuntimeMixin:
         cd_bad = self.pyobj_count_dispatch.append_basic_block("cd_bad")
         b = ir.builder_(cd_entry)
         cd_obj, cd_item = self.pyobj_count_dispatch.args
+        # a null box (None) read its tag through the null pointer
+        self._require_tag(b, cd_obj, (1 << 2) | (1 << 4), "count")
         cd_tag = b.load(b.gep(cd_obj, [zero32, zero32]))
         b.cbranch(
             b.icmp_signed("==", cd_tag, ir.const_(i32, 2)), cd_str, cd_list
@@ -3488,6 +3520,7 @@ class PyobjRuntimeMixin:
         )
         li_b = ir.builder_(self.list_index.append_basic_block("entry"))
         li_list, li_item = self.list_index.args
+        self._require_tag(li_b, li_list, 1 << 4, "index")
         li_struct, li_len, li_items = self._list_parts(
             li_b, self.list_index, li_list, "idx"
         )
@@ -3511,6 +3544,71 @@ class PyobjRuntimeMixin:
         )
         li_b.position_at_end(li_done)
         li_b.ret(li_b.call(self.create_int, [li_b.load(li_found)]))
+
+        # PObj* pyobj_index_dispatch(PObj* obj, PObj* item) - .index()
+        # with one ABI, by receiver tag: a str searches substrings
+        # (CPython's str.index: the code point position, ValueError on a
+        # miss), a list its elements (ValueError on a miss too - the
+        # bare list_index answers -1), anything else is CPython's
+        # AttributeError. The method map bound `index` to list_index
+        # outright: a dynamic str (`s = pick(n)`) reached the element
+        # loop, which read the string box as a list (SIGSEGV).
+        self.pyobj_index_dispatch = ir.func_(
+            self.module,
+            ir.FunctionType(pyobj_ptr, [pyobj_ptr, pyobj_ptr], False),
+            'pyobj_index_dispatch',
+        )
+        ix_fn = self.pyobj_index_dispatch
+        b = ir.builder_(ix_fn.append_basic_block("ix_entry"))
+        ix_obj, ix_item = ix_fn.args
+        ix_have = ix_fn.append_basic_block("ix_have")
+        bad = ix_fn.append_basic_block("bad")
+        b.cbranch(
+            b.icmp_signed("==", ix_obj, ir.const_(pyobj_ptr, None)),
+            bad, ix_have)
+        b.position_at_end(ix_have)
+        ix_tag = b.load(b.gep(ix_obj, [zero32, zero32]))
+        ix_str = ix_fn.append_basic_block("ix_str")
+        ix_other = ix_fn.append_basic_block("ix_other")
+        b.cbranch(
+            b.icmp_signed("==", ix_tag, ir.const_(i32, 2)),
+            ix_str, ix_other)
+        b.position_at_end(ix_other)
+        ix_list = ix_fn.append_basic_block("ix_list")
+        b.cbranch(
+            b.icmp_signed("==", ix_tag, ir.const_(i32, 4)),
+            ix_list, bad)
+        b.position_at_end(bad)
+        # mask 0: no tag passes - this is the gate's own AttributeError
+        # with the receiver's type name
+        b.call(self.pyobj_require_tag, [
+            ix_obj, ir.const_(i64, 0),
+            self._create_global_string_with_builder("index", b)])
+        b.unreachable()
+        b.position_at_end(ix_str)
+        ix_found = b.call(self.str_find, [ix_obj, ix_item])
+        ix_pos = self._load_number_as_i64(b, ix_found)
+        ix_miss = ix_fn.append_basic_block("ix_miss")
+        ix_sret = ix_fn.append_basic_block("ix_sret")
+        b.cbranch(
+            b.icmp_signed("<", ix_pos, ir.const_(i64, 0)), ix_miss, ix_sret)
+        b.position_at_end(ix_miss)
+        self._emit_panic(b, self._create_global_string_with_builder(
+            "ValueError: substring not found", b))
+        b.position_at_end(ix_sret)
+        b.ret(ix_found)
+        b.position_at_end(ix_list)
+        ix_lfound = b.call(self.list_index, [ix_obj, ix_item])
+        ix_lpos = self._load_number_as_i64(b, ix_lfound)
+        ix_lmiss = ix_fn.append_basic_block("ix_lmiss")
+        ix_ret = ix_fn.append_basic_block("ix_ret")
+        b.cbranch(
+            b.icmp_signed("<", ix_lpos, ir.const_(i64, 0)), ix_lmiss, ix_ret)
+        b.position_at_end(ix_lmiss)
+        self._emit_panic(b, self._create_global_string_with_builder(
+            "ValueError: list.index(x): x not in list", b))
+        b.position_at_end(ix_ret)
+        b.ret(ix_lfound)
         self._create_generic_iter_runtime()
 
     def _create_dict_projection_rt(self, name: str, mode: int):
@@ -3528,6 +3626,8 @@ class PyobjRuntimeMixin:
         )
         b = ir.builder_(fn.append_basic_block("entry"))
         (d_arg,) = fn.args
+        # "dict_items_rt" -> "items"
+        self._require_tag(b, d_arg, 1 << 5, name[5:len(name) - 3])
         _s, _c, used, _m, _t, entries = self._load_dict_parts(
             b, d_arg, zero32, one32
         )
@@ -3947,6 +4047,7 @@ class PyobjRuntimeMixin:
         missing_block = self.dict_get_or.append_basic_block("missing")
         builder = ir.builder_(entry)
         dict_arg, key_arg, default_arg = self.dict_get_or.args
+        self._require_tag(builder, dict_arg, 1 << 5, "get")
         _, _, _, _, _, entries = self._load_dict_parts(builder, dict_arg, zero32, one32)
         out_slot = builder.alloca(i64, None, 'get_slot')
         found = builder.call(self.dict_find_probe, [dict_arg, key_arg, out_slot])
@@ -3974,6 +4075,7 @@ class PyobjRuntimeMixin:
         insert_block = self.dict_set.append_basic_block("insert")
         builder = ir.builder_(entry)
         dict_arg, key_arg, value_arg = self.dict_set.args
+        self._require_tag(builder, dict_arg, 1 << 5, "__setitem__")
         struct_ptr, count, used, mask, itable, entries = self._load_dict_parts(
             builder, dict_arg, zero32, one32
         )
@@ -4036,6 +4138,7 @@ class PyobjRuntimeMixin:
         defret_block = self.dict_pop.append_basic_block("pop_defret")
         builder = ir.builder_(entry)
         dict_arg, key_arg, def_arg = self.dict_pop.args
+        self._require_tag(builder, dict_arg, 1 << 5, "__delitem__")
         struct_ptr, count, used, mask, itable, entries = self._load_dict_parts(
             builder, dict_arg, zero32, one32
         )
@@ -4085,6 +4188,7 @@ class PyobjRuntimeMixin:
         missing_block = self.dict_pop_def.append_basic_block("missing")
         builder = ir.builder_(entry)
         dict_arg, key_arg, def_arg = self.dict_pop_def.args
+        self._require_tag(builder, dict_arg, 1 << 5, "pop")
         struct_ptr, count, used, mask, itable, entries = self._load_dict_parts(
             builder, dict_arg, zero32, one32
         )
@@ -4280,6 +4384,7 @@ class PyobjRuntimeMixin:
         sd_done = self.pyobj_set_discard.append_basic_block("sd_done")
         b = ir.builder_(sd_entry)
         sd_set, sd_item = self.pyobj_set_discard.args
+        self._require_tag(b, sd_set, 1 << 8, "discard")
         sd_struct = self._load_list_struct(b, sd_set)
         sd_len = b.load(b.gep(sd_struct, [zero32, zero32]))
         b.branch(sd_loop)
@@ -4336,6 +4441,7 @@ class PyobjRuntimeMixin:
         sa_done = self.pyobj_set_add.append_basic_block("sa_done")
         b = ir.builder_(sa_entry)
         sa_set, sa_item = self.pyobj_set_add.args
+        self._require_tag(b, sa_set, 1 << 8, "add")
         sa_present = b.call(self.pyobj_contains, [sa_set, sa_item])
         b.cbranch(sa_present, sa_done, sa_add)
         b.position_at_end(sa_add)
@@ -4722,6 +4828,7 @@ class PyobjRuntimeMixin:
         insert_block = self.dict_setdefault.append_basic_block("insert")
         builder = ir.builder_(entry)
         dict_arg, key_arg, default_arg = self.dict_setdefault.args
+        self._require_tag(builder, dict_arg, 1 << 5, "setdefault")
         _, _, _, _, _, entries = self._load_dict_parts(builder, dict_arg, zero32, one32)
         out_slot = builder.alloca(i64, None, 'sd_slot')
         found = builder.call(self.dict_find_probe, [dict_arg, key_arg, out_slot])
@@ -4833,6 +4940,19 @@ class PyobjRuntimeMixin:
         ud_dict = self.pyobj_update_dispatch.append_basic_block("ud_dict")
         b = ir.builder_(ud_entry)
         ud_dst, ud_src = self.pyobj_update_dispatch.args
+        # a dict or a set receiver only (the tag test below still reads
+        # a list as a set - the gate keeps lists out of it)
+        self._require_tag(b, ud_dst, (1 << 5) | (1 << 8), "update")
+        # update() with no argument is CPython's no-op: the call site
+        # passes None for the argument the program left out
+        ud_noop = self.pyobj_update_dispatch.append_basic_block("ud_noop")
+        ud_have = self.pyobj_update_dispatch.append_basic_block("ud_have_src")
+        b.cbranch(
+            b.icmp_signed("!=", ud_src, ir.const_(pyobj_ptr, None)),
+            ud_have, ud_noop)
+        b.position_at_end(ud_noop)
+        b.ret(ud_dst)
+        b.position_at_end(ud_have)
         ud_tag = b.load(b.gep(ud_dst, [zero32, zero32]))
         b.cbranch(
             b.or_(
@@ -5377,6 +5497,7 @@ class PyobjRuntimeMixin:
         error_block = self.pyobj_clear.append_basic_block("clear_error")
         builder = ir.builder_(entry)
         obj_arg = self.pyobj_clear.args[0]
+        self._require_tag(builder, obj_arg, (1 << 4) | (1 << 5), "clear")
         tag = builder.load(builder.gep(obj_arg, [zero32, zero32]))
         is_list = builder.icmp_signed("==", tag, ir.const_(i32, 4))
         builder.cbranch(is_list, list_case, dict_check)
@@ -6642,6 +6763,192 @@ class PyobjRuntimeMixin:
         Replaces the printf(msg); exit(1); unreachable() triple."""
         builder.call(self.silu_panic, [msg_ptr])
         builder.unreachable()
+
+    def _create_receiver_gate(self):
+        """The receiver gate of the method map (typed_call._call_method).
+
+        The map dispatches builtin methods on a dynamic receiver BY NAME,
+        and the shims behind it read the box payload without one look at
+        the tag: `xs.startswith(1)` on a list and `d.lower()` on a dict
+        handed a non-str box to the str shims, which read it as a string
+        struct - SIGSEGV on both compiled planes. A receiver whose static
+        kind is wrong is refused by the converter (_call_method); one
+        that is dynamic is checked here instead, at run time: ONE
+        function, the first instruction of every type-assuming shim,
+        with the tags that shim can serve.
+
+        void pyobj_require_tag(PObj* obj, i64 mask, i8* mname)
+            mask = 1 << tag for every tag the shim serves; a null box
+            (None) or a tag outside the mask panics with CPython's own
+            message for the call:
+            AttributeError: '<type>' object has no attribute '<mname>'
+
+        i8* pyobj_type_name(PObj* obj) - CPython's name for the type of a
+        box. A null box is NoneType; instances carry no class name at
+        run time, so tag 6 reads "instance"."""
+        i32 = ir.IntType(32)
+        i64 = ir.IntType(64)
+        pyobj_ptr = ir.PointerType(self.pyobj.pyobj_type)
+        i8p = ir.PointerType(ir.IntType(8))
+        zero32 = ir.const_(i32, 0)
+        null_obj = ir.const_(pyobj_ptr, None)
+        names = (
+            (0, "int"), (1, "float"), (2, "str"), (3, "bool"),
+            (4, "list"), (5, "dict"), (6, "instance"), (7, "function"),
+            (8, "set"), (9, "tuple"),
+        )
+
+        self.pyobj_type_name = ir.func_(
+            self.module, ir.FunctionType(i8p, [pyobj_ptr], False),
+            'pyobj_type_name',
+        )
+        fn = self.pyobj_type_name
+        b = ir.builder_(fn.append_basic_block("entry"))
+        obj = fn.args[0]
+        null_blk = fn.append_basic_block("tn_null")
+        have_blk = fn.append_basic_block("tn_have")
+        other_blk = fn.append_basic_block("tn_other")
+        b.cbranch(b.icmp_signed("==", obj, null_obj), null_blk, have_blk)
+        b.position_at_end(null_blk)
+        b.ret(self._create_global_string_with_builder("NoneType", b))
+        b.position_at_end(have_blk)
+        tag = b.load(b.gep(obj, [zero32, zero32]))
+        switch = b.switch(tag, other_blk)
+        for tag_no, label in names:
+            named_blk = fn.append_basic_block("tn_" + label)
+            switch.add_case(ir.const_(i32, tag_no), named_blk)
+            b.position_at_end(named_blk)
+            b.ret(self._create_global_string_with_builder(label, b))
+        b.position_at_end(other_blk)
+        b.ret(self._create_global_string_with_builder("object", b))
+
+        # void pyobj_panic_fmt(PObj* obj, i8* fmt, i8* extra) - format
+        # `fmt` with the box's type name and `extra` (two %s; a format
+        # with one ignores the second), then panic
+        self.pyobj_panic_fmt = ir.func_(
+            self.module,
+            ir.FunctionType(ir.VoidType(), [pyobj_ptr, i8p, i8p], False),
+            'pyobj_panic_fmt',
+        )
+        fn = self.pyobj_panic_fmt
+        b = ir.builder_(fn.append_basic_block("entry"))
+        obj, fmt, extra = fn.args
+        type_name = b.call(self.pyobj_type_name, [obj])
+        buf = b.call(self.malloc, [ir.const_(i64, 192)])
+        b.call(self.snprintf, [buf, ir.const_(i64, 192), fmt, type_name, extra])
+        self._emit_panic(b, buf)
+
+        self.pyobj_require_tag = ir.func_(
+            self.module,
+            ir.FunctionType(ir.VoidType(), [pyobj_ptr, i64, i8p], False),
+            'pyobj_require_tag',
+        )
+        fn = self.pyobj_require_tag
+        b = ir.builder_(fn.append_basic_block("entry"))
+        obj, mask, mname = fn.args
+        bad_blk = fn.append_basic_block("rt_bad")
+        have_blk = fn.append_basic_block("rt_have")
+        ok_blk = fn.append_basic_block("rt_ok")
+        b.cbranch(b.icmp_signed("!=", obj, null_obj), have_blk, bad_blk)
+        b.position_at_end(have_blk)
+        tag = b.load(b.gep(obj, [zero32, zero32]))
+        # (1 << tag) & mask, with the shift count capped so a stray tag
+        # cannot make the shift poison
+        bit = b.shl(ir.const_(i64, 1), b.and_(b.zext(tag, i64), ir.const_(i64, 63)))
+        allowed = b.icmp_signed("!=", b.and_(bit, mask), ir.const_(i64, 0))
+        b.cbranch(allowed, ok_blk, bad_blk)
+        b.position_at_end(ok_blk)
+        b.ret_void()
+        b.position_at_end(bad_blk)
+        b.call(self.pyobj_panic_fmt, [
+            obj,
+            self._create_global_string_with_builder(
+                "AttributeError: '%s' object has no attribute '%s'", b),
+            mname,
+        ])
+        b.unreachable()
+
+        # void pyobj_str_arg(PObj* arg) - a str method's argument must
+        # be a str box: "abc".find(1) handed str_find an int box, which
+        # read its payload as a string struct (SIGSEGV)
+        self.pyobj_str_arg = ir.func_(
+            self.module, ir.FunctionType(ir.VoidType(), [pyobj_ptr], False),
+            'pyobj_str_arg',
+        )
+        fn = self.pyobj_str_arg
+        b = ir.builder_(fn.append_basic_block("entry"))
+        obj = fn.args[0]
+        sa_bad = fn.append_basic_block("sa_bad")
+        sa_have = fn.append_basic_block("sa_have")
+        b.cbranch(b.icmp_signed("!=", obj, null_obj), sa_have, sa_bad)
+        b.position_at_end(sa_have)
+        sa_ok = fn.append_basic_block("sa_ok")
+        b.cbranch(
+            b.icmp_signed("==", b.load(b.gep(obj, [zero32, zero32])),
+                          ir.const_(i32, 2)),
+            sa_ok, sa_bad,
+        )
+        b.position_at_end(sa_bad)
+        b.call(self.pyobj_panic_fmt, [
+            obj,
+            self._create_global_string_with_builder(
+                "TypeError: must be str, not %s", b),
+            self._create_global_string_with_builder("", b),
+        ])
+        b.unreachable()
+        b.position_at_end(sa_ok)
+        b.ret_void()
+
+        # i64 pyobj_index_arg(PObj* obj, i64 none_cp) - a start/end
+        # argument of a str search. None answers none_cp (CPython: a
+        # None start is 0, a None end is the length), int and bool
+        # unbox, anything else is CPython's TypeError. The plain unbox
+        # read the payload of ANY box: "abc".find("a", "b") answered -1.
+        self.pyobj_index_arg = ir.func_(
+            self.module, ir.FunctionType(i64, [pyobj_ptr, i64], False),
+            'pyobj_index_arg',
+        )
+        fn = self.pyobj_index_arg
+        b = ir.builder_(fn.append_basic_block("entry"))
+        obj, none_cp = fn.args
+        ia_null = fn.append_basic_block("ia_null")
+        ia_have = fn.append_basic_block("ia_have")
+        b.cbranch(b.icmp_signed("==", obj, null_obj), ia_null, ia_have)
+        b.position_at_end(ia_null)
+        b.ret(none_cp)
+        b.position_at_end(ia_have)
+        ia_bad = fn.append_basic_block("ia_bad")
+        ia_ok = fn.append_basic_block("ia_ok")
+        tag = b.load(b.gep(obj, [zero32, zero32]))
+        is_int = b.icmp_signed("==", tag, ir.const_(i32, 0))
+        is_bool = b.icmp_signed("==", tag, ir.const_(i32, 3))
+        b.cbranch(b.or_(is_int, is_bool), ia_ok, ia_bad)
+        b.position_at_end(ia_ok)
+        payload = b.load(b.gep(obj, [zero32, ir.const_(i32, 1)]))
+        b.ret(b.load(b.bitcast(payload, ir.PointerType(i64))))
+        b.position_at_end(ia_bad)
+        b.call(self.pyobj_panic_fmt, [
+            obj,
+            self._create_global_string_with_builder(
+                "TypeError: slice indices must be integers or None or "
+                "have an __index__ method, not '%s'", b),
+            self._create_global_string_with_builder("", b),
+        ])
+        b.unreachable()
+
+    def _str_arg(self, builder, arg):
+        """First instruction of a str shim for each of its str
+        arguments (see pyobj_str_arg)."""
+        builder.call(self.pyobj_str_arg, [arg])
+
+    def _require_tag(self, builder, obj, mask, mname):
+        """First instruction of a type-assuming shim behind the method
+        map: its receiver must carry one of the tags in `mask` (see
+        _create_receiver_gate; mname is the method the program called)."""
+        builder.call(self.pyobj_require_tag, [
+            obj, ir.const_(ir.IntType(64), mask),
+            self._create_global_string_with_builder(mname, builder),
+        ])
 
     def _index_in_range(self, builder: ir.IRBuilder, adj: ir.Value,
                         length: ir.Value) -> ir.Value:

@@ -13,8 +13,9 @@ from silu.ir_iface import ir
 from silu.typed_helpers import (
     BUF, F64, I1, I64, INSTANCE, JSON, JSON_TAG_STR, JSON_TAG_LIST, JSON_TAG_DICT, RAWLIST_JSON, RAWDICT_SJ, OBJ, RAWCHAR_VIEW, RAWDICT_KINDS, RAWDICT_STR_KINDS, RAWLIST_KINDS, RAWLIST_S, RAWSTR, _inst_kind, _is_inst, _rawdict_call_fn, _rawstr_load_data, _rawstr_load_len, _twin_utf8_len, _type_ret, _type_text,
     _RANGE_AS_VALUE, _is_range_call, _range_const_span, _range_len,
-    _range_values, _STR_REJECTED_METHODS, _NONE_RESULT_METHODS,
-    _BUILTIN_ARITY,
+    _range_values, _STR_REJECTED_METHODS, _NONE_RESULT_METHODS, _kind_cls,
+    _BUILTIN_ARITY, _METHOD_ARITY, _SCALAR_NAMES, _check_arity,
+    _fnref_arity,
 )
 
 
@@ -151,10 +152,23 @@ class TypedCallMixin:
         ):
             # an instance-list element rides as an i64 word but
             # still has a resolvable class - the method-call
-            # emitter coerces self to the callee's ABI
+            # emitter coerces self to the callee's ABI (and checks the
+            # callee's own parameter count)
             return self._emit_method_call(
                 func_node[1], method_name, args_node
             )
+        if not self._dyn_member_classes(method_name, True):
+            # ONE gate for every builtin method call: the argument count
+            # in the table's span, or a compile-time TypeError in
+            # CPython's wording. It used to be each emitter's own
+            # business: the boxed map below truncated extra arguments
+            # and padded missing ones with None (d.get() printed None,
+            # xs.append(2, 3) dropped the 3, d.update() segfaulted on
+            # the None it was padded with). A method some user class
+            # defines under the same name (IRBuilder.add, a user get) is
+            # not gated here - the call may be that method; its builtin
+            # fallback arm checks the count at run time instead.
+            _check_arity(_METHOD_ARITY, method_name, len(args_node))
         if raw_kind in RAWLIST_KINDS:
             elem_kind = RAWLIST_KINDS[raw_kind]
             list_ptr = raw_obj_tv[1]
@@ -419,101 +433,88 @@ class TypedCallMixin:
             # boxed map truncates extra arguments silently
             # (args_node[:arg_count]) - route through the rawstr arms,
             # whose pystr coercion temp dies with the call
+            # the None box came through the rawstr boundary as "" (a
+            # missing string, silently); the gate stops it
+            self._require_tag(
+                self.current_builder, raw_obj_tv[1], 1 << 2, method_name)
             handled = self._rawstr_method_call(
                 raw_obj_tv, method_name, args_node
             )
             if handled is not None:
                 return handled
         obj = self._box(raw_obj_tv)
+        # everything below serves DYNAMIC receivers: one whose static
+        # kind is a scalar, or the None constant, carries none of these
+        # methods. Refused here, in CPython's words - the shims used to
+        # be handed the box and read it as a container (SIGSEGV). A
+        # dynamic receiver that turns out wrong at run time is stopped
+        # by the shims' own receiver gate (pyobj_require_tag).
+        if raw_kind in (I64, F64, I1):
+            raise AttributeError(
+                f"'{_SCALAR_NAMES[raw_kind]}' object has no attribute "
+                f"'{method_name}'")
+        if isinstance(obj, ir.Constant):
+            raise AttributeError(
+                f"'NoneType' object has no attribute '{method_name}'")
         # built once, then cached: this 28-entry dict was rebuilt on
         # EVERY method call - one fresh pyobj dict (with its rehash
         # chain) per call was the converter's single largest
         # allocation (629MB on its own IR). Values are self-runtime
         # attributes fixed after emitter init.
         if self._method_map_cache is None:
+            # name -> (runtime shim, how many PObj* arguments its ABI
+            # takes): optional trailing arguments arrive as None. The
+            # spans every entry must serve are _METHOD_ARITY; the count
+            # itself was checked at the top of _call_method.
             self._method_map_cache = {
-            "append": (self.list_append, 1, True),
-            "reverse": (self.list_reverse, 0, True),
-            "insert": (self.list_insert, 2, True),
-            # tag-dispatched: str.count(sub) or list.count(item) - bound
-            # to list_count outright it segfaulted on every str receiver
-            "count": (self.pyobj_count_dispatch, 1, True),
-            "index": (self.list_index, 1, True),
-            "add": (self.pyobj_set_add, 1, False),
-            "discard": (self.pyobj_set_discard, 1, False),
-            "items": (self.dict_items_rt, 0, True),
-            "join": (self.str_join_boxed, 1, True),
-            "keys": (self.dict_keys_rt, 0, True),
-            "values": (self.dict_values_rt, 0, True),
-            "update": (self.pyobj_update_dispatch, 1, False),
-            "setdefault": (self.dict_setdefault, 2, True),
-            "copy": (self.pyobj_copy_dispatch, 0, True),
-            "clear": (self.pyobj_clear, 0, False),
-            "upper": (self.str_upper, 0, True),
-            "lower": (self.str_lower, 0, True),
-            "isdigit": (self.str_isdigit, 0, True),
-            "isalpha": (self.str_isalpha, 0, True),
-            "isspace": (self.str_isspace, 0, True),
-            "find": (self.str_find, 1, True),
-            "startswith": (self.boxed_affix["str_starts_with"], 1, False),
-            "endswith": (self.boxed_affix["str_ends_with"], 1, False),
-            "rfind": (self.str_rfind, 1, True),
-            "get": (self.dict_get_or, 2, True),
-            "pop": (self.pyobj_pop_dispatch, 2, True),
-            "__getitem__": (self.dict_get_or, 2, True),
-            "__setitem__": (self.dict_set, 2, False),
-            "__delitem__": (self.dict_pop, 2, False),
-        }
+                "append": (self.list_append, 1),
+                "reverse": (self.list_reverse, 0),
+                "insert": (self.list_insert, 2),
+                # tag-dispatched: str.count(sub) or list.count(item) - bound
+                # to list_count outright it segfaulted on every str receiver
+                "count": (self.pyobj_count_dispatch, 1),
+                # tag-dispatched: str.index(sub) or list.index(item)
+                "index": (self.pyobj_index_dispatch, 1),
+                "add": (self.pyobj_set_add, 1),
+                "discard": (self.pyobj_set_discard, 1),
+                "items": (self.dict_items_rt, 0),
+                "join": (self.str_join_boxed, 1),
+                "keys": (self.dict_keys_rt, 0),
+                "values": (self.dict_values_rt, 0),
+                "update": (self.pyobj_update_dispatch, 1),
+                "setdefault": (self.dict_setdefault, 2),
+                "copy": (self.pyobj_copy_dispatch, 0),
+                "clear": (self.pyobj_clear, 0),
+                "upper": (self.str_upper, 0),
+                "lower": (self.str_lower, 0),
+                "isdigit": (self.str_isdigit, 0),
+                "isalpha": (self.str_isalpha, 0),
+                "isspace": (self.str_isspace, 0),
+                "find": (self.str_find, 1),
+                "startswith": (self.boxed_affix["str_starts_with"], 1),
+                "endswith": (self.boxed_affix["str_ends_with"], 1),
+                "rfind": (self.str_rfind, 1),
+                "get": (self.dict_get_or, 2),
+                "pop": (self.pyobj_pop_dispatch, 2),
+                "__getitem__": (self.dict_get_or, 2),
+                "__setitem__": (self.dict_set, 2),
+                "__delitem__": (self.dict_pop, 2),
+            }
         method_map = self._method_map_cache
         entry = method_map.get(method_name)
         user_method = self._dyn_member_classes(method_name, True)
         if obj is not None and entry and not user_method:
-            func, arg_count, has_result = entry
+            func, arg_count = entry
             if method_name == 'pop':
                 # the 2-arg pop never raises (CPython): route to the
                 # def-domain dispatch, whose dict arm returns the default
                 # on a miss; the 1-arg pop panics KeyError there
                 func = (self.pyobj_pop_def_dispatch
                         if len(args_node) >= 2 else func)
-            arg_vals = []
-            for arg in args_node[:arg_count]:
-                arg_tv = self._convert_node(arg)
-                arg_vals.append(self._box(arg_tv))
-            while len(arg_vals) < arg_count:
-                arg_vals.append(
-                    ir.const_(ir.PointerType(self.pyobj.pyobj_type), None)
-                )
-            if len(arg_vals) == arg_count and all(arg_vals):
-                result = self.current_builder.call(func, [obj] + arg_vals)
-                # box scalar results: several map entries (startswith,
-                # isdigit...) return i1/i64 raw, and the consumer
-                # treats the tv as a dynamic value
-                ret_ty = _type_ret(func.ftype)
-                if ret_ty is None:
-                    ret_ty = func.ftype.ret
-                if ret_ty is not None and ret_ty != self.pyobj.pyobj_type:
-                    if str(ret_ty) == "i1" or _type_text(ret_ty) == "i1":
-                        result = self.current_builder.call(
-                            self.create_bool, [result]
-                        )
-                    elif str(ret_ty) == "i64" or _type_text(ret_ty) == "i64":
-                        result = self.current_builder.call(
-                            self.create_int, [result]
-                        )
-                    elif str(ret_ty) == "double" or _type_text(ret_ty) == "double":
-                        result = self.current_builder.call(
-                            self.create_float, [result]
-                        )
-                if method_name in _NONE_RESULT_METHODS:
-                    # a mutating method answers None in Python. The void
-                    # call behind clear() used to be handed on as the
-                    # value, and `r = d.clear()` stored it: invalid IR
-                    # (store void) that clang rejected with an internal
-                    # message; append() answered the list itself
-                    return (OBJ, ir.const_(
-                        ir.PointerType(self.pyobj.pyobj_type), None
-                    ))
-                return (OBJ, result)
+            arg_vals = self._box_method_args(args_node, arg_count)
+            if all(arg_vals):
+                return (OBJ, self._call_method_shim(
+                    func, obj, arg_vals, method_name))
         # boxed instance receiver with user-class methods: class-id
         # dispatch into the compiled methods; a same-named builtin
         # shim is the fallback arm for non-instance receivers
@@ -526,25 +527,74 @@ class TypedCallMixin:
             f"method '{method_name}' is not supported on dynamic values"
         )
 
+    def _box_method_args(self, args_node: list, arg_count: int) -> list:
+        """The PObj* arguments of a builtin method behind the method
+        map's uniform ABI: every argument of the call, in source order,
+        then None for the optional trailing ones the call left out
+        (`d.get(k)` is `dict_get_or(d, k, None)`). An arity gate always
+        runs first (_call_method, or the builtin fallback arm of
+        _emit_dyn_method_call), so a call never brings more arguments
+        than the ABI takes: nothing is truncated, and the None below is
+        only ever an optional argument CPython defaults to None too.
+        A value that cannot be boxed comes back as None, and the caller
+        refuses the call."""
+        arg_vals = []
+        for arg in args_node:
+            arg_tv = self._convert_node(arg)
+            arg_vals.append(self._box(arg_tv))
+        while len(arg_vals) < arg_count:
+            arg_vals.append(
+                ir.const_(ir.PointerType(self.pyobj.pyobj_type), None)
+            )
+        return arg_vals
+
+    def _call_method_shim(self, shim_func, obj, arg_vals: list,
+                          method_name: str):
+        """Call a method-map shim behind its uniform PObj* ABI and
+        return its answer as a dynamic value: raw i1/i64/double results
+        are boxed (several entries - startswith, isdigit... - answer a
+        raw scalar), and a mutating method answers None like in Python
+        (the void call behind clear() used to be handed on as a value:
+        invalid IR that clang rejected; append() answered the list)."""
+        result = self.current_builder.call(shim_func, [obj] + arg_vals)
+        ret_ty = _type_ret(shim_func.ftype)
+        if ret_ty is None:
+            ret_ty = shim_func.ftype.ret
+        if ret_ty is not None and ret_ty != self.pyobj.pyobj_type:
+            if str(ret_ty) == "i1" or _type_text(ret_ty) == "i1":
+                result = self.current_builder.call(self.create_bool, [result])
+            elif str(ret_ty) == "i64" or _type_text(ret_ty) == "i64":
+                result = self.current_builder.call(self.create_int, [result])
+            elif str(ret_ty) == "double" or _type_text(ret_ty) == "double":
+                result = self.current_builder.call(
+                    self.create_float, [result])
+        if method_name in _NONE_RESULT_METHODS:
+            return ir.const_(ir.PointerType(self.pyobj.pyobj_type), None)
+        return result
+
+    def _method_in_arity(self, method_name: str, args_node: list) -> bool:
+        """Does a builtin method call's argument count lie in the span
+        _METHOD_ARITY holds for its name? The compile-time gate skips
+        names a user class also defines; the builtin fallback arm asks
+        this at run time instead."""
+        span = _METHOD_ARITY.get(method_name)
+        return span is not None and span[0] <= len(args_node) <= span[1]
+
     def _call_named(self, func_node, args_node, node):
         func_name = func_node[1]
 
+        # `print("a", sep="-", sep="+")` printed with the second
+        # separator: a keyword passed twice is a SyntaxError in CPython
+        seen = set()
+        for kw_name, _kw_node in node[3] if len(node) > 3 else []:
+            if kw_name in seen:
+                raise SyntaxError(f"keyword argument repeated: {kw_name}")
+            seen.add(kw_name)
+
         args_node = self._bind_keyword_args(
             func_name, args_node, node[3] if len(node) > 3 else [])
-        if func_name in _BUILTIN_ARITY and not (
-            _BUILTIN_ARITY[func_name][0]
-            <= len(args_node) <= _BUILTIN_ARITY[func_name][1]
-        ):
-            raise TypeError(
-                f"{func_name}() takes "
-                + (
-                    f"{_BUILTIN_ARITY[func_name][0]} argument(s)"
-                    if _BUILTIN_ARITY[func_name][0]
-                    == _BUILTIN_ARITY[func_name][1]
-                    else f"{_BUILTIN_ARITY[func_name][0]}.."
-                    f"{_BUILTIN_ARITY[func_name][1]} arguments"
-                )
-                + f" ({len(args_node)} given)")
+        # ONE gate for every builtin call (see _BUILTIN_ARITY)
+        _check_arity(_BUILTIN_ARITY, func_name, len(args_node))
 
         # range(...) as a value: intercepted before the argument is
         # converted, so the bare-range handler below never runs for it.
@@ -591,6 +641,14 @@ class TypedCallMixin:
             else:
                 param_kinds = self._dyn_func_kinds.get(mangled)
                 ret_kind = OBJ
+            want = _fnref_arity(list(fn.args))
+            if len(args_node) != want:
+                # the target is resolved here, so its parameter count is
+                # a compile-time fact like for any named call (the extra
+                # arguments used to be boxed and passed along)
+                raise NotImplementedError(
+                    f"call to '{func_name}' with {len(args_node)} args "
+                    f"(expected {want})")
             raw_args = []
             for index, arg_node in enumerate(args_node):
                 kind = (
@@ -788,11 +846,9 @@ class TypedCallMixin:
             return (I1, exists_i1)
 
         if func_name == "read_file":
-            # read_file(path) -> str (Rust fs::read_to_string)
-            if not args_node:
-                return (OBJ, ir.const_(
-                    ir.PointerType(self.pyobj.pyobj_type), None
-                ))
+            # read_file(path) -> str (Rust fs::read_to_string); the
+            # arity table saw exactly one argument (read_file() used to
+            # print None)
             data_ptr, byte_len, temp = self._rawstr_append_operand(
                 args_node[0]
             )
@@ -869,20 +925,24 @@ class TypedCallMixin:
                 if temp is not None:
                     self.current_builder.call(self.rawstr_free, [temp])
                 return (BUF, result)
-            raise NotImplementedError(
-                "strbuf() takes 0 or 1 arguments")
         if func_name == "str":
             # scalar str() conversion; boxed path, the result coerces
             # back to rawstr at the use site when annotated
-            if len(args_node) == 1:
-                boxed = self._box(self._convert_node(args_node[0]))
+            if not args_node:
+                # str() is the empty string (it answered None, the
+                # fallback of the old any-count handler)
                 return (
                     OBJ,
-                    self.current_builder.call(self.pyobj_str_conv, [boxed]),
+                    self.current_builder.call(self.create_str, [
+                        self._create_global_string(""),
+                        ir.const_(ir.IntType(32), 0),
+                    ]),
                 )
-            return (OBJ, ir.const_(
-                ir.PointerType(self.pyobj.pyobj_type), None
-            ))
+            boxed = self._box(self._convert_node(args_node[0]))
+            return (
+                OBJ,
+                self.current_builder.call(self.pyobj_str_conv, [boxed]),
+            )
 
         if func_name == "fmt" and args_node:
             # fmt(parts...): concatenate str() of every arg (the
@@ -944,92 +1004,102 @@ class TypedCallMixin:
             # int(text, base): the same grammar, radix included
             # (0b/0o/0x prefixes, base 0, underscores between digits)
             arg_tv = self._convert_node(args_node[0])
+            if arg_tv[0] not in (RAWSTR, RAWCHAR_VIEW, OBJ):
+                # the static type is known not to be a string (it used
+                # to die on "cannot coerce i64 to rawstr"); a dynamic
+                # value is checked by the str coercion at run time
+                raise TypeError(
+                    "int() can't convert non-string with explicit base")
             base_tv = self._coerce(self._convert_node(args_node[1]), I64)
             raw_ptr, temp = self._rawstr_operand(arg_tv)
             return (I64, self._rawstr_int_value(raw_ptr, temp, base_tv[1]))
 
+        # len(x): the arity table saw exactly one argument
         if func_name == "len":
-            if args_node:
-                arg_tv = self._borrowed_field_str(args_node[0], None)
-                if arg_tv is None:
-                    arg_tv = self._convert_node(args_node[0])
-                if arg_tv[0] in RAWLIST_KINDS:
-                    # raw list: the length field is the answer; boxing
-                    # the whole list to ask pyobj_len would allocate
-                    # every element on each call
-                    return (
-                        I64,
-                        self.current_builder.call(self.rawlist_len, [arg_tv[1]]),
-                    )
-                if arg_tv[0] in RAWDICT_KINDS:
-                    # same story for raw dicts: read the count field
-                    return (
-                        I64,
-                        self.current_builder.load(
-                            self.current_builder.gep(
-                                self.current_builder.bitcast(
-                                    arg_tv[1],
-                                    ir.PointerType(self.raw_dict_struct_type),
-                                ),
-                                [
-                                    ir.const_(ir.IntType(32), 0),
-                                    ir.const_(ir.IntType(32), 0),
-                                ],
-                            )
-                        ),
-                    )
-                if arg_tv[0] == BUF:
-                    # buffer length: same field as str (code points)
-                    struct_ptr = self.current_builder.bitcast(
-                        arg_tv[1],
-                        ir.PointerType(self.rawstr_struct_type),
-                    )
-                    return (
-                        I64,
-                        self.current_builder.load(
-                            self.current_builder.gep(
-                                struct_ptr,
-                                [
-                                    ir.const_(ir.IntType(32), 0),
-                                    ir.const_(ir.IntType(32), 3),
-                                ],
-                            )
-                        ),
-                    )
-                if arg_tv[0] == RAWSTR:
-                    # raw string: len() counts code points (field 3)
-                    struct_ptr = self.current_builder.bitcast(
-                        arg_tv[1],
-                        ir.PointerType(self.rawstr_struct_type),
-                    )
-                    return (
-                        I64,
-                        self.current_builder.load(
-                            self.current_builder.gep(
-                                struct_ptr,
-                                [
-                                    ir.const_(ir.IntType(32), 0),
-                                    ir.const_(ir.IntType(32), 3),
-                                ],
-                            )
-                        ),
-                    )
-                boxed = self._box(arg_tv)
-                # len(()) and len({}) compile to pyobj_len on real
-                # objects; null constants (unsupported exprs) degrade.
-                # RAW result: len() feeds loop bounds and subscripts -
-                # the boxed form allocated an int box per call and
-                # forced `i < len(x)` through pyobj_lt (a bool box per
-                # iteration). Dynamic consumers box at their boundary.
-                if not isinstance(boxed, ir.Constant):
-                    return (
-                        I64,
-                        self.current_builder.call(
-                            self.pyobj_len_raw, [boxed]
-                        ),
-                    )
-                return (I64, ir.const_(ir.IntType(64), 0))
-            return (OBJ, ir.const_(ir.PointerType(self.pyobj.pyobj_type), None))
+            arg_tv = self._borrowed_field_str(args_node[0], None)
+            if arg_tv is None:
+                arg_tv = self._convert_node(args_node[0])
+            if arg_tv[0] in RAWLIST_KINDS:
+                # raw list: the length field is the answer; boxing
+                # the whole list to ask pyobj_len would allocate
+                # every element on each call
+                return (
+                    I64,
+                    self.current_builder.call(self.rawlist_len, [arg_tv[1]]),
+                )
+            if arg_tv[0] in RAWDICT_KINDS:
+                # same story for raw dicts: read the count field
+                return (
+                    I64,
+                    self.current_builder.load(
+                        self.current_builder.gep(
+                            self.current_builder.bitcast(
+                                arg_tv[1],
+                                ir.PointerType(self.raw_dict_struct_type),
+                            ),
+                            [
+                                ir.const_(ir.IntType(32), 0),
+                                ir.const_(ir.IntType(32), 0),
+                            ],
+                        )
+                    ),
+                )
+            if arg_tv[0] == BUF:
+                # buffer length: same field as str (code points)
+                struct_ptr = self.current_builder.bitcast(
+                    arg_tv[1],
+                    ir.PointerType(self.rawstr_struct_type),
+                )
+                return (
+                    I64,
+                    self.current_builder.load(
+                        self.current_builder.gep(
+                            struct_ptr,
+                            [
+                                ir.const_(ir.IntType(32), 0),
+                                ir.const_(ir.IntType(32), 3),
+                            ],
+                        )
+                    ),
+                )
+            if arg_tv[0] == RAWSTR:
+                # raw string: len() counts code points (field 3)
+                struct_ptr = self.current_builder.bitcast(
+                    arg_tv[1],
+                    ir.PointerType(self.rawstr_struct_type),
+                )
+                return (
+                    I64,
+                    self.current_builder.load(
+                        self.current_builder.gep(
+                            struct_ptr,
+                            [
+                                ir.const_(ir.IntType(32), 0),
+                                ir.const_(ir.IntType(32), 3),
+                            ],
+                        )
+                    ),
+                )
+            if arg_tv[0] in (I64, F64, I1) or _is_inst(arg_tv[0]):
+                # len(5) printed 0: the static type is known and
+                # has no length - CPython's own TypeError
+                type_name = _kind_cls(arg_tv[0]) or _SCALAR_NAMES[arg_tv[0]]
+                raise TypeError(
+                    f"object of type '{type_name}' has no len()")
+            boxed = self._box(arg_tv)
+            # RAW result: len() feeds loop bounds and subscripts -
+            # the boxed form allocated an int box per call and
+            # forced `i < len(x)` through pyobj_lt (a bool box per
+            # iteration). Dynamic consumers box at their boundary.
+            # A null box is None: len(None) answered 0 here and
+            # segfaulted on a variable; pyobj_len_raw refuses every
+            # other value without a length at run time.
+            if isinstance(boxed, ir.Constant):
+                raise TypeError("object of type 'NoneType' has no len()")
+            return (
+                I64,
+                self.current_builder.call(self.pyobj_len_raw, [boxed]),
+            )
 
         if func_name == "require" and args_node:
             # proof-time contract: compiles to no runtime work

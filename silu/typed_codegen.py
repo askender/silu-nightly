@@ -395,6 +395,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         obj_arg, key_arg, def_arg = fn.args
         zero32 = ir.const_(i32, 0)
         null_obj = ir.const_(pyobj_ptr, None)
+        # a None receiver read its tag through the null pointer
+        self._require_tag(b, obj_arg, (1 << 4) | (1 << 5), "pop")
         tag = b.load(b.gep(obj_arg, [zero32, zero32]))
         # tag 4 pops lists; only tag 5 reaches the dict path - a tuple
         # (tag 9) or any other receiver used to walk the DICT path on a
@@ -414,6 +416,19 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self._emit_panic(b, bad_msg)
 
         b.position_at_end(dict_blk)
+        # dict.pop() with no key is CPython's TypeError. The None the
+        # call site pads in place of the key used to reach dict_pop as
+        # a key and came back as "KeyError: key not found"
+        pop_blk = fn.append_basic_block("dict_pop")
+        no_key_blk = fn.append_basic_block("pop_no_key")
+        b.cbranch(
+            b.icmp_signed("!=", key_arg, null_obj), pop_blk, no_key_blk
+        )
+        b.position_at_end(no_key_blk)
+        no_key_msg = self._create_global_string_with_builder(
+            "TypeError: " + _arity_error("pop", 1, 2, 0), b)
+        self._emit_panic(b, no_key_msg)
+        b.position_at_end(pop_blk)
         b.ret(b.call(self.dict_pop, [obj_arg, key_arg, def_arg]))
 
         # list: resolve the index (null key -> last), bounds-check,
@@ -523,6 +538,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         obj_arg, key_arg, def_arg = fn.args
         zero32 = ir.const_(i32, 0)
         null_obj = ir.const_(pyobj_ptr, None)
+        # a None receiver read its tag through the null pointer
+        self._require_tag(b, obj_arg, (1 << 4) | (1 << 5), "pop")
         tag = b.load(b.gep(obj_arg, [zero32, zero32]))
         # tag 4 pops lists; only tag 5 reaches the dict path - a tuple
         # (tag 9) or any other receiver used to walk the DICT path on a
@@ -545,6 +562,18 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         b.ret(b.call(self.dict_pop_def, [obj_arg, key_arg, def_arg]))
 
         b.position_at_end(list_blk)
+        # list.pop(i, default): a list takes no default. The default
+        # used to be ignored silently (xs.pop(0, 9) answered xs[0])
+        def_blk = fn.append_basic_block("popd_default")
+        list_blk2 = fn.append_basic_block("popd_list")
+        b.cbranch(
+            b.icmp_signed("!=", def_arg, null_obj), def_blk, list_blk2
+        )
+        b.position_at_end(def_blk)
+        def_msg = self._create_global_string_with_builder(
+            "TypeError: " + _arity_error("pop", 0, 1, 2), b)
+        self._emit_panic(b, def_msg)
+        b.position_at_end(list_blk2)
         empty_blk = fn.append_basic_block("popd_empty")
         idx_blk = fn.append_basic_block("popd_idx")
         bounds_blk = fn.append_basic_block("popd_bounds")
@@ -648,6 +677,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         obj_arg, key_arg = fn.args
         zero32 = ir.const_(i32, 0)
         null_obj = ir.const_(pyobj_ptr, None)
+        self._require_tag(b, obj_arg, (1 << 4) | (1 << 5), "__delitem__")
         tag = b.load(b.gep(obj_arg, [zero32, zero32]))
         b.cbranch(
             b.icmp_signed("==", tag, ir.const_(i32, 4)), list_blk, dict_gate
@@ -745,6 +775,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         dict_blk = fn.append_basic_block("dict_case")
         b = ir.builder_(entry)
         obj_arg = fn.args[0]
+        # lists and dicts only: a set or tuple receiver used to come back
+        # as a list copy (list_copy reads any list-structured box)
+        self._require_tag(b, obj_arg, (1 << 4) | (1 << 5), "copy")
         zero32 = ir.const_(i32, 0)
         tag = b.load(b.gep(obj_arg, [zero32, zero32]))
         b.cbranch(
@@ -7184,9 +7217,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self.boxed_affix = {}
         pyobj_ptr = ir.PointerType(self.pyobj.pyobj_type)
         i64 = ir.IntType(64)
-        for name, is_prefix, raw_fn in (
-            ("str_starts_with", True, self.rawstr_starts_with),
-            ("str_ends_with", False, self.rawstr_ends_with),
+        for name, mname, raw_fn in (
+            ("str_starts_with", "startswith", self.rawstr_starts_with),
+            ("str_ends_with", "endswith", self.rawstr_ends_with),
         ):
             fn = ir.func_(
                 self.module,
@@ -7196,6 +7229,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             entry = fn.append_basic_block("entry")
             b = ir.builder_(entry)
             s_arg, p_arg = fn.args
+            self._require_tag(b, s_arg, 1 << 2, mname)
+            self._str_arg(b, p_arg)
             s_parts = self._pyobj_string_parts(
                 b, s_arg,
                 ir.const_(ir.IntType(32), 0),
@@ -7239,6 +7274,29 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         entry = fn.append_basic_block("entry")
         b = ir.builder_(entry)
         sep_arg, list_arg = fn.args
+        self._require_tag(b, sep_arg, 1 << 2, "join")
+        # the parts must be a list or a tuple box: any other box (a str
+        # for "-".join("abc"), an int) was read as a list - SIGSEGV
+        sj_ok = fn.append_basic_block("sjoin_ok")
+        sj_bad = fn.append_basic_block("sjoin_bad")
+        sj_tag = b.load(b.gep(list_arg, [ir.const_(ir.IntType(32), 0),
+                                         ir.const_(ir.IntType(32), 0)]))
+        b.cbranch(
+            b.or_(
+                b.icmp_signed("==", sj_tag, ir.const_(ir.IntType(32), 4)),
+                b.icmp_signed("==", sj_tag, ir.const_(ir.IntType(32), 9)),
+            ),
+            sj_ok, sj_bad,
+        )
+        b.position_at_end(sj_bad)
+        b.call(self.pyobj_panic_fmt, [
+            list_arg,
+            self._create_global_string_with_builder(
+                "TypeError: can only join an iterable of str, not '%s'", b),
+            self._create_global_string_with_builder("", b),
+        ])
+        b.unreachable()
+        b.position_at_end(sj_ok)
         zero32 = ir.const_(ir.IntType(32), 0)
         one32 = ir.const_(ir.IntType(32), 1)
         one64 = ir.const_(i64, 1)
@@ -7255,6 +7313,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         b.position_at_end(body)
         i = b.load(i_ptr)
         item = b.load(b.gep(items, [i]))
+        # every element must be a str box (the size pass runs first and
+        # so guards the copy pass): "-".join([1]) read the int box as a
+        # string struct
+        self._str_arg(b, item)
         ilen_raw, _chars = self._pyobj_string_parts(b, item, zero32, one32)
         ilen = b.sext(ilen_raw, i64)
         not_last = b.icmp_signed("<", b.add(i, one64), count)
@@ -7792,6 +7854,23 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self._emit_panic(self.current_builder, msg)
         self.current_builder.position_at_end(ok_block)
 
+    def _refuse_bad_str_operand(self, tv: Tuple[str, Any]) -> None:
+        """A static non-str value where a str argument is due is a
+        TypeError in CPython. The rawstr boundary used to answer with
+        the converter's own "cannot coerce i64 to rawstr" and turned
+        the None literal into "" silently ("a".startswith(None) was
+        True). Dynamic values are checked at run time (pystr_to_rawstr,
+        pyobj_str_arg): a dynamic None still crosses as ""."""
+        if tv[0] in _SCALAR_NAMES:
+            raise TypeError("must be str, not " + _SCALAR_NAMES[tv[0]])
+        if tv[0] in RAWLIST_KINDS or tv[0] in RAWDICT_KINDS:
+            raise TypeError(
+                "must be str, not "
+                + ("dict" if tv[0] in RAWDICT_KINDS else "list"))
+        if tv[0] == OBJ and isinstance(tv[1], ir.Constant) \
+                and tv[1].constant is None:
+            raise TypeError("must be str, not NoneType")
+
     def _rawstr_append_operand(self, rhs_node: Any) -> Tuple[Any, Any, Any]:
         """(data_ptr, byte_len, temp) for rawstr_append.
 
@@ -7814,6 +7893,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 None,
             )
         rhs_tv = self._convert_node(rhs_node)
+        self._refuse_bad_str_operand(rhs_tv)
         temp = None
         if rhs_tv[0] == RAWSTR:
             raw_ptr = rhs_tv[1]
@@ -7842,6 +7922,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         converted value - the single-evaluation form of
         _rawstr_append_operand, which re-converts its node (side effects
         in the operand ran twice: s += l.pop() popped two elements)."""
+        self._refuse_bad_str_operand(rhs_tv)
         if rhs_tv[0] == RAWSTR:
             raw_ptr = rhs_tv[1]
             temp = None
@@ -8775,6 +8856,12 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         if method_name == "join" and len(args_node) == 1:
             # sep.join(parts): one allocation instead of n appends
             parts_tv = self._convert_node(args_node[0])
+            if parts_tv[0] == RAWSTR:
+                # CPython joins the characters of a str; the compiled
+                # planes read it as a list (SIGSEGV) - refuse instead
+                raise NotImplementedError(
+                    "str.join() of a str is not supported (join a list "
+                    "of str)")
             if parts_tv[0] == RAWLIST_S:
                 joined = self.current_builder.call(
                     self.rawlist_str_join, [parts_tv[1], s_ptr]
@@ -8790,13 +8877,31 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         return self._rawstr_finish(temp, None)
 
     def _clamp_cp_byte(self, node: Any, s_struct: Any, data: Any,
-                       cplen: Any) -> Any:
+                       cplen: Any, none_cp: Any) -> Any:
         """One start/end argument -> a byte offset. Negatives count
         from the end then clamp at 0; beyond-length clamps at cp_len
-        (rawutf8_cp_offset's walk caps at byte_len). A method, not a
-        nested def: the flat twin rejects closure captures."""
+        (rawutf8_cp_offset's walk caps at byte_len); None is `none_cp`
+        (0 for a start, cp_len for an end). A method, not a nested
+        def: the flat twin rejects closure captures."""
         b = self.current_builder
-        v = self._coerce(self._convert_node(node), I64)[1]
+        tv = self._convert_node(node)
+        const_str = (
+            isinstance(node, list) and len(node) >= 2
+            and node[0] == "const" and isinstance(node[1], str)
+        )
+        if const_str or tv[0] in (RAWSTR, RAWCHAR_VIEW, BUF, F64) \
+                or tv[0] in RAWLIST_KINDS or tv[0] in RAWDICT_KINDS:
+            # CPython: "slice indices must be integers or None or have
+            # an __index__ method" (s.find("a", "b") answered -1)
+            raise TypeError(
+                "slice indices must be integers or None or have an "
+                "__index__ method")
+        if tv[0] == OBJ:
+            # checked at run time (pyobj_index_arg): the plain unbox
+            # read the payload of any box
+            v = b.call(self.pyobj_index_arg, [tv[1], none_cp])
+        else:
+            v = self._coerce(tv, I64)[1]
         neg = b.icmp_signed("<", v, ir.const_(ir.IntType(64), 0))
         v = b.select(neg, b.add(v, cplen), v)
         v = b.select(
@@ -8828,9 +8933,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             )
         )
         data = _rawstr_load_data(b, s_struct)
-        lo = self._clamp_cp_byte(args[0], s_struct, data, cplen)
+        lo = self._clamp_cp_byte(
+            args[0], s_struct, data, cplen, ir.const_(ir.IntType(64), 0))
         hi = (
-            self._clamp_cp_byte(args[1], s_struct, data, cplen)
+            self._clamp_cp_byte(args[1], s_struct, data, cplen, cplen)
             if len(args) > 1
             else blen
         )
@@ -10012,17 +10118,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self._fn_dispatch_cache[arity] = fn
         prev = entry
         for t_idx, target in enumerate(list(self._fn_table)):
-            target_args = list(target.args)
-            target_n = len(target_args)
-            self_first = (
-                # _type_text, not str(): the twin's Type str() is its
-                # repr in the Silu plane, so self-first methods would
-                # never match and every dispatch arity would shift by 1
-                target_n > 0 and _type_text(target_args[0].type) == "i8*"
-            )
-            want = target_n - 1 if self_first else target_n
+            want = _fnref_arity(list(target.args))
             if want != arity or want < 0:
-                continue  # different arity: not a candidate
+                continue  # another argument count: not a candidate here
             check = fn.append_basic_block("fc_chk")
             body = fn.append_basic_block("fc_body")
             b.position_at_end(prev)
@@ -10074,9 +10172,37 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             else:
                 b.ret(b.call(target, call_args, ""))
             prev = nxt
+        # a function value called with another number of arguments is
+        # CPython's TypeError: every entry the loop skipped gets an arm
+        # of its own. The fallthrough used to answer None (`g = inc;
+        # g(1, 2)` printed None, `apply(inc, 1)` through `f(v, 9)` too)
+        for t_idx, target in enumerate(list(self._fn_table)):
+            want = _fnref_arity(list(target.args))
+            if want == arity and want >= 0:
+                continue  # a candidate: served above
+            check = fn.append_basic_block("fc_wchk")
+            body = fn.append_basic_block("fc_wbad")
+            b.position_at_end(prev)
+            b.branch(check)
+            b.position_at_end(check)
+            hit = b.icmp_signed("==", idx, ir.const_(i64, t_idx))
+            nxt = fn.append_basic_block("fc_wnxt")
+            b.cbranch(hit, body, nxt)
+            b.position_at_end(body)
+            # name the function as written, not its all-PObj thunk
+            callee = target.name
+            if callee.startswith("silu_fnref_thunk_"):
+                callee = callee[len("silu_fnref_thunk_"):]
+            msg = self._create_global_string_with_builder(
+                "TypeError: " + _arity_error(callee, want, want, arity), b)
+            self._emit_panic(b, msg)
+            prev = nxt
         b.position_at_end(prev)
-        null_obj = ir.const_(pyobj_ptr, None)
-        b.ret(null_obj)
+        # nothing matched: the value is not a function of this module
+        # (a function the table cannot serve is boxed as its address)
+        msg = self._create_global_string_with_builder(
+            "TypeError: object is not callable", b)
+        self._emit_panic(b, msg)
         return fn
 
     def _emit_fn_table_init(self):
@@ -10127,8 +10253,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
     def _dyn_dispatch_head(self, recv_tv, what, non_inst_blk, name):
         """Prologue: None check, tag-6 check, then cid + instance from
         the side cell. Returns (b, cid, inst); the current block is the
-        dispatch-entry (unterminated). A non-instance receiver jumps
-        to non_inst_blk when given (builtin fallback), else panics."""
+        dispatch-entry (unterminated). A None box panics with
+        CPython's AttributeError (its tag must not be loaded). A
+        non-instance receiver jumps to non_inst_blk when given (the
+        builtin fallback), else the receiver gate names its type
+        (AttributeError: '<type>' object has no attribute '<name>')."""
         b = self.current_builder
         func = self.current_function
         obj = recv_tv[1]
@@ -10166,10 +10295,25 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         if non_inst_blk is not None:
             b.branch(non_inst_blk)
         else:
-            msg = self._create_global_string_with_builder(
-                "TypeError: dynamic " + what + " on non-instance", b
-            )
-            self._emit_panic(b, msg)
+            # mask 0: the receiver gate's AttributeError, naming the
+            # type the box carries
+            self._require_tag(b, obj, 0, name)
+            b.unreachable()
+        b.position_at_end(cell)
+        cid = b.call(self.pyobj_instance_cid, [obj])
+        inst = b.call(self.pyobj_instance_ptr, [obj])
+        return b, cid, inst
+        tag = b.load(b.gep(obj, [ir.const_(ir.IntType(32), 0),
+                                 ir.const_(ir.IntType(32), 0)]))
+        is_inst = b.icmp_signed("==", tag, ir.const_(ir.IntType(32), 6))
+        b.cbranch(is_inst, cell, bad)
+        b.position_at_end(bad)
+        if non_inst_blk is not None:
+            b.branch(non_inst_blk)
+        else:
+            # mask 0: the gate's own AttributeError, with the type name
+            self._require_tag(b, obj, 0, member)
+            b.unreachable()
         b.position_at_end(cell)
         cid = b.call(self.pyobj_instance_cid, [obj])
         inst = b.call(self.pyobj_instance_ptr, [obj])
@@ -10292,7 +10436,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         merge = func.append_basic_block("mc_merge")
         none_blk = func.append_basic_block("mc_none")
         b, cid, inst = self._dyn_dispatch_head(
-            recv_tv, "method",
+            recv_tv,
+            "method",
             none_blk if fallback is not None else None,
             method_name,
         )
@@ -10314,74 +10459,66 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             b.cbranch(hit, body, nxt)
             b.position_at_end(body)
             mangled = self._class_layouts[cls_name]["methods"][method_name]
-            mfn = self.functions.get(mangled)
-            if mfn is None:
-                mfn = self.static_funcs.get(mangled, (None, None, None))[2]
-            if mfn is None:
+            want = self._class_method_arity(mangled)
+            if want is None or want != len(args_node):
+                # no compiled body, or an arity that differs from this
+                # call site (set.add(x) vs IRBuilder.add(l, r, n)): the
+                # class cannot be the receiver's method here
                 b.branch(nxt)
                 entry = nxt
                 continue
-            if len(mfn.args) != len(args_node) + 1:
-                # arity differs from this call site (set.add(x) vs
-                # IRBuilder.add(l, r, n)): the class cannot be the
-                # receiver's method here, skip its dispatch arm
-                b.branch(nxt)
-                entry = nxt
-                continue
-            arg_vals = [inst_i8]
-            for an in args_node:
-                atv = self._convert_node(an)
-                arg_vals.append(self._box(atv))
-            result = b.call(mfn, arg_vals, "")
-            ret_ty = _type_ret(mfn.ftype)
-            if ret_ty is not None and str(ret_ty) != "void":
-                # treat every dynamic method result as a boxed value:
-                # a raw-ABI instance return (i8*) boxes with its class
-                # from the inferred return-class table; a PObj* return
-                # is already a box and passes through untouched. The
-                # boxing must precede the merge branch - _box emits
-                # instructions into the open body block.
-                if str(ret_ty) == "i8*":
-                    ret_cls = self._call_ret_class.get(mangled)
-                    boxed_res = self._box(
-                        (_inst_kind(ret_cls) if ret_cls else INSTANCE, result)
-                    )
-                else:
-                    boxed_res = self._box((OBJ, result))
-                b.branch(merge)
+            # the callee's own ABI, exactly as a static receiver's call.
+            # Arguments used to be boxed whatever the callee took - a
+            # compile error for a raw-ABI method ("Type of #2 arg
+            # mismatch") - and its raw result rode on unboxed (printed
+            # None / <unknown object>)
+            res_tv = self._emit_class_method(
+                cls_name, mangled, method_name, (INSTANCE, inst_i8),
+                args_node)
+            # box BEFORE the merge branch: _box emits into the open
+            # body block, and the phi must cite that block
+            boxed_res = None if res_tv[0] is None else self._box(res_tv)
+            b.branch(merge)
+            if boxed_res is not None:
                 phis.append((boxed_res, b.block))
-            else:
-                b.branch(merge)
             entry = nxt
         b.position_at_end(entry)
         b.branch(none_blk)
         b.position_at_end(none_blk)
+        result = None
         if fallback is not None:
-            # (method_map entry, receiver box): the builtin shim arm
-            shim_entry, shim_obj = fallback
-            shim_func, arg_count, _has_result = shim_entry
-            arg_vals = []
-            for arg in args_node[:arg_count]:
-                arg_tv = self._convert_node(arg)
-                arg_vals.append(self._box(arg_tv))
-            while len(arg_vals) < arg_count:
-                arg_vals.append(
-                    ir.const_(ir.PointerType(self.pyobj.pyobj_type), None)
-                )
-            result = b.call(shim_func, [shim_obj] + arg_vals)
-            ret_ty = _type_ret(shim_func.ftype)
-            if ret_ty is None:
-                ret_ty = shim_func.ftype.ret
-            if ret_ty is not None and ret_ty != self.pyobj.pyobj_type:
-                if str(ret_ty) == "i1" or _type_text(ret_ty) == "i1":
-                    result = b.call(self.create_bool, [result])
-                elif str(ret_ty) == "i64" or _type_text(ret_ty) == "i64":
-                    result = b.call(self.create_int, [result])
-                elif str(ret_ty) == "double" or _type_text(ret_ty) == "double":
-                    result = b.call(self.create_float, [result])
+            # (method_map entry, receiver box): the builtin shim arm.
+            # A user class defines a method of this name, so the
+            # compile-time gate skipped the call: the receiver is one
+            # of those classes (served above) or anything else - and
+            # then this is the builtin's method, which refuses a count
+            # outside its span with CPython's TypeError. It used to be
+            # called regardless, with the argument list truncated or
+            # padded with None (set.add() on a set while some class
+            # defines a 2-parameter add: pyobj_set_add(s, None)).
+            shim_func, arg_count = fallback[0]
+            if len(args_node) > arg_count:
+                # a longer form of the name (find/startswith with
+                # start/end) is the typed rawstr arms' on a str receiver;
+                # this arm only holds the map's own shim
+                msg = self._create_global_string_with_builder(
+                    f"TypeError: {method_name}() with {len(args_node)} "
+                    "arguments is not supported on this value", b)
+                self._emit_panic(b, msg)
+            elif self._method_in_arity(method_name, args_node):
+                arg_vals = self._box_method_args(args_node, arg_count)
+                result = self._call_method_shim(
+                    shim_func, fallback[1], arg_vals, method_name)
+            else:
+                least, most, label = _arity_span(_METHOD_ARITY, method_name)
+                msg = self._create_global_string_with_builder(
+                    "TypeError: " + _arity_error(
+                        label, least, most, len(args_node)), b)
+                self._emit_panic(b, msg)
+        if result is not None:
             b.branch(merge)
             phis.append((result, b.block))
-        else:
+        elif fallback is None:
             msg = self._create_global_string_with_builder(
                 "AttributeError: no method '" + method_name + "'", b
             )
@@ -10741,7 +10878,28 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             raise AttributeError(
                 f"'{cls}' object has no attribute '{method_name}'"
             )
-        inst_tv = self._convert_node(obj_node)
+        return self._emit_class_method(
+            cls, mangled, method_name, self._convert_node(obj_node),
+            args_node)
+
+    def _class_method_arity(self, mangled):
+        """How many arguments (besides self) a compiled method takes;
+        None when the method has no compiled body."""
+        if mangled in self.static_funcs:
+            return len(self.static_funcs[mangled][0]) - 1
+        if mangled not in self.functions:
+            return None
+        callee_kinds = self._dyn_func_kinds.get(mangled) or \
+            self._dynamic_param_kinds(self.function_defs[mangled])
+        return len(callee_kinds) - 1
+
+    def _emit_class_method(self, cls, mangled, method_name, inst_tv,
+                           args_node):
+        """The call of one class's compiled method on a known instance
+        value: the instance pointer is the raw first argument, the rest
+        follows the callee's ABI (static or dynamic). Shared by a
+        static receiver (_emit_method_call) and every class arm of the
+        dynamic dispatch (_emit_dyn_method_call)."""
         if mangled in self.static_funcs:
             param_kinds, ret_kind, func = self.static_funcs[mangled]
             # instance-list receivers ride as i64 words; directly-held
@@ -10829,7 +10987,13 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         # through unboxed and blow up the consumer
         ret_ann = callee_def[5] if len(callee_def) > 5 else None
         ret_kind = self._annotation_kind(ret_ann)
-        if ret_kind in (I64, F64, I1):
+        # ...but only when the callee's ABI really returns one: a
+        # method with an annotated scalar return and a dynamic parameter
+        # returns a BOX (`def get(self, k) -> int`), and labelling that
+        # box i64 printed the pointer bits (5618294176 instead of 2)
+        is_box = _type_text(_type_ret(func.ftype)) == \
+            _type_text(LLVM_KIND_TYPES[OBJ])
+        if ret_kind in (I64, F64, I1) and not is_box:
             return (ret_kind, result)
         return (OBJ, result)
 

@@ -10,6 +10,7 @@ import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 from .ast_processor import BaseASTProcessor
+from .importer import _repeated_keyword
 
 
 class ReturnException(Exception):
@@ -447,6 +448,11 @@ def _refusal(node: ast.AST) -> Optional[Tuple[type, str]]:
     if isinstance(node, ast.Call) and any(
             kw.arg is None for kw in node.keywords):
         return SyntaxError, "'**' dictionary unpacking in a call is not part of Silu"
+    if isinstance(node, ast.Call) and _repeated_keyword(node) is not None:
+        # `f(a=1, a=2)` is a SyntaxError in CPython; the keywords were
+        # collected in a dict, so the call ran with the last value
+        return SyntaxError, (
+            f"keyword argument repeated: {_repeated_keyword(node)}")
     if isinstance(node, ast.Dict) and any(key is None for key in node.keys):
         return SyntaxError, "'**' dictionary unpacking is not part of Silu"
     if isinstance(node, ast.FormattedValue) and (

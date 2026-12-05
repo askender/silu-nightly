@@ -17,11 +17,11 @@ None of the root causes is a runtime emitter, so none was fixed here:
   of reference/STATUS.md, a user decision that touches four
   implementations. `x: str = None` is the same family one layer up: the
   converter stores None into a typed str slot.
-- `d.update()` is the converter's argument handling, not the runtime:
-  the boxed method map pads a missing argument with null and the
-  runtime reads it (silu/typed_call.py, the `args_node[:arg_count]`
-  truncation / null fill that also turns six other wrong-arity calls
-  into silent wrong answers).
+
+Two programs that used to be listed here are gone: `d.update()` is a
+valid no-op in CPython (the argument-count gate of silu/typed_call.py
+no longer pads it with a null the runtime read), and a method on the
+None literal is refused at compile time.
 
 The contract is the one the language promises for an invalid program:
 a loud, explained, non-zero exit - never a report, never a signal. A
@@ -48,20 +48,9 @@ NONE_FAMILY = (
     "reference/STATUS.md (four implementations); for the typed str slot "
     "a compile-time refusal of `x: str = None`.")
 
-UPDATE_ARITY = (
-    "the boxed method map pads a missing argument with null and the "
-    "runtime reads it (SEGV on address 0x0 in dict_update). Fix = the "
-    "argument-count check at the single entry of silu/typed_call.py "
-    "(args_node[:arg_count] truncation / null fill).")
-
 # (id, source, first frame of today's report, what CPython answers,
 #  why it is open - None once fixed: the entry is then an ordinary test)
 OPEN = [
-    ("update_without_argument",
-     "d = {'a': 1}\nd.update()\n",
-     "dict_update + 32 (reads the null source dict)",
-     "TypeError: update expected at least 1 argument, got 0",
-     UPDATE_ARITY),
     ("str_slot_holds_none",
      "x: str = None\nprint(len(x))\n",
      "main + 32 (len of the typed slot loads the header of a null handle)",
@@ -86,7 +75,7 @@ OPEN = [
      "print(None.upper())\n",
      "main + 28 (the receiver's tag word, inlined)",
      "AttributeError: 'NoneType' object has no attribute 'upper'",
-     NONE_FAMILY),
+     None),
 ]
 
 def _pin(case):

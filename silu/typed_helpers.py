@@ -89,6 +89,12 @@ __all__ = [
     "_STR_REJECTED_METHODS",
     "_NONE_RESULT_METHODS",
     "_BUILTIN_ARITY",
+    "_METHOD_ARITY",
+    "_arity_error",
+    "_arity_span",
+    "_check_arity",
+    "_fnref_arity",
+    "_SCALAR_NAMES",
 ]
 
 
@@ -438,17 +444,116 @@ def _range_values(start: int, stop: int, step: int) -> list:
     return out
 
 
-# Builtins the converter accepts with ANY number of arguments and then
-# reads only the ones its emitter happens to use: len(1, 2) printed 0.
-# name -> (least, most) positional arguments. Supported builtins only:
-# an arity error for an unknown builtin would wrongly suggest it works.
+# ---------------------------------------------------------------- call arity
+# Every builtin call passes ONE gate before anything is emitted: its
+# argument count must lie in the table's span for the name (_check_arity).
+# Before the tables existed each emitter read whichever arguments it
+# happened to use: `d.get()` padded its key with None and printed None,
+# `xs.append(2, 3)` and `"-".join(["x"], ["y"])` dropped the extra
+# argument without evaluating it, `xs.insert(0)` inserted None,
+# `"abc".find()` reached str_find with a null needle (SIGSEGV),
+# `read_file()` printed None and len(1, 2) printed 0. A count outside
+# the span is a compile-time TypeError in CPython's own wording.
+#
+# Builtins: name -> (least, most) positional arguments, i.e. what the
+# compiled planes implement. Supported builtins only: an arity error for
+# an unknown builtin would wrongly suggest it works.
 _BUILTIN_ARITY = {
-    "len": (1, 1), "chr": (1, 1), "ord": (1, 1),
-    "input": (0, 0), "repr": (1, 1), "isinstance": (2, 2),
-    "float": (1, 1), "str": (0, 1),
-    "list": (0, 1), "tuple": (0, 1), "set": (0, 1),
-    "sum": (1, 2),
+    "len": (1, 1), "chr": (1, 1), "ord": (1, 1), "repr": (1, 1),
+    "input": (0, 0), "read_stdin": (0, 0), "isinstance": (2, 2),
+    "file_exists": (1, 1), "read_file": (1, 1), "strbuf": (0, 1),
+    "int": (1, 2), "bool": (1, 1), "float": (1, 1), "str": (0, 1),
+    "list": (0, 1), "tuple": (0, 1), "set": (0, 1), "dict": (0, 1),
+    "sum": (1, 2), "sorted": (1, 1), "all": (1, 1), "zip": (2, 2),
+    "json_tag": (1, 1), "json_free": (1, 1), "json_int": (1, 1),
+    "json_float": (1, 1), "json_bool": (1, 1), "json_str": (1, 1),
+    "json_list": (1, 1), "json_dict": (1, 1),
 }
+
+# Builtin METHODS, by name: the boxed dispatch has no receiver type to
+# key on. name -> (least, most, owner) positional arguments as the
+# compiled planes implement them. Where receiver kinds disagree the span
+# is the union (`pop`: a list takes 0..1, a dict 1..2) and the run-time
+# dispatch refuses what the receiver actually cannot take. A form inside
+# the span that a receiver kind does not serve is still refused by the
+# arm that would serve it ("method 'pop' is not supported on ...").
+# The owner is the type CPython names in the message when exactly one
+# type owns the name ("list.append() takes exactly one argument (2
+# given)", "set.add()", "dict.keys()", and "str.join()"); "" for a name
+# several types share (pop, clear, count, index, copy, update, get,
+# setdefault, insert) and for the str methods CPython words bare
+# (find(), startswith()).
+_METHOD_ARITY = {
+    "append": (1, 1, "list"), "reverse": (0, 0, "list"),
+    "insert": (2, 2, ""),
+    "count": (1, 1, ""), "index": (1, 3, ""), "pop": (0, 2, ""),
+    "clear": (0, 0, ""), "copy": (0, 0, ""), "len": (0, 0, ""),
+    "get": (1, 2, ""), "setdefault": (1, 2, ""), "update": (0, 1, ""),
+    "keys": (0, 0, "dict"), "values": (0, 0, "dict"),
+    "items": (0, 0, "dict"),
+    "__getitem__": (1, 1, ""), "__setitem__": (2, 2, ""),
+    "__delitem__": (1, 1, ""),
+    "find": (1, 3, ""), "rfind": (1, 3, ""), "startswith": (1, 3, ""),
+    "endswith": (1, 3, ""), "split": (0, 1, ""), "strip": (0, 0, ""),
+    "replace": (2, 2, ""), "join": (1, 1, "str"),
+    "upper": (0, 0, ""), "lower": (0, 0, ""), "isdigit": (0, 0, ""),
+    "isalpha": (0, 0, ""), "isspace": (0, 0, ""),
+    "add": (1, 1, "set"), "discard": (1, 1, "set"),
+    "remove": (1, 1, "set"),
+    "push": (1, 1, ""), "to_str": (0, 0, ""),
+}
+
+def _arity_error(name: str, least: int, most: int, given: int) -> str:
+    """CPython's wording for a violated argument count. `name` is the
+    callee as CPython prints it: "len", "list.append", "find"."""
+    label = name + "()"
+    if least == most:
+        if least == 0:
+            return f"{label} takes no arguments ({given} given)"
+        if least == 1:
+            return f"{label} takes exactly one argument ({given} given)"
+        return f"{label} takes exactly {least} arguments ({given} given)"
+    if given < least:
+        plural = "" if least == 1 else "s"
+        return (f"{label} takes at least {least} argument{plural} "
+                f"({given} given)")
+    plural = "" if most == 1 else "s"
+    return (f"{label} takes at most {most} argument{plural} "
+            f"({given} given)")
+
+
+def _arity_span(table: dict, name: str):
+    """(least, most, label) for `name` in an arity table, or None. The
+    label is the callee as CPython prints it: "list.append" when the
+    entry names the owning type, else the bare name."""
+    span = table.get(name)
+    if span is None:
+        return None
+    if len(span) == 3 and span[2] != "":
+        return span[0], span[1], span[2] + "." + name
+    return span[0], span[1], name
+
+
+def _check_arity(table: dict, name: str, given: int) -> None:
+    """The one gate for a call's argument count: raises TypeError,
+    worded like CPython, when `given` lies outside the span `table`
+    holds for `name`. A name the table does not list is not checked
+    here (the emitter that serves it refuses what it cannot do)."""
+    span = _arity_span(table, name)
+    if span is not None and not (span[0] <= given <= span[1]):
+        raise TypeError(_arity_error(span[2], span[0], span[1], given))
+
+
+def _fnref_arity(target_args) -> int:
+    """How many arguments a call through a function value passes to the
+    target: a method's raw self (an i8* first argument) rides in the
+    funcref box, never in the call. _type_text, not str(): the twin's
+    Type str() is its repr in the Silu plane, so self-first methods
+    would never match and every dispatch arity would shift by 1."""
+    if len(target_args) > 0 and _type_text(target_args[0].type) == "i8*":
+        return len(target_args) - 1
+    return len(target_args)
+
 
 # The boxed method map dispatches BY NAME ONLY. These are its container
 # operations (list / dict / set): a STRING receiver that the typed rawstr
@@ -456,13 +561,14 @@ _BUILTIN_ARITY = {
 # list_count, which read the string box as a list and segfaulted.
 # Boxed methods that mutate and answer None in Python. The boxed
 # dispatch must hand back the None box for them, not the call's result:
-# clear() is void (a stored void was invalid IR) and append() returned
-# the list itself. Decided BY NAME: the table's `has_result` column is
-# False for startswith/endswith too (they answer a raw i1 that gets
-# boxed afterwards), so reading it as "no result" turned those into
-# None and took the converter's own _is_inst (a startswith) down.
+# clear() is void (a stored void was invalid IR), append() answered the
+# list itself, and so did reverse() and insert() (`print(xs.reverse())`
+# printed the reversed list). Decided BY NAME, never by a column of the
+# method map: startswith/endswith answer a raw i1 that gets boxed
+# afterwards, so "no result" read off the shim turned those into None
+# and took the converter's own _is_inst (a startswith) down.
 _NONE_RESULT_METHODS = (
-    "clear", "add", "discard", "update", "append",
+    "clear", "add", "discard", "update", "append", "reverse", "insert",
     "__setitem__", "__delitem__",
 )
 
@@ -667,6 +773,10 @@ RAWSTR = "rawstr"  # str: {len, cap, data} with exclusive slot ownership
 # `x = x + t` in-place window only approximates (see
 # reference/P1_STRING_RESEARCH.md)
 BUF = "strbuf"
+
+# CPython's name for the type behind a scalar kind (a str or instance
+# kind answers through _kind_cls)
+_SCALAR_NAMES = {I64: "int", F64: "float", I1: "bool"}
 # transient: a borrowed {i8* data, i64 seq} window into a parent
 # rawstr (SSA struct value, no allocation). Lives inside one
 # expression; any consumer needing an owned string coerces to

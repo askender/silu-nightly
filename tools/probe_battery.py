@@ -1676,6 +1676,141 @@ EXPLORATORY = [
     _probe("dyn/int_literal_out_of_i64_range", "reject", r'''
         print(9223372036854775808)
     '''),
+    # --- call arity and receiver kind (tests/test_call_arity.py): one
+    # gate for every builtin / method call's argument count, one runtime
+    # gate for a method-map shim whose receiver has the wrong type
+    _probe("call/get_no_args", "reject", r'''
+        d = {"a": 1}
+        print(d.get())
+    '''),
+    _probe("call/append_two_args", "reject", r'''
+        xs = [1, 2]
+        xs.append(2, 3)
+    '''),
+    _probe("call/join_two_args", "reject", r'''
+        print("-".join(["x"], ["y"]))
+    '''),
+    _probe("call/setdefault_no_args", "reject", r'''
+        d = {"a": 1}
+        print(d.setdefault())
+    '''),
+    _probe("call/insert_one_arg", "reject", r'''
+        xs = [1, 2]
+        print(xs.insert(0))
+    '''),
+    _probe("call/set_add_two_args", "reject", r'''
+        t = {1, 2}
+        t.add(3, 4)
+    '''),
+    _probe("call/set_add_no_args", "reject", r'''
+        t = set([1, 2])
+        t.add()
+    '''),
+    _probe("call/set_discard_two_args", "reject", r'''
+        t = {"a"}
+        t.discard("a", "b")
+    '''),
+    _probe("call/len_two_args", "reject", r'''
+        print(len(1, 2))
+    '''),
+    _probe("call/len_no_args", "reject", r'''
+        print(len())
+    '''),
+    _probe("call/len_of_static_int", "reject", r'''
+        n = 7
+        print(len(n))
+    '''),
+    _probe("call/keyword_repeated", "reject", r'''
+        print("a", sep="-", sep="+")
+    '''),
+    _probe("call/static_int_receiver", "reject", r'''
+        def g():
+            r = 3
+            return r.upper()
+        print(g())
+    '''),
+    # the receiver is dynamic, so these three are refused at run time
+    # on the product planes and at compile time by the oracle and ir2c
+    _probe("call/str_method_on_dynamic_list", "reject", r'''
+        def f(xs):
+            return xs.startswith("a")
+        print(f([1, 2]))
+    '''),
+    _probe("call/str_method_on_dynamic_dict", "reject", r'''
+        def f(d):
+            return d.lower()
+        print(f({"a": 1}))
+    '''),
+    _probe("call/list_method_on_dynamic_dict", "reject", r'''
+        def f(d):
+            d.append(1)
+        print(f({"a": 1}))
+    '''),
+    _probe("call/dynamic_list_index_miss", "reject", r'''
+        def f(xs):
+            return xs.index(9)
+        print(f([1, 2]))
+    '''),
+    # the valid forms next to everything above: one argument where one
+    # is due, optional arguments left out or given
+    _probe("call/valid_forms_near_the_boundary", "match", r'''
+        xs = [1, 2]
+        xs.append(3)
+        d = {"a": 1}
+        print(xs, "-".join(["a", "b"]), "abc".find("b", 1), "abc".startswith("b", 1))
+    '''),
+    # --- the arguments of a str search: the needle must be a str box,
+    # start/end an integer or None (static kinds at compile time, dynamic
+    # values at run time). Before: find(1) SIGSEGV, find("a", "b")
+    # printed -1, startswith(None) printed True, the Rust oracle
+    # dereferenced the None (SIGSEGV)
+    _probe("call/find_int_needle", "reject", r'''
+        s = "abc"
+        print(s.find(1))
+    '''),
+    _probe("call/index_int_needle", "reject", r'''
+        s = "abc"
+        print(s.index(1))
+    '''),
+    _probe("call/startswith_none_needle", "reject", r'''
+        print("abc".startswith(None))
+    '''),
+    # NOT probed here, the C backend still gets them wrong (its owner's
+    # list): `s.find("a", "b")` -> clang error on the generated C
+    # (BADCODE) and `s.find("a", 1.5)` -> prints -1 (SILENT); both are
+    # compile-time refusals on the other planes (tests/test_call_arity.py)
+    _probe("call/join_non_str_items", "reject", r'''
+        print("-".join([1, 2]))
+    '''),
+    _probe("call/join_none_item", "reject", r'''
+        print("-".join(["a", None]))
+    '''),
+    _probe("call/replace_int_new", "reject", r'''
+        s = "abc"
+        print(s.replace("a", 1))
+    '''),
+    # None is "no bound" in CPython (it was refused at run time); ir2c
+    # and the oracle do not serve the start/end forms (they reject)
+    _probe("call/find_none_bounds", "reject", r'''
+        s = "abc"
+        print(s.find("a", None), s.find("c", None, None), s.startswith("b", None, None))
+    '''),
+    # a dynamic receiver: the method is picked by the box's tag at run
+    # time; None and a wrong kind stop with CPython's AttributeError
+    _probe("call/dynamic_index_by_tag", "reject", r'''
+        def f(v: object) -> int:
+            return v.index(2)
+        print(f([1, 2]))
+    '''),
+    _probe("call/dynamic_none_receiver", "reject", r'''
+        def f(s: object) -> str:
+            return s.upper()
+        print(f(None))
+    '''),
+    _probe("call/module_list_index_miss", "reject", r'''
+        li = [1, 2, 3]
+        print(li.index(9))
+    '''),
 ]
 
 

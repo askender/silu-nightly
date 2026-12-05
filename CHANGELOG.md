@@ -5,6 +5,48 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+One gate for argument counts and a receiver gate on every method-map
+shim. Each emitter read its own slice of the argument list - padding a
+missing argument with None, dropping extras - and the method map
+dispatched by name only:
+
+- `d.get()` printed None, `xs.append(2, 3)` dropped the 3,
+  `"-".join(["x"], ["y"])`, `d.setdefault()`, `xs.insert(0)` (which
+  printed `[None, 1, 2]`) and `set.add(3, 4)` are compile-time errors
+  in CPython's wording (`list.append() takes exactly one argument (2
+  given)`); `len()` / `len(1, 2)` are refused. `d.update()` with no
+  argument segfaulted; it is a no-op, as in CPython 3.12.
+- A method on a receiver of the wrong kind - `xs.startswith(1)` on a
+  list, `d.lower()` on a dict, `x.upper()` on None - segfaulted. A
+  static receiver of the wrong kind is refused at compile time; a
+  dynamic one panics `AttributeError: 'list' object has no attribute
+  'startswith'`. Every type-assuming shim opens with pyobj_require_tag.
+- `len(5)` printed 0 and `len(None)` segfaulted: `object of type 'int'
+  has no len()`.
+- str-method arguments: `s.find(1)` segfaulted and is
+  `TypeError: must be str, not int`; `"-".join([1, 2])` panics;
+  start/end must be an int or None (`s.find("a", "b")` printed -1);
+  `"abc".startswith(None)` printed True and is refused.
+- A user method with the raw ABI called on a dynamic receiver was a
+  compile error, None, or pointer bits (`c.get(1)` printed
+  5618294176); it answers the method. The result boxing of the dynamic
+  dispatch read its types with str() - the twin trap - and differs
+  between the two converter planes.
+- `print("a", sep="-", sep="+")` took the last one silently:
+  `SyntaxError: keyword argument repeated: sep`.
+- Rust oracle: the method-arity mirror, the str family needs a str
+  receiver, `li.index(3)` on a dynamic list, the dynamic index
+  dispatch, and a None literal as a str operand bails.
+
+tests/test_call_arity.py (347 tests, 206 red before); five pins in
+tests/test_semantics_vs_cpython.py, `count_on_a_non_container` moving
+to the compile-time refusals; 28 `call/*` probes in the battery. The
+ASan pin `method_on_none` is dropped (a compile-time refusal now) and
+`update_without_argument` leaves the open list. Open: `x: object =
+"b"; "abc"[x]` prints b; `strip` on a dynamic receiver is refused; the
+seven `call/*` cells the C backend still gets wrong are baselined
+until its rewrite lands.
+
 A miscompile in the dynamic-to-typed list hand-off, found while
 compiling the wasm backend: a list literal of records passed to a
 `list[Rec]` parameter segfaulted on pybuild, siluc1 and siluc (the

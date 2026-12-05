@@ -178,6 +178,18 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
   可能落空的函数编译期拒绝（`function 'f' can fall off the end without
   returning ...`，2026-12-06 起）；`while True:` 无 break、通配符之后的
   `match` 视为不会落空。无注解函数落空返回 None。
+- **实参数量在编译期检查**（2026-12-06 起，文案同 CPython）：
+  `xs.append(2, 3)` → `list.append() takes exactly one argument (2 given)`，
+  `d.get()`、`"-".join(xs, ys)`、`xs.insert(0)`、`len(1, 2)`、`set.add(3, 4)`
+  一律拒绝；`d.update()` 不带参数是空操作（与 CPython 3.12 一致）。
+- **接收者种类**：方法调用的接收者种类静态可知且不对 → 编译期拒绝
+  （`xs.startswith(1)`、`None.upper()`）；动态值 → 运行期
+  `AttributeError: '<type>' object has no attribute '<name>'`（此前段错误）。
+  `len(5)` / `len(None)` → `TypeError: object of type 'int' has no len()`。
+- **str 方法的参数**：查找的子串必须是 str（`s.find(1)` →
+  `TypeError: must be str, not int`），start/end 必须是 int 或 None。
+- **关键字参数重复**：`print("a", sep="-", sep="+")` → `SyntaxError:
+  keyword argument repeated: sep`（此前静默取最后一个）。
 - **装饰器**：仅支持函数上的 `@export`（C ABI 外链）；其余装饰器（含
   类装饰器）全部平面语法期响亮拒绝（`only @export is supported`，
   2026-12-04 起对齐共享解析关卡）。

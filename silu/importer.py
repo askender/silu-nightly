@@ -242,6 +242,18 @@ def _reject_semicolons(source: str) -> None:
         pass  # let ast.parse produce the real diagnostic
 
 
+def _repeated_keyword(call: ast.Call):
+    """The name a call passes twice (`f(a=1, a=2)`), else None. CPython
+    refuses it as a SyntaxError; the IR keeps a call's keywords in a
+    dict, so the first value used to vanish without a trace."""
+    seen = set()
+    for keyword in call.keywords:
+        if keyword.arg is not None and keyword.arg in seen:
+            return keyword.arg
+        seen.add(keyword.arg)
+    return None
+
+
 def _reject_unsupported_subset(tree: ast.AST) -> None:
     """Constructs CPython's ast accepts that Silu has no semantics for.
 
@@ -323,6 +335,14 @@ def _reject_unsupported_subset(tree: ast.AST) -> None:
                     raise SyntaxError(
                         "only @export is supported "
                         f"(line {getattr(node, 'lineno', '?')})")
+        if isinstance(node, ast.Call):
+            repeated = _repeated_keyword(node)
+            if repeated is not None:
+                # `f(a=1, a=2)` ran with a=2, `print("a", sep="-",
+                # sep="+")` printed with the second separator
+                raise SyntaxError(
+                    f"keyword argument repeated: {repeated} "
+                    f"(line {getattr(node, 'lineno', '?')})")
 
 
 def expand_imports_tree(source: str, base_dir: str) -> ast.Module:

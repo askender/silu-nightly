@@ -224,6 +224,34 @@
       "verdict": "REJECT",
       "why": "loud: NotImplementedError: call to unknown function '_builtin_zip'"
     },
+    "call/find_int_needle/ir2c": {
+      "verdict": "BADCODE",
+      "why": "TEMPORARY (2026-12-06): the ir2c on main predates the C-backend rewrite; with selfhost/ir2c.si from the ir2c round this cell is clean - the entry goes STALE when that lands"
+    },
+    "call/find_none_bounds/ir2c": {
+      "verdict": "DIFF",
+      "why": "TEMPORARY (2026-12-06): the ir2c on main predates the C-backend rewrite; with selfhost/ir2c.si from the ir2c round this cell is clean - the entry goes STALE when that lands"
+    },
+    "call/index_int_needle/ir2c": {
+      "verdict": "BADCODE",
+      "why": "TEMPORARY (2026-12-06): the ir2c on main predates the C-backend rewrite; with selfhost/ir2c.si from the ir2c round this cell is clean - the entry goes STALE when that lands"
+    },
+    "call/join_non_str_items/ir2c": {
+      "verdict": "CRASH",
+      "why": "TEMPORARY (2026-12-06): the ir2c on main predates the C-backend rewrite; with selfhost/ir2c.si from the ir2c round this cell is clean - the entry goes STALE when that lands"
+    },
+    "call/join_none_item/ir2c": {
+      "verdict": "CRASH",
+      "why": "TEMPORARY (2026-12-06): the ir2c on main predates the C-backend rewrite; with selfhost/ir2c.si from the ir2c round this cell is clean - the entry goes STALE when that lands"
+    },
+    "call/replace_int_new/ir2c": {
+      "verdict": "BADCODE",
+      "why": "TEMPORARY (2026-12-06): the ir2c on main predates the C-backend rewrite; with selfhost/ir2c.si from the ir2c round this cell is clean - the entry goes STALE when that lands"
+    },
+    "call/startswith_none_needle/ir2c": {
+      "verdict": "CRASH",
+      "why": "TEMPORARY (2026-12-06): the ir2c on main predates the C-backend rewrite; with selfhost/ir2c.si from the ir2c round this cell is clean - the entry goes STALE when that lands"
+    },
     "class/class_attrs/interpret": {
       "verdict": "REJECT",
       "why": "loud: Runtime Error: class 'C': fields must be annotated (class variables are not supported)"
@@ -1164,10 +1192,6 @@
       "verdict": "REJECT",
       "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .count on list:int"
     },
-    "pin/interp/typed_list_count_index/rust": {
-      "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: method base type"
-    },
     "pin/match/aug_assign_evaluates_rhs_once/ir2c": {
       "verdict": "REJECT",
       "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: passing list:int into untyped list/object parameter is not supported"
@@ -1554,7 +1578,7 @@
     },
     "pin/match/typed_list_count_index/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: method base type"
+      "why": "loud: silu-conv: unsupported in R2 milestone: typed list count() on float elements in"
     },
     "pin/match/typed_str_repeat/rust": {
       "verdict": "REJECT",
@@ -1567,18 +1591,6 @@
     "pin/panic/comprehension_range_zero_step_panics/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: list comp range: run-time step"
-    },
-    "pin/panic/count_on_a_non_container/interpret": {
-      "verdict": "REJECT",
-      "why": "loud: Runtime Error: 'int' object has no attribute 'count'"
-    },
-    "pin/panic/count_on_a_non_container/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .count on int"
-    },
-    "pin/panic/count_on_a_non_container/rust": {
-      "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: method base type"
     },
     "pin/panic/dict_churn_under_loop/ir2c": {
       "verdict": "REJECT",
@@ -1982,19 +1994,19 @@
     },
     "str/replace/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building <tmp>/p.si: method 'replace' is not supported on dynamic values"
+      "why": "loud: Error building <tmp>/p.si: replace() takes exactly 2 arguments (3 given)"
     },
     "str/replace/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: method base in : List([Str(\"call\"), List([Str(\"attribute\"), List([Str(\"const\"), Str(\"aaa\")]), Str(\"replace\")]), List([List([Str(\"const\"), Str(\"a\")]), List([Str("
+      "why": "loud: silu-conv: unsupported in R2 milestone: replace() takes exactly 2 arguments (3 given)"
     },
     "str/replace/siluc": {
       "verdict": "REJECT",
-      "why": "loud: siluc: siluc1 failed on the input: NotImplementedError: method 'replace' is not supported on dynamic values"
+      "why": "loud: siluc: siluc1 failed on the input: TypeError: replace() takes exactly 2 arguments (3 given)"
     },
     "str/replace/siluc1": {
       "verdict": "REJECT",
-      "why": "loud: NotImplementedError: method 'replace' is not supported on dynamic values"
+      "why": "loud: TypeError: replace() takes exactly 2 arguments (3 given)"
     },
     "str/search_family/ir2c": {
       "verdict": "REJECT",
@@ -2018,7 +2030,7 @@
     },
     "str/split_more/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: keyword arguments on a call to ''"
+      "why": "loud: silu-conv: unsupported in R2 milestone: split() takes at most 1 argument (2 given)"
     },
     "str/split_more/siluc": {
       "verdict": "REJECT",
@@ -2034,19 +2046,19 @@
     },
     "str/strip_split_join/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building <tmp>/p.si: method 'strip' is not supported on dynamic values"
+      "why": "loud: Error building <tmp>/p.si: strip() takes no arguments (1 given)"
     },
     "str/strip_split_join/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: method base in : List([Str(\"call\"), List([Str(\"attribute\"), List([Str(\"const\"), Str(\"xxhixx\")]), Str(\"strip\")]), List([List([Str(\"const\"), Str(\"x\")])]), List([]"
+      "why": "loud: silu-conv: unsupported in R2 milestone: strip() takes no arguments (1 given)"
     },
     "str/strip_split_join/siluc": {
       "verdict": "REJECT",
-      "why": "loud: siluc: siluc1 failed on the input: NotImplementedError: method 'strip' is not supported on dynamic values"
+      "why": "loud: siluc: siluc1 failed on the input: TypeError: strip() takes no arguments (1 given)"
     },
     "str/strip_split_join/siluc1": {
       "verdict": "REJECT",
-      "why": "loud: NotImplementedError: method 'strip' is not supported on dynamic values"
+      "why": "loud: TypeError: strip() takes no arguments (1 given)"
     },
     "str/unicode_case/ir2c": {
       "verdict": "DIFF",
@@ -2098,6 +2110,24 @@
     }
   },
   "parity": {
+    "call/dynamic_none_receiver/parity": {
+      "why": "same shape as call/str_method_on_dynamic_list/parity (str.upper on a None box through a parameter)"
+    },
+    "call/join_non_str_items/parity": {
+      "why": "same shape as call/valid_forms_near_the_boundary/parity; both stop with TypeError: must be str, not int"
+    },
+    "call/join_none_item/parity": {
+      "why": "same shape as call/valid_forms_near_the_boundary/parity; both stop with TypeError: must be str, not NoneType"
+    },
+    "call/str_method_on_dynamic_dict/parity": {
+      "why": "same shape as call/str_method_on_dynamic_list/parity (str.lower on a dict box)"
+    },
+    "call/str_method_on_dynamic_list/parity": {
+      "why": "a str method on a dynamic (pyobj) receiver: py calls the method-map shim (str.startswith(obj, arg); the receiver gate is the shim's first instruction), rs's str-family arm emits its own gate call (pyobj_require_tag, the method-name global comes first) and the boxed round-trip - two lowerings of one call; both stop with the same AttributeError (calls.patch)"
+    },
+    "call/valid_forms_near_the_boundary/parity": {
+      "why": "str.join of a list literal: py frees the separator's rawstr temporary after the call (P9 temp tracking), rs never ported the tracking (AGENTS.md: \u8bed\u6599\u65e0\u8be5\u5f62\u72b6) - same output"
+    },
     "dyn/int64_min_floordiv_minus_one/parity": {
       "why": "parameter inference: dm(a: object, b: object) -> object is called with int arguments only - py types its parameters and return from the call sites (raw i64(i64, i64), alwaysinline), rs keeps them boxed ({i32, i8*}*) - py's is the typed code, rs runs correctly boxed; the typed function d and the rest of the module are identical (same class as func/early_return/parity)"
     },
@@ -2185,9 +2215,6 @@
     "pin/panic/int_invalid_literal/parity": {
       "why": "int()/float() of a box: py emits the num_string/num_tag dispatch (a numeric box is converted, not parsed), rs assumes a string and calls pystr_to_rawstr directly - right for this probe, every argument is a string; the dispatch is not mirrored (cfe6ddf)"
     },
-    "pin/panic/typed_list_index_miss_panics/parity": {
-      "why": "WRONG BYTES from rs: li.index(9) on a list[int] is dispatched to the str family (rawstr_to_pystr on the list pointer, then str_find) instead of rawlist_index_bits - it accepts a program and turns it into another one (hard constraint 3); mirror the list arm or bail"
-    },
     "str/conversions/parity": {
       "why": "int()/float() of a literal: py the tag dispatch, rs pystr_to_rawstr; print(str(x)): py pyobj_print of the box, rs the typed printf %.*s"
     },
@@ -2199,6 +2226,9 @@
     }
   },
   "panicmsg": {
+    "call/module_list_index_miss/panicmsg": {
+      "why": "list.index(x) miss on a dynamic list: the C backend says 'ValueError: value is not in list', the .ll planes 'ValueError: list.index(x): x not in list'"
+    },
     "misc/key_error/panicmsg": {
       "why": "the C backend prints the class only (KeyError); the .ll planes say 'KeyError: key not found' (CPython names the key)"
     },

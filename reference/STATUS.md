@@ -1718,6 +1718,29 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **方法/内建调用的实参数量单一入口 + 接收者种类门（2026-12-06，calls 代理；
+  主会话在 ebda4d7→ba3c80d 上 3-way 合入无冲突）**：`silu/typed_helpers.py`
+  的 `_BUILTIN_ARITY`/`_METHOD_ARITY` + `_check_arity`，接入
+  `typed_call.py` 的 `_call_method`/`_call_named`；方法表 shim 入口一律
+  `pyobj_require_tag`；`pyobj_str_arg`/`pyobj_index_arg`；Rust 神谕镜像
+  （实参数量表、str 族要求 str 接收者、typed int-list 的 index/count、
+  动态下标分派、None 作 str 操作数 bail）。修前：`d.get()` 打 None、
+  `xs.append(2, 3)` 丢多余实参、`xs.insert(0)` 打 `[None, 1, 2]`、
+  `d.update()` 段错误（现为空操作）、`len(5)` 打 0、`len(None)` 段错误、
+  错种类接收者段错误、`s.find(1)` 段错误、重复关键字静默取最后一个；
+  dynsem 转来的两条（动态接收者上的 raw-ABI 方法、None 上调方法）与
+  `_emit_dyn_method_call` 里的 `str(ret_ty)` 孪生陷阱一并修。新测试
+  `tests/test_call_arity.py`（347，旧代码 206 红）；电池 +28 个
+  `call/*` 探针。前缀 505,580 B。**仍开着**：`x: object = "b";
+  "abc"[x]` 打 b；动态接收者上的 `strip` 被编译期拒绝；ir2c 的
+  `s.find("a", "b")`（clang 报错）与 `s.find("a", 1.5)`（打 -1）——
+  两条探针因此暂不入电池；Rust 神谕对带 start/end 的 find/startswith
+  与多数动态容器方法形状 bail；`set.pop`/`set.clear` 不支持；解释器的
+  实数量文案自成一套（`list.append() expected 1 arguments, got 2`）。
+  电池基线：+6 条 parity（动态接收者上的 str 方法：py 走方法表 shim，
+  rs 的 str 族自己发 gate；`"-".join` 分隔符临时值 py 释放、rs 未移植
+  P9 追踪）+1 条 panicmsg（ir2c 的 list.index 未命中文案）+7 条**临时**
+  ir2c 条目（`call/find_int_needle` 等，C 后端重写落地后变 STALE）。
 - [x] **动态→typed 列表交接的误编译（2026-12-06，miscompile 代理）**：
   `pylist_to_rawlist` 对每个元素读 payload 的第一个字——实例盒的 payload
   是 `{class_id, instance}` 单元，于是被调方拿到 class id、把 1 当记录
