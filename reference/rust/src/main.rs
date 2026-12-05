@@ -2730,6 +2730,9 @@ const BUILTIN_GLOBALS: &[&str] = &[
     "max", "abs", "input", "enumerate", "isinstance", "read_stdin",
     "read_file", "ord", "chr", "repr", "tuple", "list", "dict", "set",
     "type", "sorted", "zip", "map", "sum", "any", "all",
+    // the python front end's _BUILTIN_NAMES, complete: a nested function
+    // referencing one of these is no capture
+    "getattr", "setattr", "hasattr", "bytes", "bytearray", "id",
 ];
 
 fn hoist_module(modv: &Val) -> Val {
@@ -2740,12 +2743,15 @@ fn hoist_module(modv: &Val) -> Val {
     for st in &stmts {
         if st.is_node() {
             let h = st.head();
-            if h == "func_def" || h == "class_def"
-                || h == "assign" || h == "ann_assign" {
+            if h == "func_def" || h == "class_def" {
                 global_names.push(st.get(1).as_str());
             }
         }
     }
+    // every name the module binds is a global, whatever statement binds
+    // it - a loop target or a match capture read by a nested function is
+    // no capture
+    hoist_collect_bound(&modv.get(1), &mut global_names);
 
     // mangled names used anywhere in the module: hoisted functions
     // share the module's name space

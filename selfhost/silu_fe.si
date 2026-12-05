@@ -2533,7 +2533,7 @@ def hoist_def(func_def: object, cls_name: str, is_method: bool, global_names: li
 
 def hoist_module(mod: object) -> object:
     stmts = dyn_get(mod, 1)
-    global_names: list[str] = ["len", "range", "str", "int", "float", "bool", "print", "fmt", "min", "max", "abs", "input", "enumerate", "isinstance", "read_stdin", "read_file", "ord", "chr", "repr", "tuple", "list", "dict", "set", "type", "sorted", "zip", "map", "sum", "any", "all"]
+    global_names: list[str] = ["len", "range", "str", "int", "float", "bool", "print", "fmt", "min", "max", "abs", "input", "enumerate", "isinstance", "read_stdin", "read_file", "ord", "chr", "repr", "tuple", "list", "dict", "set", "type", "sorted", "zip", "map", "sum", "any", "all", "getattr", "setattr", "hasattr", "bytes", "bytearray", "id"]
 
     for i, st in enumerate(stmts):
         if hoist_is_node(st):
@@ -2548,6 +2548,15 @@ def hoist_module(mod: object) -> object:
                 tgt = dyn_get(st, 1)
                 if isinstance(tgt, str):
                     global_names.append(tgt)
+    # every name the module binds is a global, whatever statement binds
+    # it - a loop target or a match capture read by a nested function is
+    # no capture (mirrors nested_hoist.hoist_module). Untyped on purpose:
+    # the collector appends through an object parameter
+    module_bound = []
+    hoist_collect_bound(stmts, module_bound)
+    for bi, bn in enumerate(module_bound):
+        if not hg_in_list(global_names, bn):
+            global_names.append(str(bn))
 
     # mangled names used anywhere in the module: hoisted functions
     # share the module's name space

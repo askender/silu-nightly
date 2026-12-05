@@ -305,3 +305,29 @@ def test_a_class_inside_a_function_names_the_reason():
     )
     assert ir is None
     assert "class 'C' is defined inside a function" in err
+
+
+@pytest.mark.parametrize("source,name", [
+    ("for i in range(3):\n    pass\ndef f() -> int:\n"
+     "    def g() -> int:\n        return i\n    return g()\nprint(f(), i)\n",
+     "i"),
+    ("def f() -> int:\n    def g() -> int:\n        return a + b\n"
+     "    return g()\na, b = 10, 20\nprint(f(), a, b)\n", "a"),
+    ("def f() -> int:\n    def g() -> int:\n        return y\n"
+     "    return g()\nif True:\n    y = 7\nprint(f(), y)\n", "y"),
+    ("def f() -> int:\n    def g() -> int:\n        return z\n"
+     "    return g()\nwhile True:\n    z = 9\n    break\nprint(f(), z)\n",
+     "z"),
+    ("def f() -> int:\n    def g() -> int:\n        return w\n"
+     "    return g()\nmatch 1:\n    case w if w > 0:\n        pass\n"
+     "    case _:\n        w = 0\nprint(f(), w)\n", "w"),
+], ids=["loop-target", "tuple-assignment", "if-branch", "while-body",
+        "match-capture"])
+def test_every_name_the_module_binds_is_a_global(source, name):
+    # only plain assignments were collected: `for i in ...` at module
+    # level made a nested function's `i` a "capture"
+    ir, err = _ir(source)
+    assert ir is not None, err
+    g = _funcs(ir)["f__g"]
+    assert ["name", name] in _nodes(g, "name")
+    assert _nodes(g, "funcref") == []

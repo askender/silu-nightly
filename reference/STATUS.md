@@ -1730,10 +1730,13 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   是 rs 神谕既有 bail：bool/set/`list[int]` 注解局部量、对象 for
   目标、enumerate、函数内 pass）。**rs 神谕仍 bail 的形状**：带嵌套
   函数的方法（`method base type`）、funcref 表达式、bool/set 局部量、
-  函数内 pass。**待办**：三个前端的内建名表不一致（Python
-  `_BUILTIN_NAMES` 34 项，孪生 29 项——嵌套函数引用 `getattr` 等
-  时 Python 接受、孪生报 captures）；主树 6ca462c/19b9d16 没有全量
-  pytest 结论（那次后台 gates 在会话中断时被终止）。
+  函数内 pass。两个孪生的内建名表已补齐到与 Python `_BUILTIN_NAMES`
+  相同的 36 项（缺 `getattr/setattr/hasattr/bytes/bytearray/id`：
+  嵌套函数引用它们时孪生误报 captures）；模块级 for 目标/元组赋值/
+  分支内赋值/match 捕获现在都算全局（此前嵌套函数读它们被三个前端
+  一致误报 captures；ir2c 对"函数读模块级循环变量"仍是既有 REJECT
+  `name 'i' is not defined`，rs 神谕对模块级 for/元组赋值/match bail）；主树 6ca462c/19b9d16 没有
+  全量 pytest 结论（那次后台 gates 在会话中断时被终止）。
 - [x] **wasm 层接进本地门禁（2026-12-05）**：push 触发的 CI 只跑
   `fast`，wasm 作业只在 schedule / dispatch / tag 时跑——"本地全绿 +
   CI wasm 红"出现过两次。新增 `tools/wasm_gates.sh`（CI wasm 作业的

@@ -49,6 +49,23 @@ load a list header where the int is (the generated program
 segfaulted; the python and self-hosted planes were right). The module
 registries are saved at function entry and restored at its exit.
 
+Every name the module binds is a global for the hoist's capture check.
+The module's global names were collected from plain assignments and
+def/class statements only, so a loop target, a tuple assignment, an
+assignment inside a module-level if or while, or a match capture was
+not one: a nested function reading such a name was refused as a
+capture in all three front ends (a valid program rejected). The
+module's bindings are collected with the same collector the function
+scopes use. wasm/test_compile.mjs compiles selfhost/nested_scope.si
+in its default list (31/31 byte-identical).
+
+The self-hosted and Rust front ends know the same builtins as the
+python front end when they check a nested function for captures: their
+tables lacked getattr, setattr, hasattr, bytes, bytearray and id, so a
+nested function referencing one of those was a "capture" there and
+plain IR here. The three tables are identical now (36 names); the
+converters refuse those calls alike.
+
 tests/test_scope_audit.py follows the shared scope-entry helper again:
 eb4ea95 moved the drop of rebound names into
 _forget_module_bindings and left the source-level audit looking for it

@@ -24,7 +24,7 @@ if (files.length === 0) {
     .filter((f) => f.endsWith(".si"))
     .map((f) => "benchmarks/" + f);
   for (const f of ["calc.si", "strbuf_probe.si", "utf8_probe.si",
-                   "ir_interp.si", "silu_fe.si"]) {
+                   "ir_interp.si", "silu_fe.si", "nested_scope.si"]) {
     if (existsSync(REPO + "selfhost/" + f)) files.push("selfhost/" + f);
   }
 }

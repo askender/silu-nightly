@@ -120,7 +120,16 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   模块级名字注册表（`ModuleNames`），7 个 CRASH 形状转为 MATCH；
   ④ 修主树 HEAD 的红测试 `test_generators_drop_rebound_inherited_entries`
   （eb4ea95 把弹出逻辑收进 `_forget_module_bindings` 后源码级审计没
-  跟上，红到 19b9d16）。**教训**：(a) "同名即同一个"的扁平改名表在
+  跟上，红到 19b9d16）；⑤ 两个孪生的内建名表补齐到与 Python
+  `_BUILTIN_NAMES` 相同的 36 项——缺 `getattr/setattr/hasattr/bytes/
+  bytearray/id`，嵌套函数引用它们时孪生误报 captures、Python 前端
+  放行（三前端分歧；转换器两侧对这类调用都响亮拒绝）；wasm 编译
+  门禁（`wasm/test_compile.mjs`）的默认清单加入 `nested_scope.si`
+  （31/31 逐字节）；⑥ 模块级绑定名取全：提升 pass 的 `global_names` 原来
+  只收 `assign/ann_assign` 与 def/class，模块级 **for 目标、元组赋值、
+  if/while 体内赋值、match 捕获**不算全局 → 嵌套函数读它们时三个前端
+  一致误报 captures（合法程序被拒）；现在用同一个绑定名收集器
+  （`_collect_assigned_names` / `hoist_collect_bound`）取模块全部绑定。**教训**：(a) "同名即同一个"的扁平改名表在
   有任何嵌套结构时都会撞——改名必须带词法作用域；(b) 判"是不是捕获"
   看的是外层链有没有绑定，不能看模块里有没有同名全局；(c) 神谕里
   凡是"函数内也往模块表里 push"的注册表都要在函数边界恢复——

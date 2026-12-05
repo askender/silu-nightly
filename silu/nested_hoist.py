@@ -293,8 +293,11 @@ def hoist_module(module):
     for stmt in module[1]:
         if _is_node(stmt) and stmt[0] in ("func_def", "class_def"):
             global_names.add(stmt[1])
-        elif _is_node(stmt) and stmt[0] in ("assign", "ann_assign") and isinstance(stmt[1], str):
-            global_names.add(stmt[1])
+    # every name the module binds is a global, whatever statement binds
+    # it - a loop target or a match capture read by a nested function is
+    # no capture (only plain assignments were collected, so `for i in
+    # ...` at module level made a nested function's `i` a "capture")
+    _collect_assigned_names(module[1], global_names)
 
     taken = set()
     out = []

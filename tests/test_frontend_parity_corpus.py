@@ -9,6 +9,9 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
+
+import pytest
 
 from tests import REPO, ensure_fe_binary
 
@@ -68,8 +71,6 @@ def test_non_finite_float_literal_rejected_by_every_front_end():
     rust = os.path.join(REPO, "reference", "rust", "target", "debug",
                         "silu-fe")
     if os.path.exists(rust):
-        import tempfile
-
         with tempfile.NamedTemporaryFile(suffix=".si", delete=False) as h:
             h.write(src)
             path = h.name
@@ -90,6 +91,78 @@ def test_non_finite_float_literal_rejected_by_every_front_end():
                               capture_output=True, timeout=120)
     assert monolith.returncode != 0
     assert b"float literal out of range" in monolith.stdout + monolith.stderr
+
+
+def _assert_front_ends_agree(text, label):
+    """The python, self-hosted and Rust front ends hand over the same IR
+    (and all three accept the program)."""
+    fe = ensure_fe_binary()
+    rust = os.path.join(REPO, "reference", "rust", "target", "debug",
+                        "silu-fe")
+    ref = subprocess.run(
+        [sys.executable, "-m", "silu", "ir", "--source", text,
+         "--format", "json"], capture_output=True, text=True,
+        cwd=REPO, timeout=120,
+    )
+    assert ref.returncode == 0, (label, ref.stderr)
+    got = subprocess.run([fe], input=text, capture_output=True, text=True,
+                         cwd=REPO, timeout=120)
+    assert got.returncode == 0, (label, got.stdout + got.stderr)
+    assert json.loads(got.stdout) == json.loads(ref.stdout), label
+    if os.path.exists(rust):
+        with tempfile.NamedTemporaryFile(suffix=".si", delete=False) as h:
+            h.write(text.encode())
+            path = h.name
+        try:
+            rs = subprocess.run([rust, path], capture_output=True,
+                                timeout=120)
+        finally:
+            os.unlink(path)
+        assert rs.returncode == 0, (label, rs.stderr)
+        assert json.loads(rs.stdout) == json.loads(ref.stdout), label
+
+
+def test_nested_function_builtins_agree_across_front_ends():
+    """A nested function may reference a builtin: the hoist pass keeps a
+    table of their names, and the two twins were missing the six the
+    python front end has (getattr, setattr, hasattr, bytes, bytearray,
+    id) - a nested function using one was a "capture" there and plain IR
+    here. The converters refuse these calls alike; the front ends must
+    hand them the same IR."""
+    for name in ("getattr", "setattr", "hasattr", "bytes", "bytearray",
+                 "id"):
+        _assert_front_ends_agree(
+            "o = 5\n"
+            "def outer() -> int:\n"
+            "    def inner() -> int:\n"
+            "        return id(o) - id(o)\n"
+            "    return inner() + len(%s(o))\n"
+            "print(outer())\n" % name,
+            name,
+        )
+
+
+@pytest.mark.parametrize("binding,name", [
+    ("for i in range(3):\n    pass\n", "i"),
+    ("a, b = 10, 20\n", "a"),
+    ("if True:\n    y = 7\n", "y"),
+    ("while True:\n    z = 9\n    break\n", "z"),
+    ("match 1:\n    case w if w > 0:\n        pass\n    case _:\n"
+     "        w = 0\n", "w"),
+], ids=["loop-target", "tuple-assignment", "if-branch", "while-body",
+        "match-capture"])
+def test_every_name_the_module_binds_is_a_global(binding, name):
+    """A nested function reading a name the MODULE binds by a loop
+    target, a tuple assignment, a branch or a match capture reads a
+    global. The hoist pass collected plain assignments only and reported
+    a capture - in all three front ends alike."""
+    _assert_front_ends_agree(
+        "def f() -> int:\n"
+        "    def g() -> int:\n"
+        "        return %s\n"
+        "    return g()\n" % name + binding + "print(f(), %s)\n" % name,
+        binding.splitlines()[0],
+    )
 
 
 def test_converter_json_parser_bails_on_unknown_token():
