@@ -5,6 +5,33 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+The interpreter refuses what the compiled planes refuse, before the
+program runs. It had no visitor for try / with / async / yield / `*xs` /
+`**d`, and the base class's answer to a node without a visitor is to run
+its children: `x = 1; try: pass / except ValueError: x = 99 / print(x)`
+printed 99, `print(*xs)` printed `None`, `async def f(): ...` ran the
+body at the definition, `print([1, *xs])` printed `[1, None]`. Constructs
+it refused at run time (`del x`, `[a, b] = ...`) did so only after the
+statements before them had printed. `visit_Module` runs one table-driven
+pass over the expanded tree (imported modules included) and raises on the
+first offender in source order; a node without a visitor is refused
+instead of run. Three more differences against CPython are closed:
+- `"abc".upper` without a call crashed (`'Environment' object has no
+  attribute 'variables'`: a dead branch from b3854ad).
+- A suspended generator expression kept its scope swap in effect, so
+  `for v in g: n += v` bound `v` and `n` in the generator's scope and
+  lost both after the loop. The generator runs in an interpreter of its
+  own.
+- An augmented assignment evaluated the right-hand side before the
+  target, so in `xs[idx[0]] += f()` an `f` that reassigned `idx` wrote
+  through the new index. The compiled planes still evaluate the
+  right-hand side first (docs/python_differences.md §6).
+`tests/test_interpreter_correctness.py`: 89 tests, 77 red on the old code;
+CPython produces the expected output when the test runs. The differences
+document now lists try / with / async / yield / unpacking as refused on
+every plane; what stays wider in the interpreter is builtins and
+expressions (lambda, generator expressions, `sorted`, every str method).
+
 A single code point read out of a string (`c = s[0]`) is a block of a
 shared pool, and the compiled planes wrote into that block on two paths.
 Both gave wrong bytes on `siluc`, `pybuild`, `siluc1` and the Rust oracle

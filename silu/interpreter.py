@@ -7,7 +7,7 @@ Simplified interpreter that extends BaseASTProcessor for direct execution of Sil
 import ast
 import os
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .ast_processor import BaseASTProcessor
 
@@ -247,6 +247,159 @@ def _scope_bound_names(body) -> frozenset:
     return frozenset(names)
 
 
+# Syntax CPython's parser accepts that Silu has no semantics for, by
+# AST class. The compiled planes refuse every one of them before the
+# program runs. Keyed by class so one dict lookup classifies a node.
+_NOT_IN_SILU = {
+    ast.Try: "try/except/finally is not part of Silu",
+    ast.With: "'with' statements are not part of Silu",
+    ast.AsyncFunctionDef: "'async def' is not part of Silu",
+    ast.Global: "'global' statements are not part of Silu",
+    ast.Nonlocal: "'nonlocal' statements are not part of Silu",
+    ast.NamedExpr: "the walrus operator ':=' is not part of Silu",
+    ast.Yield: "'yield' is not part of Silu",
+    ast.YieldFrom: "'yield from' is not part of Silu",
+    ast.Await: "'await' is not part of Silu",
+    ast.Starred: "'*' unpacking is not part of Silu",
+    # syntax younger than the oldest CPython the package installs on
+    **{getattr(ast, kind): message for kind, message in (
+        ("TryStar", "try/except* is not part of Silu"),
+        ("TypeAlias", "'type' alias statements are not part of Silu"),
+    ) if hasattr(ast, kind)},
+}
+
+
+def _flat_names(target: ast.AST) -> bool:
+    """An assignment or for-loop target the interpreter binds: a name,
+    or a tuple of names (no nested tuple, no subscript, attribute)."""
+    return isinstance(target, ast.Name) or (
+        isinstance(target, ast.Tuple)
+        and all(isinstance(elt, ast.Name) for elt in target.elts)
+    )
+
+
+def _bindable(target: ast.AST) -> bool:
+    """A comprehension target the interpreter binds: a name, or a tuple
+    of bindable targets (nested tuples are fine here)."""
+    return isinstance(target, ast.Name) or (
+        isinstance(target, ast.Tuple)
+        and all(_bindable(elt) for elt in target.elts)
+    )
+
+
+def _refusal(node: ast.AST) -> Optional[Tuple[type, str]]:
+    """(error class, message) to raise on node, or None when node is
+    inside the Silu subset.
+
+    SyntaxError: syntax the language does not have. The interpreter has
+    no visitor for most of these, and the base class's answer to an
+    unvisited node is to run its children: `try: pass / except
+    ValueError: x = 99` executed the handler, `print(*xs)` printed
+    None, `async def f(): ...` ran the body at the definition site.
+    The shared rules (parameter defaults, while/else, global/nonlocal,
+    walrus, decorators) keep the wording of the parse choke point
+    (importer._reject_unsupported_subset), which checks the entry file
+    only - so it does not matter which of the two refuses. for/else is
+    the one choke-point rule not repeated here: the interpreter runs it
+    like CPython (tests/test_interpreter.py pins that), while the
+    while/else clause is silently dropped.
+
+    NotImplementedError / TypeError: syntax the interpreter knows but
+    supports in one shape only. Reaching any other shape raises this
+    same error, so no program containing it can run to the end.
+    """
+    message = _NOT_IN_SILU.get(type(node))
+    if message:
+        return SyntaxError, message
+    if isinstance(node, (ast.FunctionDef, ast.Lambda)):
+        a = node.args
+        if (a.defaults or [d for d in a.kw_defaults if d is not None]
+                or a.vararg or a.kwarg or a.kwonlyargs):
+            return SyntaxError, ("default parameter values are not part "
+                                 "of Silu (every parameter is required)")
+        if a.posonlyargs:
+            return SyntaxError, ("positional-only parameters ('/') are "
+                                 "not part of Silu")
+    if isinstance(node, ast.ClassDef) and node.decorator_list:
+        first = node.decorator_list[0]
+        if isinstance(first, ast.Name) and first.id == "export":
+            return SyntaxError, "@export must decorate a def"
+        return SyntaxError, "only @export is supported"
+    if isinstance(node, ast.FunctionDef) and node.decorator_list and any(
+            not (isinstance(d, ast.Name) and d.id == "export")
+            for d in node.decorator_list):
+        return SyntaxError, "only @export is supported"
+    if isinstance(node, ast.For) and not _flat_names(node.target):
+        if isinstance(node.target, ast.Tuple):
+            return NotImplementedError, (
+                "Only simple names are supported in tuple unpacking"
+            )
+        return NotImplementedError, (
+            "Only simple names are supported in for-loop targets"
+        )
+    if isinstance(node, ast.While) and node.orelse:
+        return SyntaxError, "'else' on a while loop is not part of Silu"
+    if isinstance(node, ast.Call) and any(
+            kw.arg is None for kw in node.keywords):
+        return SyntaxError, "'**' dictionary unpacking in a call is not part of Silu"
+    if isinstance(node, ast.Dict) and any(key is None for key in node.keys):
+        return SyntaxError, "'**' dictionary unpacking is not part of Silu"
+    if isinstance(node, ast.FormattedValue) and (
+            node.format_spec is not None or node.conversion != -1):
+        return NotImplementedError, "f-string format specs/conversions are not supported"
+    if isinstance(node, ast.Delete):
+        for target in node.targets:
+            if not isinstance(target, ast.Subscript):
+                return NotImplementedError, (
+                    f"Delete of {type(target).__name__} not supported"
+                )
+    if isinstance(node, ast.AnnAssign) and not isinstance(node.target, ast.Name):
+        return NotImplementedError, "Only simple variable annotation assignments supported"
+    if isinstance(node, ast.comprehension) and not _bindable(node.target):
+        return TypeError, "unsupported comprehension target"
+    if isinstance(node, ast.Assign):
+        for target in node.targets:
+            if isinstance(target, ast.Tuple) and not _flat_names(target):
+                return NotImplementedError, (
+                    "Only simple names are supported in tuple unpacking"
+                )
+            if not isinstance(target, (ast.Name, ast.Subscript, ast.Tuple,
+                                       ast.Attribute)):
+                return NotImplementedError, (
+                    f"Assignment to {type(target).__name__} not supported"
+                )
+    return None
+
+
+def _reject_outside_subset(tree: ast.AST) -> None:
+    """Refuse every construct the program can never run past, before
+    the first statement executes, naming the first one in source order.
+
+    The compiled planes reject all of these up front. The interpreter
+    used to run the SyntaxError ones as if the construct were not
+    there, and reached the others only after printing whatever came
+    before them. The walk covers the expanded tree, imported modules
+    included.
+    """
+    offenders = []
+    for node in ast.walk(tree):
+        refusal = _refusal(node)
+        if refusal is None:
+            continue
+        # ast.comprehension carries no position; its target does
+        line = getattr(node, "lineno", None) or node.target.lineno
+        offenders.append((line, *refusal))
+    if offenders:
+        # on one line, syntax the language lacks outranks a shape
+        # restriction: `a, *rest = xs` is '*' unpacking, not a tuple
+        # unpacking problem
+        line, error, message = min(
+            offenders,
+            key=lambda offender: (offender[0], offender[1] is not SyntaxError),
+        )
+        raise error(f"{message} (line {line})")
+
+
 class Environment:
     """Manages variable and function storage with built-in functions."""
 
@@ -445,6 +598,33 @@ class SiluInterpreter(BaseASTProcessor):
     def __init__(self, env: Optional[Environment] = None):
         self.env = env if env is not None else Environment()
 
+    # ================== Program Entry ==================
+
+    def visit_Module(self, node: ast.Module) -> Any:
+        """Run the program - after the whole tree, imported modules
+        included, passed the subset check."""
+        _reject_outside_subset(node)
+        return super().visit_Module(node)
+
+    def generic_visit(self, node) -> None:
+        """A node without a visitor is not part of Silu. The base class
+        would run its children; visit_Module's pre-check names the
+        construct with its line before anything runs, and this is the
+        same refusal for a subtree handed to visit() directly."""
+        raise NotImplementedError(
+            f"{type(node).__name__} is not part of Silu"
+        )
+
+    # the two statements that carry no code; generic_visit refuses
+    # every other unvisited node
+    def visit_Pass(self, node) -> Any:
+        return None
+
+    def visit_Import(self, node) -> Any:
+        """`import os` resolving to no .si file: inert on every plane
+        (the use site fails on the undefined name)."""
+        return None
+
     # ================== Abstract Method Implementations ==================
 
     def process_assign(self, target: str, value: Any) -> None:
@@ -475,34 +655,56 @@ class SiluInterpreter(BaseASTProcessor):
         for target, val in zip(targets, values):
             self.env.set(target, val)
 
+    def _aug_load(self, target: Any) -> Any:
+        """Current value of an augmented-assignment target: a variable
+        name, an (object, key) pair for obj[key], or the
+        ("attribute", object, name) triple for obj.attr."""
+        if isinstance(target, str):
+            return self.env.get(target)
+        if isinstance(target, tuple) and len(target) == 2:
+            return target[0][target[1]]
+        if (isinstance(target, tuple) and len(target) == 3
+                and target[0] == "attribute"):
+            return self.process_attribute(target[1], target[2])
+        raise NotImplementedError(
+            f"Unsupported augmented assignment target: {target}"
+        )
+
+    def _aug_store(self, target: Any, value: Any) -> None:
+        """Store the result of an augmented assignment into its target."""
+        if isinstance(target, str):
+            self.env.set(target, value)
+        elif isinstance(target, tuple) and len(target) == 2:
+            self.process_subscript_assign(target[0], target[1], value)
+        else:
+            self.process_attribute_assign(target[1], target[2], value)
+
     def process_aug_assign(self, target: Any, op: str, value: Any) -> None:
         """Process augmented assignment operations (+=, -=, etc.)."""
-        if isinstance(target, str):
-            # Simple variable augmented assignment: x += value
-            # target is variable name string (for interpreter)
-            current_value = self.env.get(target)
-            new_value = self.process_operation(op, current_value, value)
-            self.env.set(target, new_value)
-        elif isinstance(target, tuple) and len(target) == 2:
-            # Subscript augmented assignment: obj[key] += value
-            obj, key = target
-            current_value = obj[key]
-            new_value = self.process_operation(op, current_value, value)
-            self.process_subscript_assign(obj, key, new_value)
-        elif (
-            isinstance(target, tuple)
-            and len(target) == 3
-            and target[0] == "attribute"
-        ):
-            # Attribute augmented assignment: obj.attr += value
-            _, obj, attr = target
-            current_value = self.process_attribute(obj, attr)
-            new_value = self.process_operation(op, current_value, value)
-            self.process_attribute_assign(obj, attr, new_value)
+        current_value = self._aug_load(target)
+        self._aug_store(target, self.process_operation(op, current_value, value))
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> Any:
+        """CPython evaluates the target first - the object, the index,
+        the current value - then the right-hand side, and stores last:
+        in `xs[i] += f()` the index is read before f() runs. The base
+        class evaluated the right-hand side first, so an f() that
+        reassigned the index wrote through the new one."""
+        target = node.target
+        if isinstance(target, ast.Name):
+            place = self.visit(target)
+        elif isinstance(target, ast.Subscript):
+            place = (self.visit(target.value), self.visit(target.slice))
+        elif isinstance(target, ast.Attribute):
+            place = ("attribute", self.visit(target.value), target.attr)
         else:
             raise NotImplementedError(
-                f"Unsupported augmented assignment target: {target}"
+                f"Augmented assignment to {type(target).__name__} not supported"
             )
+        op = self._get_operator(node.op)
+        current_value = self._aug_load(place)
+        value = self.visit(node.value)
+        self._aug_store(place, self.process_operation(op, current_value, value))
 
     def process_attribute_assign(self, obj: Any, attr: str, value: Any) -> None:
         """Handle attribute assignment (obj.attr = value)."""
@@ -905,10 +1107,6 @@ class SiluInterpreter(BaseASTProcessor):
 
     def process_attribute(self, obj: Any, attr: str) -> Any:
         """Process attribute access."""
-        # Handle string object (might be a class name)
-        if isinstance(obj, str) and obj in self.env.variables:
-            obj = self.env.get(obj)
-
         # Class instance: field read or bound method (self prepended)
         if isinstance(obj, SiluInstance):
             cls = obj.__silu_class__
@@ -1176,9 +1374,18 @@ class SiluInterpreter(BaseASTProcessor):
         return result
 
     def visit_GeneratorExp(self, node: ast.GeneratorExp) -> Any:
+        """A generator expression yields later, between the statements
+        around it, so its scope cannot be this interpreter's env slot
+        (the swap _comprehension_items makes for the eager
+        comprehensions): the swap stayed in effect while the generator
+        was suspended, and `for v in g: n += v` bound v and n in the
+        generator's scope - v was gone and n back at its old value
+        after the loop. The generator runs in an interpreter of its
+        own, whose env is the comprehension scope."""
+        scope = SiluInterpreter(env=Environment(self.env))
         return (
-            self.visit(node.elt)
-            for _ in self._comprehension_items(node.generators)
+            scope.visit(node.elt)
+            for _ in scope._iter_comprehension(node.generators, 0, 0)
         )
 
     def visit_JoinedStr(self, node: ast.JoinedStr) -> Any:

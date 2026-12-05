@@ -550,7 +550,7 @@
     },
     "flow/del_local_name/interpret": {
       "verdict": "REJECT",
-      "why": "loud: Runtime Error: Delete of Name not supported"
+      "why": "loud: Runtime Error: Delete of Name not supported (line 3)"
     },
     "flow/del_local_name/ir2c": {
       "verdict": "REJECT",
@@ -574,7 +574,7 @@
     },
     "flow/del_name_then_use/interpret": {
       "verdict": "REJECT",
-      "why": "loud: Runtime Error: Delete of Name not supported"
+      "why": "loud: Runtime Error: Delete of Name not supported (line 2)"
     },
     "flow/del_name_then_use/ir2c": {
       "verdict": "REJECT",
@@ -1046,7 +1046,7 @@
     },
     "misc/del_statement/interpret": {
       "verdict": "REJECT",
-      "why": "loud: Runtime Error: Delete of Name not supported"
+      "why": "loud: Runtime Error: Delete of Name not supported (line 3)"
     },
     "misc/del_statement/ir2c": {
       "verdict": "REJECT",

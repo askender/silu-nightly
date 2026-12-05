@@ -1718,6 +1718,33 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **解释器：执行前拒绝子集外构造 + 三处与 CPython 的分歧
+  （2026-12-05，子代理实现、主会话合并）**：根因是这些 AST 节点没有
+  visitor，基类对"没有 visitor 的节点"的默认行为是把子节点当普通语句
+  执行——`try: pass / except: x = 99` 打印 99、`print(*xs)` 打印
+  `None`、`async def` 在定义处执行函数体、`print([1, *xs])` 打印
+  `[1, None]`；`del x`、`[a, b] = ...` 这类运行期才拒的构造则先把前面
+  的语句打印完。修复：`visit_Module` 先对展开后的整棵树（含被导入
+  模块）跑一遍表驱动的 `_reject_outside_subset`，按源码顺序报第一个
+  违例；`generic_visit` 不再静默遍历。另修三处：①`"abc".upper`
+  不调用即崩（`self.env.variables` 死分支，b3854ad 引入）；
+  ②生成器表达式挂起期间环境交换一直生效，`for v in g: n += v` 把
+  `v`、`n` 绑进生成器作用域 → 生成器跑在自己的解释器实例里；
+  ③增强赋值基类先求右值，`xs[idx[0]] += f()` 里改 `idx` 的 `f` 写进
+  新下标 → 覆盖 `visit_AugAssign`：目标（对象、下标、当前值）→
+  右值 → 存储。`tests/test_interpreter_correctness.py` 89 例
+  （旧代码 77 红）。`docs/python_differences.md`：解释器接受面改写
+  （语法子集与编译平面一致，只在 lambda/生成器表达式/sorted/str
+  方法上更宽），§6 表格 try/with/async/yield/解包各行改为"执行前
+  响亮拒绝"，新增"编译平面增强赋值先求右值（待修）"一行。
+  **后续**：(a) 编译平面增强赋值先求右值（pybuild/siluc/siluc1
+  `[10, 25] [1]`，ir2c `[15, 20] [0]`，CPython `[15, 20] [1]`）；
+  (b) `importer.py`：被导入 `.si` 不过分号扫描、`_AliasRewriter`
+  不看作用域（`import text as p` 后 `def f(p)` 的参数被改名）；
+  (c) 待用户裁决：导入内联撞名、被导入模块的 `main()` 成入口、
+  单一形状类拒绝抛 `NotImplementedError`（CLI 显示 `Runtime Error`）
+  而非 `SyntaxError`（`test_tuple_unpacking.py` 钉住了异常类型）、
+  `for/else` 在被导入模块里解释器照 CPython 执行而编译平面拒绝。
 - [x] **字符池污染 + 复用缓冲的陈旧码点偏移缓存（2026-12-05）**：
   `c = s[0]` 存进 str 槽的是共享单码点池块（`cap < 0`），两条运行时
   路径曾原地改写它，`siluc`/`pybuild`/`siluc1`/rust 四个编译平面同错
