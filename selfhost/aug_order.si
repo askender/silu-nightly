@@ -1,0 +1,36 @@
+# An augmented assignment evaluates its target first - the object, the
+# index, the current value - then the right-hand side, and stores last
+# (CPython's order). The index and the value each record that they ran;
+# an out-of-range index raises before the value is evaluated.
+def key(log: list) -> int:
+    log.append(1)
+    return 0
+
+def val(log: list) -> int:
+    log.append(2)
+    return 5
+
+def elem(n: int) -> int:
+    acc = []
+    i: int = 0
+    while i < n:
+        acc.append(i * 10)
+        i += 1
+    return acc[n - 1]
+
+xs = [10, 20]
+log = []
+xs[key(log)] += val(log)
+print(xs[0], xs[1], len(log), log[0], log[1])
+
+li: list[int] = [1, 2]
+i = 0
+li[i] += 3
+li[i] *= 2
+print(li[0], li[1])
+
+pos: list[int] = [0]
+pos[0] += 1
+print(pos[0])
+
+print(elem(3))

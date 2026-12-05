@@ -64,10 +64,10 @@ tools/gates.sh                               # 全门禁一条命令：ruff + IR
 tools/gates.sh --no-pytest                   # 只跑平面门禁（秒~分钟级）
 python3 tools/regen_rust_prefix.py            # 改运行时发射器后重生成 rs 前缀快照（--check 只校验）
 export PATH="$HOME/.cargo/bin:$PATH"        # cargo 常不在默认 PATH
-$PY312 reference/diff_harness.py ir fe rustfe    # 前端 IR 平面，33/33
-$PY312 reference/diff_harness.py ir fe pyir      # 自举前端 vs Python 前端，33/33
-$PY312 reference/diff_harness.py ll conv rustconv # 完整 .ll 平面，32/32
-$PY312 reference/diff_harness.py ll conv pyll     # 自举转换器 vs Python 转换器，32/32
+$PY312 reference/diff_harness.py ir fe rustfe    # 前端 IR 平面，34/34
+$PY312 reference/diff_harness.py ir fe pyir      # 自举前端 vs Python 前端，34/34
+$PY312 reference/diff_harness.py ll conv rustconv # 完整 .ll 平面，33/33
+$PY312 reference/diff_harness.py ll conv pyll     # 自举转换器 vs Python 转换器，33/33
 $PY312 -m pytest tests/test_asan_runtime.py -q   # 内存安全门禁（真 ASan，约 1 分钟）
 $PY312 -m pytest tests/test_asan_compiler.py -q  # 编译器自身跑真 ASan（慢层，约 3 分钟）
 $PY312 tools/probe_battery.py                 # 探针电池：265 个真 Python 程序 × 6 平面对拍
@@ -90,7 +90,7 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
 
 ## 当前状态锚点（2026-12-05 核对）
 
-- **字符池 + 解释器 + C 驱动（2026-12-05，STATUS §四 前三条）**：
+- **字符池 + 解释器 + C 驱动 + 增强赋值顺序（2026-12-05，STATUS §四 前四条）**：
   ①**单码点池块永不写**（db3a0a6）：`c = s[0]; c += "x"` 把共享池块
   原地改写，此后每个 `"x"` 都成 `"cx"`（四个编译平面同错）→
   `rawstr_append` 写时复制并**返回有效缓冲**、两个窄窗发射点存回
@@ -103,13 +103,18 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   `"abc".upper` 取属性即崩、生成器表达式作用域泄漏、增强赋值求值顺序。
   ③**C 驱动真 ASan 六项**：daemon 回复 1 字节堆越界写、无界栈缓冲、
   缓存文件负长度、`select` EINTR 被当超时、socket 路径截断、缓存键漏
-  导入模块。**教训**：(a) 探针电池曾用严格 UTF-8 解码平面输出，非法
-  字节让门禁崩溃而不是报 DIFF（已改）；(b) 含 Silu 记录类的探针
+  导入模块。④**增强赋值目标在前**：编译平面先求右值
+  （`xs[idx[0]] += f()` 得 `[10, 25]`）→ 五个下标臂与 rs 镜像同序，
+  新钉板 `selfhost/aug_order.si`（ir 34/34、ll 33/33）；连带修 rs
+  神谕两处错误字节（动态列表 aug SIGSEGV、`-> int` 函数返回装箱值
+  产出非法 IR）。**教训**：(a) 探针电池曾用严格 UTF-8 解码平面输出，
+  非法字节让门禁崩溃而不是报 DIFF（已改）；(b) 含 Silu 记录类的探针
   CPython 不是参照，用 `tools/pycompat.py` 或解释器；(c)
   `~/.cache/silu-selfhost` 全局缓存按 mtime 判新旧且所有 worktree
   共用——在旧 worktree 里跑 `test_pipeline_fixed_point` 会拿别的新树
-  产物来比而假红；(d) 增强赋值的求值顺序在编译平面仍与 CPython 不同
-  （先求右值，待修）。
+  产物来比而假红；(d) "修前变红"要在**同一棵树的新解释器 + 旧转换器**
+  上做（旧 work树里解释器也是旧的，两边同错会假绿）；(e) 语义门禁里
+  新增的钉会进探针电池——ir2c 还错的形状先别钉，否则电池红。
 - **打磨轮全清单收口（2026-12-04，STATUS §3.39 / §四）**：v1.25.0 是
   最新已发 tag；main 领先 v1.25.0（是否发新 tag 由用户裁决）。
   **电池二轮 P1 清单 ①–⑪ + 同名二次 ann_assign + `dict[str,str].get(k)`
@@ -511,6 +516,12 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
 - **`rawstr_append` 对任意参数正确**：源字节可以落在目标自己的缓冲
   里（`s = s + s`），此时不 realloc 而是分配-拷贝，旧缓冲在追加拷贝
   完成之后才释放。调用方不需要再为自追加绕道 concat。
+- **增强赋值目标在前**：`obj[k] op= v` 的发射顺序固定为 obj → key →
+  当前值（含判界/缺键检查——越界、缺键在右值之前触发）→ 右值 →
+  运算 → 存储；`_conv_aug_assign` 的五个下标臂各自在当前值之后才转换
+  右值，rs 镜像同序（dict 臂在 `inttoptr`/`bitcast` 之后才求右值）。
+  新增下标目标种类别把右值提到前面（`xs[idx[0]] += f()` 曾写进新
+  下标）。钉板 `selfhost/aug_order.si`。
 - **单码点池块永不写**：`c = s[0]` 存进 str 槽的是共享池块
   （`cap < 0`）。`rawstr_append(i8* s, i8* data, i64 len) -> i8*` 对它
   拷贝出新块并**返回持有结果的缓冲**——`s = s + rhs` / `s += rhs`

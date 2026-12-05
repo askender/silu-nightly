@@ -668,3 +668,51 @@ def test_an_append_on_a_str_slot_keeps_the_buffer_it_answers(runtime_names):
         f"{stray}: rawstr_append answers the buffer that holds the result "
         "- the slot's own unless it held a pooled single character; a "
         "caller that keeps the loaded pointer loses the appended text")
+
+
+# --- augmented assignment order -----------------------------------------
+# `xs op= v` reads its target first - the object, the index, the current
+# value (so an out-of-range index raises at once) - then evaluates the
+# right-hand side, and stores last: CPython's order. The right-hand side
+# used to be converted before the target, so in `xs[idx[0]] += f()` an f
+# that reassigned idx wrote through the new index.
+
+AUG_ORDER_SHAPES = """\
+def key():
+    print("k")
+    return 0
+
+def val():
+    print("v")
+    return 1
+
+xs = [10, 20]
+xs[key()] += val()
+li: list[int] = [10, 20]
+li[key()] *= val()
+d = {"a": "x"}
+d["a"] += "y"
+"""
+
+
+def _user_calls(ll_text, runtime_names, fname):
+    """The user functions `fname` calls, in the order their calls appear
+    (a call spans one line in the emitted IR)."""
+    out = []
+    for name, blocks in _parse_functions(ll_text):
+        if name != fname:
+            continue
+        for _lbl, lines in blocks:
+            for ln in lines:
+                m = re.match(r'^\s+(?:%("[^"]+") = )?call [^ ]+ @"([^"(]+)"\(', ln)
+                if m and m.group(2) not in runtime_names:
+                    out.append(m.group(2))
+    return out
+
+
+def test_aug_assign_reads_the_target_before_the_right_hand_side(runtime_names):
+    calls = _user_calls(_user_ll(AUG_ORDER_SHAPES), runtime_names - {"main"},
+                        "main")
+    assert calls == ["key", "val", "key", "val"], (
+        f"{calls}: the right-hand side of an augmented assignment ran "
+        "before its target was read")

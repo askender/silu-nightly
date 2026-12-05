@@ -22,6 +22,7 @@ PROGRAMS = sorted(glob.glob(f"{REPO}/benchmarks/*.si")) + [
     f"{REPO}/selfhost/ir_interp.si",
     f"{REPO}/selfhost/float_edge.si",
     f"{REPO}/selfhost/comp_unpack.si",
+    f"{REPO}/selfhost/aug_order.si",
 ]
 
 # IEEE-754 boundary doubles: every special class plus seeded random bit

@@ -33,6 +33,9 @@ def _corpus():
         # comprehension tuple targets + the scope of a target that
         # shadows (three front ends parse it alike)
         os.path.join(REPO, "selfhost", "comp_unpack.si"),
+        # an augmented assignment reads its target before its right-hand
+        # side (index and value each record that they ran)
+        os.path.join(REPO, "selfhost", "aug_order.si"),
     ]
     return files
 
@@ -117,5 +120,5 @@ def test_frontend_corpus_parity():
     # concat_chain + the P9 char-pair pin + list_ops + pop_clear +
     # dict_ops + record_global + dict_local + str_methods + dict_str
     # ) + calc + ir_interp + silu_fe + flat converter + float_edge
-    # + comp_unpack
-    assert checked == 31
+    # + comp_unpack + aug_order
+    assert checked == 32

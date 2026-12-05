@@ -12825,6 +12825,15 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         # to an owned str variable is the one shape that never needs a
         # value here (the append arm streams it from its global), so
         # `s += "lit"` keeps its historical byte shape.
+        #
+        # CPython evaluates the target first - the object, the index and
+        # the current value, so an out-of-range index or a missing key
+        # raises BEFORE the right-hand side runs - then the right-hand
+        # side, and stores last. A subscript target therefore converts
+        # its right-hand side in its own arm, after the current value is
+        # read. It used to be converted first: in `xs[idx[0]] += f()` an
+        # f that reassigned idx wrote through the new index, and
+        # `xs[5] += f()` ran f before the IndexError.
         plain_target = (
             isinstance(target_node, list)
             and len(target_node) >= 2
@@ -12842,17 +12851,18 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             and rhs_node[0] == "const"
             and isinstance(rhs_node[1], str)
         )
-        if stream_literal:
+        subscript_target = (
+            isinstance(target_node, list)
+            and len(target_node) >= 3
+            and target_node[0] == "subscript"
+        )
+        if stream_literal or subscript_target:
             right_tv = None
         else:
             right_tv = self._convert_node(rhs_node)
 
         # subscript target: obj[i] <op>= value
-        if (
-            isinstance(target_node, list)
-            and len(target_node) >= 3
-            and target_node[0] == "subscript"
-        ):
+        if subscript_target:
             if (
                 isinstance(target_node[1], (list, tuple))
                 and len(target_node[1]) >= 2
@@ -12863,6 +12873,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             ):
                 slot = self._cursor_slot(target_node[1][1])
                 current = (I64, self.current_builder.load(slot))
+                right_tv = self._convert_node(rhs_node)
                 result = self._typed_binop(bin_op, current, right_tv)
                 coerced = self._coerce(result, I64)
                 self.current_builder.store(coerced[1], slot)
@@ -12879,6 +12890,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                         self.rawlist_str_get, [obj_tv[1], index]
                     ),
                 )
+                right_tv = self._convert_node(rhs_node)
                 result = self._typed_binop("+", current, right_tv) if bin_op == "+" else None
                 if result is None:
                     # unsupported op on strings: fallback via boxed
@@ -12910,6 +12922,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                         F64,
                         self.current_builder.bitcast(current[1], ir.DoubleType()),
                     )
+                right_tv = self._convert_node(rhs_node)
                 result = self._typed_binop(bin_op, current, right_tv)
                 coerced = self._coerce(result, elem_kind)
                 stored = coerced[1]
@@ -12947,6 +12960,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     )
                 else:
                     current_tv = (value_kind, current_bits)
+                right_tv = self._convert_node(rhs_node)
                 result = self._typed_binop(bin_op, current_tv, right_tv)
                 coerced = self._coerce(result, value_kind)
                 stored_bits = coerced[1]
@@ -12971,6 +12985,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             current_obj = self.current_builder.call(
                 self.pyobj_subscript, [obj, key]
             )
+            right_tv = self._convert_node(rhs_node)
             result = self._typed_binop(
                 bin_op, (OBJ, current_obj), right_tv
             )

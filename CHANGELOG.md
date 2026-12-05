@@ -5,6 +5,29 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+An augmented assignment reads its target before its right-hand side now,
+as CPython does. `xs op= v` evaluates the object, the index and the
+current value first - an out-of-range index or a missing key raises at
+once - then the right-hand side, and stores last. The compiled planes
+converted the right-hand side first: `xs[idx[0]] += f()` gave [10, 25]
+where CPython gives [15, 20] (an f that reassigned idx wrote through the
+new index), `xs[5] += f()` ran f before the IndexError, and
+`o()[k()] += v()` printed v before o and k. The five subscript arms of
+`_conv_aug_assign` (loop cursor, list[str], typed list, typed dict,
+boxed) convert the right-hand side after the current value; the Rust
+oracle mirrors the order on its attribute, dict and list arms. In the
+corpus only dict_str and nbody change (`d["k2"] += "!"`,
+`vx[j] += dx * ...`), by reordering alone.
+The new corpus file selfhost/aug_order.si pins the order on the three
+converter planes (ir 34/34, ll 33/33); tests/test_ir_invariants.py holds
+it on the IR and tests/test_typed_codegen.py against the interpreter on
+six shapes. The C backend (ir2c) still evaluates the right-hand side
+first. Found while probing the oracle and fixed with it: an augmented
+assignment on a dynamic list (`xs = [10, 20]; xs[k()] += v()`) read the
+pyobj box as a raw list header and segfaulted - the boxed arm is mirrored
+now - and an `-> int` function returning a boxed value (`return xs[n-1]`)
+returned a pointer from an i64 function, which clang rejects; it unboxes.
+
 The siluc C driver under a real AddressSanitizer: six defects in
 `tools/siluc_main.c`, each reproduced under ASan before the fix
 (`tests/test_siluc_driver_memory.py`: 12 tests, 10 red on the old code).

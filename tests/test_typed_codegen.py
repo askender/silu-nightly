@@ -1541,3 +1541,46 @@ def _run_interpreter(source: str) -> str:
         return result.stdout
     finally:
         os.unlink(path)
+
+
+class TestAugAssignOrder:
+    """An augmented assignment reads its target first - the object, the
+    index, the current value - then evaluates the right-hand side, and
+    stores last: CPython's order. The right-hand side used to come first,
+    so `xs[idx[0]] += f()` wrote through the index that an f reassigning
+    idx had just produced, and `xs[5] += f()` ran f before the
+    IndexError."""
+
+    SOURCE = (
+        # the value reassigns the index: the OLD index is written
+        "xs = [10, 20]\nidx = [0]\n"
+        "def f():\n    idx[0] = 1\n    return 5\n"
+        "xs[idx[0]] += f()\nprint(xs, idx)\n",
+        # object, index, value - in that order (a dynamic list)
+        "xs = [10, 20]\n"
+        "def o():\n    print('o')\n    return xs\n"
+        "def k():\n    print('k')\n    return 1\n"
+        "def v():\n    print('v')\n    return 1\n"
+        "o()[k()] += v()\nprint(xs)\n",
+        # the typed arms: list[int], list[float], list[str], dict[str, str]
+        "li: list[int] = [10, 20]\n"
+        "def k():\n    print('k')\n    return 0\n"
+        "def v():\n    print('v')\n    return 1\n"
+        "li[k()] += v()\nprint(li)\n",
+        "lf: list[float] = [1.5, 2.5]\n"
+        "def k():\n    print('k')\n    return 0\n"
+        "def v():\n    print('v')\n    return 0.25\n"
+        "lf[k()] += v()\nprint(lf)\n",
+        'words = ["a", "b"]\n'
+        "def k():\n    print('k')\n    return 1\n"
+        "def v():\n    print('v')\n    return 'z'\n"
+        "words[k()] += v()\nprint(words)\n",
+        "d = {'a': 'x'}\n"
+        "def k():\n    print('k')\n    return 'a'\n"
+        "def v():\n    print('v')\n    return 'y'\n"
+        "d[k()] += v()\nprint(d)\n",
+    )
+
+    def test_target_is_read_before_the_right_hand_side(self):
+        for source in self.SOURCE:
+            assert _run_main(_convert(source)) == _run_interpreter(source), source

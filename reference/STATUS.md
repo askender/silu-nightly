@@ -1718,6 +1718,35 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **增强赋值求值顺序对齐 CPython（2026-12-05）**：CPython 是
+  "目标（对象、下标、当前值）→ 右值 → 存储"；编译平面先转换右值：
+  `xs[idx[0]] += f()` 得 `[10, 25]`（CPython `[15, 20]`）、`xs[5] += f()`
+  先执行 f 再报 IndexError、`o()[k()] += v()` 打印顺序 v/o/k 颠倒
+  （pybuild/siluc/siluc1 同错，修前 7 个探针全红）。修复：
+  `_conv_aug_assign` 的五个下标臂（循环游标、list[str]、typed list、
+  typed dict、装箱）各自在当前值之后才转换右值；名字目标与 str 窄窗
+  不变。rs 镜像：attribute/dict/list 三个臂同序（dict 臂在
+  `inttoptr`/`bitcast` 之后才求右值）。语料只有 dict_str 与 nbody
+  变化（纯重排）。**新钉板 `selfhost/aug_order.si`**（ir 34/34、
+  ll 33/33；三处登记：diff_harness/test_frontend_parity_corpus/
+  test_llvmlite_text）。钉：`test_ir_invariants.py` 看用户函数调用序
+  （旧代码红）、`test_typed_codegen.py::TestAugAssignOrder` 六个形状
+  对解释器（旧转换器红）。**语义门禁的钉暂缓**：ir2c 仍先求右值，
+  进电池会红——等 ir2c 修好再补（p1/p4/p5/p6/p8/q* 探针在
+  `/tmp/augidx/aug/`，根因分析代理的报告在
+  `/Users/askender/aix1/silu-wt/analysis/`）。
+  **顺带修掉 rs 神谕两处错误字节**（探针时发现，修前主树同样错）：
+  ①动态列表上的增强赋值把 pyobj 盒子当裸列表头读 → SIGSEGV → 补
+  装箱臂（obj/key/`pyobj_subscript`/右值/`pyobj_add|sub|mul`/
+  `pyobj_subscript_set`，与自举输出逐字节一致）；②`-> int` 函数
+  `return xs[n - 1]`（装箱值）从 i64 函数返回指针 → clang 拒绝 →
+  `unbox_int`（与自举输出一致），其余返回类型装箱值一律 bail。
+  **新发现未修**：(a) rs 神谕作用域——函数内给与模块全局同名的名字
+  赋值时写进了全局（`xs = [1]; def f(): xs = [2, 3]; ...` 打印
+  `2 2`，CPython `2 1`；线索与修法草案在
+  `/Users/askender/aix1/silu-wt/leads/rust_shadow/`）；(b) ir2c：下标
+  表达式求值两次、list[str] 元素 `+=` 打印空串、局部列表 aug 后返回
+  元素产出坏 C（`silu-wt/ir2c_leads/` 第 3–5 条）。
 - [x] **C 驱动 `tools/siluc_main.c` 内存与健壮性六项（2026-12-05，子代理
   实现、主会话合并）**：真 ASan 下逐项先复现后修
   （`tests/test_siluc_driver_memory.py` 12 例，旧代码 10 红）：

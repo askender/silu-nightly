@@ -33,6 +33,7 @@ CORPUS_IR = [
     "selfhost/utf8_probe.si",
     "selfhost/float_edge.si",
     "selfhost/comp_unpack.si",
+    "selfhost/aug_order.si",
     "selfhost/ir_interp.si",
     "selfhost/silu_fe.si",
     "selfhost/typed_codegen_flat.si",

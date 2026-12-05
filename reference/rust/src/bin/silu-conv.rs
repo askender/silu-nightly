@@ -962,7 +962,9 @@ fn conv_aug_assign(b: &mut FnB, st: &Val,
             .map(|i| ((i * 8) as i64, fields[i].1.clone()))
             .unwrap_or_else(|| bail("field"));
         let fs = F_SLOTS.with(|f| f.borrow().clone());
-        let rhs = eval_expr(b, &rhs_e, slot_ref, slot_ref, &fs);
+        // CPython reads the target first (the object, the current
+        // value), evaluates the right-hand side after it, and stores
+        // last - on every target kind below
         let lv = b.nx();
         b.line(format!("  %\"{}\" = load i8*, i8** %\"{}\"", lv, bn));
         let gp = b.nx();
@@ -976,6 +978,7 @@ fn conv_aug_assign(b: &mut FnB, st: &Val,
         let ld = b.nx();
         b.line(format!(
             "  %\"{}\" = load {}, {}* %\"{}\"", ld, lty, lty, bc));
+        let rhs = eval_expr(b, &rhs_e, slot_ref, slot_ref, &fs);
         if fty == "float" {
             let r = to_f64(b, rhs);
             let instr = match op.as_str() {
@@ -1012,13 +1015,46 @@ fn conv_aug_assign(b: &mut FnB, st: &Val,
         return;
     }
     if st.get(1).head() == "subscript" {
-        // l[k] op= v: rhs first, then obj/key, checked slot, gep
+        // l[k] op= v: obj, key, the current value (checked), THEN the
+        // right-hand side, the op, the store - CPython's order
         let base = st.get(1).get(1);
         if base.head() != "name" { bail("aug subscript base"); }
         let n = base.get(1).str_of();
+        if PY_SLOTS.with(|t| t.borrow().iter().any(|f| f == &n)) {
+            // a boxed container (the py twin's generic arm): obj, key,
+            // the current value, the rhs, the op, the set. The typed
+            // arms below read a raw {len, cap, items} header - through
+            // a {tag, data} box that is a wild pointer (SIGSEGV on
+            // `xs = [10, 20]; xs[k()] += v()`)
+            let fs = F_SLOTS.with(|f| f.borrow().clone());
+            let ov = eval_expr(b, &base, slot_ref, slot_ref, &fs);
+            let obj = to_pyobj(b, ov);
+            let kv = eval_expr(b, &st.get(1).get(2), slot_ref, slot_ref, &fs);
+            let key = to_pyobj(b, kv);
+            let cur = b.nx();
+            b.line(format!(
+                "  %\"{}\" = call {{i32, i8*}}* @\"pyobj_subscript\"({{i32, i8*}}* {}, {{i32, i8*}}* {})",
+                cur, obj, key));
+            let rv = eval_expr(b, &rhs_e, slot_ref, slot_ref, &fs);
+            let rhs = to_pyobj(b, rv);
+            let opfn = match op.as_str() {
+                "+=" => "pyobj_add", "-=" => "pyobj_sub",
+                "*=" => "pyobj_mul", _ => bail("aug pyobj op"),
+            };
+            let res = b.nx();
+            b.line(format!(
+                "  %\"{}\" = call {{i32, i8*}}* @\"{}\"({{i32, i8*}}* %\"{}\", {{i32, i8*}}* {})",
+                res, opfn, cur, rhs));
+            b.silent();
+            b.line(format!(
+                "  call void @\"pyobj_subscript_set\"({{i32, i8*}}* {}, {{i32, i8*}}* {}, {{i32, i8*}}* %\"{}\")",
+                obj, key, res));
+            return;
+        }
         if DCT_SLOTS.with(|t| t.borrow().iter().any(|f| f == &n)) {
-            // d[k] op= v on a raw dict: rhs, then obj/key (key converted
-            // ONCE), get (KeyError on miss), checked op, set; the checked
+            // d[k] op= v on a raw dict: obj/key (key converted ONCE),
+            // get (KeyError on miss - before the rhs runs), rhs, checked
+            // op, set; the checked
             // view materializes for the get and again for the set. str
             // values concat (rhs coerced per domain, temp freed after the
             // concat) and the copy stores as a POINTER; int values ride
@@ -1027,7 +1063,6 @@ fn conv_aug_assign(b: &mut FnB, st: &Val,
             let val_ty = dct_val_ty(&n);
             let key_str = dct_key_ty(&n) == "str";
             let fs = F_SLOTS.with(|f| f.borrow().clone());
-            let rhs_tv = eval_expr(b, &rhs_e, slot_ref, slot_ref, &fs);
             let l = b.nx();
             b.line(format!("  %\"{}\" = load i8*, i8** {}", l, dct_slot(&n)));
             let kv = dict_key_convert(b, &st.get(1).get(2), key_str,
@@ -1043,6 +1078,9 @@ fn conv_aug_assign(b: &mut FnB, st: &Val,
                     "  %\"{}\" = call i64 @\"rawdict_get\"(i8* %\"{}\", i64 {})",
                     g, l, karg1));
             }
+            // the rhs is evaluated once the current value is in hand:
+            // str and float values are converted (inttoptr / bitcast)
+            // first, an int value is the get's bits themselves
             let stored: String;
             if val_ty == "str" {
                 if op.as_str() == "+=" {
@@ -1052,6 +1090,7 @@ fn conv_aug_assign(b: &mut FnB, st: &Val,
                 let cur = b.nx();
                 b.line(format!(
                     "  %\"{}\" = inttoptr i64 %\"{}\" to i8*", cur, g));
+                let rhs_tv = eval_expr(b, &rhs_e, slot_ref, slot_ref, &fs);
                 let rr: String;
                 let temp: Option<String>;
                 match &rhs_tv {
@@ -1094,13 +1133,14 @@ fn conv_aug_assign(b: &mut FnB, st: &Val,
                     // a raw-domain rhs bails in the py twin ("cannot
                     // coerce rawstr to i64", u32) and str *= int bails
                     // too (u31) - bail likewise
+                    let cur = b.nx();
+                    b.line(format!(
+                        "  %\"{}\" = inttoptr i64 %\"{}\" to i8*", cur, g));
+                    let rhs_tv = eval_expr(b, &rhs_e, slot_ref, slot_ref, &fs);
                     let robj = match &rhs_tv {
                         Typed::PStr(r) | Typed::Pyo(r) => r.clone(),
                         _ => bail("dict aug str op"),
                     };
-                    let cur = b.nx();
-                    b.line(format!(
-                        "  %\"{}\" = inttoptr i64 %\"{}\" to i8*", cur, g));
                     let cb = b.nx();
                     b.line(format!(
                         "  %\"{}\" = call {{i32, i8*}}* @\"rawstr_to_pystr\"(i8* %\"{}\")",
@@ -1124,10 +1164,11 @@ fn conv_aug_assign(b: &mut FnB, st: &Val,
                 // get bits -> bitcast current to double -> fop (no
                 // overflow checks on the float plane) -> bitcast store
                 // (v3/v6 probes)
-                let Typed::F64(r) = &rhs_tv else { bail("dict aug float rhs") };
                 let cur = b.nx();
                 b.line(format!(
                     "  %\"{}\" = bitcast i64 %\"{}\" to double", cur, g));
+                let rhs_tv = eval_expr(b, &rhs_e, slot_ref, slot_ref, &fs);
+                let Typed::F64(r) = &rhs_tv else { bail("dict aug float rhs") };
                 let instr = match op.as_str() {
                     "+=" => "fadd", "-=" => "fsub", "*=" => "fmul",
                     _ => bail("dict aug float op"),
@@ -1140,6 +1181,7 @@ fn conv_aug_assign(b: &mut FnB, st: &Val,
                     "  %\"{}\" = bitcast double %\"{}\" to i64", ib, res));
                 stored = format!("%\"{}\"", ib);
             } else {
+                let rhs_tv = eval_expr(b, &rhs_e, slot_ref, slot_ref, &fs);
                 let Typed::I64(r) = &rhs_tv else { bail("dict aug int rhs") };
                 let which = match op.as_str() {
                     "+=" => "+", "-=" => "-", "*=" => "*",
@@ -1166,12 +1208,11 @@ fn conv_aug_assign(b: &mut FnB, st: &Val,
         }
         let elem = lst_elem_ty(&n);
         let fs = F_SLOTS.with(|f| f.borrow().clone());
-        let rhs_v = eval_expr(b, &rhs_e, slot_ref, slot_ref, &fs);
         let l = b.nx();
         b.line(format!("  %\"{}\" = load i8*, i8** {}", l, lst_slot(&n)));
         let k = b.expr_i64_raw(&st.get(1).get(2), slot_ref);
-        // the read is what Python does first: an out-of-range index
-        // reports "list index out of range", not the assignment variant
+        // the read is what CPython does first: an out-of-range index
+        // reports "list index out of range" before the rhs runs
         let (dbc, sel) = b.list_slot(&format!("%\"{}\"", l), &k, "aug",
             "IndexError: list index out of range");
         let gep = b.nx();
@@ -1183,6 +1224,7 @@ fn conv_aug_assign(b: &mut FnB, st: &Val,
             let cur = b.nx();
             b.line(format!(
                 "  %\"{}\" = bitcast i64 %\"{}\" to double", cur, ld));
+            let rhs_v = eval_expr(b, &rhs_e, slot_ref, slot_ref, &fs);
             let r = to_f64(b, rhs_v);
             let instr = match op.as_str() {
                 "+=" => "fadd", "-=" => "fsub", "*=" => "fmul",
@@ -1198,6 +1240,7 @@ fn conv_aug_assign(b: &mut FnB, st: &Val,
             b.line(format!(
                 "  store i64 %\"{}\", i64* %\"{}\"", ib, gep));
         } else {
+            let rhs_v = eval_expr(b, &rhs_e, slot_ref, slot_ref, &fs);
             let Typed::I64(r) = rhs_v else { bail("aug int rhs") };
             let which = match op.as_str() {
                 "+=" => "+", "-=" => "-", "*=" => "*",
@@ -4161,10 +4204,29 @@ fn conv_block(b: &mut FnB, stmts: &[Val], loops: &mut Vec<String>) -> bool {
                     b.silent();
                     b.line(format!("  ret double {}", r));
                 } else if let Typed::Pyo(r) = &v {
-                    emit_return_str_drops(b, &locals);
-                    b.silent();
-                    b.line(format!(
-                        "  ret {{i32, i8*}}* {}", r));
+                    // a box is only a valid answer for a function that
+                    // returns one. An int-returning function unboxes
+                    // (`return xs[n - 1]` in an `-> int` function); the
+                    // pointer used to be returned from the i64 function
+                    // as is, which clang rejects
+                    let int_rty = !matches!(rty.as_str(),
+                        "none" | "pyobj" | "float" | "bool" | "str" | "json" | "buf")
+                        && !rty.starts_with("list:") && !rty.starts_with("inst:");
+                    if int_rty {
+                        let u = b.nx();
+                        b.line(format!(
+                            "  %\"{}\" = call i64 @\"unbox_int\"({{i32, i8*}}* {})",
+                            u, r));
+                        b.silent();
+                        b.line(format!("  ret i64 %\"{}\"", u));
+                    } else if rty == "pyobj" || rty == "none" {
+                        emit_return_str_drops(b, &locals);
+                        b.silent();
+                        b.line(format!(
+                            "  ret {{i32, i8*}}* {}", r));
+                    } else {
+                        bail(&format!("returning a boxed value from a {} function", rty));
+                    }
                 } else if rty == "pyobj" {
                     let r = to_pyobj_expr(b, &st.get(1), v);
                     emit_return_str_drops(b, &locals);
