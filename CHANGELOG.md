@@ -5,6 +5,50 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+The wasm backend answers CPython where it used to answer numbers. An
+audit of 581 small programs (silu_fe -> wasm_backend -> wat2wasm ->
+node) against CPython found 152 that printed something else with exit
+code 0 - `["a", "b"][1]` a pointer, `[1.5][0]` the float's bits,
+`xs + ys` the sum of two pointers, `""` and `[]` true, tuple
+assignment / del / print(end=) dropped - and 175 more that were
+refused loudly; the gates covered 18 examples and 16 benchmarks. Root
+cause: two parallel type inferencers (top_type for module level,
+expr_type inside functions) that defaulted to "int", with every
+consumer dispatching on that tag.
+
+selfhost/wasm_backend.si now has one type function and these rules.
+List and dict literals take their shape from their first element
+(li/ls/lf/lb; ds/dsi/dss/dsis/dsf/dsif) and an empty literal from the
+first value stored into it. Unannotated parameters and returns are
+inferred from the call sites to a fixpoint (conflicting evidence traps
+at the function's entry; a function without a value return answers
+None). Every consumer handles its kinds or traps: str/float/bool list
+elements as owned copies, print of each shape, membership by text,
+concat and repeat into a fresh list, equality by content, one shape
+per variable, no arithmetic on a str or container operand, no int into
+a str slot, no x / 0. `for i in range(...)` lowers to a counted loop
+(it had no callee and trapped), `continue` in a for loop runs the step
+(it never ended), `for` iterates a str, the for-target may be a module
+variable. Truthiness is by kind; and/or answer the operand that
+decided them when the operands share one kind. Evaluation order is
+CPython's (`c[k] = v` evaluates v first, `c[k] op= v` reads the
+current value before v). Tuple assignment, print(sep=, end=, flush=),
+slices with any step (four bugs in $str_slice4, one of them emitting
+invalid UTF-8), bare `return`, `x: int` without a value. Nothing is
+dropped silently any more: what the backend does not implement traps
+where it runs, as does a local read before anything bound it or a
+path that falls off the end of a function that returns a value.
+
+After, on the same 581 programs: 419 match, 153 are refused loudly, 6
+print another answer - the documented Silu-wide coercions and the i64
+model, as on the native planes. Ten new gate examples (range_loops,
+str_lists, empty_containers, inferred_params, truth_chains,
+str_slices, tuple_print, for_str, dict_shapes, none_values): backend
+gate 28/28, wat2wasm 53/53, corpus 16/16, compile 31/31, run 4 + 24
+loud; the playground lists them. The three gate scripts take
+WASM_BACKEND=<path>, so a second build can be tested without
+clobbering the shared binary.
+
 Six holes where a compiled program answered something other than
 CPython, moved together on the Python plane, the self-hosted twin, the
 Rust mirror and the interpreter (tests/test_dynamic_semantics.py, 334

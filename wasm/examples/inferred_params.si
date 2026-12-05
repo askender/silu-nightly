@@ -1,0 +1,32 @@
+# unannotated parameters and returns take their kind from the call sites
+def first(xs):
+    return xs[0]
+
+def total(xs):
+    n = 0
+    for x in xs:
+        n += x
+    return n
+
+def longest(words):
+    best = words[0]
+    for w in words:
+        if len(w) > len(best):
+            best = w
+    return best
+
+def halves(n):
+    out = []
+    for i in range(n):
+        out.append(i / 2)
+    return out
+
+def twice(x):
+    return x + x
+
+def echo(s):
+    return s + s
+
+print(first(["a", "b"]), total([1, 2, 3]), longest(["a", "ccc", "bb"]))
+print(halves(3))
+print(twice(21), echo("ab"))

@@ -10,6 +10,10 @@ import { readFileSync, readdirSync, writeFileSync, existsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { runWasm } from "./shim/host.mjs";
 
+// the native backend under test: WASM_BACKEND=<path> points the gate at
+// another build (a worktree's) without clobbering the shared binary
+const BACKEND = process.env.WASM_BACKEND || "/tmp/wasm_backend_native";
+
 const REPO = new URL("..", import.meta.url).pathname;
 const dec = new TextDecoder();
 const enc = new TextEncoder();
@@ -34,7 +38,7 @@ for (const f of files) {
     // front end: si -> IR JSON
     const json = execFileSync(REPO + "silu_fe", { input: src, maxBuffer: 1 << 26 });
     // backend: IR JSON -> WAT
-    const wat = execFileSync("/tmp/wasm_backend_native", { input: json, maxBuffer: 1 << 26 });
+    const wat = execFileSync(BACKEND, { input: json, maxBuffer: 1 << 26 });
     // wat -> wasm (memory64 is on by default in wabt >= 1.0.38)
     const watPath = "/tmp/l2_prog.wat";
     const wasmPath = "/tmp/l2_prog.wasm";
@@ -82,7 +86,7 @@ if (existsSync(webBackend)) {
     const json = execFileSync(REPO + "silu_fe", {
       input: readFileSync(REPO + "wasm/examples/dicts.si"), maxBuffer: 1 << 26,
     });
-    const nativeWat = execFileSync("/tmp/wasm_backend_native", { input: json, maxBuffer: 1 << 26 });
+    const nativeWat = execFileSync(BACKEND, { input: json, maxBuffer: 1 << 26 });
     const { done } = await runWasm({ wasmBytes: new Uint8Array(readFileSync(webBackend)), stdin: json });
     const r = await done;
     if (r.exitCode !== 0) {

@@ -1,0 +1,15 @@
+# the dict shapes from their literals; membership follows the key kind
+d = {1: 10, 2: 20}
+print(d[1], d[2], len(d), 1 in d, 3 in d, d.get(1), d.get(3, -1))
+names = {1: "one", 2: "two"}
+print(names[2], 2 in names, names.get(3, "?"))
+prices = {"a": 1.5, "b": 2.5}
+print(prices["a"], prices.get("c", 9.5), "b" in prices)
+sizes = {"s": 1, "m": 2}
+print(sizes, sizes.get("m"), sizes.get("x", 0))
+
+def scale(table, k):
+    table[k] = table[k] * 2
+    return table[k]
+
+print(scale(sizes, "m"), sizes)

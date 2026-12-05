@@ -95,6 +95,18 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
 
 ## 当前状态锚点（2026-12-06 核对）
 
+- **wasm 后端类型推断重做（2026-12-06，STATUS §四）**：581 个审计探针
+  在旧后端上 152 个静默错答案（根因：模块级/函数级两套类型推断都默认
+  落回 int）→ 一个类型函数、字面量按首元素定型、空字面量按首存定型、
+  未注解形参/返回值按调用点推断、消费点要么正确要么 trap；range、
+  `continue`、`for c in s`、按类型真值、`and/or` 取值、CPython 求值顺序、
+  元组赋值、`print(sep=/end=)`、带步长切片。修后 419 对 / 153 响亮 /
+  6 个是 Silu 全语言既定行为。门禁：后端 28/28（新增 10 例）、
+  wat2wasm 53/53、语料 16/16、编译 31/31。探针集 `/tmp/wasm_audit/`。
+  **改 `selfhost/wasm_backend.si` 后跑 `tools/wasm_gates.sh`**（重建
+  web 产物）；新示例放 `wasm/examples/` 自动进门禁与 playground，但
+  `wasm/test_run.mjs` 的 `INTERP_LOUD` 要手动加；三个门禁脚本接受
+  `WASM_BACKEND=<path>`。
 - **动态层语义六项（2026-12-06，STATUS §四）**：`{**a}` 族四前端拒绝；
   `x /= y` 让整型名字变 float；None 永不是 str（编译期
   `None cannot be used as str` / 运行期 `TypeError`，四编译平面同文案）；

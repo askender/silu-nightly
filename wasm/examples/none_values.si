@@ -1,0 +1,20 @@
+# None: printed as None, false in a condition, bound to names
+print(None)
+x = None
+print(x)
+if x:
+    print("set")
+else:
+    print("unset")
+print(not x)
+
+def bump(n):
+    n += 1
+
+print(bump(3))
+
+def label(n) -> None:
+    print("n =", n)
+
+label(7)
+print(label(1))

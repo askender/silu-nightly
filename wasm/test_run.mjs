@@ -47,7 +47,16 @@ const NATIVE_INTERP = "/tmp/ir_interp_native";
 // 0s - and even HANG on float consts - which is why these examples were
 // a skip list before). The full-feature run of the same examples lives
 // in the L2 backend gate (test_backend.mjs).
-const INTERP_LOUD = new Set(["wasm/examples/floats.si", "wasm/examples/lists.si", "wasm/examples/strings.si", "wasm/examples/dicts.si", "wasm/examples/float_ops.si", "wasm/examples/aug_sub.si", "wasm/examples/dicts_f.si", "wasm/examples/edge.si", "wasm/examples/dsbig.si", "wasm/examples/globals.si", "wasm/examples/strbuf_sem.si", "wasm/examples/stdin_demo.si", "wasm/examples/record_sem.si", "wasm/examples/and_or_nary.si"]);
+const INTERP_LOUD = new Set(["wasm/examples/floats.si", "wasm/examples/lists.si", "wasm/examples/strings.si", "wasm/examples/dicts.si", "wasm/examples/float_ops.si", "wasm/examples/aug_sub.si", "wasm/examples/dicts_f.si", "wasm/examples/edge.si", "wasm/examples/dsbig.si", "wasm/examples/globals.si", "wasm/examples/strbuf_sem.si", "wasm/examples/stdin_demo.si", "wasm/examples/record_sem.si", "wasm/examples/and_or_nary.si",
+  // the int-only ir_interp bails on these too: range loops, str lists,
+  // empty containers, inferred parameters, None, slices with a step,
+  // operand-valued chains, tuple assignment, for over a str, the dict
+  // shapes - all pinned against CPython by the L2 backend gate
+  "wasm/examples/range_loops.si", "wasm/examples/str_lists.si",
+  "wasm/examples/empty_containers.si", "wasm/examples/inferred_params.si",
+  "wasm/examples/truth_chains.si", "wasm/examples/str_slices.si",
+  "wasm/examples/tuple_print.si", "wasm/examples/for_str.si",
+  "wasm/examples/dict_shapes.si", "wasm/examples/none_values.si"]);
 
 const argv = process.argv.slice(2);
 const files = argv.length

@@ -1,0 +1,18 @@
+# truthiness by kind, and chains that answer one of their operands
+name = ""
+print(name or "anon")
+user = "ada"
+print(user or "anon")
+print(0 or 5, 1 and 2, 0 and 5, "" and "x", [1] and [2], [] or [9])
+print(not "", not "x", not [], not [0], not 0.0, not 1.5)
+
+s = "abc"
+n = 0
+while s and n < 3:
+    s = s[1:]
+    n += 1
+print(n, len(s))
+
+flags = [True, False, True]
+print(flags, flags[0], flags == [True, False, True])
+print([1 < 2, 2 < 1], True in flags, False in flags)

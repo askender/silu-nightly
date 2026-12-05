@@ -1,0 +1,23 @@
+# list[str] without annotations: the first element fixes the shape
+words = ["alpha", "be", "gamma"]
+print(words, len(words), words[1])
+print(words[0] + "!", "be" in words, "z" in words)
+print(words + ["delta"])
+print(words * 2 == words + words)
+print(words == ["alpha", "be", "gamma"], words != words)
+
+# a str element bound to a name is no longer the list's own
+w = words[0]
+w += "!"
+w = words[1]
+w = w + "?"
+print(words, w)
+
+words[0] = "Alpha"
+print(words[0], words)
+
+# an empty list takes its shape from the first append
+out = []
+for word in words:
+    out.append(word.upper())
+print(out, out == words)

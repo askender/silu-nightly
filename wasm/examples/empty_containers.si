@@ -1,0 +1,31 @@
+# [] and {} take their shape from the first value stored into them
+xs = []
+xs.append("a")
+xs.append("b")
+print(xs, xs[0])
+
+counts = {}
+words = ["a", "b", "a", "c", "a"]
+for word in words:
+    counts[word] = counts.get(word, 0) + 1
+print(len(counts), counts["a"], counts["b"], "c" in counts, "z" in counts)
+
+def tally(items):
+    acc = {}
+    for it in items:
+        acc[it] = acc.get(it, 0) + 1
+    return acc
+
+print(tally(["x", "y", "x"]))
+
+log = []
+def note(msg):
+    log.append(msg)
+    return len(log)
+
+print(note("first"), note("second"), log)
+
+table = {}
+table[1] = "one"
+table[2] = "two"
+print(table[1], table[2], 1 in table, 3 in table)

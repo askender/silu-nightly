@@ -1,0 +1,17 @@
+# tuple assignment, print's sep and end
+a = 1
+b = 2
+a, b = b, a
+print(a, b)
+x, y, z = 1, 2, 3
+x, y = y, x
+print(x, y, z)
+first, second = ["left", "right"]
+print(first, second)
+p, q = 1.5, 2.5
+p, q = q, p
+print(p, q)
+print(1, end="")
+print(2)
+print("a", "b", sep="-")
+print("x", "y", sep="")

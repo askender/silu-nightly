@@ -33,7 +33,7 @@ const names = argv.length ? argv : [...PASS_NAMES, ...LOUD_NAMES];
 
 // backend native binary, auto-built on demand (silu build needs the
 // llvmlite-bearing python: PY312, see AGENTS.md)
-const BACKEND = "/tmp/wasm_backend_native";
+const BACKEND = process.env.WASM_BACKEND || "/tmp/wasm_backend_native";
 if (!existsSync(BACKEND)) {
   const PY = process.env.PY312 || "python3";
   console.log(`building ${BACKEND} via ${PY} -m silu build ...`);

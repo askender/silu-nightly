@@ -1,0 +1,11 @@
+# slices with a step, bounds beyond the ends, reversed text
+s = "abcde"
+print(s[::2], s[1:4:2], s[1::2], s[::3])
+print(s[::-1], s[::-2], s[4:0:-2])
+print(s[-100:], s[-100:2], s[2:-100], s[2:-100] == "")
+i = 1
+j = 4
+print(s[i:j:2])
+t = "héllo"
+print(t[::-1], len(t), t[1:], t[-1])
+print(len(""[::-1]), ""[::-1] == "")

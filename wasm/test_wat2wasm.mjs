@@ -13,6 +13,10 @@ import { readFileSync, readdirSync, writeFileSync, existsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { runWasm } from "./shim/host.mjs";
 
+// the native backend under test: WASM_BACKEND=<path> points the gate at
+// another build (a worktree's) without clobbering the shared binary
+const BACKEND = process.env.WASM_BACKEND || "/tmp/wasm_backend_native";
+
 const REPO = new URL("..", import.meta.url).pathname;
 const dec = new TextDecoder();
 
@@ -33,7 +37,7 @@ for (const f of files) {
     const src = readFileSync(p);
     // si -> IR JSON -> WAT (the same pipe the playground uses)
     const json = execFileSync(REPO + "silu_fe", { input: src, maxBuffer: 1 << 26 });
-    const wat = execFileSync("/tmp/wasm_backend_native", { input: json, maxBuffer: 1 << 26 });
+    const wat = execFileSync(BACKEND, { input: json, maxBuffer: 1 << 26 });
     // oracle: wabt assembles the same WAT
     const watPath = "/tmp/w2w_prog.wat";
     const refPath = "/tmp/w2w_prog_ref.wasm";

@@ -1718,6 +1718,33 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **wasm 后端重做类型推断（2026-12-06，557e584）**：581 个审计探针在旧后端上
+  **152 个静默错答案**（`["a","b"][1]` 打指针、`[1.5][0]` 打位模式、
+  `xs + ys` 是两个指针相加、`""`/`[]` 为真、元组赋值/`del`/`print(end=)`
+  被丢掉）——根因是两套并行的类型推断（模块级 `top_type`、函数级
+  `expr_type`）都默认落回 int。现在只有一个类型函数；字面量按首元素
+  定型、空字面量按首存定型、未注解形参与返回值按调用点推断到不动点
+  （冲突则入口 trap；无 `return <值>` 的函数答 None）；每个消费点要么
+  正确要么 trap；range 循环、for 里的 `continue`、`for c in s`、按类型
+  真值判断、`and/or` 取操作数值、CPython 求值顺序、元组赋值、
+  `print(sep=, end=, flush=)`、带步长切片（`$str_slice4` 四个 bug，
+  其一会输出非法 UTF-8）。审计集修后 **419 对 / 153 响亮 / 6 个属于
+  Silu 全语言既定行为**。新增 10 个门禁示例：后端 28/28、wat2wasm
+  53/53、语料 16/16、编译 31/31、run 4+24。探针集与结果表在
+  `/tmp/wasm_audit/`（`runner.py` + `results.txt`，`WASM_BACKEND=<bin>`）。
+  **仍是响亮缺口（trap，不是错答案）**：推导式、f-string、三元、链式
+  比较lambda、`is`、set、元组作值、嵌套容器、`upper/lower/get/append`
+  之外的 str/list/dict 方法、多数内建（min/max/sum/sorted/abs/...）、
+  `/=`（变量会变 float）、一参 `get` 未命中、异构容器、模块变量改成
+  另一种类型、带返回值的函数落空。**已知残留**：模块变量在赋值语句
+  执行前被函数读到（动态序，读成 0）、循环里改变量类型使同一体读到
+  两种类型（p564/p595）。第二次审计（新功能专项）在跑，报告到了逐条
+  处理。**合入须知**：三个 wasm 门禁脚本接受 `WASM_BACKEND=<path>`；
+  改后端源码后要跑 `tools/wasm_gates.sh`（它会重建 web 产物并还原
+  `wasm/web/BUILD_INFO.txt`）；新示例放进 `wasm/examples/` 会自动进
+  三个门禁与 playground（`tools/sync_playground_examples.py`），但
+  `wasm/test_run.mjs` 的 `INTERP_LOUD` 清单要手动加（int-only 的
+  ir_interp 跑不了的新形状）。
 - [x] **动态层语义六项（2026-12-06，dynsem 代理补丁；集成代理在 7a77b4b 上
   3-way 合并无冲突，主会话合入）**：`{**a}` / `dict(**a)` / `f(**d)` /
   `[*a]` / `f(*xs)` 四前端拒绝；`x /= y` 等于 `x = x / y`（整型名字变
