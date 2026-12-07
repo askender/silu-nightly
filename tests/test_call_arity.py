@@ -42,15 +42,11 @@ sys.path.insert(0, REPO)
 
 
 def _ensure_siluc1():
-    newest = max(
-        os.path.getmtime(os.path.join(REPO, "selfhost", f))
-        for f in os.listdir(os.path.join(REPO, "selfhost"))
-        if f.endswith(".si")
-    )
-    if not os.path.exists(SILUC1) or os.path.getmtime(SILUC1) < newest:
-        sys.path.insert(0, os.path.join(REPO, "tools"))
-        import selfhost_build
-        selfhost_build.ensure_siluc()
+    # every source the binaries are made from, the converter's .py
+    # included - see tests/test_semantics_vs_cpython.py::_ensure_siluc1
+    sys.path.insert(0, os.path.join(REPO, "tools"))
+    import selfhost_build
+    selfhost_build.ensure_siluc()
 
 
 def _ensure_rust():

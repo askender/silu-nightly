@@ -48,17 +48,19 @@ def _build_and_run(src: str, stdin: str = None):
 
 
 def _ensure_siluc1():
-    """The self-hosted plane binary (a gitignored build artifact), rebuilt
-    from source when missing or older than its sources."""
-    newest = max(
-        os.path.getmtime(os.path.join(REPO, "selfhost", f))
-        for f in os.listdir(os.path.join(REPO, "selfhost"))
-        if f.endswith(".si")
-    )
-    if not os.path.exists(SILUC1) or os.path.getmtime(SILUC1) < newest:
-        sys.path.insert(0, os.path.join(REPO, "tools"))
-        import selfhost_build
-        selfhost_build.ensure_siluc()
+    """The self-hosted plane binaries (gitignored build artifacts),
+    rebuilt from source when missing or older than ANY of their sources -
+    the .si files and the converter's .py sources alike
+    (tools/selfhost_build.py keeps the dependency lists).
+
+    This looked at selfhost/*.si alone. After a converter-source edit the
+    self-hosted cells then ran the previous siluc1 and answered green
+    twice on code that was still broken (2026-12-06, the list hand-off
+    miscompile: its pins passed on a stale binary).
+    """
+    sys.path.insert(0, os.path.join(REPO, "tools"))
+    import selfhost_build
+    selfhost_build.ensure_siluc()
 
 
 def _selfhosted_and_run(src: str, stdin: str = None):
