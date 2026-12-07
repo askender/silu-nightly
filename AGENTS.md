@@ -626,6 +626,19 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
 
 ## 隐式规约速查（详表见 reference/PROGRESS.md）
 
+- **typed 函数只在内联安全时 `alwaysinline`**（2026-12-07）：函数体 IR
+  节点数（`silu/typed_helpers.py` 的 `ir_size`，list/tuple 都算）≤
+  `ALWAYSINLINE_MAX_IR_NODES`（200）才加属性，否则保持 `internal` 交给
+  LLVM 常规内联器；Rust 神谕带同一个数字，自举转换器由同一份源码
+  生成。原因：always-inliner 对**互相调用**的小函数簇是指数级的（自递归
+  才不内联）——ir2c 重写曾 6s→137s。改动规则 = 输出变化：三平面同
+  commit + 语料钉 `selfhost/int_chain.si`（跨线函数）+
+  `tests/test_inline_policy.py`。**别写一大串互相调用的 `-> int` 小
+  辅助函数再指望编译时间不变**——过线后由 LLVM 决定，通常更好。
+- **测试里的自举二进制新鲜度**：`_ensure_siluc1()` 委托
+  `tools/selfhost_build.py` 的 `ensure_siluc()`（完整依赖表：`.si` +
+  `silu/typed_*.py` 等）；别再按 `selfhost/*.si` 的 mtime 自己判——
+  只改转换器源码后自举平面会跑旧 `siluc1` 出假绿。
 - **方法表 shim 入口先验接收者标签**：每个"假定接收者种类"的方法表
   shim 第一条指令是 `pyobj_require_tag`（`silu/pyobj_runtime.py`），静态
   可知的错种类接收者与 None 字面量在编译期拒绝；内建与方法的实参数量

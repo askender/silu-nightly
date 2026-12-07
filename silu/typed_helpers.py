@@ -90,6 +90,8 @@ __all__ = [
     "_NONE_RESULT_METHODS",
     "_BUILTIN_ARITY",
     "_METHOD_ARITY",
+    "ir_size",
+    "ALWAYSINLINE_MAX_IR_NODES",
     "_arity_error",
     "_arity_span",
     "_check_arity",
@@ -761,6 +763,31 @@ def _type_text(t):
 
 def _type_ret(ftype):
     return getattr(ftype, "return_type", None)
+
+
+# a function body larger than this (in IR nodes, see ir_size) gets no
+# always-inline hint; the Rust oracle carries the same number
+ALWAYSINLINE_MAX_IR_NODES = 200
+
+
+def ir_size(node):
+    """Number of IR nodes in a subtree: every list or tuple node.
+
+    The size of a function before codegen. The converter marks every
+    typed function `alwaysinline`; for a body made of many small
+    helpers that call each other that is exponential - the always-
+    inliner copies each callee into every caller, including into the
+    copies - so past ALWAYSINLINE_MAX_IR_NODES the function stays
+    `internal` and LLVM's regular inliner decides. (The C backend's
+    rewrite: 9,000 lines of IR became 115,000 after always-inline and
+    clang -O2 took 137 s instead of 6.)
+    """
+    if not isinstance(node, list) and not isinstance(node, tuple):
+        return 0
+    n = 1
+    for child in node:
+        n += ir_size(child)
+    return n
 
 
 ANNOTATION_KINDS = {"int": I64, "float": F64, "bool": I1}

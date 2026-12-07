@@ -45,6 +45,9 @@ def _corpus():
         # nested functions: a path-mangled name per enclosing function,
         # siblings resolved ahead of their def
         os.path.join(REPO, "selfhost", "nested_scope.si"),
+        # the always-inline rule: one function above the size line, two
+        # below it - three converters, one place where the line falls
+        os.path.join(REPO, "selfhost", "int_chain.si"),
     ]
     return files
 
@@ -199,5 +202,5 @@ def test_frontend_corpus_parity():
     # concat_chain + the P9 char-pair pin + list_ops + pop_clear +
     # dict_ops + record_global + dict_local + str_methods + dict_str
     # ) + calc + ir_interp + silu_fe + flat converter + float_edge
-    # + comp_unpack + aug_order + scope_shadow + nested_scope
-    assert checked == 34
+    # + comp_unpack + aug_order + scope_shadow + nested_scope + int_chain
+    assert checked == 35

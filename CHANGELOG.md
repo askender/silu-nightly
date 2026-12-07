@@ -5,6 +5,27 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+A typed function is `alwaysinline` only up to 200 IR nodes. The
+converter force-inlined every typed function. For a body made of many
+small helpers that call each other that is exponential - the always-
+inliner copies each callee into every caller, including into the
+copies - so the C backend's rewrite (9,000 lines of IR) became 115,000
+lines after always-inline and `clang -O2` took 137 s instead of 6;
+every ir2c build in the test suite would have grown from 4 s to 170 s.
+
+`ir_size` (silu/typed_helpers.py) counts the IR nodes of a function
+body; past ALWAYSINLINE_MAX_IR_NODES (200) the function stays
+`internal` and LLVM's regular inliner decides. The Rust oracle carries
+the same number and the self-hosted converter is generated from the
+same source. Calibrated on the compiler's own programs: no benchmark
+function crosses the line (all 25 benchmarks' `.ll` byte-identical),
+the C backend compiles 24x faster (clang 124 s -> 9 s), wasm_backend
+20 %, wat2wasm 12 %, ir_interp 16 %; the front end and the self-hosted
+compiler run at the same speed. New corpus pin `selfhost/int_chain.si`
+(a 304-node chain of if/elif, a 84-node and an 8-node function): the
+ir gates 37/37 and the ll gates 36/36 hold the three converters to the
+same line; tests/test_inline_policy.py states the rule on each plane.
+
 One gate for argument counts and a receiver gate on every method-map
 shim. Each emitter read its own slice of the argument list - padding a
 missing argument with None, dropping extras - and the method map

@@ -11386,7 +11386,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     self._exported_funcs.add(func_name)
                 else:
                     func.linkage = "internal"
-                    func.attributes.add("alwaysinline")
+                    # ...up to the size where always-inline turns a
+                    # cluster of helpers into copies of copies (ir_size)
+                    if ir_size(func_def[3]) <= ALWAYSINLINE_MAX_IR_NODES:
+                        func.attributes.add("alwaysinline")
                 self.static_funcs[func_name] = (param_kinds, ret_kind, func)
             else:
                 dyn_kinds = param_kinds

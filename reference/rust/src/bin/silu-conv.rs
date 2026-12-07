@@ -5606,6 +5606,22 @@ thread_local! {
     static MAIN_OUT: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
+// The Python twin's rule (silu/typed_helpers.py: ALWAYSINLINE_MAX_IR_NODES
+// / ir_size): a typed function is `alwaysinline` only up to this many IR
+// nodes. Force-inlining a cluster of helpers that call each other is
+// exponential - the always-inliner copies each callee into every caller,
+// including into the copies - so a bigger body stays internal and LLVM's
+// regular inliner decides.
+const ALWAYSINLINE_MAX_IR_NODES: usize = 200;
+
+/// Number of IR nodes in a subtree: every list node, as ir_size.
+fn ir_size(v: &Val) -> usize {
+    match v {
+        Val::List(xs) => 1usize + xs.iter().map(ir_size).sum::<usize>(),
+        _ => 0,
+    }
+}
+
 // convert one function: params + body via conv_block with the FN_*
 // context (locals shadow globals); allocas splice in reverse
 // first-appearance order (params first) after the entry label
@@ -5796,7 +5812,9 @@ fn convert_func(fd: &Val) -> String {
                 arg_ll(t), i + 1))
             .collect::<Vec<_>>().join(", "),
         if rty == "none" || rty == "pyobj" { "" }
-        else { " alwaysinline" });
+        else if 1 + body.iter().map(ir_size).sum::<usize>()
+            <= ALWAYSINLINE_MAX_IR_NODES { " alwaysinline" }
+        else { "" });
 
     let mut b = FnB::new(n + 1); // .1..N args, .N+1 ret slot
     // container params: alloca+store pairs in the splice, forward order

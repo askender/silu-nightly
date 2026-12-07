@@ -1718,6 +1718,30 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **always-inline 按函数大小设阈值（2026-12-07，夜间第 2 轮；优先级 A 结构性
+  根因）**：转换器对所有 typed 函数无条件 `alwaysinline`——LLVM 的
+  always-inliner 不内联直接自递归函数，却会把互相调用的小函数簇按指数
+  复制：ir2c 重写把代码生成摊到约 30 个互助函数上，9 万行 `.ll` 内联后
+  变 115 万行，`clang -O2` 6s→137s，测试里每次 ir2c 构建 4s→170s（CI
+  fast 作业要构建 42 次，必然超时）。现在 `silu/typed_helpers.py` 的
+  `ir_size`（函数体的 IR 节点数，list 与 tuple 都算）超过
+  `ALWAYSINLINE_MAX_IR_NODES = 200` 就不加该属性（保持 internal，交给
+  LLVM 常规内联器）；Rust 神谕带同一个数字与 `ir_size`，自举转换器由
+  同一份源码生成。**标定**（同源 A/B）：25 个基准没有任何函数过线，`.ll`
+  逐字节不变；ir2c clang 124s→9.4s，wasm_backend −20%，wat2wasm −12%，
+  ir_interp −16%；silu_fe / siluc1 运行时间 ±1%。**三平面同门禁**：新语料
+  钉 `selfhost/int_chain.si`（304 节点的 if/elif 链 + 84 节点 + 8 节点
+  两个小函数；驱动循环用 while——Rust 神谕不支持带步长的 range），
+  ir 37/37×2、ll 36/36×2；`tests/test_inline_policy.py` 在三个平面上各
+  陈述规则。**顺带修测试基建根因**：`tests/test_semantics_vs_cpython.py`
+  与 `tests/test_call_arity.py` 的 `_ensure_siluc1()` 只看
+  `selfhost/*.si` 的 mtime——只改 `silu/typed_*.py` 后自举平面跑旧
+  `siluc1`（miscompile 代理撞到两次假绿）→ 委托给
+  `tools/selfhost_build.py` 的 `ensure_siluc()`（它持有完整依赖表）。
+  **环境**：12-07 凌晨电池跑了 2 小时以上——`XprotectService` 对每个
+  新生成的可执行文件做扫描（CPU 时间 380+ 分钟），同时跑两组门禁会
+  互相拖慢到超时（wasm 门禁的 CPython 参照 `spawnSync ETIMEDOUT`）；
+  重负载下的门禁失败先单独重跑再下结论，门禁尽量串行。
 - [x] **方法/内建调用的实参数量单一入口 + 接收者种类门（2026-12-06，calls 代理；
   主会话在 ebda4d7→ba3c80d 上 3-way 合入无冲突）**：`silu/typed_helpers.py`
   的 `_BUILTIN_ARITY`/`_METHOD_ARITY` + `_check_arity`，接入

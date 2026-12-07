@@ -1,0 +1,130 @@
+# The always-inline rule's corpus pin. The converter force-inlines every
+# typed function up to ALWAYSINLINE_MAX_IR_NODES (200) IR nodes
+# (silu/typed_helpers.py: ir_size); a bigger body stays internal and
+# LLVM's regular inliner decides. Force-inlining a cluster of helpers
+# that call each other is exponential - the always-inliner copies each
+# callee into every caller, including into the copies - which turned the
+# C backend's 9,000 lines of IR into 115,000 and clang -O2's 6 seconds
+# into 137. classify is above the line, name_of and small are below it:
+# the three converters must agree on where the line falls.
+# The branches are separate ifs on purpose: a 40-deep elif chain nests as
+# deep in the IR, and the AST interpreter running the self-hosted
+# converter (tests/test_llvmlite_text.py) then exhausts Python's recursion
+# depth. Wide, not deep.
+
+
+def classify(code: int) -> str:
+    if code == 0:
+        return "zero"
+    if code == 7:
+        return "one"
+    if code == 14:
+        return "two"
+    if code == 21:
+        return "three"
+    if code == 28:
+        return "four"
+    if code == 35:
+        return "five"
+    if code == 42:
+        return "six"
+    if code == 49:
+        return "seven"
+    if code == 56:
+        return "eight"
+    if code == 63:
+        return "nine"
+    if code == 70:
+        return "ten"
+    if code == 77:
+        return "eleven"
+    if code == 84:
+        return "twelve"
+    if code == 91:
+        return "thirteen"
+    if code == 98:
+        return "fourteen"
+    if code == 105:
+        return "fifteen"
+    if code == 112:
+        return "sixteen"
+    if code == 119:
+        return "seventeen"
+    if code == 126:
+        return "eighteen"
+    if code == 133:
+        return "nineteen"
+    if code == 140:
+        return "twenty"
+    if code == 147:
+        return "thirty"
+    if code == 154:
+        return "forty"
+    if code == 161:
+        return "fifty"
+    if code == 168:
+        return "sixty"
+    if code == 175:
+        return "seventy"
+    if code == 182:
+        return "eighty"
+    if code == 189:
+        return "ninety"
+    if code == 196:
+        return "hundred"
+    if code == 203:
+        return "thousand"
+    if code == 210:
+        return "million"
+    if code == 217:
+        return "billion"
+    if code == 224:
+        return "trillion"
+    if code == 231:
+        return "quadrillion"
+    if code == 238:
+        return "quintillion"
+    if code == 245:
+        return "sextillion"
+    if code == 252:
+        return "septillion"
+    if code == 259:
+        return "octillion"
+    if code == 266:
+        return "nonillion"
+    if code == 273:
+        return "decillion"
+    return "other"
+
+
+def name_of(code: int) -> str:
+    if code == 0:
+        return "zero"
+    if code == 3:
+        return "one"
+    if code == 6:
+        return "two"
+    if code == 9:
+        return "three"
+    if code == 12:
+        return "four"
+    if code == 15:
+        return "five"
+    if code == 18:
+        return "six"
+    if code == 21:
+        return "seven"
+    return "other"
+
+
+def small(n: int) -> int:
+    return n * 2 + 1
+
+
+total = 0
+code = 0
+while code < 280:
+    print(code, classify(code))
+    total += small(code)
+    code += 13
+print(total, name_of(9), name_of(100))
