@@ -1738,6 +1738,17 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   `selfhost/*.si` 的 mtime——只改 `silu/typed_*.py` 后自举平面跑旧
   `siluc1`（miscompile 代理撞到两次假绿）→ 委托给
   `tools/selfhost_build.py` 的 `ensure_siluc()`（它持有完整依赖表）。
+  **连带修 `build_lock()` 的线程安全**（全量 gates 的 pytest 层抓到：
+  `tests/test_asan_battery.py` 256 个 ERROR `TypeError: argument must
+  be an int, or have a fileno() method.`）：锁的"可重入"只靠模块全局
+  的深度与文件对象，对单个线程成立；`tests/asan_programs.py` 在
+  WORKERS 个线程上编译格子，每个线程都经 `ensure_siluc1()` 进锁——
+  第二个线程不等待直接进（`tests/test_build_lock.py` 修前实测 8 个
+  线程同时在锁内 = 并发重建同一个二进制，正是这把锁要防的事），
+  再释放一个已被别的线程关掉的文件对象。现在外层套一把可重入的
+  `threading.RLock`。**教训**：改了测试基建的调用路径（原来只查
+  mtime、不进锁）之后，全量 pytest 没跑完就不算绿——平面门禁、电池、
+  wasm 层全过，红在最后一层。
   **环境**：12-07 凌晨电池跑了 2 小时以上——`XprotectService` 对每个
   新生成的可执行文件做扫描（CPU 时间 380+ 分钟），同时跑两组门禁会
   互相拖慢到超时（wasm 门禁的 CPython 参照 `spawnSync ETIMEDOUT`）；

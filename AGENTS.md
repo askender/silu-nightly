@@ -638,7 +638,13 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
 - **测试里的自举二进制新鲜度**：`_ensure_siluc1()` 委托
   `tools/selfhost_build.py` 的 `ensure_siluc()`（完整依赖表：`.si` +
   `silu/typed_*.py` 等）；别再按 `selfhost/*.si` 的 mtime 自己判——
-  只改转换器源码后自举平面会跑旧 `siluc1` 出假绿。
+  只改转换器源码后自举平面会跑旧 `siluc1` 出假绿。`ensure_*` 会从
+  线程池里被调用（`tests/asan_programs.py` 在 WORKERS 个线程上编
+  格子）：`build_lock()` 的深度与文件对象属于持锁的那一个线程，
+  外面套一把可重入的 `threading.RLock` 让本进程的线程互相等待
+  （`tests/test_build_lock.py`）——曾只靠模块全局做"可重入"，八个
+  线程同时在锁内，256 个 `TypeError: argument must be an int, or
+  have a fileno() method.`。
 - **方法表 shim 入口先验接收者标签**：每个"假定接收者种类"的方法表
   shim 第一条指令是 `pyobj_require_tag`（`silu/pyobj_runtime.py`），静态
   可知的错种类接收者与 None 字面量在编译期拒绝；内建与方法的实参数量

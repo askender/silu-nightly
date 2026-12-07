@@ -19,6 +19,7 @@ import fcntl
 import os
 import subprocess
 import sys
+import threading
 from contextlib import contextmanager
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -28,6 +29,10 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # reading it (non-atomic write). Every ensure_* therefore holds a
 # process-level reentrant flock, and every artifact lands via
 # write-to-temp + os.replace so readers never see a torn file.
+# The threads of this process wait for each other on a reentrant lock
+# around it: the depth and the file object below belong to the one
+# thread that holds them (ensure_* is called from thread pools too).
+THREAD_LOCK = threading.RLock()
 LOCK_PATH = os.path.join(REPO, ".silu_build.lock")
 _LOCK_DEPTH = 0
 _LOCK_FD = None
@@ -36,18 +41,19 @@ _LOCK_FD = None
 @contextmanager
 def build_lock():
     global _LOCK_DEPTH, _LOCK_FD
-    if _LOCK_DEPTH == 0:
-        _LOCK_FD = open(LOCK_PATH, "w")
-        fcntl.flock(_LOCK_FD, fcntl.LOCK_EX)
-    _LOCK_DEPTH += 1
-    try:
-        yield
-    finally:
-        _LOCK_DEPTH -= 1
+    with THREAD_LOCK:
         if _LOCK_DEPTH == 0:
-            fcntl.flock(_LOCK_FD, fcntl.LOCK_UN)
-            _LOCK_FD.close()
-            _LOCK_FD = None
+            _LOCK_FD = open(LOCK_PATH, "w")
+            fcntl.flock(_LOCK_FD, fcntl.LOCK_EX)
+        _LOCK_DEPTH += 1
+        try:
+            yield
+        finally:
+            _LOCK_DEPTH -= 1
+            if _LOCK_DEPTH == 0:
+                fcntl.flock(_LOCK_FD, fcntl.LOCK_UN)
+                _LOCK_FD.close()
+                _LOCK_FD = None
 
 
 def _replace(tmp, out):

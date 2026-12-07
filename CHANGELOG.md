@@ -5,6 +5,17 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+The build lock of tools/selfhost_build.py serializes the threads of a
+process. It was reentrant through two module globals - a depth and the
+file object - which holds for one thread only; the ASan gates compile
+their cells on a thread pool and each thread now enters it through
+`ensure_siluc()` (the test binaries rebuild from every source they are
+made from, converter sources included): eight threads held the "lock"
+at once (two of them rebuilding the same binary is the race it exists
+for) and one released a file object another had closed - 256 errors in
+tests/test_asan_battery.py. A reentrant `threading.RLock` around the
+depth and the file object; tests/test_build_lock.py states it.
+
 A typed function is `alwaysinline` only up to 200 IR nodes. The
 converter force-inlined every typed function. For a body made of many
 small helpers that call each other that is exponential - the always-
