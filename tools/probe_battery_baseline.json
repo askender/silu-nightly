@@ -1116,6 +1116,10 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: attribute assign class"
     },
+    "pin/interp/reannotate_a_parameter/rust": {
+      "verdict": "REJECT",
+      "why": "loud: the Rust oracle has no name for a second local slot - a parameter or local annotated again as another kind is refused by name (it used to declare the same local twice, C clang rejects the module); interpret, pybuild, siluc, siluc1 and ir2c answer as CPython (tests/test_semantics_vs_cpython.py reannotate_a_parameter)"
+    },
     "pin/match/aug_assign_evaluates_rhs_once/ir2c": {
       "verdict": "REJECT",
       "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: passing list:int into untyped list/object parameter is not supported"

@@ -650,6 +650,19 @@ MATCH_INTERPRETER = [
      "a: JValue = jstr('a')\nprint(tag(jarr([a, jstr('bc')])))\n"
      "print(tag(widen(jarr([jstr('x')]), 3)))\n"
      "xs = [jstr('u'), jstr('v')]\nprint(tag(jarr(xs)))\n"),
+    # a parameter annotated again as another kind: from that line on the
+    # name is a slot of the new kind, the old value converted. The
+    # in-place append of `s = s + e` keyed on the NEW kind and read the
+    # old slot as a str - a pyobj box handed to rawstr_append, the
+    # result stored back into the pyobj slot, the new str slot read as
+    # null: SIGSEGV on the self-hosted plane, a verifier error on the
+    # Python plane (`r: str = r + 'b'` answered nothing for `ab`)
+    ("reannotate_a_parameter",
+     "def f(r):\n    r: str = r + 'b'\n    return r\n\n"
+     "def g(x):\n    x: int = x + 1\n    return x\n\n"
+     "def h(xs):\n    xs: list[int] = xs + [3]\n    return len(xs)\n\n"
+     "def twice(s):\n    s: str = s + 'b'\n    s = s + 'c'\n    return s\n\n"
+     "print(f('a'), g(2), h([1, 2]), twice('x'))\n"),
 ]
 
 # (id, source, stdout before the failure, message fragment). CPython

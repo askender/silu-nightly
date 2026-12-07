@@ -683,6 +683,15 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   `silu_fe.si` 时别把方法调用套在另一个调用的结果上
   （`self.text(...).lower()` 让 Rust 神谕 bail `str method 'lower' on a
   non-str receiver`）：先落一个带注解的局部名字。
+- **按"新种类"为键的原地优化臂，先确认槽**现在**就是这个种类**（2026-12-07）：
+  `_conv_assign` 的 `s = s + rhs` 窄窗原地追加只看 annotation_kind——
+  `def f(r): r: str = r + "b"` 让它按 str 读 pyobj 形参槽（盒子进了
+  `rawstr_append`，结果存回 pyobj 槽，`return r` 读空的 str 槽）：自举平面
+  段错误、Python 平面 verifier 拒。现在臂先问 `self.var_kinds.get(target)
+  == RAWSTR`；换种类的名字走通用路。新增任何"目标 = 目标 op 右值"的快捷臂
+  都要带这一问；Rust 神谕没有"第二个槽"的名字，换种类的再注解按名拒绝
+  （`ann_needs_second_slot`）。钉 `reannotate_a_parameter`
+  （`tests/test_semantics_vs_cpython.py`）。
 - **ir2c 的一次转换 = 一个 TE**（2026-12-07，C 后端重写）：
   `self.expr()` 返回 TE（C 文本 + 种类 + `own` + "可能是 None"的来源
   文本）。新增任何发射臂都遵守：每个操作数先各自 `expr()` 成临时量再用，
@@ -786,6 +795,11 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   模式）要同时进 `_target_names`/`_pattern_names`/`_stmt_lists`
   三个收集器与两个孪生。钉板 `selfhost/nested_scope.si`、单测
   `tests/test_nested_hoist.py`。
+- **Rust 神谕按名字取槽前先问"是不是 pyobj 槽"**（2026-12-07）：`list_arg`
+  ——动态列表名字传 typed list 形参时按形参种类解箱
+  （`pylist_to_rawlist` / `pylist_to_rawlist_str`）；此前把它当裸列表
+  `load i8*, i8**` 传给被调方，答 4 应 2（错字节）。用户调用臂与方法
+  调用臂共用；`is_py(nm)` 是那一问。
 - **Rust 神谕的模块级名字注册表在函数边界恢复**：
   `STR/LST/DCT/JSON/F/PY_SLOTS`、`DCT_KEYS/VALS`、`GLOBAL_TY`、
   `LST_ELEM` 在函数内也会被 push（读的一方靠 `has_fn_slot` 挡），

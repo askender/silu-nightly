@@ -12859,6 +12859,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         if (
             annotation_kind == RAWSTR
             and isinstance(target, str)
+            and self.var_kinds.get(target) == RAWSTR
             and isinstance(value_node, list)
             and len(value_node) >= 3
             and value_node[0] == "+"

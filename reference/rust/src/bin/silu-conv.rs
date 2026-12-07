@@ -2251,6 +2251,21 @@ fn emit_fill(b: &mut FnB, name: &str, fill: &Val, count_e: &Val) {
 
 // ann_assign: typed module binding (dict/list/str/float/int), usable at
 // any nesting depth in main
+// would the annotation `ann` on the existing name `name` need a second
+// function-local slot? Reached only after a name whose slot IS the same
+// scalar kind returned to a plain assignment: a pyobj parameter or
+// local annotated as anything, a list or dict local annotated as a
+// scalar. A list or dict annotated as a container is the arms' own
+// business (they reuse the slot)
+fn ann_needs_second_slot(name: &str, ann: &Val) -> bool {
+    let scalar = ann.head() == "name"
+        && matches!(ann.get(1).str_of().as_str(),
+                    "int" | "float" | "bool" | "str");
+    is_py(name)
+        || (scalar && (FN_L.with(|f| f.borrow().iter().any(|(k, _)| k == name))
+            || FN_D.with(|f| f.borrow().iter().any(|k| k == name))))
+}
+
 fn conv_ann_assign(b: &mut FnB, st: &Val) {
     let name = st.get(1).str_of();
     let init = st.get(2);
@@ -2261,6 +2276,16 @@ fn conv_ann_assign(b: &mut FnB, st: &Val) {
             Val::Str("assign".into()), Val::Str(name), init]);
         conv_assign(b, &reassignment);
         return;
+    }
+    if IN_FN.with(|v| *v.borrow()) && ann_needs_second_slot(&name, &st.get(3)) {
+        // the name is a pyobj parameter or local, or a list / dict local
+        // annotated as a scalar: from here on it is a slot of the new
+        // kind - a second slot under a new name, the old value converted
+        // (the Python plane does that). This emitter has no name for a
+        // second slot: it declared the same local name twice and read
+        // the old slot under the new kind (a pyobj box handed to
+        // rawstr_concat) - C clang rejects the module. Refused by name
+        bail("annotating a pyobj parameter or local, or a list or dict local as a scalar: a second slot this emitter has no name for");
     }
     if IN_FN.with(|v| *v.borrow()) && st.get(3).head() == "subscript"
         && st.get(3).get(1).get(1).str_of() == "list" {

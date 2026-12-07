@@ -3,9 +3,10 @@
 > 交接快照：当前状态、未决事项、调查现场、关键教训。
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
-> **换客户端第一站 = §四 顶部六条（2026-12-07，夜间第 2 轮）**：always-inline
+> **换客户端第一站 = §四 顶部八条（2026-12-07，夜间第 2 轮）**：always-inline
 > 按函数大小设阈值 → 构建锁线程安全 → C 后端重写落地 → C 后端链式比较 →
-> 三前端一致 + 比较链惰性 → wasm 第二次审计修复。全部已推 `nightly main`；
+> 三前端一致 + 比较链惰性 → wasm 第二次审计修复 → typed 平面换种类再注解的
+> 段错误 → Rust 神谕动态列表实参的错字节。全部已推 `nightly main`；
 > 09180db 上跑过一次真正的全量 gates（pytest 3679 通过），其后每个提交各自
 > 在"主树 + 该提交"的工作树里跑过完整 gates。
 > **仍开着的线索（按价值排序，都已有探针复现）**：
@@ -18,9 +19,10 @@
 > ② **wasm**：局部量同时持有 float 与另一种值没有机器形状（WAT 类型不匹配，
 >   响亮）；能力组 11（dict 相等、str/list/dict 方法族、推导式、f-string、
 >   切片…）仍响亮。
-> ③ **Rust 神谕**：未注解名字持有 list 传 typed list 形参——段错误/坏字节
->   （需先复核，电池没有覆盖它的探针）；动态 str 参数 `r = r + extra` 被错拒；
->   转换器缺 chained_compare 降级（响亮 bail，电池 6 条基线）。
+> ③ **Rust 神谕**：转换器缺 chained_compare 降级（响亮 bail，电池 6 条基线）；
+>   换种类的再注解按名拒绝（没有"第二个槽"的名字，电池 1 条基线）；同形的方法
+>   调用（`c.m(ys)`）因 `method base type` 提前 bail。（两条错字节本轮已修，见
+>   §四：动态列表名字传 typed list 形参答 4、换种类再注解声明两个同名局部量。）
 > ④ **.ll 平面**：list.index 未命中文案是固定串 `list.index(x): x not in
 >   list`，CPython 3.12 与 ir2c 点名值（`9 is not in list`）——电池 panicmsg
 >   3 条基线。
@@ -1748,6 +1750,35 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **typed 平面误编译：形参再注解成另一类型 → 自举平面段错误（2026-12-07，核对交接
+  线索时探针复现；优先级 B 根治）**：`def f(r): r: str = r + "b"; return r` /
+  `print(f("a"))`——`_conv_assign` 的 `s = s + rhs` 窄窗原地追加臂只看**新注解**的
+  种类（RAWSTR），按 str 读旧槽：pyobj 盒子传给 `rawstr_append`、结果存回 pyobj 槽、
+  `return r` 读的是新 str 槽（null）。修前：pybuild 报 verifier 错（`Type of #1 arg
+  mismatch: i8* != {i32, i8*}*`），**siluc/siluc1 段错误（rc=139）**；CPython 打 `ab`。
+  修：该臂先问目标当前持有的是什么（`self.var_kinds.get(target) == RAWSTR`），换种类
+  的名字走通用路（值转换、新槽 `r.1`）。**语料 36 个 .ll 逐字节不变**（循环里推断出的
+  str 局部量 `s = s + "b"` 仍走原地追加；模块级 str、同种类再注解同样不变）。同族
+  形状修后全部与 CPython 一致：`x: int = x + 1`、`xs: list[int] = xs + [3]`、
+  `x: str = "a" + "b"`、局部量换种类、连写两次；`f(3)` 响亮 TypeError。**Rust 神谕
+  同修**（硬约束 4）：它在这种形状（以及 int/list/dict/class/float 落在 pyobj 形参
+  上、object 落在 pyobj 形参上）声明了两个同名局部量（clang 拒）——发射器没有"第二个
+  槽"的名字，改为按名拒绝（`ann_needs_second_slot`）；同种类再注解仍是普通赋值。
+  钉：`tests/test_semantics_vs_cpython.py` 的 `reannotate_a_parameter`（两平面）；
+  ir2c 对 pyobj 形参的换种类再注解本来就正确，对 int 形参/list 局部量再注解成 str
+  响亮拒绝。**教训**：以"新注解的种类"为键的原地优化臂，必须同时确认目标槽**现在**
+  就是那种类——注解可以换种类，槽不会自己变。
+- [x] **Rust 神谕：动态列表名字传 typed list 形参的错字节（2026-12-07，核对交接线索
+  时用探针复现）**：`def f(xs: list[int]) -> int: return len(xs)` / `ys = [1, 2]` /
+  `print(f(ys))`——神谕把 pyobj 槽当裸列表 `load i8*, i8**` 直接传给被调方（被调方
+  把盒子当 `{len, cap, items}` 头读），答 **4**（CPython 与 Python 平面都是 2）；
+  用户调用臂与方法调用臂同错。修：`list_arg`——pyobj 名字按形参种类解箱
+  （`pylist_to_rawlist` / `pylist_to_rawlist_str`），修后 `.ll` 与 Python 平面逐
+  字节相同（电池 parity 多比 4 条、全同）。电池 +4 条探针（模块/局部 int 列表、
+  模块 str 列表、两次调用之间 append），六平面全 MATCH；`gates.sh --no-pytest`
+  全绿。**教训**：差分 Oracle 的"按名字取槽"臂要问一句"这个名字是不是 pyobj 槽"
+  （`is_py`）——同形的两种槽（裸列表 / pyobj 列表）在这里只处理了一种，静默走了
+  近似臂。同形的方法调用（`c.m(ys)`）神谕仍因 `method base type` 提前 bail（响亮）。
 - [x] **wasm 后端第二次审计修复落地（2026-12-07；wasmfix 代理的 WIP，主会话实测、
   清理、合入；优先级 B）**：第二次审计的 1,498 个探针在上一轮后端上是 93 个静默
   错答案、66 个该抛不抛、1 个挂死；代理的修复被用量上限打断（补丁

@@ -5,6 +5,36 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+A name annotated again as another kind takes a slot of that kind.
+`def f(r): r: str = r + "b"; return r` crashed the product planes: the
+in-place append of `s = s + rhs` keyed on the NEW annotation's kind and
+read the old slot as a str - the pyobj box went to rawstr_append, the
+result was stored back into the pyobj slot, and `return r` read the new
+str slot, still null. SIGSEGV on `print(f("a"))` with the self-hosted
+compiler (siluc, siluc1); the same IR from the Python plane, which its
+verifier rejects. CPython prints `ab`. The arm asks what the target
+holds before it appends in place; a name that changes kind takes the
+general road (the value converted, a new slot). The 36 corpus modules
+are byte-identical - the inferred str local `s = s + "b"` of a loop
+still appends in place. The Rust oracle declared the same local twice
+on this shape and on every other kind-changing annotation (C clang
+rejects the module): it has no name for a second slot and refuses by
+name now. tests/test_semantics_vs_cpython.py: `reannotate_a_parameter`
+(str, int, list[int] on a parameter, then a second concat) on both
+planes; the battery carries it (the oracle's refusal is baselined).
+
+The Rust oracle unboxes a dynamic list passed to a typed list
+parameter. A name holding a dynamic (pyobj) list was loaded as a raw
+list and handed to the callee as it was - a box where a {len, cap,
+items} header belongs: `ys = [1, 2]; print(f(ys))` for
+`def f(xs: list[int]) -> int: return len(xs)` answered 4 where CPython
+and the Python plane say 2. Wrong bytes from the oracle, in both call
+arms (the user call and the method call). list_arg loads the slot as
+what it is and converts it (pylist_to_rawlist, pylist_to_rawlist_str
+for a list[str] parameter); the .ll is byte-identical to the Python
+plane's. Four probes join the battery (425 programs now); the shape
+was met by probe while checking the open leads for the hand-off note.
+
 The wasm backend answers as CPython does on the second audit's probe
 set. 1,498 programs against CPython (the reference interpreter for a
 record class) went from 93 silent wrong answers, 66 programs that
