@@ -6164,6 +6164,29 @@ fn is_str_expr(e: &Val) -> bool {
     }
 }
 
+// a NAME passed to a parameter of a typed list: a dynamic (pyobj) list
+// is unboxed to the parameter's kind, as the Python plane does. Loaded
+// as a raw list it handed the callee a box where a {len, cap, items}
+// header belongs (`ys = [1, 2]; print(f(ys))` answered 4 for 2); a
+// typed list is its slot's pointer
+fn list_arg(b: &mut FnB, nm: &str, ty: &str) -> String {
+    if is_py(nm) {
+        let l = b.nx();
+        b.line(format!("  %\"{}\" = load {{i32, i8*}}*, {{i32, i8*}}** {}",
+            l, py_slot(nm)));
+        let conv = if ty == "list:str" {
+            "pylist_to_rawlist_str"
+        } else { "pylist_to_rawlist" };
+        let rl = b.nx();
+        b.line(format!("  %\"{}\" = call i8* @\"{}\"({{i32, i8*}}* %\"{}\")",
+            rl, conv, l));
+        return format!("i8* %\"{}\"", rl);
+    }
+    let l = b.nx();
+    b.line(format!("  %\"{}\" = load i8*, i8** {}", l, lst_slot(nm)));
+    format!("i8* %\"{}\"", l)
+}
+
 fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
              slot_f: &dyn Fn(&str) -> String,
              fslots: &[String]) -> Typed {
@@ -8332,11 +8355,7 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                         // user-call arm - name -> load the slot pointer
                         // (self.peek_cp(cps): cps is a list[int] param)
                         if a.head() == "name" {
-                            let nm = a.get(1).str_of();
-                            let l = b.nx();
-                            b.line(format!("  %\"{}\" = load i8*, i8** {}",
-                                l, lst_slot(&nm)));
-                            parts.push(format!("i8* %\"{}\"", l));
+                            parts.push(list_arg(b, &a.get(1).str_of(), ty));
                             continue;
                         }
                         bail("method list arg");
@@ -8414,11 +8433,7 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                     // container arg: name -> load slot; literal -> inline
                     // rawlist_new + element pushes (jsonparse [0] evidence)
                     if a.head() == "name" {
-                        let nm = a.get(1).str_of();
-                        let l = b.nx();
-                        b.line(format!("  %\"{}\" = load i8*, i8** {}",
-                            l, lst_slot(&nm)));
-                        parts.push(format!("i8* %\"{}\"", l));
+                        parts.push(list_arg(b, &a.get(1).str_of(), ty));
                         continue;
                     }
                     if a.head() == "list" {

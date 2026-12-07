@@ -2014,6 +2014,42 @@ EXPLORATORY = [
     _probe("fe2/comprehension_nested_tuple_target", "reject", r'''
         print([a + b + c for (a, b), c in [((1, 2), 3)]])
     '''),
+    # --- a dynamic (unannotated) list passed to a parameter typed as a
+    # list: the Rust oracle loaded the name as a raw list and handed the
+    # callee a box where a {len, cap, items} header belongs (`ys = [1,
+    # 2]; print(f(ys))` answered 4 for 2); the Python plane unboxes it
+    _probe("call/pylist_arg_module_int_list", "match", r'''
+        def f(xs: list[int]) -> int:
+            return len(xs)
+        ys = [1, 2]
+        print(f(ys))
+    '''),
+    _probe("call/pylist_arg_local_int_list", "match", r'''
+        def f(xs: list[int]) -> int:
+            return len(xs)
+        def g():
+            ys = []
+            ys.append(1)
+            ys.append(2)
+            return f(ys)
+        print(g())
+    '''),
+    _probe("call/pylist_arg_module_str_list", "match", r'''
+        def f(ws: list[str]) -> int:
+            return len(ws[0])
+        ws = []
+        ws.append("ab")
+        ws.append("c")
+        print(f(ws))
+    '''),
+    _probe("call/pylist_arg_after_append", "match", r'''
+        def f(xs: list[int]) -> int:
+            return xs[0] + xs[1]
+        ys = [1, 2]
+        print(f(ys), len(ys))
+        ys.append(3)
+        print(f(ys))
+    '''),
 ]
 
 
