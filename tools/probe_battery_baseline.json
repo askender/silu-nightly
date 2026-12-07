@@ -82,7 +82,7 @@
     },
     "builtins/matrix_int_float_str_repr/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: str() unsupported on dict:S:int"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported call: set"
     },
     "builtins/matrix_int_float_str_repr/rust": {
       "verdict": "REJECT",
@@ -106,7 +106,7 @@
     },
     "builtins/min_max_abs/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported call: min"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: min() takes 2 arguments"
     },
     "builtins/min_max_abs/pybuild": {
       "verdict": "REJECT",
@@ -224,41 +224,13 @@
       "verdict": "REJECT",
       "why": "loud: NotImplementedError: call to unknown function '_builtin_zip'"
     },
-    "call/find_int_needle/ir2c": {
-      "verdict": "BADCODE",
-      "why": "TEMPORARY (2026-12-06): the ir2c on main predates the C-backend rewrite; with selfhost/ir2c.si from the ir2c round this cell is clean - the entry goes STALE when that lands"
-    },
-    "call/find_none_bounds/ir2c": {
-      "verdict": "DIFF",
-      "why": "TEMPORARY (2026-12-06): the ir2c on main predates the C-backend rewrite; with selfhost/ir2c.si from the ir2c round this cell is clean - the entry goes STALE when that lands"
-    },
-    "call/index_int_needle/ir2c": {
-      "verdict": "BADCODE",
-      "why": "TEMPORARY (2026-12-06): the ir2c on main predates the C-backend rewrite; with selfhost/ir2c.si from the ir2c round this cell is clean - the entry goes STALE when that lands"
-    },
-    "call/join_non_str_items/ir2c": {
-      "verdict": "CRASH",
-      "why": "TEMPORARY (2026-12-06): the ir2c on main predates the C-backend rewrite; with selfhost/ir2c.si from the ir2c round this cell is clean - the entry goes STALE when that lands"
-    },
-    "call/join_none_item/ir2c": {
-      "verdict": "CRASH",
-      "why": "TEMPORARY (2026-12-06): the ir2c on main predates the C-backend rewrite; with selfhost/ir2c.si from the ir2c round this cell is clean - the entry goes STALE when that lands"
-    },
-    "call/replace_int_new/ir2c": {
-      "verdict": "BADCODE",
-      "why": "TEMPORARY (2026-12-06): the ir2c on main predates the C-backend rewrite; with selfhost/ir2c.si from the ir2c round this cell is clean - the entry goes STALE when that lands"
-    },
-    "call/startswith_none_needle/ir2c": {
-      "verdict": "CRASH",
-      "why": "TEMPORARY (2026-12-06): the ir2c on main predates the C-backend rewrite; with selfhost/ir2c.si from the ir2c round this cell is clean - the entry goes STALE when that lands"
-    },
     "class/class_attrs/interpret": {
       "verdict": "REJECT",
       "why": "loud: Runtime Error: class 'C': fields must be annotated (class variables are not supported)"
     },
     "class/class_attrs/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported attribute access: .kind"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: class 'C': fields must be annotated (class variables are not supported)"
     },
     "class/class_attrs/pybuild": {
       "verdict": "REJECT",
@@ -282,7 +254,7 @@
     },
     "class/dunder/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: call to 'V' with too many positional arguments"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: class 'V': __init__ is not supported; construction assigns fields in declaration order"
     },
     "class/dunder/pybuild": {
       "verdict": "REJECT",
@@ -330,7 +302,7 @@
     },
     "class/init_and_methods/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported + on str and int"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: class 'P': __init__ is not supported; construction assigns fields in declaration order"
     },
     "class/init_and_methods/pybuild": {
       "verdict": "REJECT",
@@ -347,10 +319,6 @@
     "class/init_and_methods/siluc1": {
       "verdict": "REJECT",
       "why": "loud: TypeError: class 'P': __init__ is not supported; construction assigns fields in declaration order"
-    },
-    "class/record_ctor_keywords/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: missing required argument 'x' in call to 'P'"
     },
     "class/record_ctor_keywords/rust": {
       "verdict": "REJECT",
@@ -388,10 +356,6 @@
       "verdict": "REJECT",
       "why": "loud: M4 error line 2 : only @export is supported"
     },
-    "dict/basic/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported print argument type: dict:S:int"
-    },
     "dict/basic/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: method base type"
@@ -406,7 +370,7 @@
     },
     "dict/delete/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: "
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: delete"
     },
     "dict/delete/pybuild": {
       "verdict": "REJECT",
@@ -426,7 +390,7 @@
     },
     "dict/delete_during_iteration/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: "
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: delete"
     },
     "dict/delete_during_iteration/rust": {
       "verdict": "REJECT",
@@ -438,7 +402,7 @@
     },
     "dict/int_keys/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: dict[K, str].get() requires an explicit default argument (e.g. d.get(k, ''))"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported call: list"
     },
     "dict/int_keys/rust": {
       "verdict": "REJECT",
@@ -472,17 +436,13 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: unknown function: list"
     },
-    "dict/list_values/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported print argument type: dict:obj"
-    },
     "dict/matrix_typed_dsi_dsf_dii/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: dict key type"
     },
     "dict/matrix_typed_dss_2arg/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: "
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: delete"
     },
     "dict/matrix_typed_dss_2arg/rust": {
       "verdict": "REJECT",
@@ -490,15 +450,11 @@
     },
     "dict/methods/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported print argument type: dict:S:int"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .update on dict:S:int"
     },
     "dict/methods/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: method base type"
-    },
-    "dict/nested/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: nested dict values are not supported"
     },
     "dict/nested/rust": {
       "verdict": "REJECT",
@@ -515,10 +471,6 @@
     "float/arithmetic/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: float op"
-    },
-    "float/comparison_and_bool/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported call: bool"
     },
     "float/comparison_and_bool/pybuild": {
       "verdict": "REJECT",
@@ -570,7 +522,7 @@
     },
     "flow/chained_assignment/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: "
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: multi_assign"
     },
     "flow/chained_assignment/rust": {
       "verdict": "REJECT",
@@ -744,13 +696,9 @@
       "verdict": "REJECT",
       "why": "loud: M4 error line 1 : default parameter values are not part of Silu (every parameter is required)"
     },
-    "func/early_return/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: expected str argument, got list:int"
-    },
     "func/function_as_value/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported call: fn"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: name 'sq' is not defined"
     },
     "func/function_as_value/rust": {
       "verdict": "REJECT",
@@ -762,15 +710,11 @@
     },
     "func/list_params/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported call: list"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: expected str argument, got list:int"
     },
     "func/list_params/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: expr_i64 type"
-    },
-    "func/recursive_local_containers/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported call: max"
     },
     "func/recursive_local_containers/pybuild": {
       "verdict": "REJECT",
@@ -790,7 +734,7 @@
     },
     "func/string_params/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported + on int and str"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: expected str argument, got int"
     },
     "func/typed_container_params/pybuild": {
       "verdict": "REJECT",
@@ -814,7 +758,7 @@
     },
     "int/arithmetic/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported call: abs"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported call: divmod"
     },
     "int/arithmetic/pybuild": {
       "verdict": "REJECT",
@@ -860,10 +804,6 @@
       "verdict": "REJECT",
       "why": "loud: NotImplementedError: call to unknown function '_builtin_bool'"
     },
-    "int/comparisons/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported expression: chained_compare"
-    },
     "int/comparisons/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: eval expr: List([Str(\"chained_compare\"), List([List([Str(\"<\"), List([Str(\"const\"), Int(1)]), List([Str(\"name\"), Str(\"x\")])]), List([Str(\"<\"), List([Str(\"name\"),"
@@ -892,10 +832,6 @@
       "verdict": "REJECT",
       "why": "loud: NotImplementedError: unsupported IR node: '+' (the IR generator emits nodes every backend must handle)"
     },
-    "io/print_args_evaluated_first/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported print argument type: dict"
-    },
     "io/print_args_evaluated_first/pybuild": {
       "verdict": "DIFF",
       "why": "documented divergence: print() writes each argument as it is evaluated (docs/python_differences.md)"
@@ -912,10 +848,6 @@
       "verdict": "DIFF",
       "why": "documented divergence: print() writes each argument as it is evaluated (docs/python_differences.md)"
     },
-    "io/print_reprs/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported print argument type: dict:obj"
-    },
     "io/print_sep_end/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: keyword arguments on a call to 'print'"
@@ -927,10 +859,6 @@
     "list/aliasing/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: eval expr: List([Str(\"slice\"), Null, Null, Null])"
-    },
-    "list/basic/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported call: bool"
     },
     "list/basic/pybuild": {
       "verdict": "REJECT",
@@ -968,10 +896,6 @@
       "verdict": "REJECT",
       "why": "loud: M4 error line 3 : expected ']', got 'for'"
     },
-    "list/concat_repeat_extend/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported + on list:int and list:int"
-    },
     "list/concat_repeat_extend/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: expr_i64 type"
@@ -986,7 +910,7 @@
     },
     "list/methods/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .insert on list:int"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .sort on list:int"
     },
     "list/methods/pybuild": {
       "verdict": "REJECT",
@@ -1010,7 +934,7 @@
     },
     "list/pop_del_clear/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .pop on list:int"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: delete"
     },
     "list/pop_del_clear/rust": {
       "verdict": "REJECT",
@@ -1066,7 +990,7 @@
     },
     "list/unpack/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: "
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: tuple_assign"
     },
     "list/unpack/rust": {
       "verdict": "REJECT",
@@ -1120,10 +1044,6 @@
       "verdict": "REJECT",
       "why": "loud: NameError: name 'nope' is not defined"
     },
-    "misc/reassign_types/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: cannot rebind 'x' from int to str"
-    },
     "misc/reassign_types/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: assign type"
@@ -1148,10 +1068,6 @@
       "verdict": "REJECT",
       "why": "loud: ValueError: cannot coerce i64 to rawstr"
     },
-    "misc/typed_locals/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported print argument type: dict:S:int"
-    },
     "misc/typed_locals/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: print instance"
@@ -1160,17 +1076,9 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: float arg type"
     },
-    "pin/interp/constructor_keyword_arguments/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: missing required argument 'x' in call to 'P'"
-    },
     "pin/interp/constructor_keyword_arguments/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: class default ctor: non-strbuf field"
-    },
-    "pin/interp/instance_list_argument/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: expected list argument, got none"
     },
     "pin/interp/instance_list_argument/rust": {
       "verdict": "REJECT",
@@ -1187,10 +1095,6 @@
     "pin/interp/module_level_field_store/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: attribute assign class"
-    },
-    "pin/interp/typed_list_count_index/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .count on list:int"
     },
     "pin/match/aug_assign_evaluates_rhs_once/ir2c": {
       "verdict": "REJECT",
@@ -1242,7 +1146,7 @@
     },
     "pin/match/delete_list_elements/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: "
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: delete"
     },
     "pin/match/delete_list_elements/rust": {
       "verdict": "REJECT",
@@ -1250,7 +1154,7 @@
     },
     "pin/match/dict_delete_then_break_is_fine/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: "
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: delete"
     },
     "pin/match/dict_delete_then_break_is_fine/rust": {
       "verdict": "REJECT",
@@ -1276,17 +1180,13 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: method base type"
     },
-    "pin/match/find_index_codepoint_positions/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .rfind on str"
-    },
     "pin/match/find_index_codepoint_positions/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: method base type"
     },
     "pin/match/find_positions_untyped_and_boxed/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .find on obj"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .find on a dynamic value"
     },
     "pin/match/find_positions_untyped_and_boxed/rust": {
       "verdict": "REJECT",
@@ -1295,10 +1195,6 @@
     "pin/match/float_pow_specials/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: pow exponent"
-    },
-    "pin/match/float_repr_shortest_and_thresholds/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported call: repr"
     },
     "pin/match/keyword_arguments_bound_by_name/rust": {
       "verdict": "REJECT",
@@ -1310,7 +1206,7 @@
     },
     "pin/match/list_count_untyped_unchanged/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .count on list:int"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: cannot store a str value into the argument of .count() (a int slot)"
     },
     "pin/match/list_count_untyped_unchanged/rust": {
       "verdict": "REJECT",
@@ -1322,7 +1218,7 @@
     },
     "pin/match/mutating_methods_return_none/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported print argument type: dict:S:int"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .update on dict:S:int"
     },
     "pin/match/mutating_methods_return_none/rust": {
       "verdict": "REJECT",
@@ -1344,25 +1240,17 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: pow exponent"
     },
-    "pin/match/print_every_typed_dict_family/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported print argument type: dict:I:int"
-    },
     "pin/match/print_every_typed_dict_family/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: print instance"
     },
     "pin/match/print_none_in_containers/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported print argument type: dict:obj"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: no dynamic form for a dict:S:int value"
     },
     "pin/match/print_separator/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: keyword arguments on a call to 'print'"
-    },
-    "pin/match/print_str_valued_dict/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported print argument type: dict:S:str"
     },
     "pin/match/print_str_valued_dict/rust": {
       "verdict": "REJECT",
@@ -1370,7 +1258,7 @@
     },
     "pin/match/print_typed_object_list_with_none/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported print argument type: list:obj"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: cannot store a obj value into a list:obj slot (a list:obj slot)"
     },
     "pin/match/print_typed_object_list_with_none/rust": {
       "verdict": "REJECT",
@@ -1396,10 +1284,6 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: range for target"
     },
-    "pin/match/repr_values_and_escapes/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported call: repr"
-    },
     "pin/match/set_print_and_repr/ir2c": {
       "verdict": "REJECT",
       "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported expression: set"
@@ -1408,17 +1292,13 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: eval expr: List([Str(\"set\"), List([List([Str(\"const\"), Int(1)]), List([Str(\"const\"), Int(2)]), List([Str(\"const\"), Int(3)])])])"
     },
-    "pin/match/str_count/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .count on str"
-    },
     "pin/match/str_count/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: method base type"
     },
     "pin/match/str_count_dynamic_receiver/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .count on obj"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .count on a dynamic value"
     },
     "pin/match/str_count_dynamic_receiver/rust": {
       "verdict": "REJECT",
@@ -1426,19 +1306,11 @@
     },
     "pin/match/str_find_args_dynamic/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .find on obj"
-    },
-    "pin/match/str_find_single_arg_forms/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .rfind on str"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .find on a dynamic value"
     },
     "pin/match/str_find_single_arg_forms/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: method base type"
-    },
-    "pin/match/str_list_literal_to_dynamic_callee/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: len() unsupported on int"
     },
     "pin/match/str_loop_body_rebinds_iterated_name/rust": {
       "verdict": "REJECT",
@@ -1464,17 +1336,9 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: call arg type"
     },
-    "pin/match/str_valued_dict_iteration_binds_copies/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported print argument type: dict:S:str"
-    },
     "pin/match/str_valued_dict_iteration_binds_copies/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: method base type"
-    },
-    "pin/match/str_valued_dict_reads_are_copies/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported print argument type: dict:S:str"
     },
     "pin/match/str_valued_dict_reads_are_copies/rust": {
       "verdict": "REJECT",
@@ -1494,7 +1358,7 @@
     },
     "pin/match/tuple_assign_mixed_kinds/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: "
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: tuple_assign"
     },
     "pin/match/tuple_assign_mixed_kinds/rust": {
       "verdict": "REJECT",
@@ -1508,17 +1372,13 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: unknown function: tuple"
     },
-    "pin/match/tuple_repr_and_construction/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported * on obj and int"
-    },
     "pin/match/tuple_repr_and_construction/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: subscript base"
     },
     "pin/match/tuple_rotate_strings/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: "
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: tuple_assign"
     },
     "pin/match/tuple_rotate_strings/rust": {
       "verdict": "REJECT",
@@ -1530,7 +1390,7 @@
     },
     "pin/match/tuple_swap_in_function_and_annotated/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: "
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: tuple_assign"
     },
     "pin/match/tuple_swap_in_function_and_annotated/rust": {
       "verdict": "REJECT",
@@ -1538,7 +1398,7 @@
     },
     "pin/match/tuple_swap_strings/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: "
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: tuple_assign"
     },
     "pin/match/tuple_swap_strings/rust": {
       "verdict": "REJECT",
@@ -1546,7 +1406,7 @@
     },
     "pin/match/tuple_unpack_from_call/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: "
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: tuple_assign"
     },
     "pin/match/tuple_unpack_from_call/rust": {
       "verdict": "REJECT",
@@ -1558,15 +1418,11 @@
     },
     "pin/match/typed_dict_iteration_insertion_order/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported print argument type: dict:I:int"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: delete"
     },
     "pin/match/typed_dict_iteration_insertion_order/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: for iter type in : List([Str(\"for\"), List([Str(\"name\"), Str(\"k\")]), List([Str(\"name\"), Str(\"d\")]), List([List([Str(\"line\"), Int(7)]), List([Str(\"call\"), List([S"
-    },
-    "pin/match/typed_dict_update_values_in_loop/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported print argument type: dict:S:int"
     },
     "pin/match/typed_dict_update_values_in_loop/rust": {
       "verdict": "REJECT",
@@ -1574,7 +1430,7 @@
     },
     "pin/match/typed_list_count_index/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .count on list:int"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: cannot store a float value into the argument of .count() (a int slot)"
     },
     "pin/match/typed_list_count_index/rust": {
       "verdict": "REJECT",
@@ -1594,7 +1450,7 @@
     },
     "pin/panic/dict_churn_under_loop/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: "
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: delete"
     },
     "pin/panic/dict_churn_under_loop/rust": {
       "verdict": "REJECT",
@@ -1686,7 +1542,7 @@
     },
     "pin/panic/tuple_unpack_arity_runtime/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: "
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: tuple_assign"
     },
     "pin/panic/tuple_unpack_arity_runtime/rust": {
       "verdict": "REJECT",
@@ -1698,7 +1554,7 @@
     },
     "pin/panic/typed_dict_delete_under_loop/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: "
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: delete"
     },
     "pin/panic/typed_dict_delete_under_loop/rust": {
       "verdict": "REJECT",
@@ -1802,7 +1658,7 @@
     },
     "str/case_methods/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .title on str"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .title on str (with 0 arguments)"
     },
     "str/case_methods/pybuild": {
       "verdict": "REJECT",
@@ -1822,7 +1678,7 @@
     },
     "str/comparison/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported call: max"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: max() takes 2 arguments"
     },
     "str/comparison/pybuild": {
       "verdict": "REJECT",
@@ -1846,7 +1702,7 @@
     },
     "str/expandtabs/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .expandtabs on str"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .expandtabs on str (with 1 arguments)"
     },
     "str/expandtabs/pybuild": {
       "verdict": "REJECT",
@@ -1878,7 +1734,7 @@
     },
     "str/matrix_dynamic_methods/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .strip on obj"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .strip on a dynamic value"
     },
     "str/matrix_dynamic_methods/pybuild": {
       "verdict": "REJECT",
@@ -1902,7 +1758,7 @@
     },
     "str/matrix_typed_methods/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .rfind on str"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .isspace on str (with 0 arguments)"
     },
     "str/matrix_typed_methods/pybuild": {
       "verdict": "REJECT",
@@ -1924,13 +1780,9 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: eval expr: Null"
     },
-    "str/of_containers/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: str() unsupported on dict:S:int"
-    },
     "str/padding/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .zfill on str"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .zfill on str (with 1 arguments)"
     },
     "str/padding/pybuild": {
       "verdict": "REJECT",
@@ -1950,7 +1802,7 @@
     },
     "str/predicates/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .isalnum on str"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .isalnum on str (with 0 arguments)"
     },
     "str/predicates/pybuild": {
       "verdict": "REJECT",
@@ -1970,7 +1822,7 @@
     },
     "str/removeprefix/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .removeprefix on str"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .removeprefix on str (with 1 arguments)"
     },
     "str/removeprefix/pybuild": {
       "verdict": "REJECT",
@@ -1990,7 +1842,7 @@
     },
     "str/replace/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .replace on str"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .replace on str (with 3 arguments)"
     },
     "str/replace/pybuild": {
       "verdict": "REJECT",
@@ -2008,10 +1860,6 @@
       "verdict": "REJECT",
       "why": "loud: TypeError: replace() takes exactly 2 arguments (3 given)"
     },
-    "str/search_family/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .count on str"
-    },
     "str/search_family/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: method base type"
@@ -2022,7 +1870,7 @@
     },
     "str/split_more/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .rsplit on str"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .rsplit on str (with 2 arguments)"
     },
     "str/split_more/pybuild": {
       "verdict": "REJECT",
@@ -2042,7 +1890,7 @@
     },
     "str/strip_split_join/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .strip on str"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .strip on str (with 1 arguments)"
     },
     "str/strip_split_join/pybuild": {
       "verdict": "REJECT",
@@ -2080,17 +1928,13 @@
       "verdict": "DIFF",
       "why": "documented boundary, user ruling 2026-11-27: upper()/lower() map ASCII only, and isdigit() knows only ASCII digits (docs/python_differences.md)"
     },
-    "tuple/basic/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported * on obj and int"
-    },
     "tuple/basic/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: eval expr: List([Str(\"slice\"), List([Str(\"const\"), Int(0)]), List([Str(\"const\"), Int(2)]), Null])"
     },
     "tuple/function_returns/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: "
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: tuple_assign"
     },
     "tuple/function_returns/rust": {
       "verdict": "REJECT",
@@ -2102,7 +1946,7 @@
     },
     "tuple/packing_unpacking/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: "
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: tuple_assign"
     },
     "tuple/packing_unpacking/rust": {
       "verdict": "REJECT",
@@ -2126,7 +1970,7 @@
       "why": "a str method on a dynamic (pyobj) receiver: py calls the method-map shim (str.startswith(obj, arg); the receiver gate is the shim's first instruction), rs's str-family arm emits its own gate call (pyobj_require_tag, the method-name global comes first) and the boxed round-trip - two lowerings of one call; both stop with the same AttributeError (calls.patch)"
     },
     "call/valid_forms_near_the_boundary/parity": {
-      "why": "str.join of a list literal: py frees the separator's rawstr temporary after the call (P9 temp tracking), rs never ported the tracking (AGENTS.md: \u8bed\u6599\u65e0\u8be5\u5f62\u72b6) - same output"
+      "why": "str.join of a list literal: py frees the separator's rawstr temporary after the call (P9 temp tracking), rs never ported the tracking (AGENTS.md: 语料无该形状) - same output"
     },
     "dyn/int64_min_floordiv_minus_one/parity": {
       "why": "parameter inference: dm(a: object, b: object) -> object is called with int arguments only - py types its parameters and return from the call sites (raw i64(i64, i64), alwaysinline), rs keeps them boxed ({i32, i8*}*) - py's is the typed code, rs runs correctly boxed; the typed function d and the rest of the module are identical (same class as func/early_return/parity)"
@@ -2226,8 +2070,11 @@
     }
   },
   "panicmsg": {
+    "call/dynamic_list_index_miss/panicmsg": {
+      "why": "list.index(x) miss through a dynamic parameter: the C backend names the value as CPython 3.12 does ('ValueError: 9 is not in list'), the .ll planes say 'ValueError: list.index(x): x not in list' (a fixed text: pyobj_runtime.py's list_index has no repr of the item at hand)"
+    },
     "call/module_list_index_miss/panicmsg": {
-      "why": "list.index(x) miss on a dynamic list: the C backend says 'ValueError: value is not in list', the .ll planes 'ValueError: list.index(x): x not in list'"
+      "why": "list.index(x) miss on a dynamic list: the C backend names the value as CPython 3.12 does ('ValueError: 9 is not in list'), the .ll planes 'ValueError: list.index(x): x not in list' (a fixed text: pyobj_runtime.py's list_index has no repr of the item at hand)"
     },
     "misc/key_error/panicmsg": {
       "why": "the C backend prints the class only (KeyError); the .ll planes say 'KeyError: key not found' (CPython names the key)"
@@ -2239,7 +2086,7 @@
       "why": "a ** b overflowing: the C backend says 'integer exponentiation overflow', the .ll planes 'integer overflow in mul'"
     },
     "pin/panic/typed_list_index_miss_panics/panicmsg": {
-      "why": "WRONG on rs: the list.index miss panics 'substring not found' (str family, see the parity entry); the C backend says 'value is not in list', the .ll planes 'list.index(x): x not in list'"
+      "why": "WRONG on rs: the list.index miss panics 'substring not found' (str family, see the parity entry); the C backend names the value as CPython 3.12 does ('9 is not in list'), the .ll planes 'list.index(x): x not in list' (a fixed text)"
     }
   },
   "note": "Known, accepted non-MATCH cells of tools/probe_battery.py, one entry per (probe/plane) with the reason it is accepted. Two sections hold the checks that compare the planes of one probe with each other: `parity` the probes whose .ll the two converters (siluc1, silu-conv) emit differently, `panicmsg` the probes whose run-time failure the compiled planes describe differently. A gate run is clean when every cell is MATCH, is allowed by its probe's kind, or is listed here with the same verdict, and every parity or panicmsg divergence is listed with its reason - the lists may only shrink. Edit with --update-baseline, then annotate every entry that lost its reason."

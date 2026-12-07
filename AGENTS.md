@@ -93,14 +93,30 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
 ——门禁不会再跑在陈旧二进制上。**lint 属于门禁**：`tests/test_lint.py`
 跑的就是 CI 的那条 ruff 命令，pytest 全绿即蕴含 ruff 干净。
 
-## 当前状态锚点（2026-12-06 核对）
+## 当前状态锚点（2026-12-07 核对）
 
+- **C 后端（ir2c）重写落地（2026-12-07，STATUS §四）**：`selfhost/ir2c.si`
+  围绕一个值模型重写——每个操作数从左到右各求值一次、落到发射器知道
+  种类的临时量；被赋过多种值的名字从第一次赋值起就是动态的；没有降级
+  的构造按名字拒绝（`ir2c: ...`），绝不输出近似字节。新门禁
+  `tests/test_ir2c_semantics.py`：50 个程序，参照 = 真 CPython（记录类 =
+  参考解释器）；旧后端 50 个全错（22 拒绝、9 个 C 被 clang 拒、1 段错误、
+  18 答错），新后端 50/50。修掉的形状：增强赋值/下标/print 实参的求值
+  顺序、str 读出容器的所有权、range 循环变量与 dict 循环序、
+  `enumerate` 的 `start`、未绑定局部量（原来答 0）、未注解形参按调用点
+  推断、`x is None`、dict 打印/repr/min/max/list `+` `*`、
+  `INT64_MIN // -1` → OverflowError、None 作 str 实参编译期拒绝。电池
+  ir2c 平面 127/244/2/3/3 → 165 MATCH / 213 REJECT / 1 DIFF（已文档化）/
+  0 BADCODE / 0 CRASH；`tests/test_asan_ir2c.py` 的 `OPEN_C` 清空。
+  **`pjv` 桥按形状识别**：只对自举源码里的 Json 节点类（`JValue` 带
+  kind/n/s/arr/key + `JKind` 枚举）发射，同名记录类走通用实例装箱。
+  **仍开着**：ir2c 编不了自己的源码（响亮拒绝，见 STATUS §四）。
 - **动态→typed 列表交接的误编译（2026-12-06，STATUS §四）**：
   `pylist_to_rawlist` 对实例盒读了 class id（被调方把 1 当记录解引用，
   三个编译平面段错误；最小复现 = 记录列表字面量传 `list[Rec]` 形参）；
   str 列表字面量给动态 ABI 被调方也曾走 int 解箱。已修并钉住。**测试
-  基建线索**：`_ensure_siluc1()` 只看 `selfhost/*.si` 的 mtime——只改
-  `silu/typed_*.py` 后要手动重建 `siluc1`，否则自举平面假绿。
+  基建线索已修（3aa90a2）**：`_ensure_siluc1()` 只看 `selfhost/*.si` 的
+  mtime 曾让自举平面假绿——现在委托 `ensure_siluc()`。
 - **wasm 后端类型推断重做（2026-12-06，STATUS §四）**：581 个审计探针
   在旧后端上 152 个静默错答案（根因：模块级/函数级两套类型推断都默认
   落回 int）→ 一个类型函数、字面量按首元素定型、空字面量按首存定型、
@@ -626,6 +642,18 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
 
 ## 隐式规约速查（详表见 reference/PROGRESS.md）
 
+- **ir2c 的一次转换 = 一个 TE**（2026-12-07，C 后端重写）：
+  `self.expr()` 返回 TE（C 文本 + 种类 + `own` + "可能是 None"的来源
+  文本）。新增任何发射臂都遵守：每个操作数先各自 `expr()` 成临时量再用，
+  从左到右各一次（增强赋值 = 目标 → 下标 → 当前值 → 右值），别在 C
+  表达式里再嵌一次调用（下标曾求值两次、`print` 曾先输出再求下一个
+  实参）；只有 `own` 的 str 结果（str_concat、str_at…）可直接存进槽，
+  其余 str（变量、元素、字段、池字面量、装箱）存槽必须拷贝——ir2c 的
+  str 原地增长，别名会看到增长；没有降级的构造
+  `raise ValueError("ir2c: ...")`，不输出近似字节。`pjv` 桥只认
+  `json_node_class()`（按字段与枚举的形状，不按类名）。新形状先在
+  `tests/test_ir2c_semantics.py` 里用 CPython 的答案钉住（记录类用
+  解释器）；ir2c 构建每次约 5 s，别怕多加程序。
 - **typed 函数只在内联安全时 `alwaysinline`**（2026-12-07）：函数体 IR
   节点数（`silu/typed_helpers.py` 的 `ir_size`，list/tuple 都算）≤
   `ALWAYSINLINE_MAX_IR_NODES`（200）才加属性，否则保持 `internal` 交给

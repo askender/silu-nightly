@@ -5,6 +5,65 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+The C backend (selfhost/ir2c.si) is rewritten around one value model:
+every operand is evaluated once, left to right, into a temporary whose
+kind the emitter knows; a name assigned values of more than one kind is
+dynamic from its first assignment; a construct without a lowering is
+refused by name. The backend covers a subset of the language and says
+so - and what it accepted, it got wrong. The 50 programs of the new
+tests/test_ir2c_semantics.py are the evidence: each is answered first
+by CPython (or, for a record class, by the reference interpreter). The
+backend on main agrees with none of them - 22 refused, 9 turned into C
+clang rejects, 1 crashed, 18 ran and printed something else - the
+rewritten one with all 50:
+
+- evaluation order: `xs[idx[0]] += f()` printed `[15, 20] [0]` where
+  CPython prints `[15, 20] [1]`; the index of `xs[key(log)] +=
+  val(log)` was evaluated twice (`key` on the log twice);
+  `print(a(), b())` printed `a`, then `1 b`, then `2` - the first
+  argument's value before the second argument was evaluated;
+- a str read out of a list was not a str the reader owns: `u: str =
+  t[0]; u += "!"` printed the garbage bytes of a box, `words[1] +=
+  "c"` on a list[str] printed an empty line, a function-local first
+  assigned a list[str] element answered an empty string;
+- loops: the loop variable of `for i in range(n)` was left one past
+  the last element (with a step, `break` and `continue` too), a dict
+  loop ran in another order (`c, b, a` for insertion order `b, a, c`),
+  `enumerate(gen())` evaluated `gen()` once per element and ignored
+  its `start` argument;
+- a local read before its assignment answered 0 where CPython raises
+  NameError / UnboundLocalError (four of the nine clang rejects are
+  this shape: `void function 'fn_f' should not return a value`);
+- an unannotated parameter did not hold what its call sites pass (a
+  list literal, a forwarded list, a str, an int): `expected str
+  argument, got int` for a correct program;
+- `xs[0] is None` on a list holding a record answered True; a
+  function returning a str on one path and None on the other crashed
+  on the None path;
+- refused outright: printing a dict of any family, `repr`, `min` /
+  `max`, `bool()`, list `+` and `*`, `str.count` / `rfind`, keyword
+  arguments of a record constructor, rebinding a name to another kind,
+  `d.get(k)` without a default.
+
+Also: `INT64_MIN // -1` raises OverflowError instead of wrapping
+(`% -1` is 0), None passed as a str argument is refused at compile time
+(`ir2c: None cannot be used as str`, as the typed planes do) instead of
+reaching a str function as a null handle, and the bridge from the
+JSON-tree class into the dynamic layer is emitted only for the class
+the self-hosted sources declare (a JValue with kind/n/s/arr/key and the
+JKind enum) - a record merely named JValue is a record (it got the
+bridge and C referencing fields it does not have). In the probe
+battery the C backend plane goes from 127 match / 244 reject / 2
+different / 3 bad code / 3 crash to 165 / 213 / 1 (the documented one)
+/ 0 / 0, with no silent answer on either side: 39 baseline entries
+leave (32 refusals of correct programs, 7 temporary ones) and one
+panic-message divergence enters, visible now that the cell compiles:
+on a list.index miss the C backend names the value as CPython 3.12
+does (`9 is not in list`), the .ll planes print a fixed text
+(`list.index(x): x not in list`).
+tests/test_asan_ir2c.py pins the four C-backend leads that were open
+under the sanitizer; all pass now, the pin list is empty.
+
 The build lock of tools/selfhost_build.py serializes the threads of a
 process. It was reentrant through two module globals - a depth and the
 file object - which holds for one thread only; the ASan gates compile

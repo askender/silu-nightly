@@ -15,13 +15,14 @@ instrumented and plain, and asks the memory-safety half: no report,
 same exit status and stdout.
 
 The leads are the small programs on which the C backend was seen to
-answer wrongly or crash (reference/STATUS.md, 2026-12-05). Under the
-sanitizer they split three ways, and the split is the point: three are
-merely wrong (same bytes instrumented or not - a wrong answer the
-sanitizer cannot see), two make a REAL report and two emit C the
-compiler rejects. The last four are pinned strict; a benchmark or lead
-ir2c refuses outright is skipped with its message (the C backend covers
-a subset of the language and says so).
+answer wrongly or crash (reference/STATUS.md, 2026-12-05). Before the
+backend's rewrite they split three ways under the sanitizer, and the
+split is the point: three were merely wrong (same bytes instrumented or
+not - a wrong answer the sanitizer cannot see), two made a REAL report
+and two emitted C the compiler rejects; those last four were pinned
+strict in OPEN_C, which is empty now - all seven pass. A benchmark or
+lead ir2c refuses outright is skipped with its message (the C backend
+covers a subset of the language and says so).
 
 The control first proves that this clang really reports a one-byte
 over-read in a .c file built with these flags.
@@ -111,32 +112,14 @@ LEADS = [
 ]
 
 # C-backend programs that do not pass today, and what the sanitizer or
-# the compiler says (first frames symbolised with atos). The backend is
-# being rewritten elsewhere; pinned, not fixed. Strict: the fix turns
-# the pin red (XPASS) until it is dropped.
-OPEN_C = {
-    "lead/str_list_elem_aug":
-        "ASan: SEGV on a wild address, read, in main. ir2c emits "
-        "`list_set(words, 1, list_get(words, 1) + (int64_t)LIT(2))` - "
-        "pointer arithmetic on a Str*: a str aug-assign on a list[str] "
-        "element emitted as int addition (plain build prints an empty "
-        "line; CPython: bc)",
-    "lead/list_elem_into_str_slot_aug":
-        "ASan: SEGV on a wild address, read: str_add + 652 <- "
-        "main + 1540. ir2c emits `v_u = pget(v_t, 0); v_u = "
-        "str_add(v_u, LIT(3))` - pget hands str_add something that is "
-        "not a Str* (plain build prints the garbage bytes "
-        "\\x01\\x00\\x00\\x00! and runs on; CPython: b!)",
-    "lead/dict_literal_str_global_subscript":
-        "ir2c's C does not compile: `dict_set(d, LIT(3), (int64_t)"
-        "(intptr_t)str_at(v_s, 2))` uses a module-level str global "
-        "that is never declared (clang: use of undeclared identifier "
-        "'v_s')",
-    "lead/local_list_aug_and_elem_return":
-        "ir2c's C does not compile: `return pget(v_xs, (v_n - 1))` "
-        "returns PObj* from an int64_t function (clang: incompatible "
-        "pointer to integer conversion)",
-}
+# the compiler says (first frames symbolised with atos) - pinned strict:
+# the fix turns the pin red (XPASS) until it is dropped. Empty since the
+# backend's rewrite: the four leads that were pinned here
+# (str_list_elem_aug, list_elem_into_str_slot_aug,
+# dict_literal_str_global_subscript, local_list_aug_and_elem_return)
+# build, run with no report, and exit with the plain build's status and
+# stdout, which is CPython's.
+OPEN_C = {}
 
 
 def benchmarks():

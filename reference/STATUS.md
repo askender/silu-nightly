@@ -1718,6 +1718,49 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **C 后端（ir2c）重写落地（2026-12-07，夜间第 2 轮续；优先级 B：ir2c 剩余
+  真实 bug 只根治或清晰响亮拒绝）**：`selfhost/ir2c.si` 围绕一个值模型重写——
+  每个操作数从左到右各求值一次、落到发射器知道种类的临时量；被赋过多种值的
+  名字从第一次赋值起就是动态的；没有降级的构造按名字拒绝（`ir2c: ...`），
+  绝不输出近似字节。**证据**：新门禁 `tests/test_ir2c_semantics.py`——50 个
+  程序，参照 = 真 CPython（记录类 = 参考解释器）；主树上的旧后端 50 个全错
+  （22 拒绝正确程序、9 个 C 被 clang 拒、1 段错误、18 答错），新后端 50/50
+  （`/tmp/augidx/ir2cc/cmp/ab.py` 前后对照表 `rows.json`）。修掉的形状：
+  ①求值顺序：`xs[idx[0]] += f()` 打 `[15, 20] [0]`（应 `[1]`）、
+  `xs[key(log)] += val(log)` 的下标求值两次、`print(a(), b())` 打成
+  `a` / `1 b` / `2`；②str 所有权：`u: str = t[0]; u += "!"` 打出装箱的
+  垃圾字节、`words[1] += "c"` 打空行、函数局部量首次赋 list[str] 元素得
+  空串；③循环：range 循环变量多走一步（带步长/break/continue 同）、dict
+  循环序错、`enumerate` 每个元素重新求值可迭代对象且忽略 `start`；
+  ④未绑定局部量答 0（CPython：NameError/UnboundLocalError）；⑤未注解形参
+  按调用点推断到不动点（原来 `expected str argument, got int` 错拒）；
+  ⑥`xs[0] is None` 对记录恒真、str/None 两路返回的函数在 None 路径段错误；
+  ⑦dict 打印/repr/min/max/bool()/list `+` `*`/`str.count` `rfind`/记录
+  构造器关键字实参/名字换种类重绑 一律曾拒。另：`INT64_MIN // -1` →
+  OverflowError（原来静默回绕成 `-9223372036854775808`；`% -1` 得 0）、
+  None 作 str 实参编译期拒绝（`ir2c: None cannot be used as str`）。
+  **`pjv` 桥按形状识别**：Json 节点类→动态层的桥只对自举源码里的那个类
+  发射（`JValue` 带 kind/n/s/arr/key + `JKind` 枚举 BOOL/NUM/STR/ARR/OBJ，
+  `json_node_class()`），同名记录类走通用实例装箱——此前只按类名，同名记录
+  得到引用不存在字段的 C（`pin/interp/instance_list_argument/ir2c` BADCODE
+  → MATCH；真 Json 节点程序的 C 与修前逐字节相同）。
+  **电池 ir2c 平面**：127 MATCH / 244 REJECT / 2 DIFF / 3 BADCODE / 3 CRASH
+  → 165 / 213 / 1（已文档化）/ 0 / 0，两侧都 0 SILENT；基线少 39 条
+  （32 条"正确程序被拒" + 7 条 calls 轮的临时条目），0 条缺理由；
+  `panicmsg` 节 +1（`call/dynamic_list_index_miss`：ir2c 按 CPython 3.12
+  报 `9 is not in list`，.ll 平面是固定文案 `list.index(x): x not in
+  list`——这一格此前 BADCODE 无法比较，重写后才可见；三条 list.index 条目
+  的理由同步改写）。**线索**：.ll 平面的 list.index 未命中文案不点名值
+  （`silu/pyobj_runtime.py` 的 list_index 只有固定串；CPython 报
+  `<值> is not in list`）。
+  `tests/test_asan_ir2c.py` 的 `OPEN_C` 清空（四条线索 ASan 下全过）。
+  测试：semantics 50、五个 ir2c 构建模块 253、asan_ir2c + m5 + 电池自测
+  142，全绿；always-inline 阈值之后每次 ir2c 构建约 5 s（否则约 170 s）。
+  **仍开着**：ir2c 编不了自己的源码（响亮拒绝，非错字节）——
+  `ir2c.si`：`variable 'base' is already str, cannot reannotate it as TE`；
+  `ir_interp.si`：`cannot store a dict:obj value into a dict:S:int slot`；
+  `wasm_backend.si`：`unsupported statement: delete`。自举链的 C 前端仍是
+  设计线外。
 - [x] **always-inline 按函数大小设阈值（2026-12-07，夜间第 2 轮；优先级 A 结构性
   根因）**：转换器对所有 typed 函数无条件 `alwaysinline`——LLVM 的
   always-inliner 不内联直接自递归函数，却会把互相调用的小函数簇按指数

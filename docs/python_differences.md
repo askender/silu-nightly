@@ -77,7 +77,8 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
 - f-string：基本插值 `f"hi {name} {1 + 2}"` 及容器插值三平面一致；**格式
   spec（`{x:.2f}`）、调试（`{x=}`）与 `!r` 转换**：三平面一致响亮拒绝
   （2026-11-28 起，措辞同源）。`repr(x)` 作为**值**（返回带引号与转义
-  的字符串，含容器递归）与 CPython 一致（ir2c C 后端除外）。
+  的字符串，含容器递归）与 CPython 一致（ir2c C 后端 2026-12-07 重写
+  起一致）。
 - `%` 格式化与 `str.format`：解释器支持 `%`（与 CPython 一致），
   编译平面响亮拒绝；`.format` 两边都不支持。
 - 编译平面不支持的 str 方法（响亮拒绝，解释器全部支持）：
@@ -89,8 +90,8 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
 - **`find` / `rfind` / `index` / `startswith` / `endswith` 的
   `start`/`end` 参数（2026-11-28 起四平面实现）**：负数从尾部数、
   超界钳制、答案为绝对码点下标——与 CPython 一致（此前编译平面
-  静默截断多余参数）。ir2c 的 C 后端仅支持 typed str 接收者（动态
-  接收者响亮拒绝）。
+  静默截断多余参数）。ir2c 的 C 后端同样支持（typed 与动态接收者；
+  2026-12-07 重写起）。
 - 支持的核心面（三平面与 CPython 一致）：`split(sep)`（字面分隔、
   保留空字段）、`split()` 空白合并、`join`、`count`、`replace`（非空
   针）、1 参 `find`/`rfind`/`index`、1 参 `startswith`/`endswith`、
@@ -243,7 +244,7 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
 | `match` | 完整模式匹配 | int 字面量与 str 字面量 case + 通配 | 同左（全 int 字面量降 switch） |
 | 三元 / 短路 / `is` / `isinstance` | 有 | 一致 | 一致 |
 | `print(sep=, end=)` | 有 | 一致 | 一致 |
-| 增强赋值的求值顺序 | 先读目标（对象、下标、当前值），再求右值，最后存储 | 一致 | 一致（`siluc`/`pybuild`/`siluc1`，2026-12-05 起）；**ir2c 仍先求右值**（待修） |
+| 增强赋值的求值顺序 | 先读目标（对象、下标、当前值），再求右值，最后存储 | 一致 | 一致（`siluc`/`pybuild`/`siluc1` 2026-12-05 起；ir2c 2026-12-07 重写起——下标曾求值两次） |
 | `input()` | 有 | 一致 | 一致 |
 | 文档字符串 / pass / 三引号 | 有 | 一致 | 一致 |
 | 单行块 `if x: print(1)` | 有 | 支持 | Python 前端接受；自举与 Rust 前端响亮拒绝（`expected end of line`） |
