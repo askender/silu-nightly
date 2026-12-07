@@ -653,7 +653,10 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   `raise ValueError("ir2c: ...")`，不输出近似字节。`pjv` 桥只认
   `json_node_class()`（按字段与枚举的形状，不按类名）。新形状先在
   `tests/test_ir2c_semantics.py` 里用 CPython 的答案钉住（记录类用
-  解释器）；ir2c 构建每次约 5 s，别怕多加程序。
+  解释器）；ir2c 构建每次约 5 s，别怕多加程序。**钉"每个操作数一次"
+  要用带副作用的操作数**（打印/抛错的函数调用）——无副作用的形状看不出
+  求值两次与顺序错（链式比较落地时就漏了：比较读了右操作数的文本，
+  `5 < f(2) < f(3)` 调了两次 f(2)；现在 `chain_operand` 给每个操作数落名）。
 - **typed 函数只在内联安全时 `alwaysinline`**（2026-12-07）：函数体 IR
   节点数（`silu/typed_helpers.py` 的 `ir_size`，list/tuple 都算）≤
   `ALWAYSINLINE_MAX_IR_NODES`（200）才加属性，否则保持 `internal` 交给

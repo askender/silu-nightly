@@ -1872,34 +1872,51 @@ class Gen:
         # a silent pointer compare); strings against numbers are a
         # TypeError there
         raise ValueError("ir2c: cannot compare " + a.ty + " and " + b.ty + " with " + op)
+    def chain_operand(self, node: JValue, j: int, decls: list[str]) -> TE:
+        # operand j of a comparison chain, under its name _cc<j>: the
+        # comparison reads the name, never the operand's text (that
+        # evaluated it a second time: `5 < f(2) < f(3)` called f(2)
+        # twice), and the declaration goes before every read
+        cur: TE = self.expr(node)
+        nmj: str = "_cc" + self.show_int(j)
+        init: str = cur.text
+        named: TE = te(nmj, cur.ty)
+        if cur.none_src != "":
+            # a value that may be None is named unchecked (`== None`
+            # answers) and read through the check its variable has
+            init = cur.none_src
+            named = TE(self.none_check(cur.none_var, cur.ty, nmj), cur.ty, False, cur.none_var, nmj)
+        decls.append(ctyv(cur.ty) + " " + nmj + " = (" + init + "); ")
+        return named
+
     def chained_compare(self, node: JValue) -> str:
         # a < b < c: every operand is evaluated ONCE, left to right, and
         # only as long as the chain still holds (5 < 0 < xs.pop() never
         # pops). The IR repeats the shared operand in both neighbouring
         # pairs; the right side of pair k is the left side of pair k + 1.
-        # GNU statement expressions name each inner operand and nest the
-        # remaining comparisons behind &&
+        # GNU statement expressions name every operand (_cc0, _cc1, ...)
+        # and nest the remaining declarations and comparisons behind &&
         pairs: JValue = elem(node, 1)
-        prev: TE = self.expr(elem(pairs, 0).arr[1])
         decls: list[str] = []
         conds: list[str] = []
+        prev: TE = self.chain_operand(elem(pairs, 0).arr[1], 0, decls)
         k: int = 0
         while k < len(pairs.arr):
             pr: JValue = elem(pairs, k)
-            cur: TE = self.expr(pr.arr[2])
+            cur: TE = self.chain_operand(pr.arr[2], k + 1, decls)
             conds.append(self.compare_text(pr.arr[0].s, prev, cur))
-            decls.append(cty(cur.ty) + " _cc" + self.show_int(k) + " = (" + cur.text + "); ")
-            prev = te("_cc" + self.show_int(k), cur.ty)
+            prev = cur
             k += 1
-        # ({" d0 c0 && ({" d1 c1 && ({ d2 c2 }) }) "}): comparison k
-        # sits behind && so its right operand is only evaluated once
-        # every comparison to its left held
+        # ({ d0 d1 c0 && ({ d2 c1 && ({ d3 c2 }) }) }): the declaration
+        # of operand k + 1 (d{k + 1}, _cc{k + 1}) sits behind comparison
+        # k, so the operand is evaluated only once every comparison to
+        # its left held
         res: str = conds[len(conds) - 1]
         k = len(conds) - 2
         while k >= 0:
-            res = "(" + conds[k] + " && ({" + decls[k + 1] + res + "; }))"
+            res = "(" + conds[k] + " && ({" + decls[k + 2] + res + "; }))"
             k -= 1
-        return "({" + decls[0] + res + "; })"
+        return "({" + decls[0] + decls[1] + res + "; })"
 
     def negate_te(self, e: TE, t: str) -> TE:
         # e for `==`, its negation for `!=`

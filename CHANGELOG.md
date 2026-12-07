@@ -5,6 +5,19 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+The C backend evaluates each operand of a comparison chain once, in
+order. `5 < f(2) < f(3)` printed `f 2` twice and `f(1) < f(2) < f(3) <
+f(4) < f(5)` began with `f 2`: the comparison of a pair read its right
+operand's text, which the declaration of that operand had evaluated
+already, and the first operand was named only inside its comparison -
+after the second operand's declaration. A chain through == with the
+None constant emitted `void _cc0 = 0`, which clang rejects. Every
+operand is named now, in order, and declared where the chain needs it
+(all but the first two behind &&); a value that may be None is named
+unchecked and read through its variable's check. Four programs join
+tests/test_ir2c_semantics.py; the battery probes of the front-ends
+work found it (four cells answered differently).
+
 The C backend (selfhost/ir2c.si) is rewritten around one value model:
 every operand is evaluated once, left to right, into a temporary whose
 kind the emitter knows; a name assigned values of more than one kind is

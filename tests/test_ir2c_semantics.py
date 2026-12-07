@@ -536,6 +536,64 @@ PROGRAMS = [
     print("a" < a < "c", "a" < a < "b")
 """),
                  id="chained"),
+    # a comparison chain: every operand once, left to right, and only
+    # while the chain still holds. The comparison of pair k used the
+    # TEXT of its right operand, which the declaration of that operand
+    # had evaluated already: `5 < f(2) < f(3)` printed `f 2` twice
+    pytest.param(textwrap.dedent("""\
+    def f(x):
+        print("f", x)
+        return x
+    print(5 < f(2) < f(3))
+    print(5 < f(6) < f(7))
+    print(f(1) < f(2) < f(3) < f(4) < f(5))
+    print(1 < f(5) < f(4) < f(3))
+"""),
+                 id="chain_once"),
+    pytest.param(textwrap.dedent("""\
+    def f(x):
+        print("f", x)
+        return x
+    x = 5
+    if 1 < x < 10:
+        print("in")
+    if 1 < f(0) < f(3):
+        print("never")
+    r = 1 < x < f(6) < f(7)
+    print(r)
+    print([1 < f(2) < 3, 1 < f(0) < 3])
+    print(1 < x < 10 and x < f(6) < f(7))
+    print(f"{1 < f(2) < 3} {1 < f(0) < 3}")
+"""),
+                 id="chain_contexts"),
+    pytest.param(textwrap.dedent("""\
+    def bad():
+        print("bad")
+        return 1 // 0
+    def one():
+        print("one")
+        return 1
+    print(5 < one() < bad())
+    print("skipped bad")
+    print(0 < one() < bad())
+    print("never")
+"""),
+                 id="chain_skips"),
+    # a chain through == / != with a value that may be None answers
+    # (the None constant declared as what it is: `void _cc0 = 0` was C
+    # clang rejects)
+    pytest.param(textwrap.dedent("""\
+    def g(flag):
+        if flag:
+            return "text"
+        return None
+    a = g(True)
+    b = g(False)
+    print(a == "text" == a, b == None == b, a != None != b)
+    x = None
+    print(x == None == None, x != None != None)
+"""),
+                 id="chain_none"),
     pytest.param(textwrap.dedent("""\
     d = 0
     d = max(d, 5)
