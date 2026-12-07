@@ -17,6 +17,9 @@ class TokKind(Enum):
     END = 6
     FSTR = 7
     BYTES = 8
+    RAWSTR = 9
+    RAWFSTR = 10
+    RAWBYTES = 11
 
 
 class Token:
@@ -63,6 +66,10 @@ class Lexer:
         if c == 10:
             self.line += 1
             self.col = 0
+        elif c == 12:
+            # a form feed is whitespace that restarts the column, as in
+            # CPython's tokenizer (`if True:` + FF + indented body)
+            self.col = 0
         else:
             self.col += 1
         return c
@@ -85,7 +92,7 @@ class Lexer:
     def skip_ws_and_comments(self, cps: list[int]) -> int:
         while self.pos < len(cps):
             c: int = self.peek_cp(cps)
-            if c == 32 or c == 9:
+            if c == 32 or c == 9 or c == 12:
                 self.advance(cps)
             elif c == 35:
                 while self.pos < len(cps) and self.peek_cp(cps) != 10:
@@ -126,20 +133,29 @@ class Lexer:
             if self.depth > 0:
                 return self.next_token(cps)
             return Token(TokKind.NL, "\n", line, col)
-        if (c == 98 or c == 66) and (self.peek2_cp(cps) == 34 or self.peek2_cp(cps) == 39):
-            # bytes literal: b'...' / b"..." - escapes decoded later
-            qb: int = self.peek2_cp(cps)
+        if c == 92 and self.peek2_cp(cps) == 10:
+            # backslash-newline outside a string or a comment is a line
+            # continuation: neither character remains (CPython). It used
+            # to lex as an operator, so every continued line failed with
+            # "unexpected token '\'" on this front end and the Rust one,
+            # a legal program the python front end and the interpreter run
             self.advance(cps)
             self.advance(cps)
-            rawb: str = self.scan_quoted(cps, qb, line, "bytes")
-            return Token(TokKind.BYTES, rawb, line, col)
-        if (c == 102 or c == 70) and (self.peek2_cp(cps) == 34 or self.peek2_cp(cps) == 39):
-            # f-string: 'f' + quote ... quote, raw text (braces intact)
-            q0: int = self.peek2_cp(cps)
-            self.advance(cps)
-            self.advance(cps)
-            rawf: str = self.scan_quoted(cps, q0, line, "f-string")
-            return Token(TokKind.FSTR, rawf, line, col)
+            return self.next_token(cps)
+        # a string literal: an optional prefix out of the letters
+        # b / f / r / u (rb, fr, ... in any case) directly in front of a
+        # quote. Only b'...' and f'...' used to be recognized: r"..." and
+        # u"..." were a NAME followed by a string ("expected end of
+        # line"), b"""...""" and f"""...""" broke on the second quote
+        pfx_end: int = self.pos
+        while pfx_end < len(cps) and fe_is_prefix_cp(cps[pfx_end]):
+            pfx_end += 1
+        if pfx_end < len(cps) and (cps[pfx_end] == 34 or cps[pfx_end] == 39):
+            return self.scan_literal(cps, pfx_end, line, col)
+        if c > 127:
+            # identifiers are ASCII. CPython takes `é = 1`; the reference
+            # front end's choke point refuses it in these words
+            fe_lex_error("non-ASCII identifiers are not part of Silu", line)
         if self.is_name_start_cp(c):
             start: int = self.pos
             while self.pos < len(cps) and self.is_name_char_cp(self.peek_cp(cps)):
@@ -194,44 +210,12 @@ class Lexer:
                 else:
                     return Token(TokKind.NUM, self.text(cps, start, self.pos), line, col)
             return Token(TokKind.NUM, self.text(cps, start, self.pos), line, col)
-        if c == 34 or c == 39:
-            # triple-quoted string (multi-line, escapes honored) -
-            # module/function docstrings in dual-valid sources
-            if self.peek2_cp(cps) == c and self.peek3_cp(cps) == c:
-                self.advance(cps)
-                self.advance(cps)
-                self.advance(cps)
-                start: int = self.pos
-                closed: bool = False
-                while self.pos < len(cps):
-                    if (
-                        self.peek_cp(cps) == c
-                        and self.peek2_cp(cps) == c
-                        and self.peek3_cp(cps) == c
-                    ):
-                        closed = True
-                        break
-                    if self.peek_cp(cps) == 92:
-                        self.advance(cps)
-                    self.advance(cps)
-                # the closing triple quote is mandatory: without this
-                # check the rest of the file became the constant
-                if not closed:
-                    fe_lex_error("unterminated triple-quoted string literal", line)
-                text: str = self.text(cps, start, self.pos)
-                self.advance(cps)
-                self.advance(cps)
-                self.advance(cps)
-                return Token(TokKind.STR, text, line, col)
-            q: int = self.advance(cps)
-            text = self.scan_quoted(cps, q, line, "string")
-            return Token(TokKind.STR, text, line, col)
         # operators: longest match first
         two: str = self.text(cps, self.pos, self.pos + 2)
         three: str = two
         if self.pos + 2 < len(cps):
             three = self.text(cps, self.pos, self.pos + 3)
-        if three == "//=" or three == "**=":
+        if three == "//=" or three == "**=" or three == "<<=" or three == ">>=":
             self.advance(cps)
             self.advance(cps)
             self.advance(cps)
@@ -251,6 +235,73 @@ class Lexer:
         elif c == 41 or c == 93 or c == 125:
             self.depth -= 1
         return Token(TokKind.OP, self.text(cps, self.pos - 1, self.pos), line, col)
+
+    def scan_literal(self, cps: list[int], pfx_end: int, line: int, col: int) -> Token:
+        # [prefix] '...' / "..." / '''...''' / """...""", the prefix being
+        # the letters between pos and pfx_end. A raw prefix (r) keeps the
+        # backslashes: the text is the value. The token kind carries the
+        # three things the parser needs - str / bytes / f-string, and
+        # whether escapes are decoded at all
+        # (the prefix lands in a name first: the Rust converter types a
+        # method call on a name declared str, not on another call's result)
+        letters: str = self.text(cps, self.pos, pfx_end)
+        prefix: str = letters.lower()
+        if (
+            prefix != "" and prefix != "r" and prefix != "u" and prefix != "b"
+            and prefix != "f" and prefix != "rb" and prefix != "br"
+            and prefix != "fr" and prefix != "rf"
+        ):
+            fe_lex_error("invalid string prefix '" + prefix + "'", line)
+        while self.pos < pfx_end:
+            self.advance(cps)
+        q: int = self.advance(cps)
+        if self.peek_cp(cps) == q and self.peek2_cp(cps) == q:
+            # triple-quoted (multi-line) - module/function docstrings in
+            # dual-valid sources
+            self.advance(cps)
+            self.advance(cps)
+            start: int = self.pos
+            closed: bool = False
+            while self.pos < len(cps):
+                if (
+                    self.peek_cp(cps) == q
+                    and self.peek2_cp(cps) == q
+                    and self.peek3_cp(cps) == q
+                ):
+                    closed = True
+                    break
+                if self.peek_cp(cps) == 92:
+                    self.advance(cps)
+                self.advance(cps)
+            # the closing triple quote is mandatory: without this check
+            # the rest of the file became the constant
+            if not closed:
+                fe_lex_error("unterminated triple-quoted string literal", line)
+            text: str = self.text(cps, start, self.pos)
+            self.advance(cps)
+            self.advance(cps)
+            self.advance(cps)
+        else:
+            what: str = "string"
+            if "b" in prefix:
+                what = "bytes"
+            elif "f" in prefix:
+                what = "f-string"
+            text = self.scan_quoted(cps, q, line, what)
+        # one branch per kind: a conditional expression over enum members
+        # is typed i64 by this compiler and boxed by the Rust converter
+        # (the .ll of this file would differ between the two planes)
+        if "b" in prefix:
+            if "r" in prefix:
+                return Token(TokKind.RAWBYTES, text, line, col)
+            return Token(TokKind.BYTES, text, line, col)
+        if "f" in prefix:
+            if "r" in prefix:
+                return Token(TokKind.RAWFSTR, text, line, col)
+            return Token(TokKind.FSTR, text, line, col)
+        if "r" in prefix:
+            return Token(TokKind.RAWSTR, text, line, col)
+        return Token(TokKind.STR, text, line, col)
 
     def scan_quoted(self, cps: list[int], q: int, line: int, what: str) -> str:
         # body of a single-quoted literal (', ", b', f"): runs to the
@@ -277,6 +328,42 @@ def fe_lex_error(msg: str, line: int) -> None:
     # the position; same exit path as Parser.error
     print("M4 error line", line, ":", msg)
     raise SystemExit(1)
+
+
+def fe_is_prefix_cp(c: int) -> bool:
+    # the letters a string prefix is made of: b, f, r, u, either case
+    return c == 98 or c == 66 or c == 102 or c == 70 or c == 114 or c == 82 or c == 117 or c == 85
+
+
+def fe_is_literal_kind(k: TokKind) -> bool:
+    # the token kinds one piece of an (implicitly concatenated) string is
+    return (
+        k == TokKind.STR or k == TokKind.FSTR or k == TokKind.BYTES
+        or k == TokKind.RAWSTR or k == TokKind.RAWFSTR or k == TokKind.RAWBYTES
+    )
+
+
+def fe_is_bytes_kind(k: TokKind) -> bool:
+    return k == TokKind.BYTES or k == TokKind.RAWBYTES
+
+
+def fe_is_f_kind(k: TokKind) -> bool:
+    return k == TokKind.FSTR or k == TokKind.RAWFSTR
+
+
+def fe_is_names(node: object) -> bool:
+    # a plain assignment target: a name, or a tuple whose every element
+    # is a name (the chain `a = b, c = v` continues only over these)
+    if not hoist_is_node(node):
+        return False
+    if dyn_head(node) == "name":
+        return True
+    if dyn_head(node) != "tuple":
+        return False
+    for item in dyn_get(node, 1):
+        if not (hoist_is_node(item) and dyn_head(item) == "name"):
+            return False
+    return True
 
 
 def src_cps(src: str) -> list[int]:
@@ -327,10 +414,34 @@ def hex_val(ch: str) -> int:
     return -1
 
 
-def unescape(s: str) -> str:
-    # Python-compatible escape decoding: \n \t \r \' \\" \\\\ plus
-    # \xNN \uNNNN \NNN (octal) and \a \b \f \v - reference parity
-    # needs the full table, not just the common subset.
+def fe_hex_run(cps: list[int], i: int, count: int) -> int:
+    # value of `count` hex digits starting at cps[i], -1 when any of them
+    # is missing or not a hex digit
+    val: int = 0
+    for k in range(count):
+        if i + k >= len(cps):
+            return 0 - 1
+        d: int = hex_val(chr(cps[i + k]))
+        if d < 0:
+            return 0 - 1
+        val = val * 16 + d
+    return val
+
+
+def fe_cp_ok(val: int) -> bool:
+    # a code point a Silu string can hold: inside Unicode, and not a
+    # surrogate - there is no UTF-8 for a lone one on any plane
+    return val <= 1114111 and not (val >= 55296 and val <= 57343)
+
+
+def unescape(s: str, line: int) -> str:
+    # Python-compatible escape decoding: \n \t \r \' \" \\ plus
+    # \xNN \uNNNN \UNNNNNNNN \NNN (octal) and \a \b \f \v - reference
+    # parity needs the full table, not just the common subset.
+    # A malformed \x / \u / \U is CPython's own SyntaxError (each used to
+    # keep the backslash here: a different string than the one written),
+    # and so is \N{...}: no hand-written front end carries the Unicode
+    # name table that escape needs.
     # The string is materialized ONCE into cps (chr(cps[i]) is O(1);
     # s[i] costs O(i) per access once s holds any multibyte UTF-8),
     # and the output accumulates in a list: `out = out + ch` was
@@ -382,28 +493,32 @@ def unescape(s: str) -> str:
                 out.append(chr(11))
                 i += 2
             elif nxt == "x":
-                if i + 3 < n and hex_val(chr(cps[i + 2])) >= 0 and hex_val(chr(cps[i + 3])) >= 0:
-                    out.append(chr(hex_val(chr(cps[i + 2])) * 16 + hex_val(chr(cps[i + 3]))))
-                    i += 4
-                else:
-                    out.append(ch)
-                    i += 1
+                v2: int = fe_hex_run(cps, i + 2, 2)
+                if v2 < 0:
+                    fe_lex_error("truncated \\xXX escape", line)
+                out.append(chr(v2))
+                i += 4
             elif nxt == "u":
-                ok4: bool = True
-                val4: int = 0
-                j4: int = 2
-                while j4 < 6:
-                    if i + j4 >= n or hex_val(chr(cps[i + j4])) < 0:
-                        ok4 = False
-                        break
-                    val4 = val4 * 16 + hex_val(chr(cps[i + j4]))
-                    j4 += 1
-                if ok4:
-                    out.append(chr(val4))
-                    i += 6
-                else:
-                    out.append(ch)
-                    i += 1
+                v4: int = fe_hex_run(cps, i + 2, 4)
+                if v4 < 0:
+                    fe_lex_error("truncated \\uXXXX escape", line)
+                if not fe_cp_ok(v4):
+                    fe_lex_error("a lone surrogate character is not part of Silu", line)
+                out.append(chr(v4))
+                i += 6
+            elif nxt == "U":
+                v8: int = fe_hex_run(cps, i + 2, 8)
+                if v8 < 0:
+                    fe_lex_error("truncated \\UXXXXXXXX escape", line)
+                if not fe_cp_ok(v8):
+                    fe_lex_error("illegal Unicode character in \\U escape", line)
+                out.append(chr(v8))
+                i += 10
+            elif nxt == "N":
+                if i + 2 < n and cps[i + 2] == 123:
+                    fe_lex_error("'\\N{...}' escapes are not part of Silu", line)
+                out.append(ch)
+                i += 1
             else:
                 o8: int = ord(nxt)
                 if o8 >= 48 and o8 <= 55:
@@ -416,12 +531,10 @@ def unescape(s: str) -> str:
                             cnt8 += 1
                         else:
                             break
-                    if val8 < 256:
-                        out.append(chr(val8))
-                        i += cnt8 + 1
-                    else:
-                        out.append(ch)
-                        i += 1
+                    # up to three octal digits, as written: CPython reads
+                    # "\400" as U+0100 (this used to keep the backslash)
+                    out.append(chr(val8))
+                    i += cnt8 + 1
                 else:
                     out.append(ch)
                     i += 1
@@ -450,46 +563,171 @@ def to_float(text: str) -> float:
     return float(text)
 
 
-def to_int(text: str) -> int:
-    # the radix prefix decides first: "0xFE" holds an 'e' but is not a
-    # float (it only used to parse because libc strtod takes hex floats)
+def fe_num_error(line: int, msg: str, text: str) -> None:
+    print("M4 error line", line, ":", msg + ":", text)
+    raise SystemExit(1)
+
+
+def fe_has_nonzero_digit(text: str) -> bool:
+    for i in range(len(text)):
+        if text[i] != "0" and text[i] != "_":
+            return True
+    return False
+
+
+def fe_int_value(text: str, line: int) -> int:
+    # the value of an integer literal: digits of its base with single
+    # underscores between them (one more may follow a base prefix), and
+    # no leading zeros in decimal. Everything else is what CPython
+    # refuses - as is a value beyond i64: int(text, base) used to abort
+    # this front end with an OverflowError (on the in-range
+    # 0o777777777777777777777 too), and the Rust front end silently put 0
+    # in the IR for both an overflow and a malformed literal (0o18, 1__2)
+    if text == "-9223372036854775808":
+        # the one folded negative literal (parse_unary): -2**63
+        return -9223372036854775807 - 1
+    base: int = 10
+    digits: str = text
     if len(text) > 1 and text[0] == "0":
         c: str = text[1]
         if c == "x" or c == "X":
-            return int(text, 16)
-        if c == "b" or c == "B":
-            return int(text, 2)
-        if c == "o" or c == "O":
-            return int(text, 8)
-    if "." in text or "e" in text or "E" in text:
-        return int(float(text))
-    return int(text)
+            base = 16
+        elif c == "o" or c == "O":
+            base = 8
+        elif c == "b" or c == "B":
+            base = 2
+        if base != 10:
+            # explicit slice ends: an open-ended `text[2:]` is a shape the
+            # Rust converter bails on, and this file is in its corpus
+            digits = text[2:len(text)]
+            if len(digits) > 0 and digits[0] == "_":
+                digits = digits[1:len(digits)]
+        elif fe_has_nonzero_digit(text):
+            # 00 and 0_0 are zeros; 0777 is CPython's error
+            fe_num_error(line, "leading zeros in decimal integer literals are not permitted", text)
+    if (
+        len(digits) == 0 or digits[0] == "_" or digits[len(digits) - 1] == "_"
+        or "__" in digits
+    ):
+        fe_num_error(line, "invalid underscore placement in integer literal", text)
+    limit: int = 9223372036854775807
+    value: int = 0
+    for i in range(len(digits)):
+        if digits[i] == "_":
+            continue
+        d: int = hex_val(digits[i])
+        if d < 0 or d >= base:
+            fe_num_error(line, "invalid digit in integer literal", text)
+        # the guard keeps every intermediate inside i64
+        if value > (limit - d) // base:
+            fe_num_error(line, "integer literal out of i64 range", text)
+        value = value * base + d
+    return value
+
+
+def fe_float_value(text: str, line: int) -> float:
+    # a float literal: underscores sit between digits only and the
+    # exponent has digits. float() itself accepted "1.0_e1", "1e" and
+    # "1__0" - each a different number than the program says, or none
+    for i in range(len(text)):
+        if text[i] == "_":
+            # code points through hex_val, bound to names first: a str
+            # method on a character temp inside an and/or chain is freed
+            # by this compiler and kept by the Rust converter (the .ll of
+            # this file would differ between the two planes)
+            if i == 0 or i + 1 >= len(text):
+                fe_num_error(line, "invalid underscore placement in float literal", text)
+            dl: int = hex_val(text[i - 1])
+            dr: int = hex_val(text[i + 1])
+            if dl < 0 or dl > 9 or dr < 0 or dr > 9:
+                fe_num_error(line, "invalid underscore placement in float literal", text)
+    k: int = 0
+    while k < len(text):
+        if text[k] == "e" or text[k] == "E":
+            k += 1
+            if k < len(text) and (text[k] == "+" or text[k] == "-"):
+                k += 1
+            if k >= len(text):
+                fe_num_error(line, "invalid float literal", text)
+            dk: int = hex_val(text[k])
+            if dk < 0 or dk > 9:
+                fe_num_error(line, "invalid float literal", text)
+        k += 1
+    fv: float = to_float(text)
+    # 1e400 overflows to infinity. No plane can carry a non-finite
+    # literal: this front end used to write a bare `inf` into the IR
+    # JSON and the converter's own parser spun on it forever. Same
+    # rejection as the python ast_processor and the Rust front end.
+    if fv > 1.7976931348623157e308 or fv < -1.7976931348623157e308:
+        fe_num_error(line, "float literal out of range", text)
+    return fv
 
 
 def const_num(tok: Token) -> object:
     t: str = tok.text
     # 0x/0b/0o literals are always ints - their digits include e/E
     if len(t) >= 2 and t[0] == "0" and (t[1] == "x" or t[1] == "X" or t[1] == "b" or t[1] == "B" or t[1] == "o" or t[1] == "O"):
-        return ["const", to_int(t)]
+        return ["const", fe_int_value(t, tok.line)]
     if "." in t or "e" in t or "E" in t:
-        fv: float = to_float(t)
-        # 1e400 overflows to infinity. No plane can carry a non-finite
-        # literal: this front end used to write a bare `inf` into the IR
-        # JSON and the converter's own parser spun on it forever. Same
-        # rejection as the python ast_processor and the Rust front end.
-        if fv > 1.7976931348623157e308 or fv < -1.7976931348623157e308:
-            print("M4 error line", tok.line, ": float literal out of range:", t)
-            raise SystemExit(1)
-        return ["const", fv]
-    return ["const", to_int(t)]
+        return ["const", fe_float_value(t, tok.line)]
+    return ["const", fe_int_value(t, tok.line)]
+
+
+def fe_str_value(text: str, kind: int, line: int) -> str:
+    # the value of one string piece: a raw prefix keeps every backslash.
+    # The parts travel separately: a Token taken out of a list cannot be
+    # handed to a function on the Rust converter's plane (it bails on
+    # "method arg type inst:Token"), and this file is in its corpus
+    if kind == TokKind.RAWSTR:
+        return text
+    return unescape(text, line)
+
+
+def fe_bytes_value(text: str, kind: int, line: int) -> str:
+    if kind == TokKind.RAWBYTES:
+        return text
+    return unescape(text, line)
 
 
 def fe_const_str(tok: Token) -> object:
-    return ["const", unescape(tok.text)]
+    return ["const", fe_str_value(tok.text, tok.kind, tok.line)]
 
 
 def const_bytes(tok: Token) -> object:
-    return ["const_b", unescape(tok.text)]
+    return ["const_b", fe_bytes_value(tok.text, tok.kind, tok.line)]
+
+
+def fe_flush_text(out: object, lit: list[str], tag: str, line: int, is_raw: bool) -> list[str]:
+    # the pending literal pieces become one [tag, text] in front of the
+    # next expression (CPython merges neighbouring literal pieces into
+    # one constant); the text is unescaped here unless already decoded.
+    # Returns the emptied list.
+    if len(lit) > 0:
+        text: str = "".join(lit)
+        if not is_raw:
+            text = unescape(text, line)
+        out.append([tag, text])
+        empty: list[str] = []
+        return empty
+    return lit
+
+
+def fe_items_node(items: object) -> object:
+    # one fmt(...) call over the pieces of an f-string: exactly the IR of
+    # ir_generator.visit_JoinedStr. Text pieces next to each other are
+    # one constant; nothing to format at all is the empty string (f"")
+    parts = []
+    lit: list[str] = []
+    for it in items:
+        if it[0] == "text":
+            lit.append(str(it[1]))
+        else:
+            lit = fe_flush_text(parts, lit, "const", 0, True)
+            parts.append(it[1])
+    lit = fe_flush_text(parts, lit, "const", 0, True)
+    if len(parts) == 0:
+        return ["const", ""]
+    return ["call", ["name", "fmt"], parts, []]
 
 
 class Parser:
@@ -572,12 +810,16 @@ class Parser:
             # whose last token is ':' begins a match statement
             return self.parse_match()
         if t.kind == TokKind.OP and t.text == "@":
-            # @export decorator: lift the next def to external linkage
-            self.nxt()
-            dn = self.expect_kind(TokKind.NAME).text
-            if dn != "export":
-                self.error("only @export is supported", t)
-            self.expect_nl()
+            # @export decorator: lift the next def to external linkage.
+            # Stacked `@export` lines count once (the reference front end
+            # takes any number of them)
+            while self.cur().kind == TokKind.OP and self.cur().text == "@":
+                dt: Token = self.cur()
+                self.nxt()
+                dn = self.expect_kind(TokKind.NAME).text
+                if dn != "export":
+                    self.error("only @export is supported", dt)
+                self.expect_nl()
             nd = self.cur()
             if not (nd.kind == TokKind.KW and nd.text == "def"):
                 self.error("@export must decorate a def", nd)
@@ -645,6 +887,9 @@ class Parser:
             if has_module and mod_text == "c" and level == 0:
                 # from c import fn [as a][, ...]: external C-ABI decls
                 self.expect("import")
+                c_paren: bool = self.at("(")
+                if c_paren:
+                    self.nxt()
                 pairs_c = []
                 while True:
                     cn = self.expect_kind(TokKind.NAME).text
@@ -654,12 +899,29 @@ class Parser:
                     pairs_c.append([cn, ca])
                     if not self.accept(","):
                         break
+                    if c_paren and self.at(")"):
+                        break
+                if c_paren:
+                    self.expect(")")
                 self.expect_nl()
                 return ["c_extern", pairs_c]
             self.expect("import")
+            # the names may sit in parentheses (with a trailing comma, over
+            # several lines): from os import (path, sep) used to be
+            # "expected token kind 0" - a legal program only the python
+            # front end accepted
+            names_paren: bool = self.at("(")
+            if names_paren:
+                self.nxt()
             pairs = []
             while True:
-                n = self.expect_kind(TokKind.NAME).text
+                n: str = "*"
+                # `from os import *`: inert like every foreign import
+                # (the reference front end keeps the star as a name)
+                if not self.at("*"):
+                    n = self.expect_kind(TokKind.NAME).text
+                else:
+                    self.nxt()
                 # `from m import x as y`: expansion inlines the module and
                 # leaves x under its own name, so the alias y is never
                 # bound. It used to parse and vanish - the IR called an
@@ -670,6 +932,10 @@ class Parser:
                 pairs.append([n, None])
                 if not self.accept(","):
                     break
+                if names_paren and self.at(")"):
+                    break
+            if names_paren:
+                self.expect(")")
             self.expect_nl()
             if has_module:
                 return ["from_import", mod_text, pairs, level]
@@ -726,19 +992,28 @@ class Parser:
             self.error("default parameter values are not part of Silu (every parameter is required)", t)
 
     def parse_annotation(self) -> object:
-        # simple annotations: Name / Name[Name] / None
+        # Name / Name[...] / None - and anything else as the plain
+        # expression CPython makes of it (`int | None`, `"Node"`, `a.b`).
+        # The reference front end takes every annotation as an
+        # expression; this parser used to stop at anything but the three
+        # simple shapes ("expected ')', got '|'", "expected token kind 0")
         t = self.cur()
         if t.kind == TokKind.KW and t.text == "None":
             self.nxt()
             return ["const", None]
-        name = self.expect_kind(TokKind.NAME).text
-        if self.accept("["):
+        if (
+            t.kind == TokKind.NAME
+            and self.toks[self.pos + 1].kind == TokKind.OP
+            and self.toks[self.pos + 1].text == "["
+        ):
+            name = self.nxt().text
+            self.nxt()
             inner = [self.parse_annotation()]
             while self.accept(","):
                 inner.append(self.parse_annotation())
             self.expect("]")
             return ["subscript", ["name", name], inner[0] if len(inner) == 1 else ["tuple", inner]]
-        return ["name", name]
+        return self.parse_expr_nt()
 
     def parse_class_def(self) -> object:
         head: Token = self.cur()
@@ -747,6 +1022,20 @@ class Parser:
         bases = []
         if self.accept("("):
             while not (self.cur().kind == TokKind.OP and self.cur().text == ")"):
+                if (
+                    self.cur().kind == TokKind.NAME
+                    and self.toks[self.pos + 1].kind == TokKind.OP
+                    and self.toks[self.pos + 1].text == "="
+                ):
+                    # a class keyword (`metaclass=type`): no semantics
+                    # here, as in the reference front end, which keeps
+                    # the positional bases only
+                    self.nxt()
+                    self.nxt()
+                    self.parse_expr_nt()
+                    if not self.accept(","):
+                        break
+                    continue
                 bases.append(self.expect_kind(TokKind.NAME).text)
                 if not self.accept(","):
                     break
@@ -784,6 +1073,12 @@ class Parser:
         #    column >= the first used to merge mis-indented lines into
         #    the block, or let a dedent to no open block's column start
         #    a new statement one level out.
+        ot: Token = self.cur()
+        if ot.kind != TokKind.NL and ot.kind != TokKind.END:
+            # `if x: pass`, `def f(): return 1`, `else: ...`: CPython
+            # takes them; the reference front end's choke point refuses
+            # them ("expected end of line" here before)
+            self.error("one-line suites are not part of Silu", ot)
         self.expect_nl()
         stmts = []
         base_col = None
@@ -869,17 +1164,53 @@ class Parser:
         self.reject_loop_else(head_w, "while")
         return ["while", test, body]
 
+    def parse_for_target(self) -> object:
+        # a for-loop target: one name, or several separated by commas -
+        # in parentheses and with a trailing comma as in CPython, so
+        # `for (a, b) in` and `for a, b, in` are the `for a, b in` this
+        # parser already accepted (they used to be "expected token kind
+        # 0"). A subscript or attribute target (CPython assigns each
+        # element to it) has no IR form, and neither has a nested tuple:
+        # both are refused, in the words of the python front end's choke
+        # point and the interpreter's
+        paren: bool = self.at("(")
+        if paren:
+            self.nxt()
+        t = self.cur()
+        if t.kind != TokKind.NAME:
+            self.error("Only simple names are supported in for-loop targets", t)
+        names: list[str] = []
+        single: bool = False
+        while True:
+            nt: Token = self.cur()
+            if nt.kind != TokKind.NAME:
+                self.error("Only simple names are supported in for-loop targets", nt)
+            names.append(nt.text)
+            self.nxt()
+            if not self.accept(","):
+                single = True
+                break
+            it = self.cur()
+            if (paren and self.at(")")) or (it.kind == TokKind.KW and it.text == "in"):
+                # a trailing comma: `for (a, b,) in` / `for a, in`
+                break
+        if paren:
+            self.expect(")")
+        if single and len(names) == 1:
+            return ["name", names[0]]
+        return ["tuple_unpack", names]
+
     def parse_for(self) -> object:
         head_f = self.cur()
         self.expect("for")
-        first = self.expect_kind(TokKind.NAME).text
-        target = ["name", first]
-        if self.cur().kind == TokKind.OP and self.cur().text == ",":
-            names = [first]
-            while self.cur().kind == TokKind.OP and self.cur().text == ",":
-                self.nxt()
-                names.append(self.expect_kind(TokKind.NAME).text)
-            target = ["tuple_unpack", names]
+        target = self.parse_for_target()
+        if self.at("[") or self.at("."):
+            # `for xs[0] in` / `for p.n in`: a subscript or attribute
+            # target has no IR form (it used to fail on "expected 'in'")
+            self.error("Only simple names are supported in for-loop targets", self.cur())
+        if self.at(","):
+            # `for (a, b), c in`: a nested tuple target has no IR form
+            self.error("Only simple names are supported in tuple unpacking", self.cur())
         self.expect("in")
         iter_expr = self.parse_expr()
         self.expect(":")
@@ -960,15 +1291,16 @@ class Parser:
             self.error("expected at least one 'case' block", self.cur())
         return ["match", subject, cases]
 
-    def parse_fstring(self, raw: str, tok: Token) -> object:
-        # desugar f".." exactly like the reference front end: one
-        # fmt(...) call - literal parts ({{ }} unescaped) as const
-        # strings, {expr} parts re-lexed and parsed as expressions.
+    def fstring_items(self, raw: str, tok: Token, is_raw: bool) -> object:
+        # the pieces of f".." in source order: ["text", value] for
+        # literal text ({{ and }} unescaped, escapes decoded unless the
+        # literal is raw) and ["expr", node] for every {expr}, which is
+        # re-lexed and parsed as an expression.
         # cps + append/join for the same O(1)-per-char reason as unescape.
         cps: list[int] = []
         for c0 in raw:
             cps.append(ord(c0))
-        parts = []
+        items = []
         lit: list[str] = []
         i: int = 0
         n: int = len(raw)
@@ -985,9 +1317,7 @@ class Parser:
                 # used to become literal text
                 self.error("f-string: single '}' is not allowed", tok)
             elif ch == "{":
-                if "".join(lit) != "":
-                    parts.append(["const", unescape("".join(lit))])
-                    lit = []
+                lit = fe_flush_text(items, lit, "text", tok.line, is_raw)
                 j: int = i + 1
                 while j < n and chr(cps[j]) != "}":
                     j += 1
@@ -1039,7 +1369,7 @@ class Parser:
                                 tok,
                             )
                     ti += 1
-                parts.append(sub_parser.parse_expr())
+                items.append(["expr", sub_parser.parse_expr()])
                 if sub_parser.cur().kind != TokKind.END:
                     # f"{x=}" lexes as NAME '=' - silently dropped once
                     self.error(
@@ -1050,11 +1380,59 @@ class Parser:
             else:
                 lit.append(ch)
                 i += 1
-        if "".join(lit) != "":
-            parts.append(["const", unescape("".join(lit))])
-        if len(parts) == 0:
-            return ["const", ""]
-        return ["call", ["name", "fmt"], parts, []]
+        lit = fe_flush_text(items, lit, "text", tok.line, is_raw)
+        return items
+
+    def string_literal(self, kinds: list[int], texts: list[str], first: Token) -> object:
+        # adjacent string literals are ONE string, as in CPython: plain
+        # pieces concatenate, and as soon as one piece is an f-string the
+        # whole thing is what CPython's ast (and with it the python front
+        # end) makes of it - one fmt(...) call whose neighbouring literal
+        # pieces are merged into single constants. Bytes concatenate
+        # among themselves only. Every second literal used to fail here
+        # with "expected end of line": a legal program this front end and
+        # the Rust one refused. The pieces travel as a kind list and a
+        # text list: a Token read out of a list is an i64 word the Rust
+        # converter will not pass on (fe_str_value says where).
+        has_bytes: bool = False
+        has_f: bool = False
+        has_str: bool = False
+        for ti in range(len(kinds)):
+            k: int = kinds[ti]
+            if fe_is_bytes_kind(k):
+                has_bytes = True
+            elif fe_is_f_kind(k):
+                has_f = True
+            else:
+                has_str = True
+        # nested ifs, no and/or over the bool locals
+        # (`has_bytes and (has_str or has_f)`): the Rust converter boxes
+        # such a chain where this compiler keeps i1, and the .ll of this
+        # file has to be one on both planes
+        if has_bytes:
+            if has_str:
+                self.error("cannot mix bytes and nonbytes literals", first)
+            if has_f:
+                self.error("cannot mix bytes and nonbytes literals", first)
+        if not has_f:
+            out: list[str] = []
+            for tj in range(len(kinds)):
+                if has_bytes:
+                    out.append(fe_bytes_value(texts[tj], kinds[tj], first.line))
+                else:
+                    out.append(fe_str_value(texts[tj], kinds[tj], first.line))
+            if has_bytes:
+                return ["const_b", "".join(out)]
+            return ["const", "".join(out)]
+        items = []
+        for tu in range(len(kinds)):
+            if fe_is_f_kind(kinds[tu]):
+                sub: object = self.fstring_items(texts[tu], first, kinds[tu] == TokKind.RAWFSTR)
+                for it in sub:
+                    items.append(it)
+            else:
+                items.append(["text", fe_str_value(texts[tu], kinds[tu], first.line)])
+        return fe_items_node(items)
 
     def parse_pattern(self) -> object:
         t = self.cur()
@@ -1112,7 +1490,11 @@ class Parser:
 
     def parse_raise(self) -> object:
         self.expect("raise")
+        if self.cur().kind == TokKind.NL or self.cur().kind == TokKind.END:
+            self.error("bare 'raise' is not part of Silu", self.cur())
         value = self.parse_expr()
+        if self.cur().text == "from":
+            self.error("'raise ... from ...' is not part of Silu", self.cur())
         self.expect_nl()
         return ["raise", value]
 
@@ -1137,6 +1519,33 @@ class Parser:
         return ["assert", test, msg]
 
     # ------------- simple statements / assignment / expr -------------
+    def assign_to(self, target: object, value: object, t: Token) -> object:
+        # the assignment of value to ONE target: a name, obj[key],
+        # obj.attr, or a tuple of names. A tuple holding a subscript, an
+        # attribute or a nested tuple used to lose that element on this
+        # front end and the Rust one: `xs[0], xs[1] = 1, 2` became a
+        # tuple_assign of no names at all, the compiled program kept the
+        # old list where CPython prints the new one
+        if hoist_is_node(target) and dyn_head(target) == "name":
+            return ["assign", dyn_get(target, 1), value, None]
+        if hoist_is_node(target) and dyn_head(target) == "subscript":
+            return ["subscript_assign", dyn_get(target, 1), dyn_get(target, 2), value]
+        if hoist_is_node(target) and dyn_head(target) == "attribute":
+            return ["assign", target, value, None]
+        if hoist_is_node(target) and dyn_head(target) == "tuple":
+            # untyped on purpose: the names come out of a dynamic node
+            names = []
+            for item in dyn_get(target, 1):
+                if hoist_is_node(item) and dyn_head(item) == "name":
+                    names.append(dyn_get(item, 1))
+                else:
+                    self.error("Only simple names are supported in tuple unpacking", t)
+            return ["tuple_assign", names, value]
+        if hoist_is_node(target) and dyn_head(target) == "list":
+            self.error("Assignment to List not supported", t)
+        self.error("unsupported assignment target", t)
+        return ["pass"]
+
     def parse_simple_stmt(self) -> object:
         # annotated assignment: NAME ':' anno ['=' expr] - the annotation
         # grammar is unambiguous enough to detect from two tokens
@@ -1157,60 +1566,55 @@ class Parser:
             return ["ann_assign", name, value, anno]
         expr = self.parse_expr()
         t = self.cur()
-        if t.kind == TokKind.OP and t.text in ("=", "+=", "-=", "*=", "/=", "//=", "%="):
+        if t.kind == TokKind.OP and t.text in (
+            "=", "+=", "-=", "*=", "/=", "//=", "%=", "|=", "&=", "^=", "<<=", ">>="
+        ):
+            # `**=` is left out on purpose: no backend has it (the python
+            # front end's choke point refuses it), so the next token ends
+            # the statement - "expected end of line"
             self.nxt()
             value = self.parse_expr()
-            chained: bool = False
-            chain_targets = []
+            # a = b = ... = v rolls into one multi_assign like the
+            # reference front end (one assign per target, same value). A
+            # tuple of names is a target like any other (c = a, b = 1, 2):
+            # it used to end the chain here, and `a, b = c = 1, 2` bound
+            # the tuple to a bogus assign of its name list
+            chain_targets = [expr]
             while (
                 self.cur().kind == TokKind.OP
                 and self.cur().text == "="
-                and hoist_is_node(value)
-                and dyn_head(value) == "name"
+                and fe_is_names(value)
             ):
-                # a = b = ... = v rolls into one multi_assign like the
-                # reference front end (one assign per target, same value)
-                if not chained:
-                    chained = True
-                    chain_targets = [expr, value]
-                else:
-                    chain_targets.append(value)
+                chain_targets.append(value)
                 self.nxt()
                 value = self.parse_expr()
-                if not (hoist_is_node(value) and dyn_head(value) == "name"):
-                    break
-            if chained:
+            if len(chain_targets) > 1:
                 stmts = []
                 for ct in chain_targets:
-                    stmts.append(["assign", dyn_get(ct, 1), value, None])
+                    stmts.append(self.assign_to(ct, value, t))
                 self.expect_nl()
                 return ["multi_assign", stmts]
             self.expect_nl()
-            op_map = {"=": None, "+=": "+", "-=": "-", "*=": "*", "/=": "/", "//=": "//", "%=": "%"}
-            op = op_map[t.text]
+            if t.text == "=":
+                return self.assign_to(expr, value, t)
             target = expr
             if target[0] == "name":
-                if op is None:
-                    return ["assign", target[1], value, None]
                 return ["aug_assign", target, t.text, value]
             if target[0] == "subscript":
-                if op is None:
-                    return ["subscript_assign", target[1], target[2], value]
                 # reference front end folds this into aug_assign with a
                 # subscript target (its subscript_aug_assign branch never
                 # fires for source-level obj[key] += ...)
                 return ["aug_assign", target, t.text, value]
             if target[0] == "attribute":
-                if op is None:
-                    return ["assign", target, value, None]
                 return ["attribute_aug_assign", target[1], target[2], t.text, value]
-            if target[0] == "tuple":
-                names = []
-                for item in target[1]:
-                    if item[0] == "name":
-                        names.append(item[1])
-                return ["tuple_assign", names, value]
             self.error("unsupported assignment target", t)
+        if t.kind == TokKind.OP and (t.text == "**=" or (t.text == "@" and self.toks[self.pos + 1].text == "=")):
+            # `**=` is the one augmented assignment no backend lowers
+            # (the C backend compiled it to a plain assignment)
+            if t.text == "**=":
+                self.error("the operator '**=' is not part of Silu", t)
+            else:
+                self.error("the operator '@=' is not part of Silu", t)
         self.expect_nl()
         # expression statement: the expression node IS the statement
         return expr
@@ -1381,15 +1785,17 @@ class Parser:
                 # every other -literal keeps the ["-", const] shape
                 self.nxt()
                 self.nxt()
-                return ["const", to_int("-9223372036854775808")]
+                return ["const", -9223372036854775807 - 1]
             self.nxt()
             return ["-", self.parse_unary()]
         if t.kind == TokKind.OP and t.text == "+":
             self.nxt()
             return ["+", self.parse_unary()]
         if t.kind == TokKind.OP and t.text == "~":
-            self.nxt()
-            return ["~", self.parse_unary()]
+            # no backend has `~`: the IR node used to parse and die in
+            # the converter ("unsupported IR node: '~'"); the reference
+            # front end's choke point names it here
+            self.error("the operator '~' is not part of Silu", t)
         return self.parse_pow()
 
     def parse_postfix(self) -> object:
@@ -1405,9 +1811,17 @@ class Parser:
                         and self.toks[self.pos + 1].text == "="
                     ):
                         k = self.nxt().text
+                        # CPython refuses both of these at compile time;
+                        # they used to build a call whose keyword list had
+                        # the name twice, or a positional after a keyword
+                        for kw in kwargs:
+                            if kw[0] == k:
+                                self.error("keyword argument repeated: " + k, self.cur())
                         self.expect("=")
                         kwargs.append((k, self.parse_expr_nt()))
                     else:
+                        if len(kwargs) > 0:
+                            self.error("positional argument follows keyword argument", self.cur())
                         args.append(self.parse_expr_nt())
                     if not self.accept(","):
                         break
@@ -1424,8 +1838,7 @@ class Parser:
                     if self.accept(":"):
                         if not self.at("]"):
                             step = self.parse_expr_nt()
-                    self.expect("]")
-                    node = ["subscript", node, ["slice", lo, hi, step]]
+                    node = ["subscript", node, self.slice_key(["slice", lo, hi, step])]
                 else:
                     index = self.parse_expr_nt()
                     if self.cur().kind == TokKind.OP and self.cur().text == ",":
@@ -1445,8 +1858,7 @@ class Parser:
                         if self.accept(":"):
                             if not self.at("]"):
                                 step2 = self.parse_expr_nt()
-                        self.expect("]")
-                        node = ["subscript", node, ["slice", lo2, hi2, step2]]
+                        node = ["subscript", node, self.slice_key(["slice", lo2, hi2, step2])]
                     else:
                         self.expect("]")
                         node = ["subscript", node, index]
@@ -1456,20 +1868,46 @@ class Parser:
             else:
                 return node
 
+    def slice_key(self, sl: object) -> object:
+        # the subscript key of a slice, through the closing ']'. `xs[a:b, c]`
+        # - and the trailing comma of `xs[a:b,]` - make the key a tuple
+        # holding the slice, as in CPython, where xs[0:2,] is a TypeError
+        # on a list, not a slice (the IR of the python front end says so)
+        if not self.at(","):
+            self.expect("]")
+            return sl
+        kitems = []
+        kitems.append(sl)
+        while self.accept(","):
+            if self.at("]"):
+                break
+            kitems.append(self.parse_expr_nt())
+        self.expect("]")
+        return ["tuple", kitems]
+
     def parse_atom(self) -> object:
         t = self.cur()
         if t.kind == TokKind.NUM:
             self.nxt()
             return const_num(t)
-        if t.kind == TokKind.STR:
+        if fe_is_literal_kind(t.kind):
             self.nxt()
+            if fe_is_literal_kind(self.cur().kind):
+                # the next token is a literal too: implicit concatenation
+                kinds: list[int] = []
+                texts: list[str] = []
+                kinds.append(t.kind)
+                texts.append(t.text)
+                while fe_is_literal_kind(self.cur().kind):
+                    nt: Token = self.nxt()
+                    kinds.append(nt.kind)
+                    texts.append(nt.text)
+                return self.string_literal(kinds, texts, t)
+            if t.kind == TokKind.FSTR or t.kind == TokKind.RAWFSTR:
+                return fe_items_node(self.fstring_items(t.text, t, t.kind == TokKind.RAWFSTR))
+            if fe_is_bytes_kind(t.kind):
+                return const_bytes(t)
             return fe_const_str(t)
-        if t.kind == TokKind.BYTES:
-            self.nxt()
-            return const_bytes(t)
-        if t.kind == TokKind.FSTR:
-            self.nxt()
-            return self.parse_fstring(t.text, t)
         if t.kind == TokKind.NAME:
             self.nxt()
             return ["name", t.text]
@@ -1664,21 +2102,30 @@ def fe_collect_exports(stmts: object) -> object:
     return out
 
 
-def fe_expand_imports(mod: object, seen: list[str], stack: list[str], alias_names: list[str], alias_exports: object) -> object:
+def fe_expand_imports(mod: object, seen: list[str], stack: list[str], alias_names: list[str], alias_exports: object, bound: object) -> object:
     stmts = dyn_get(mod, 1)
+    # this file's own module-level names, taken before anything is
+    # spliced into it: the alias-reuse check is about this file alone
+    own = fe_scope_names(stmts)
     out = []
     for i, st in enumerate(stmts):
         if hoist_is_node(st) and dyn_head(st) == "import":
             pairs = dyn_get(st, 1)
             kept = []
             dropped: bool = False
+            imp_marker = None
             for j, pr in enumerate(pairs):
                 nm: object = dyn_get(pr, 0)
                 path: str = nm + ".si"
                 if file_exists(path):
+                    fe_check_alias_reuse(fe_bound_alias(pr), own)
                     if not dropped:
                         dropped = True
                         if dyn_len(out) > 0 and hoist_is_node(dyn_get(out, dyn_len(out) - 1)) and dyn_head(dyn_get(out, dyn_len(out) - 1)) == "line":
+                            # the statement's own line marker: it goes back
+                            # in front of the node when part of the import
+                            # stays (`import os, a` keeps `import os`)
+                            imp_marker = dyn_get(out, dyn_len(out) - 1)
                             out = fe_drop_tail(out)
                     if hg_in_list(stack, path):
                         print("M4 import error: import cycle through '" + path + "'")
@@ -1699,7 +2146,12 @@ def fe_expand_imports(mod: object, seen: list[str], stack: list[str], alias_name
                         sub_src: str = read_file(path)
                         sub_parser: Parser = Parser(tokenize(sub_src), 0)
                         sub_mod = sub_parser.parse_module()
-                        sub_mod = fe_expand_imports(sub_mod, seen, nstack, alias_names, alias_exports)
+                        # the file's OWN names, taken before its imports
+                        # splice into it (a diamond: b and c both inline
+                        # a; a's names are a's, not b's and c's)
+                        sub_own = fe_scope_names(dyn_get(sub_mod, 1))
+                        sub_mod = fe_expand_imports(sub_mod, seen, nstack, alias_names, alias_exports, bound)
+                        fe_claim_names(bound, sub_own, path)
                         for k, sst in enumerate(dyn_get(sub_mod, 1)):
                             out.append(sst)
                         sub_exports = fe_collect_exports(dyn_get(sub_mod, 1))
@@ -1717,6 +2169,8 @@ def fe_expand_imports(mod: object, seen: list[str], stack: list[str], alias_name
                 else:
                     kept.append(pr)
             if dyn_len(kept) > 0:
+                if dropped:
+                    out.append(imp_marker)
                 out.append(["import", kept])
         elif hoist_is_node(st) and dyn_head(st) == "from_import":
             fmod: object = dyn_get(st, 1)
@@ -1726,6 +2180,7 @@ def fe_expand_imports(mod: object, seen: list[str], stack: list[str], alias_name
                 continue
             fpath: str = fmod + ".si"
             if file_exists(fpath):
+                fe_check_alias_reuse(fmod, own)
                 if dyn_len(out) > 0 and hoist_is_node(dyn_get(out, dyn_len(out) - 1)) and dyn_head(dyn_get(out, dyn_len(out) - 1)) == "line":
                     out = fe_drop_tail(out)
                 if hg_in_list(stack, fpath):
@@ -1740,7 +2195,9 @@ def fe_expand_imports(mod: object, seen: list[str], stack: list[str], alias_name
                     fsrc: str = read_file(fpath)
                     fparser: Parser = Parser(tokenize(fsrc), 0)
                     fmod_ir = fparser.parse_module()
-                    fmod_ir = fe_expand_imports(fmod_ir, seen, fnstack, alias_names, alias_exports)
+                    fmod_own = fe_scope_names(dyn_get(fmod_ir, 1))
+                    fmod_ir = fe_expand_imports(fmod_ir, seen, fnstack, alias_names, alias_exports, bound)
+                    fe_claim_names(bound, fmod_own, fpath)
                     for k2, fst in enumerate(dyn_get(fmod_ir, 1)):
                         out.append(fst)
                     fexports = fe_collect_exports(dyn_get(fmod_ir, 1))
@@ -1757,7 +2214,7 @@ def fe_expand_imports(mod: object, seen: list[str], stack: list[str], alias_name
         else:
             out.append(st)
     mod2 = ["module", out]
-    mod2 = fe_hoist_nested(mod2, seen, stack, alias_names, alias_exports)
+    mod2 = fe_hoist_nested(mod2, seen, stack, alias_names, alias_exports, bound, own)
     return mod2
 
 
@@ -1775,7 +2232,7 @@ def fe_copy_str_list(xs: object) -> list[str]:
     return out
 
 
-def fe_load_splice(path: str, nm: str, seen: list[str], stack: list[str], alias_names: list[str], alias_exports: object) -> object:
+def fe_load_splice(path: str, nm: str, seen: list[str], stack: list[str], alias_names: list[str], alias_exports: object, bound: object) -> object:
     # load path's module once (seen is shared), expand it against a
     # COPY of the ancestor stack, and return its top-level statements
     stmts = []
@@ -1789,7 +2246,9 @@ def fe_load_splice(path: str, nm: str, seen: list[str], stack: list[str], alias_
         src: str = read_file(path)
         parser: Parser = Parser(tokenize(src), 0)
         sub = parser.parse_module()
-        sub = fe_expand_imports(sub, seen, nstack, alias_names, alias_exports)
+        sub_own = fe_scope_names(dyn_get(sub, 1))
+        sub = fe_expand_imports(sub, seen, nstack, alias_names, alias_exports, bound)
+        fe_claim_names(bound, sub_own, path)
         for k, s in enumerate(dyn_get(sub, 1)):
             stmts.append(s)
         exports = fe_collect_exports(dyn_get(sub, 1))
@@ -1840,46 +2299,150 @@ def fe_node_in_list(xs: object, node: object) -> bool:
     return False
 
 
-def fe_subst_pass_list(stmts: object, consumed: object) -> object:
+def fe_subst_pass_list(stmts: object, consumed: object, partials: object) -> object:
     out = []
     for i, st in enumerate(stmts):
-        out.append(fe_subst_pass_stmt(st, consumed))
+        out.append(fe_subst_pass_stmt(st, consumed, partials))
     return out
 
 
-def fe_subst_pass_stmt(st: object, consumed: object) -> object:
+
+def fe_subst_pass_stmt(st: object, consumed: object, partials: object) -> object:
     if not hoist_is_node(st):
         return st
     op: object = dyn_head(st)
     if op == "import" or op == "from_import":
         if fe_node_in_list(consumed, st):
             return ["pass"]
+        if op == "import":
+            # a mixed import (`import os, a`): the resolved names are
+            # gone, the node keeps the foreign ones
+            for pi, ppr in enumerate(partials):
+                if dyn_get(ppr, 0) == st:
+                    return dyn_get(ppr, 1)
         return st
     if op == "func_def":
         if dyn_len(st) > 6:
-            return ["func_def", dyn_get(st, 1), dyn_get(st, 2), fe_subst_pass_list(dyn_get(st, 3), consumed), dyn_get(st, 4), dyn_get(st, 5), dyn_get(st, 6)]
-        return ["func_def", dyn_get(st, 1), dyn_get(st, 2), fe_subst_pass_list(dyn_get(st, 3), consumed), dyn_get(st, 4), dyn_get(st, 5)]
+            return ["func_def", dyn_get(st, 1), dyn_get(st, 2), fe_subst_pass_list(dyn_get(st, 3), consumed, partials), dyn_get(st, 4), dyn_get(st, 5), dyn_get(st, 6)]
+        return ["func_def", dyn_get(st, 1), dyn_get(st, 2), fe_subst_pass_list(dyn_get(st, 3), consumed, partials), dyn_get(st, 4), dyn_get(st, 5)]
     if op == "class_def":
-        return ["class_def", dyn_get(st, 1), dyn_get(st, 2), fe_subst_pass_list(dyn_get(st, 3), consumed)]
+        return ["class_def", dyn_get(st, 1), dyn_get(st, 2), fe_subst_pass_list(dyn_get(st, 3), consumed, partials)]
     if op == "if":
-        return ["if", dyn_get(st, 1), fe_subst_pass_list(dyn_get(st, 2), consumed), fe_subst_pass_list(dyn_get(st, 3), consumed)]
+        return ["if", dyn_get(st, 1), fe_subst_pass_list(dyn_get(st, 2), consumed, partials), fe_subst_pass_list(dyn_get(st, 3), consumed, partials)]
     if op == "while":
-        return ["while", dyn_get(st, 1), fe_subst_pass_list(dyn_get(st, 2), consumed)]
+        return ["while", dyn_get(st, 1), fe_subst_pass_list(dyn_get(st, 2), consumed, partials)]
     if op == "for":
-        return ["for", dyn_get(st, 1), dyn_get(st, 2), fe_subst_pass_list(dyn_get(st, 3), consumed), dyn_get(st, 4)]
+        return ["for", dyn_get(st, 1), dyn_get(st, 2), fe_subst_pass_list(dyn_get(st, 3), consumed, partials), dyn_get(st, 4)]
     if op == "match":
         ncases = []
         cases = dyn_get(st, 2)
         for k, cs in enumerate(cases):
-            ncases.append(["match_case", dyn_get(cs, 1), dyn_get(cs, 2), fe_subst_pass_list(dyn_get(cs, 3), consumed)])
+            ncases.append(["match_case", dyn_get(cs, 1), dyn_get(cs, 2), fe_subst_pass_list(dyn_get(cs, 3), consumed, partials)])
         return ["match", dyn_get(st, 1), ncases]
     return st
 
 
-def fe_hoist_nested(mod: object, seen: list[str], stack: list[str], alias_names: list[str], alias_exports: object) -> object:
+def fe_scope_names(stmts: object) -> object:
+    # the names a file binds in its own module scope, for the import
+    # collision check (importer._file_scope_names): every statement
+    # directly at module level and inside top-level if/while/for/match
+    # bodies - not inside a def or class body, which is another scope.
+    # Import nodes bind nothing the IR names (`from m import x` of an
+    # inlined module binds m's own name; a foreign import is inert).
+    out = []
+    fe_scope_names_list(stmts, out)
+    return out
+
+
+def fe_scope_names_list(stmts: object, out: list) -> None:
+    for i, st in enumerate(stmts):
+        if not hoist_is_node(st):
+            continue
+        op: object = dyn_head(st)
+        if op == "func_def" or op == "class_def" or op == "enum_def":
+            out.append(dyn_get(st, 1))
+        elif op == "export_stmt":
+            out.append(dyn_get(dyn_get(st, 2), 1))
+        elif op == "assign" or op == "ann_assign":
+            if isinstance(dyn_get(st, 1), str):
+                out.append(dyn_get(st, 1))
+        elif op == "multi_assign":
+            # a = b = v holds one assign / tuple_assign per target
+            for j, sub in enumerate(dyn_get(st, 1)):
+                if not hoist_is_node(sub):
+                    continue
+                if dyn_head(sub) == "assign" and isinstance(dyn_get(sub, 1), str):
+                    out.append(dyn_get(sub, 1))
+                elif dyn_head(sub) == "tuple_assign":
+                    for q, nm in enumerate(dyn_get(sub, 1)):
+                        out.append(nm)
+        elif op == "aug_assign" or op == "for":
+            fe_target_names(dyn_get(st, 1), out)
+        elif op == "tuple_assign":
+            for j, nm in enumerate(dyn_get(st, 1)):
+                out.append(nm)
+        elif op == "if":
+            fe_scope_names_list(dyn_get(st, 2), out)
+            fe_scope_names_list(dyn_get(st, 3), out)
+        elif op == "while":
+            fe_scope_names_list(dyn_get(st, 2), out)
+        elif op == "match":
+            for k, cs in enumerate(dyn_get(st, 2)):
+                fe_scope_names_list(dyn_get(cs, 3), out)
+
+
+def fe_target_names(target: object, out: list) -> None:
+    if isinstance(target, str):
+        out.append(target)
+    elif hoist_is_node(target):
+        if dyn_head(target) == "name":
+            out.append(dyn_get(target, 1))
+        elif dyn_head(target) == "tuple_unpack":
+            for i, nm in enumerate(dyn_get(target, 1)):
+                out.append(nm)
+
+
+def fe_sorted_copy(names: object) -> object:
+    # insertion sort of a copy (a handful of names; the order only
+    # decides which of several collisions is named first - the same
+    # one the reference front end's sorted() names)
+    out = []
+    for i, nm in enumerate(names):
+        out.append(nm)
+    si: int = 1
+    while si < len(out):
+        sj: int = si
+        while sj > 0 and out[sj - 1] > out[sj]:
+            tmp: object = out[sj - 1]
+            out[sj - 1] = out[sj]
+            out[sj] = tmp
+            sj -= 1
+        si += 1
+    return out
+
+
+def fe_claim_names(bound: object, names: object, label: str) -> None:
+    # bound = [names, owners]: register one file's module-level names.
+    # Imported files are inlined into ONE module, so a name two files
+    # bind would silently replace one other (m1.total, m2.total are
+    # distinct in Python); refuse it, in the reference front end's words.
+    # A name the same file binds twice (`i = 0` and a later `i += 1`) is
+    # one name, as in the reference front end's set.
+    for i, nm in enumerate(fe_sorted_copy(names)):
+        if hg_in_list(dyn_get(bound, 0), nm):
+            for k, bn in enumerate(dyn_get(bound, 0)):
+                if bn == nm and dyn_get(dyn_get(bound, 1), k) != label:
+                    print("M4 import error: import collision: the name '" + nm + "' is bound at module level in both " + dyn_get(dyn_get(bound, 1), k) + " and " + label + "; imported files are inlined into one module, so their module-level names must differ")
+                    raise SystemExit(1)
+        else:
+            dyn_get(bound, 0).append(nm)
+            dyn_get(bound, 1).append(label)
+
+def fe_hoist_nested(mod: object, seen: list[str], stack: list[str], alias_names: list[str], alias_exports: object, bound: object, own: object) -> object:
     stmts = dyn_get(mod, 1)
     inserts = []
     consumed = []
+    partials = []
     any_consumed: bool = False
     for i, st in enumerate(stmts):
         found = []
@@ -1894,32 +2457,44 @@ def fe_hoist_nested(mod: object, seen: list[str], stack: list[str], alias_names:
                     continue
                 fpath: str = fmod + ".si"
                 if file_exists(fpath):
-                    more = fe_load_splice(fpath, fmod, seen, stack, alias_names, alias_exports)
+                    fe_check_alias_reuse(fmod, own)
+                    more = fe_load_splice(fpath, fmod, seen, stack, alias_names, alias_exports, bound)
                     for k, s in enumerate(more):
                         spliced.append(s)
                     consumed.append(nd)
                     any_consumed = True
             else:
                 pairs = dyn_get(nd, 1)
-                all_ok: bool = dyn_len(pairs) > 0
+                kept = []
                 for j2, pr in enumerate(pairs):
                     nm: object = dyn_get(pr, 0)
                     path: str = nm + ".si"
                     if file_exists(path):
-                        more2 = fe_load_splice(path, nm, seen, stack, alias_names, alias_exports)
+                        asn2: object = dyn_get(pr, 1)
+                        if asn2 is not None and asn2 != nm:
+                            fe_check_alias_reuse(asn2, own)
+                        else:
+                            fe_check_alias_reuse(nm, own)
+                        more2 = fe_load_splice(path, nm, seen, stack, alias_names, alias_exports, bound)
                         for k2, s2 in enumerate(more2):
                             spliced.append(s2)
-                        asn2: object = dyn_get(pr, 1)
+                        # after the splice: fe_load_splice is what registers
+                        # the module's own name the alias refers to
                         if asn2 is not None and asn2 != nm:
                             fe_register_alias(asn2, nm, alias_names, alias_exports)
                     else:
-                        all_ok = False
-                # partial (mixed .si + foreign) keeps the node as-is:
-                # the foreign names stay inert and the resolved ones are
-                # already inlined at module level
-                if all_ok:
-                    consumed.append(nd)
-                    any_consumed = True
+                        kept.append(pr)
+                # a mixed import (`import os, leafx` in a function): the
+                # resolved names are inlined at module level and the node
+                # keeps the foreign ones only - it used to keep every
+                # name, where the reference front end drops the resolved
+                # ones from the node
+                if dyn_len(kept) < dyn_len(pairs):
+                    if dyn_len(kept) > 0:
+                        partials.append([nd, ["import", kept]])
+                    else:
+                        consumed.append(nd)
+                        any_consumed = True
         inserts.append(spliced)
     out = []
     for i, st in enumerate(stmts):
@@ -1936,8 +2511,8 @@ def fe_hoist_nested(mod: object, seen: list[str], stack: list[str], alias_names:
         else:
             for m, s3 in enumerate(sp):
                 out.append(s3)
-        if any_consumed:
-            out.append(fe_subst_pass_stmt(st, consumed))
+        if any_consumed or dyn_len(partials) > 0:
+            out.append(fe_subst_pass_stmt(st, consumed, partials))
         else:
             out.append(st)
     return ["module", out]
@@ -1968,26 +2543,120 @@ def fe_alias_index(names: list[str], name: str) -> int:
     return 0 - 1
 
 
-def fe_rewrite_aliases(node: object, alias_names: list[str], alias_exports: list) -> object:
+def fe_bound_alias(pr: object) -> object:
+    # the name an `import` pair binds: its alias, else the module's own
+    asn: object = dyn_get(pr, 1)
+    if asn is not None and asn != dyn_get(pr, 0):
+        return asn
+    return dyn_get(pr, 0)
+
+
+def fe_check_alias_reuse(name: object, own: object) -> None:
+    # the name of a module this file imports is one the same file binds
+    # at module level (`import leafx` and a later `leafx = Q(3)`). After
+    # the inlining there is one module-level `leafx`; as the alias it is
+    # never read (every `leafx.X` became `X`), as the variable it would
+    # be read where Python still reads the module. Refuse, in the
+    # reference front end's words.
+    if hg_in_list(own, name):
+        print("M4 import error: import alias reused: the name '" + name + "' names an imported module and is bound again at module level; imported files are inlined into one module, so that name cannot also be a variable")
+        raise SystemExit(1)
+
+
+def fe_alias_shadowed(alias_names: list[str], bound: object) -> object:
+    # the imported modules' names that `bound` (what one function binds)
+    # holds as plain variables
+    out = []
+    for i, a in enumerate(alias_names):
+        if hg_in_list(bound, a):
+            out.append(a)
+    return out
+
+
+def fe_alias_scope(shadowed: object, more: object) -> object:
+    # shadowed + more in a fresh list: the aliases a nested scope cannot
+    # use as modules
+    out = []
+    for i, nm in enumerate(shadowed):
+        out.append(nm)
+    for i, nm in enumerate(more):
+        if not hg_in_list(out, nm):
+            out.append(nm)
+    return out
+
+
+def fe_param_names(params: object) -> object:
+    out = []
+    if isinstance(params, (list, tuple)):
+        for i, p in enumerate(params):
+            if isinstance(p, str):
+                out.append(p)
+    return out
+
+
+def fe_comp_target_names(node: object) -> object:
+    # the targets of a comprehension's own `for` clause
+    out = []
+    gens = dyn_get(node, 2)
+    for i, gen in enumerate(gens):
+        hoist_target_names(dyn_get(gen, 0), out)
+    return out
+
+
+def fe_rewrite_scope(node: object, alias_names: list[str], alias_exports: object, shadowed: object) -> object:
+    # fe_rewrite_aliases over one scope. `shadowed` names the aliases
+    # that this scope, or a function enclosing it, binds as a variable:
+    # there `a.X` is an attribute of that variable and stays what it is
+    # (a parameter named like an imported module used to read the
+    # module's global instead of its own field).
     if hoist_is_scalar(node):
         return node
     if hoist_is_node(node):
-        if dyn_head(node) == "attribute" and dyn_len(node) >= 3:
+        op: object = dyn_head(node)
+        if op == "attribute" and dyn_len(node) >= 3:
             base = dyn_get(node, 1)
             if hoist_is_node(base) and dyn_head(base) == "name":
                 an: object = dyn_get(base, 1)
                 ai: int = fe_alias_index(alias_names, an)
-                if ai >= 0 and hg_in_list(dyn_get(alias_exports, ai), dyn_get(node, 2)):
+                if ai >= 0 and not hg_in_list(shadowed, an) and hg_in_list(dyn_get(alias_exports, ai), dyn_get(node, 2)):
                     return ["name", dyn_get(node, 2)]
+        if op == "func_def" and dyn_len(node) >= 4:
+            inner = fe_alias_scope(shadowed, fe_alias_shadowed(alias_names, hoist_bound_names(dyn_get(node, 2), dyn_get(node, 3))))
+            out = [dyn_head(node)]
+            for i, c in enumerate(node):
+                if i == 3:
+                    out.append(fe_rewrite_scope(c, alias_names, alias_exports, inner))
+                elif i > 0:
+                    out.append(fe_rewrite_scope(c, alias_names, alias_exports, shadowed))
+            return out
+        if op == "lambda" and dyn_len(node) >= 3:
+            inner = fe_alias_scope(shadowed, fe_alias_shadowed(alias_names, fe_param_names(dyn_get(node, 1))))
+            return [dyn_head(node), fe_rewrite_scope(dyn_get(node, 1), alias_names, alias_exports, shadowed), fe_rewrite_scope(dyn_get(node, 2), alias_names, alias_exports, inner)]
+        if op == "list_comp" or op == "set_comp" or op == "dict_comp":
+            inner = fe_alias_scope(shadowed, fe_alias_shadowed(alias_names, fe_comp_target_names(node)))
+            ngens = []
+            for g in dyn_get(node, 2):
+                # the iterable is evaluated where the comprehension
+                # stands; the conditions and the element inside it
+                nconds = []
+                for c in dyn_get(g, 2):
+                    nconds.append(fe_rewrite_scope(c, alias_names, alias_exports, inner))
+                ngens.append([dyn_get(g, 0), fe_rewrite_scope(dyn_get(g, 1), alias_names, alias_exports, shadowed), nconds])
+            return [dyn_head(node), fe_rewrite_scope(dyn_get(node, 1), alias_names, alias_exports, inner), ngens]
         out = [dyn_head(node)]
         for i, c in enumerate(node):
             if i > 0:
-                out.append(fe_rewrite_aliases(c, alias_names, alias_exports))
+                out.append(fe_rewrite_scope(c, alias_names, alias_exports, shadowed))
         return out
     out2 = []
     for i, c in enumerate(node):
-        out2.append(fe_rewrite_aliases(c, alias_names, alias_exports))
+        out2.append(fe_rewrite_scope(c, alias_names, alias_exports, shadowed))
     return out2
+
+
+def fe_rewrite_aliases(node: object, alias_names: list[str], alias_exports: object) -> object:
+    shadowed = []
+    return fe_rewrite_scope(node, alias_names, alias_exports, shadowed)
 
 
 # A scope is one function's view while its body is rewritten, a dynamic
@@ -2647,12 +3316,26 @@ def fe_compile(src: str) -> str:
     # source -> IR JSON; the standalone front end and the siluc
     # monolith both call this (import inlining puts every module
     # symbol in one namespace, so the workhorse cannot be 'main')
+    #
+    # A source with nothing in it is refused, as the python front end
+    # refuses it ("Source code is empty"): this front end and the Rust
+    # one used to answer an empty module, which the self-hosted compiler
+    # cannot build (siluc1 emits an empty .ll for it). A file holding
+    # only comments is a program - an empty module that builds.
+    if len(src.strip()) == 0:
+        fe_lex_error("source code is empty", 1)
     parser: Parser = Parser(tokenize(src), 0)
     module = parser.parse_module()
     seen: list[str] = []
     stack: list[str] = []
     alias_names: list[str] = []
     alias_exports = []
-    module = fe_expand_imports(module, seen, stack, alias_names, alias_exports)
+    # [names, owners] of every module-level name so far; the entry file
+    # registers first, under <main>
+    bound = []
+    bound.append([])
+    bound.append([])
+    fe_claim_names(bound, fe_scope_names(dyn_get(module, 1)), "<main>")
+    module = fe_expand_imports(module, seen, stack, alias_names, alias_exports, bound)
     module = fe_rewrite_aliases(module, alias_names, alias_exports)
     return json_dumps(hoist_module(module))

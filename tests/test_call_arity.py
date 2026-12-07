@@ -202,12 +202,14 @@ MUST_REJECT = [
      "isinstance() takes exactly 2 arguments (1 given)"),
     ("builtin_sorted_two_args", "print(sorted([2, 1], 3))\n",
      "sorted() takes exactly one argument (2 given)"),
-    # --- a keyword passed twice is a SyntaxError in CPython
+    # --- a keyword passed twice is a SyntaxError in CPython; the three
+    # front ends name it the same way (the Rust one said "keyword
+    # arguments" before the front ends agreed)
     ("keyword_repeated_user_function",
      "def f(a: int) -> int:\n    return a\n\nprint(f(a=1, a=2))\n",
-     "keyword argument repeated: a", {"rust": "keyword arguments"}),
+     "keyword argument repeated: a"),
     ("keyword_repeated_print", 'print("a", sep="-", sep="+")\n',
-     "keyword argument repeated: sep", {"rust": "keyword arguments"}),
+     "keyword argument repeated: sep"),
     # --- a receiver whose static kind can never carry the method: refused
     # at compile time in CPython's words (it used to reach the shims,
     # which read the int box as a container: SIGSEGV)

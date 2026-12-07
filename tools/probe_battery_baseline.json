@@ -468,6 +468,30 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: for iter type in : List([Str(\"for\"), List([Str(\"name\"), Str(\"k\")]), List([Str(\"name\"), Str(\"d\")]), List([List([Str(\"line\"), Int(7)]), List([Str(\"aug_assign\"), L"
     },
+    "fe2/chain_contexts/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv (the Rust oracle converter) has no chained_compare lowering - it bails 'unsupported in R2 milestone: ... chained_compare'; interpret, pybuild, siluc, siluc1 and ir2c evaluate the chain like CPython (each operand once, stopped at the first false link; tests/test_frontend_agreement.py)"
+    },
+    "fe2/chain_each_operand_once/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv (the Rust oracle converter) has no chained_compare lowering - it bails 'unsupported in R2 milestone: ... chained_compare'; interpret, pybuild, siluc, siluc1 and ir2c evaluate the chain like CPython (each operand once, stopped at the first false link; tests/test_frontend_agreement.py)"
+    },
+    "fe2/chain_kinds/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv (the Rust oracle converter) has no chained_compare lowering - it bails 'unsupported in R2 milestone: ... chained_compare'; interpret, pybuild, siluc, siluc1 and ir2c evaluate the chain like CPython (each operand once, stopped at the first false link; tests/test_frontend_agreement.py)"
+    },
+    "fe2/chain_short_circuit/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv (the Rust oracle converter) has no chained_compare lowering - it bails 'unsupported in R2 milestone: ... chained_compare'; interpret, pybuild, siluc, siluc1 and ir2c evaluate the chain like CPython (each operand once, stopped at the first false link; tests/test_frontend_agreement.py)"
+    },
+    "fe2/chain_skips_index/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv (the Rust oracle converter) has no chained_compare lowering - it bails 'unsupported in R2 milestone: ... chained_compare'; interpret, pybuild, siluc, siluc1 and ir2c evaluate the chain like CPython (each operand once, stopped at the first false link; tests/test_frontend_agreement.py)"
+    },
+    "fe2/chain_skips_zero_division/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv (the Rust oracle converter) has no chained_compare lowering - it bails 'unsupported in R2 milestone: ... chained_compare'; interpret, pybuild, siluc, siluc1 and ir2c evaluate the chain like CPython (each operand once, stopped at the first false link; tests/test_frontend_agreement.py)"
+    },
     "float/arithmetic/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: float op"
@@ -534,11 +558,11 @@
     },
     "flow/del_local_name/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): Unexpected error: Delete of Name not supported"
+      "why": "ir2c subset boundary (loud reject): Unexpected error: Delete of Name not supported (line 3)"
     },
     "flow/del_local_name/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building <tmp>/p.si: Delete of Name not supported"
+      "why": "loud: Error building <tmp>/p.si: Delete of Name not supported (line 3)"
     },
     "flow/del_local_name/rust": {
       "verdict": "REJECT",
@@ -558,11 +582,11 @@
     },
     "flow/del_name_then_use/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): Unexpected error: Delete of Name not supported"
+      "why": "ir2c subset boundary (loud reject): Unexpected error: Delete of Name not supported (line 2)"
     },
     "flow/del_name_then_use/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building <tmp>/p.si: Delete of Name not supported"
+      "why": "loud: Error building <tmp>/p.si: Delete of Name not supported (line 2)"
     },
     "flow/del_name_then_use/rust": {
       "verdict": "REJECT",
@@ -576,10 +600,6 @@
       "verdict": "REJECT",
       "why": "loud: M4 error line 2 : Delete of Name not supported"
     },
-    "flow/for_else/interpret": {
-      "verdict": "REJECT",
-      "why": "loud: Syntax Error: 'else' on a for loop is not part of Silu (line 1)"
-    },
     "flow/for_else/ir2c": {
       "verdict": "REJECT",
       "why": "ir2c subset boundary (loud reject): Unexpected error: 'else' on a for loop is not part of Silu (line 1)"
@@ -590,7 +610,7 @@
     },
     "flow/for_else/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-fe error line 4: unexpected token 'else'"
+      "why": "loud: silu-fe error line 4: 'else' on a for loop is not part of Silu"
     },
     "flow/for_else/siluc": {
       "verdict": "REJECT",
@@ -650,7 +670,7 @@
     },
     "flow/while_else/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-fe error line 4: unexpected token 'else'"
+      "why": "loud: silu-fe error line 4: 'else' on a while loop is not part of Silu"
     },
     "flow/while_else/siluc": {
       "verdict": "REJECT",
@@ -686,7 +706,7 @@
     },
     "func/default_args/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-fe error line 1: expected ')', got '='"
+      "why": "loud: silu-fe error line 1: default parameter values are not part of Silu (every parameter is required)"
     },
     "func/default_args/siluc": {
       "verdict": "REJECT",
@@ -878,11 +898,11 @@
     },
     "list/comprehension/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported expression: list_comp"
+      "why": "ir2c subset boundary (loud reject): Unexpected error: a comprehension with more than one 'for' clause is not part of Silu (line 3)"
     },
     "list/comprehension/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building <tmp>/p.si: name 'y' is not defined"
+      "why": "loud: Error building <tmp>/p.si: a comprehension with more than one 'for' clause is not part of Silu (line 3)"
     },
     "list/comprehension/rust": {
       "verdict": "REJECT",
@@ -1002,11 +1022,11 @@
     },
     "misc/del_statement/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): Unexpected error: Delete of Name not supported"
+      "why": "ir2c subset boundary (loud reject): Unexpected error: Delete of Name not supported (line 3)"
     },
     "misc/del_statement/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building <tmp>/p.si: Delete of Name not supported"
+      "why": "loud: Error building <tmp>/p.si: Delete of Name not supported (line 3)"
     },
     "misc/del_statement/rust": {
       "verdict": "REJECT",
@@ -2075,6 +2095,9 @@
     },
     "call/module_list_index_miss/panicmsg": {
       "why": "list.index(x) miss on a dynamic list: the C backend names the value as CPython 3.12 does ('ValueError: 9 is not in list'), the .ll planes 'ValueError: list.index(x): x not in list' (a fixed text: pyobj_runtime.py's list_index has no repr of the item at hand)"
+    },
+    "fe2/chain_skips_zero_division/panicmsg": {
+      "why": "the same family as misc/zero_division_int, met inside a comparison chain: `1 // 0` in the chain's last operand - the C backend has CPython's text ('integer division or modulo by zero'), the .ll runtime says 'division by zero' (pyobj_runtime.py: one message for every zero check)"
     },
     "misc/key_error/panicmsg": {
       "why": "the C backend prints the class only (KeyError); the .ll planes say 'KeyError: key not found' (CPython names the key)"

@@ -5,6 +5,7 @@ Simplified interpreter that extends BaseASTProcessor for direct execution of Sil
 """
 
 import ast
+import operator
 import os
 import sys
 from typing import Any, Dict, List, Optional, Tuple
@@ -269,6 +270,8 @@ _NOT_IN_SILU = {
     ast.Yield: "'yield' is not part of Silu",
     ast.YieldFrom: "'yield from' is not part of Silu",
     ast.Await: "'await' is not part of Silu",
+    ast.AsyncFor: "'async for' is not part of Silu",
+    ast.AsyncWith: "'async with' statements are not part of Silu",
     ast.Starred: "'*' unpacking is not part of Silu",
     # syntax younger than the oldest CPython the package installs on
     **{getattr(ast, kind): message for kind, message in (
@@ -402,21 +405,21 @@ def _refusal(node: ast.AST) -> Optional[Tuple[type, str]]:
     unvisited node is to run its children: `try: pass / except
     ValueError: x = 99` executed the handler, `print(*xs)` printed
     None, `async def f(): ...` ran the body at the definition site.
-    The shared rules (parameter defaults, while/else, global/nonlocal,
-    walrus, decorators) keep the wording of the parse choke point
-    (importer._reject_unsupported_subset), which checks the entry file
-    only - so it does not matter which of the two refuses. for/else is
-    the one choke-point rule not repeated here: the interpreter runs it
-    like CPython (tests/test_interpreter.py pins that), while the
-    while/else clause is silently dropped.
 
     NotImplementedError / TypeError: syntax the interpreter knows but
     supports in one shape only. Reaching any other shape raises this
     same error, so no program containing it can run to the end.
+
+    This is what the INTERPRETER cannot run like CPython, nothing more:
+    it stays the reference plane for everything it can run (a
+    comprehension with two `for` clauses, for/else, an integer literal
+    beyond i64 - the battery's `list/comprehension` probe and
+    tests/test_dynamic_semantics.py pin that). The Python front end
+    checks every file against this table and then against its own
+    (importer._front_end_refusal): constructs the interpreter runs like
+    CPython but no compiler translates correctly. The self-hosted and
+    Rust front ends refuse both lists at parse time.
     """
-    message = _NOT_IN_SILU.get(type(node))
-    if message:
-        return SyntaxError, message
     if isinstance(node, (ast.FunctionDef, ast.Lambda)):
         a = node.args
         if (a.defaults or [d for d in a.kw_defaults if d is not None]
@@ -426,6 +429,9 @@ def _refusal(node: ast.AST) -> Optional[Tuple[type, str]]:
         if a.posonlyargs:
             return SyntaxError, ("positional-only parameters ('/') are "
                                  "not part of Silu")
+    message = _NOT_IN_SILU.get(type(node))
+    if message:
+        return SyntaxError, message
     if isinstance(node, ast.ClassDef) and node.decorator_list:
         first = node.decorator_list[0]
         if isinstance(first, ast.Name) and first.id == "export":
@@ -440,11 +446,24 @@ def _refusal(node: ast.AST) -> Optional[Tuple[type, str]]:
             return NotImplementedError, (
                 "Only simple names are supported in tuple unpacking"
             )
+        # `for xs[0] in ...` binds nothing on any plane
         return NotImplementedError, (
             "Only simple names are supported in for-loop targets"
         )
     if isinstance(node, ast.While) and node.orelse:
         return SyntaxError, "'else' on a while loop is not part of Silu"
+    if isinstance(node, ast.comprehension):
+        if node.is_async:
+            return SyntaxError, "'async for' is not part of Silu"
+        if not _bindable(node.target):
+            return TypeError, "unsupported comprehension target"
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Invert):
+        # the interpreter has no visitor for it ("Unsupported operator")
+        return SyntaxError, "the operator '~' is not part of Silu"
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.MatMult):
+        return SyntaxError, "the operator '@' is not part of Silu"
+    if isinstance(node, ast.AugAssign) and isinstance(node.op, ast.MatMult):
+        return SyntaxError, "the operator '@=' is not part of Silu"
     if isinstance(node, ast.Call) and any(
             kw.arg is None for kw in node.keywords):
         return SyntaxError, "'**' dictionary unpacking in a call is not part of Silu"
@@ -458,6 +477,11 @@ def _refusal(node: ast.AST) -> Optional[Tuple[type, str]]:
     if isinstance(node, ast.FormattedValue) and (
             node.format_spec is not None or node.conversion != -1):
         return NotImplementedError, "f-string format specs/conversions are not supported"
+    if isinstance(node, ast.Raise):
+        if node.cause is not None:
+            return SyntaxError, "'raise ... from ...' is not part of Silu"
+        if node.exc is None:
+            return SyntaxError, "bare 'raise' is not part of Silu"
     if isinstance(node, ast.Delete):
         for target in node.targets:
             if not isinstance(target, ast.Subscript):
@@ -486,8 +510,6 @@ def _refusal(node: ast.AST) -> Optional[Tuple[type, str]]:
         if (isinstance(ret, ast.Name) and ret.id == "str"
                 and _returns_none_literal(node.body)):
             return SyntaxError, "None cannot be used as str"
-    if isinstance(node, ast.comprehension) and not _bindable(node.target):
-        return TypeError, "unsupported comprehension target"
     if isinstance(node, ast.Assign):
         for target in node.targets:
             if isinstance(target, ast.Tuple) and not _flat_names(target):
@@ -917,6 +939,32 @@ class SiluInterpreter(BaseASTProcessor):
                 return result
             result = self.visit(value_node)
         return result
+
+    _COMPARE = {
+        "==": operator.eq, "!=": operator.ne,
+        "<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge,
+        "in": lambda left, right: left in right,
+        "not in": lambda left, right: left not in right,
+        "is": operator.is_, "is not": operator.is_not,
+    }
+
+    def visit_Compare(self, node: ast.Compare) -> Any:
+        """A comparison with CPython's evaluation rule: each operand
+        once, left to right, stopping at the first false link. The
+        base class visited every comparator up front, so `5 < f(2) <
+        f(3)` called f(3) where CPython stops after f(2)."""
+        left = self.visit(node.left)
+        for op, comparator in zip(node.ops, node.comparators):
+            op_str = self._get_operator(op)
+            if op_str not in self._COMPARE:
+                raise NotImplementedError(
+                    f"Unsupported comparison operator: {op_str}"
+                )
+            right = self.visit(comparator)
+            if not self._COMPARE[op_str](left, right):
+                return False
+            left = right
+        return True
 
     def process_operation(self, op: str, *operands) -> Any:
         """Handle all operations using consolidated logic."""

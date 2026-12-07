@@ -1718,6 +1718,47 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **三前端一致 + 比较链惰性求值（2026-12-07，夜间第 2 轮续；frontends2 代理
+  集成、主会话合入；优先级 A 结构性根因）**：Python 前端借 CPython 的 parser——
+  凡是合法 Python 都能过，翻译不了的丢掉或降错；手写前端（silu_fe、silu-fe）
+  拒一部分同样的、又拒一部分合法的。现在 `silu/importer.py::_parse_file` 在
+  入口文件与每个被导入的文件上跑两张规则表：解释器自己的
+  （`silu/interpreter.py::_refusal`——哪个平面都跑不了）与前端自己的
+  （`_front_end_refusal`——解释器按 CPython 跑得对、没有编译器翻译得对）；
+  编译入口两张都拒（各自措辞），解释器只跑第一张——**它仍是它跑得对的一切
+  程序的参考平面**。设计变更说明：第一版把新拒绝全塞进解释器的表，`silu
+  interpret` 连自己跑得对的两个 `for` 的推导式、for/else、大整数字面量都拒了
+  （电池的 `list/comprehension` 探针从 interpret 平面消失，还弄红了 8b1b94e
+  的钉），所以拆成两张表。新测试 `tests/test_frontend_agreement.py`（127 项），
+  每条都是规则表抓到的缺陷：①`for xs[0] in range(3)` 什么都没绑定（pybuild/
+  C 后端打 `[9, 9]`，CPython `[2, 9]`）；②`x **= 3` 在 C 后端是普通赋值
+  （5，应 8）；③`[q for row in rows for q in row]` 在 pybuild 答错
+  （`[3, 3, 3, 4]`，应 `[1, 2, 3, 4]`）；④`if __name__ == "__main__":` 在
+  Python 平面/C 后端编译成 `pass`（受保护的代码块静默消失）；⑤被导入的文件
+  绕过关卡（默认参数、for/else、`;` 原样进 IR；pybuild 打 3，CPython 103）；
+  ⑥两个文件绑定同一个模块级名字被静默内联成一个模块（`5 5`，应 `100 5`）→
+  `import collision`；导入模块的名字在模块级再次被绑定 → `import alias
+  reused`；⑦与导入模块同名的形参/局部量/循环目标读成模块全局（`7 7 7`，应
+  `3 3 7`）→ `a.X` 只在 `a` 未被函数绑定处改写；⑧`5 < f(2) < f(3)` 调了 f(3)：
+  所有平面先把比较链的全部操作数求值 → 惰性（每个操作数一次，第一个假链接处
+  停止；interpret/pybuild/siluc/siluc1/ir2c；Rust 神谕转换器无降级、响亮拒绝；
+  链中带 `in`/`is` 编译平面拒绝、解释器照跑）；⑨`import os, a` 自举/Rust 前端
+  丢了行标记（IR 与 Python 前端不同）；⑩空文件：三个前端一致拒绝；超 i64 整数
+  字面量三个前端同一文案。**扫描**（`/tmp/frontends2/sweep_table.md`）：750 个
+  程序上 DISAGREE 144 / IR-DIFF 9 → 1130 个程序上 0 / 0（671 一致、459 三方都
+  拒）。电池（421 探针 × 6 平面）：interpret 316 / 103 / 2，siluc·pybuild·siluc1
+  196 / 169 / 54（+2 DIFF 已基线），rust 65 / 323 / 32，ir2c 171 / 243 / 6；
+  0 SILENT / 0 BADCODE / 0 CRASH。基线：+6 条 `fe2/chain_*/rust`（Rust 神谕
+  转换器没有链式比较降级，bail）、+1 条 panicmsg（已知的除零文案族，链里
+  遇到）、−`flow/for_else/interpret`（解释器现在照 CPython 跑）。**合入顺带**：`silu_fe.si` 新 `scan_literal` 里
+  `self.text(...).lower()` 让 Rust 神谕 bail（`str method 'lower' on a non-str
+  receiver`，ll 35/36）→ 前缀先落名字再 `.lower()`，36/36。**仍开着的宽松项**
+  （三前端一致但与 CPython 不同）：只有嵌套 `import` 绑定的别名在模块级/别的
+  函数里仍被改写成模块属性；`from leafx import SCALE` 顺带注册模块别名；
+  嵌套 import 与同名模块级变量被拒（Python 能跑）；与导入模块同名的嵌套 def
+  之后 `a.X` 仍是模块的；符号执行器（`silu prove`）仍对比较链的每个操作数
+  求值。**Rust 神谕**（响亮 bail）：转换器缺 chained_compare 降级；函数局部
+  实例的属性读、函数内 `pass`。
 - [x] **ir2c 链式比较：每个操作数一次、从左到右（2026-12-07，ir2c 重写落地后一小时；
   frontends2 工作树的电池抓到）**：`fe2/chain_short_circuit` 等四格在重写后的 ir2c 上
   DIFF——`5 < f(2) < f(3)` 打 `f 2|f 2|False|f 6|f 6|f 7|f 7|True`（CPython

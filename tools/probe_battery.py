@@ -1811,6 +1811,209 @@ EXPLORATORY = [
         li = [1, 2, 3]
         print(li.index(9))
     '''),
+    # --- front ends (fe2): the three front ends and the interpreter
+    # refuse the same programs, and a comparison chain is evaluated like
+    # CPython does it. Refusals are "reject": a plane that answers the
+    # same as CPython is fine, one that answers differently is not.
+    _probe("fe2/chain_short_circuit", "match", r'''
+        def f(x: int) -> int:
+            print("f", x)
+            return x
+
+        print(5 < f(2) < f(3))
+        print(5 < f(6) < f(7))
+    '''),
+    _probe("fe2/chain_each_operand_once", "match", r'''
+        def f(x: int) -> int:
+            print("f", x)
+            return x
+
+        print(f(1) < f(2) < f(3) < f(4) < f(5))
+        print(1 < f(5) < f(4) < f(3))
+    '''),
+    _probe("fe2/chain_contexts", "match", r'''
+        def f(x: int) -> int:
+            print("f", x)
+            return x
+
+        x = 5
+        if 1 < x < 10:
+            print("in")
+        if 1 < f(0) < f(3):
+            print("never")
+        r = 1 < x < f(6) < f(7)
+        print(r)
+        print([1 < f(2) < 3, 1 < f(0) < 3])
+        print(1 < x < 10 and x < f(6) < f(7))
+        print(f"{1 < f(2) < 3} {1 < f(0) < 3}")
+    '''),
+    _probe("fe2/chain_kinds", "match", r'''
+        x = 2.5
+        print(1.0 < x < 3.0, 1.0 < x < 2.0)
+        s = "m"
+        print("a" < s < "z", "a" < s < "k")
+        y = 3
+        print(y == 3 == 3, y == 3 != 3, 1 <= y <= 3 <= 3, 3 >= y >= 3 >= 4)
+        i = 0
+        while not (2 < i < 5):
+            i += 1
+        print(i)
+    '''),
+    _probe("fe2/chain_skips_zero_division", "panic", r'''
+        def bad() -> int:
+            print("bad")
+            return 1 // 0
+
+        def one() -> int:
+            print("one")
+            return 1
+
+        print(5 < one() < bad())
+        print("skipped bad")
+        print(0 < one() < bad())
+        print("never")
+    '''),
+    _probe("fe2/chain_skips_index", "panic", r'''
+        xs = [1, 2]
+
+        def at(i: int) -> int:
+            return xs[i]
+
+        print(9 < at(0) < at(5))
+        print("skipped at(5)")
+        print(0 < at(0) < at(5))
+        print("never")
+    '''),
+    _probe("fe2/for_subscript_target", "reject", r'''
+        xs = [9, 9]
+        for xs[0] in range(3):
+            pass
+        print(xs)
+    '''),
+    _probe("fe2/for_dict_subscript_target", "reject", r'''
+        d = {"k": 0}
+        for d["k"] in range(3):
+            pass
+        print(d)
+    '''),
+    _probe("fe2/for_attribute_target", "reject", r'''
+        class P:
+            n: int
+
+        p = P(1)
+        for p.n in [1, 2]:
+            pass
+        print(p.n)
+    '''),
+    _probe("fe2/for_list_target", "reject", r'''
+        for [a, b] in [(1, 2)]:
+            print(a, b)
+    '''),
+    _probe("fe2/for_empty_tuple_target", "reject", r'''
+        for () in [()]:
+            print("x")
+    '''),
+    _probe("fe2/for_nested_tuple_target", "reject", r'''
+        for (a, b), c in [((1, 2), 3)]:
+            print(a, b, c)
+    '''),
+    _probe("fe2/tuple_assign_subscript_elements", "reject", r'''
+        xs = [1, 2]
+        xs[0], xs[1] = 1, 2
+        print(xs)
+    '''),
+    _probe("fe2/chain_in_link", "reject", r'''
+        print(1 < 2 in [True])
+    '''),
+    _probe("fe2/chain_is_link", "reject", r'''
+        print(1 < 2 is True)
+    '''),
+    _probe("fe2/tilde", "reject", r'''
+        print(~5)
+    '''),
+    _probe("fe2/pow_aug", "reject", r'''
+        x = 2
+        x **= 3
+        print(x)
+    '''),
+    _probe("fe2/one_line_if", "reject", r'''
+        x = 1
+        if x == 1: print(1)
+    '''),
+    _probe("fe2/one_line_else", "reject", r'''
+        x = 1
+        if x == 2:
+            pass
+        else: print(1)
+    '''),
+    _probe("fe2/one_line_elif", "reject", r'''
+        x = 1
+        if x == 2:
+            pass
+        elif x == 1: print(1)
+    '''),
+    _probe("fe2/one_line_def", "reject", r'''
+        def f() -> int: return 1
+
+        print(f())
+    '''),
+    _probe("fe2/one_line_for", "reject", r'''
+        for i in [1]: print(i)
+    '''),
+    _probe("fe2/one_line_while", "reject", r'''
+        while False: pass
+        print("ok")
+    '''),
+    _probe("fe2/one_line_class", "reject", r'''
+        class C: pass
+
+        print("ok")
+    '''),
+    _probe("fe2/non_ascii_identifier", "reject", r'''
+        é = 1
+        print(é)
+    '''),
+    _probe("fe2/named_escape", "reject", r'''
+        print(len("\N{LATIN SMALL LETTER A}"))
+    '''),
+    _probe("fe2/lone_surrogate_escape", "reject", r'''
+        s = "\ud83d"
+        print(len(s))
+    '''),
+    _probe("fe2/int_out_of_range", "reject", r'''
+        x = 9223372036854775808
+        print(x)
+    '''),
+    _probe("fe2/parenthesized_i64_min_literal", "reject", r'''
+        x = -(9223372036854775808)
+        print(x)
+    '''),
+    _probe("fe2/ellipsis", "reject", r'''
+        print(...)
+    '''),
+    _probe("fe2/complex_literal", "reject", r'''
+        print(1j)
+    '''),
+    _probe("fe2/for_else", "reject", r'''
+        r = 0
+        for i in [1, 2]:
+            r += i
+        else:
+            r += 100
+        print(r)
+    '''),
+    _probe("fe2/comprehension_two_fors", "reject", r'''
+        print([q for row in [[1, 2], [3, 4]] for q in row])
+    '''),
+    _probe("fe2/genexp_two_ifs", "reject", r'''
+        print(list(x for x in range(9) if x > 1 if x < 8))
+    '''),
+    _probe("fe2/comprehension_subscript_target", "reject", r'''
+        print([xs[0] for xs[0] in [[1]]])
+    '''),
+    _probe("fe2/comprehension_nested_tuple_target", "reject", r'''
+        print([a + b + c for (a, b), c in [((1, 2), 3)]])
+    '''),
 ]
 
 

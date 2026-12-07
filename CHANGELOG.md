@@ -5,6 +5,63 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+The three front ends refuse the same programs, and the interpreter is
+the reference plane for everything it can run. The python front end
+rides CPython's parser, so every legal Python program passed it and
+what it could not translate it dropped or mis-lowered; the hand-written
+front ends (silu_fe, silu-fe) refused some of the same programs and
+some legal ones. Two rule tables decide now, both run on the entry
+file and on every imported module by `_parse_file` (silu/importer.py):
+the interpreter's own - what no plane can run - and the front end's -
+what the interpreter runs like CPython and no compiler translated
+correctly. The compilers refuse both, in their own words; the
+interpreter keeps running the second kind. Each defect the tables
+found is a test in tests/test_frontend_agreement.py (127 tests):
+
+- `for xs[0] in range(3)` bound nothing (pybuild and the C backend
+  printed `[9, 9]` for CPython's `[2, 9]`); `x **= 3` was a plain
+  assignment on the C backend (5 for 8); `[q for row in rows for q in
+  row]` compiled to a wrong answer on pybuild (`[3, 3, 3, 4]` for
+  `[1, 2, 3, 4]`);
+- `if __name__ == "__main__":` compiled to `pass` on the python plane
+  and the C backend - the guarded body ran nowhere;
+- an imported file skipped the choke point: a default parameter, a
+  `for ... else` or a `;` in it reached the IR unchecked (pybuild
+  printed 3 where CPython prints 103);
+- two files binding one module-level name were inlined into one module
+  silently (`5 5` for `100 5`) - now "import collision"; an imported
+  module's name bound again at module level - "import alias reused";
+- a parameter, a local or a loop target named like an imported module
+  read the module's global: `import leafx` and `def h(leafx: Q)` gave
+  `7 7 7` for CPython's `3 3 7`. `a.X` becomes `X` only where `a` is
+  not bound by the function;
+- `5 < f(2) < f(3)` called f(3): every plane evaluated all operands of
+  a comparison chain up front. A chain stops at the first false link
+  and evaluates each operand once (interpret, pybuild, siluc, siluc1,
+  the C backend); the Rust oracle converter has no lowering and
+  refuses it by name; a chain through `in` / `is` is refused by the
+  compilers and run by the interpreter;
+- `import os, a`: the self-hosted and Rust front ends dropped the
+  statement's line marker - their IR differed from the python front
+  end's.
+
+The interpreter, which used to refuse the front end's table too, now
+runs `for/else`, `x **= n`, a comprehension with several `for` clauses,
+a one-line suite, a comparison chain through `in`/`is`, `...`, a
+complex literal, `def f[T]` and an integer beyond i64 as CPython does;
+`while/else`, semicolons, default parameters, `try`, `with` and the
+other constructs no plane can run are still refused before the first
+statement. A sweep of programs through the three front ends: 144
+disagreements and 9 IR differences on the 750 programs of the first
+list, none on the 1,130 of the last (671 agree, 459 refused by all
+three). In the probe battery (421 programs x 6 planes) no plane has a silent
+answer, bad code or a crash: the six fe2/chain_* cells on the Rust
+oracle converter are refused by name (no chained-compare lowering there)
+and enter the baseline with that reason, as does one panic-message
+divergence of the known zero-division family met inside a chain;
+flow/for_else leaves the baseline - the interpreter runs it now.
+
+
 The C backend evaluates each operand of a comparison chain once, in
 order. `5 < f(2) < f(3)` printed `f 2` twice and `f(1) < f(2) < f(3) <
 f(4) < f(5)` began with `f 2`: the comparison of a pair read its right

@@ -95,6 +95,18 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
 
 ## 当前状态锚点（2026-12-07 核对）
 
+- **三前端一致 + 比较链惰性求值（2026-12-07，STATUS §四）**：`_parse_file`
+  在入口文件与每个被导入文件上跑两张规则表——解释器自己的（哪个平面都
+  跑不了）与前端自己的（解释器按 CPython 跑得对、没有编译器翻译得对）；
+  编译入口两张都拒，解释器只跑第一张（它仍是参考平面：for/else、`x **= n`、
+  多 `for` 推导式、单行块、带 `in`/`is` 的比较链现在在解释器上照 CPython
+  跑，编译平面按名字拒）。`tests/test_frontend_agreement.py` 127 项。修掉：
+  for 目标非名字（pybuild/C 后端曾答 `[9, 9]`）、`x **= 3` 是普通赋值、多
+  `for` 推导式答错、`if __name__ == "__main__":` 编译成 `pass`、被导入文件
+  绕过关卡、两个文件绑定同一个模块级名字被静默内联（`import collision`）、
+  导入模块名在模块级再绑定（`import alias reused`）、与导入模块同名的形参
+  读成模块全局（`7 7 7` 应 `3 3 7`）、比较链全部操作数先求值。扫描：750 个
+  程序上 144 分歧 / 9 IR 差 → 1130 个程序上 0 / 0。
 - **C 后端（ir2c）重写落地（2026-12-07，STATUS §四）**：`selfhost/ir2c.si`
   围绕一个值模型重写——每个操作数从左到右各求值一次、落到发射器知道
   种类的临时量；被赋过多种值的名字从第一次赋值起就是动态的；没有降级
@@ -642,6 +654,17 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
 
 ## 隐式规约速查（详表见 reference/PROGRESS.md）
 
+- **新拒绝进哪张表**（2026-12-07，三前端一致）：
+  `silu/interpreter.py::_refusal` = 哪个平面都跑不了（解释器执行前也拒）；
+  `silu/importer.py::_front_end_refusal` = 解释器按 CPython 跑得对、没有
+  编译器翻译得对（只有编译入口拒）。`_parse_file` 两张都跑，入口文件与被
+  导入文件同一规矩；`silu interpret` / `silu check` 只跑第一张。新增
+  "编译器翻译不了"的构造：进第二张表，并让 `silu_fe.si` 与 Rust `main.rs`
+  在解析期同形拒绝（`tests/test_frontend_agreement.py` 守护三前端一致）。
+  **别让解释器拒它跑得对的程序**——它是参考平面（期望值的来源）。写
+  `silu_fe.si` 时别把方法调用套在另一个调用的结果上
+  （`self.text(...).lower()` 让 Rust 神谕 bail `str method 'lower' on a
+  non-str receiver`）：先落一个带注解的局部名字。
 - **ir2c 的一次转换 = 一个 TE**（2026-12-07，C 后端重写）：
   `self.expr()` 返回 TE（C 文本 + 种类 + `own` + "可能是 None"的来源
   文本）。新增任何发射臂都遵守：每个操作数先各自 `expr()` 成临时量再用，

@@ -1482,12 +1482,16 @@ class IRInterpreter:
             raise NotImplementedError(f"Unary operator '{op}' not implemented")
 
     def _execute_chained_compare(self, comparisons: Tuple) -> bool:
-        """Execute chained comparison like 3 < x < 10."""
-        for op, left, right in comparisons:
-            left_val = self.execute(left)
+        """Execute chained comparison like 3 < x < 10: every operand
+        once, left to right, stopping at the first false link (CPython's
+        rule - each pair shares its middle operand with the next, and
+        re-executing that node ran its side effects twice)."""
+        left_val = self.execute(comparisons[0][1])
+        for op, _left, right in comparisons:
             right_val = self.execute(right)
             if not self._apply_binary_operator(op, left_val, right_val):
                 return False
+            left_val = right_val
         return True
 
     # ================== Containers ==================

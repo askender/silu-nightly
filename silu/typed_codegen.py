@@ -12574,32 +12574,47 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             return self._conv_comprehension(node, op)
 
         if op == "chained_compare" and len(node) >= 2:
-            # a <= b < c: pairwise compares over one shared middle
-            # operand (evaluated once), ANDed. Unhandled it silently
-            # degraded to null - every chained compare became False
+            # a <= b < c: pairwise compares over shared operands, ANDed.
+            # Evaluated the way CPython does it: left to right, every
+            # operand once, and the chain stops at the first false link
+            # - `5 < f(2) < f(3)` calls f(2) only. The eager form
+            # (every operand up front, one block) called f(3) too, and
+            # panicked on a `1 / 0` CPython never reaches.
             pairs = node[1]
-            first = pairs[0]
-            # the middle operand (first's right side) is shared with the
-            # next pair's left: convert it once, then roll it forward
-            mid_tv = self._convert_node(first[2])
-            result_tv = self._typed_compare(
-                first[0], self._convert_node(first[1]), mid_tv,
-                first[1], first[2],
-            )
-            for pair in pairs[1:]:
-                rhs_tv = self._convert_node(pair[2])
-                nxt_tv = self._typed_compare(
-                    pair[0], mid_tv, rhs_tv, pair[1], pair[2],
+            result_ptr = self._entry_alloca(ir.IntType(1), 'cc_result')
+            end_block = self.current_function.append_basic_block("cc_end")
+            left_tv = self._convert_node(pairs[0][1])
+            for index in range(len(pairs)):
+                pair = pairs[index]
+                right_tv = self._convert_node(pair[2])
+                link_tv = self._typed_compare(
+                    pair[0], left_tv, right_tv, pair[1], pair[2],
                 )
-                result_tv = (
-                    I1,
-                    self.current_builder.and_(
-                        self._coerce(result_tv, I1)[1],
-                        self._coerce(nxt_tv, I1)[1],
-                    ),
+                link_i1 = self._coerce(link_tv, I1)[1]
+                left_tv = right_tv
+                if index == len(pairs) - 1:
+                    self.current_builder.store(link_i1, result_ptr)
+                    self.current_builder.branch(end_block)
+                    break
+                # false link: the answer is False, the rest is not
+                # evaluated (the compare and its operands stay in the
+                # block that dominates the continuation)
+                finish_block = self.current_function.append_basic_block(
+                    "cc_finish"
                 )
-                mid_tv = rhs_tv
-            return result_tv
+                next_block = self.current_function.append_basic_block(
+                    "cc_next"
+                )
+                self.current_builder.cbranch(link_i1, next_block, finish_block)
+                self.current_builder.position_at_end(finish_block)
+                self.current_builder.store(
+                    ir.const_(ir.IntType(1), 0), result_ptr
+                )
+                self.current_builder.branch(end_block)
+                self.current_builder.position_at_end(next_block)
+            self.current_builder.position_at_end(end_block)
+            result = self.current_builder.load(result_ptr)
+            return (I1, result)
 
         if op == "multi_assign" and len(node) >= 2:
             # chained assignment (a = b = expr) flattens to plain

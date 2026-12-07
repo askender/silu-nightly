@@ -70,7 +70,7 @@ fn ns3(a: &str, b: Val, c: Val) -> Val { Val::node(a, vec![b, c]) }
 // ---------- lexer ----------
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum TokKind { Name, Num, Str, Op, Kw, Nl, End, FStr, Bytes }
+enum TokKind { Name, Num, Str, Op, Kw, Nl, End, FStr, Bytes, RawStr, RawFStr, RawBytes }
 
 #[derive(Clone, Debug)]
 struct Token { kind: TokKind, text: String, line: i64, col: i64 }
@@ -122,13 +122,22 @@ impl Lexer {
     fn advance(&mut self) -> i64 {
         let c = self.peek_cp();
         self.pos += 1;
-        if c == 10 { self.line += 1; self.col = 0; } else { self.col += 1; }
+        if c == 10 {
+            self.line += 1;
+            self.col = 0;
+        } else if c == 12 {
+            // a form feed is whitespace that restarts the column, as in
+            // CPython's tokenizer (`if True:` + FF + indented body)
+            self.col = 0;
+        } else {
+            self.col += 1;
+        }
         c
     }
     fn skip_ws_and_comments(&mut self) {
         while self.pos < self.src.len() {
             let c = self.peek_cp();
-            if c == 32 || c == 9 {
+            if c == 32 || c == 9 || c == 12 {
                 self.advance();
             } else if c == 35 {
                 while self.pos < self.src.len() && self.peek_cp() != 10 {
@@ -164,19 +173,34 @@ impl Lexer {
             }
             return Token { kind: TokKind::Nl, text: "\n".into(), line, col };
         }
-        if (c == 98 || c == 66) && (self.peek2_cp() == 34 || self.peek2_cp() == 39) {
-            let qb = self.peek2_cp();
+        if c == 92 && self.peek2_cp() == 10 {
+            // backslash-newline outside a string or a comment is a line
+            // continuation: neither character remains (CPython). It used
+            // to lex as an operator, so every continued line failed with
+            // "unexpected token '\'" on this front end and the self-hosted
+            // one, a legal program the python front end and the interpreter
+            // run
             self.advance();
             self.advance();
-            let rawb = self.scan_quoted(qb, line, "bytes");
-            return Token { kind: TokKind::Bytes, text: rawb, line, col };
+            return self.next_token();
         }
-        if (c == 102 || c == 70) && (self.peek2_cp() == 34 || self.peek2_cp() == 39) {
-            let q0 = self.peek2_cp();
-            self.advance();
-            self.advance();
-            let rawf = self.scan_quoted(q0, line, "f-string");
-            return Token { kind: TokKind::FStr, text: rawf, line, col };
+        // a string literal: an optional prefix out of the letters
+        // b / f / r / u (rb, fr, ... in any case) directly in front of a
+        // quote. Only b'...' and f'...' used to be recognized: r"..." and
+        // u"..." were a NAME followed by a string ("expected end of
+        // line"), b"""...""" and f"""...""" broke on the second quote
+        let mut pfx_end = self.pos;
+        while pfx_end < self.src.len() && is_prefix_cp(self.src[pfx_end] as i64) {
+            pfx_end += 1;
+        }
+        let after_pfx = if pfx_end < self.src.len() { self.src[pfx_end] as i64 } else { -1 };
+        if after_pfx == 34 || after_pfx == 39 {
+            return self.scan_literal(pfx_end, line, col);
+        }
+        if c > 127 {
+            // identifiers are ASCII. CPython takes `é = 1`; the reference
+            // front end's choke point refuses it in these words
+            lex_error(line, "non-ASCII identifiers are not part of Silu");
         }
         if self.is_name_start_cp(c) {
             let start = self.pos;
@@ -239,36 +263,6 @@ impl Lexer {
             }
             return Token { kind: TokKind::Num, text: self.slice(start, self.pos), line, col };
         }
-        if c == 34 || c == 39 {
-            if self.peek2_cp() == c && self.peek3_cp() == c {
-                self.advance();
-                self.advance();
-                self.advance();
-                let start = self.pos;
-                let mut closed = false;
-                while self.pos < self.src.len() {
-                    if self.peek_cp() == c && self.peek2_cp() == c && self.peek3_cp() == c {
-                        closed = true;
-                        break;
-                    }
-                    if self.peek_cp() == 92 { self.advance(); }
-                    self.advance();
-                }
-                // the closing triple quote is mandatory: without this
-                // check the rest of the file became the constant
-                if !closed {
-                    lex_error(line, "unterminated triple-quoted string literal");
-                }
-                let text = self.slice(start, self.pos);
-                self.advance();
-                self.advance();
-                self.advance();
-                return Token { kind: TokKind::Str, text, line, col };
-            }
-            let q = self.advance();
-            let text = self.scan_quoted(q, line, "string");
-            return Token { kind: TokKind::Str, text, line, col };
-        }
         // operators: longest match first
         let two = self.slice(self.pos, (self.pos + 2).min(self.src.len()));
         let three = if self.pos + 2 < self.src.len() {
@@ -276,7 +270,7 @@ impl Lexer {
         } else {
             two.clone()
         };
-        if three == "//=" || three == "**=" {
+        if three == "//=" || three == "**=" || three == "<<=" || three == ">>=" {
             self.advance();
             self.advance();
             self.advance();
@@ -299,6 +293,69 @@ impl Lexer {
         }
         let text = self.slice(self.pos - 1, self.pos);
         Token { kind: TokKind::Op, text, line, col }
+    }
+
+    // [prefix] + a quoted body (single- or triple-quoted), the prefix
+    // being the letters between pos and pfx_end. A raw prefix (r) keeps the
+    // backslashes: the text is the value. The token kind carries the
+    // three things the parser needs - str / bytes / f-string, and
+    // whether escapes are decoded at all
+    fn scan_literal(&mut self, pfx_end: usize, line: i64, col: i64) -> Token {
+        let prefix: String = self.src[self.pos..pfx_end].iter().collect::<String>().to_lowercase();
+        match prefix.as_str() {
+            "" | "r" | "u" | "b" | "f" | "rb" | "br" | "fr" | "rf" => {}
+            _ => lex_error(line, &format!("invalid string prefix '{}'", prefix)),
+        }
+        while self.pos < pfx_end {
+            self.advance();
+        }
+        let q = self.advance();
+        let text: String;
+        if self.peek_cp() == q && self.peek2_cp() == q {
+            // triple-quoted (multi-line) - module/function docstrings in
+            // dual-valid sources
+            self.advance();
+            self.advance();
+            let start = self.pos;
+            let mut closed = false;
+            while self.pos < self.src.len() {
+                if self.peek_cp() == q && self.peek2_cp() == q && self.peek3_cp() == q {
+                    closed = true;
+                    break;
+                }
+                if self.peek_cp() == 92 { self.advance(); }
+                self.advance();
+            }
+            // the closing triple quote is mandatory: without this check
+            // the rest of the file became the constant
+            if !closed {
+                lex_error(line, "unterminated triple-quoted string literal");
+            }
+            text = self.slice(start, self.pos);
+            self.advance();
+            self.advance();
+            self.advance();
+        } else {
+            let what = if prefix.contains('b') {
+                "bytes"
+            } else if prefix.contains('f') {
+                "f-string"
+            } else {
+                "string"
+            };
+            text = self.scan_quoted(q, line, what);
+        }
+        let is_raw = prefix.contains('r');
+        let kind = if prefix.contains('b') {
+            if is_raw { TokKind::RawBytes } else { TokKind::Bytes }
+        } else if prefix.contains('f') {
+            if is_raw { TokKind::RawFStr } else { TokKind::FStr }
+        } else if is_raw {
+            TokKind::RawStr
+        } else {
+            TokKind::Str
+        };
+        Token { kind, text, line, col }
     }
 
     // body of a single-quoted literal (', ", b', f"): runs to the
@@ -331,6 +388,25 @@ fn lex_error(line: i64, msg: &str) -> ! {
     std::process::exit(1);
 }
 
+fn is_prefix_cp(c: i64) -> bool {
+    // the letters a string prefix is made of: b, f, r, u, either case
+    matches!(c, 98 | 66 | 102 | 70 | 114 | 82 | 117 | 85)
+}
+
+fn is_literal_kind(k: TokKind) -> bool {
+    // the token kinds one piece of an (implicitly concatenated) string is
+    matches!(k, TokKind::Str | TokKind::FStr | TokKind::Bytes
+                | TokKind::RawStr | TokKind::RawFStr | TokKind::RawBytes)
+}
+
+fn is_bytes_kind(k: TokKind) -> bool {
+    matches!(k, TokKind::Bytes | TokKind::RawBytes)
+}
+
+fn is_fstr_kind(k: TokKind) -> bool {
+    matches!(k, TokKind::FStr | TokKind::RawFStr)
+}
+
 fn tokenize(src: &str) -> Vec<Token> {
     let mut lexer = Lexer::new(src);
     let mut toks = Vec::new();
@@ -352,7 +428,34 @@ fn hex_val(ch: char) -> i64 {
     -1
 }
 
-fn unescape(s: &str) -> String {
+fn hex_run(src: &[char], i: usize, count: usize) -> i64 {
+    // value of `count` hex digits starting at src[i], -1 when any of them
+    // is missing or not a hex digit
+    let mut val: i64 = 0;
+    for k in 0..count {
+        if i + k >= src.len() {
+            return -1;
+        }
+        let d = hex_val(src[i + k]);
+        if d < 0 {
+            return -1;
+        }
+        val = val * 16 + d;
+    }
+    val
+}
+
+fn cp_ok(val: i64) -> bool {
+    // a code point a Silu string can hold: inside Unicode, and not a
+    // surrogate - there is no UTF-8 for a lone one on any plane
+    val <= 1114111 && !(55296..=57343).contains(&val)
+}
+
+fn unescape(s: &str, line: i64) -> String {
+    // A malformed \x / \u / \U is CPython's own SyntaxError (each used
+    // to keep the backslash here: a different string than the one
+    // written), and so is \N{...}: no hand-written front end carries the
+    // Unicode name table that escape needs.
     // Python-compatible escape decoding, mirroring silu_fe.unescape
     let src: Vec<char> = s.chars().collect();
     let mut out = String::new();
@@ -379,34 +482,41 @@ fn unescape(s: &str) -> String {
                 'f' => { out.push('\x0c'); i += 2; }
                 'v' => { out.push('\x0b'); i += 2; }
                 'x' => {
-                    if i + 3 < n && hex_val(src[i + 2]) >= 0 && hex_val(src[i + 3]) >= 0 {
-                        let v = hex_val(src[i + 2]) * 16 + hex_val(src[i + 3]);
-                        out.push(char::from_u32(v as u32).unwrap_or('\u{fffd}'));
-                        i += 4;
-                    } else {
-                        out.push(ch);
-                        i += 1;
+                    let v = hex_run(&src, i + 2, 2);
+                    if v < 0 {
+                        lex_error(line, "truncated \\xXX escape");
                     }
+                    out.push(char::from_u32(v as u32).unwrap_or('\u{fffd}'));
+                    i += 4;
                 }
                 'u' => {
-                    let mut ok4 = true;
-                    let mut val4: i64 = 0;
-                    let mut j4 = 2usize;
-                    while j4 < 6 {
-                        if i + j4 >= n || hex_val(src[i + j4]) < 0 {
-                            ok4 = false;
-                            break;
-                        }
-                        val4 = val4 * 16 + hex_val(src[i + j4]);
-                        j4 += 1;
+                    let v = hex_run(&src, i + 2, 4);
+                    if v < 0 {
+                        lex_error(line, "truncated \\uXXXX escape");
                     }
-                    if ok4 {
-                        out.push(char::from_u32(val4 as u32).unwrap_or('\u{fffd}'));
-                        i += 6;
-                    } else {
-                        out.push(ch);
-                        i += 1;
+                    if !cp_ok(v) {
+                        lex_error(line, "a lone surrogate character is not part of Silu");
                     }
+                    out.push(char::from_u32(v as u32).unwrap_or('\u{fffd}'));
+                    i += 6;
+                }
+                'U' => {
+                    let v = hex_run(&src, i + 2, 8);
+                    if v < 0 {
+                        lex_error(line, "truncated \\UXXXXXXXX escape");
+                    }
+                    if !cp_ok(v) {
+                        lex_error(line, "illegal Unicode character in \\U escape");
+                    }
+                    out.push(char::from_u32(v as u32).unwrap_or('\u{fffd}'));
+                    i += 10;
+                }
+                'N' => {
+                    if i + 2 < n && src[i + 2] == '{' {
+                        lex_error(line, "'\\N{...}' escapes are not part of Silu");
+                    }
+                    out.push(ch);
+                    i += 1;
                 }
                 _ => {
                     let o8 = nxt as i64;
@@ -420,13 +530,10 @@ fn unescape(s: &str) -> String {
                                 cnt8 += 1;
                             } else { break; }
                         }
-                        if val8 < 256 {
-                            out.push(char::from_u32(val8 as u32).unwrap_or('\u{fffd}'));
-                            i += cnt8 + 1;
-                        } else {
-                            out.push(ch);
-                            i += 1;
-                        }
+                        // up to three octal digits, as written: CPython
+                        // reads "\400" as U+0100 (this kept the backslash)
+                        out.push(char::from_u32(val8 as u32).unwrap_or('\u{fffd}'));
+                        i += cnt8 + 1;
                     } else {
                         out.push(ch);
                         i += 1;
@@ -465,68 +572,197 @@ fn to_float(text: &str) -> f64 {
     0.0
 }
 
-// None for a literal outside i64: `9223372036854775808` used to come
-// back as 0 (unwrap_or), a wrong constant on the only plane that
-// accepted it - the python converter and silu_fe.si both refuse it.
-fn to_int(text: &str) -> Option<i64> {
-    let t = strip_uscores(text);
-    // the radix prefix decides first: "0xFE" holds an 'e' but is not a
-    // float (to_float once carried a hex special case for this ordering)
-    if t.len() > 1 && t.starts_with('0') {
-        let c = t.as_bytes()[1] as char;
+fn has_nonzero_digit(text: &str) -> bool {
+    text.chars().any(|ch| ch != '0' && ch != '_')
+}
+
+fn num_error(line: i64, msg: &str, text: &str) -> ! {
+    eprintln!("silu-fe error line {}: {}: {}", line, msg, text);
+    std::process::exit(1);
+}
+
+fn int_value(text: &str, line: i64) -> i64 {
+    // the value of an integer literal: digits of its base with single
+    // underscores between them (one more may follow a base prefix), and
+    // no leading zeros in decimal. Everything else is what CPython
+    // refuses - as is a value beyond i64. This front end used to put 0
+    // in the IR for an overflow AND for a malformed literal (0o18,
+    // 1__2): from_str_radix(..).unwrap_or(0) on a wrong number is a
+    // wrong constant, silently
+    if text == "-9223372036854775808" {
+        // the one folded negative literal (parse_unary): -2**63
+        return i64::MIN;
+    }
+    let mut base: i64 = 10;
+    let mut digits = text;
+    if text.len() > 1 && text.starts_with('0') {
+        let c = text.as_bytes()[1] as char;
         if c == 'x' || c == 'X' {
-            return i64::from_str_radix(&t[2..], 16).ok();
+            base = 16;
+        } else if c == 'o' || c == 'O' {
+            base = 8;
+        } else if c == 'b' || c == 'B' {
+            base = 2;
         }
-        if c == 'b' || c == 'B' {
-            return i64::from_str_radix(&t[2..], 2).ok();
-        }
-        if c == 'o' || c == 'O' {
-            return i64::from_str_radix(&t[2..], 8).ok();
+        if base != 10 {
+            digits = &text[2..];
+            if digits.starts_with('_') {
+                digits = &digits[1..];
+            }
+        } else if has_nonzero_digit(text) {
+            // 00 and 0_0 are zeros; 0777 is CPython's error
+            num_error(line, "leading zeros in decimal integer literals are not permitted", text);
         }
     }
-    if t.contains('.') || t.contains('e') || t.contains('E') {
-        return Some(to_float(&t) as i64);
+    if digits.is_empty() || digits.starts_with('_') || digits.ends_with('_')
+        || digits.contains("__") {
+        num_error(line, "invalid underscore placement in integer literal", text);
     }
-    t.parse::<i64>().ok()
+    let limit: i64 = i64::MAX;
+    let mut value: i64 = 0;
+    for ch in digits.chars() {
+        if ch == '_' {
+            continue;
+        }
+        let d = hex_val(ch);
+        if d < 0 || d >= base {
+            num_error(line, "invalid digit in integer literal", text);
+        }
+        // the guard keeps every intermediate inside i64
+        if value > (limit - d) / base {
+            num_error(line, "integer literal out of i64 range", text);
+        }
+        value = value * base + d;
+    }
+    value
+}
+
+fn float_value(text: &str, line: i64) -> f64 {
+    // a float literal: underscores sit between digits only and the
+    // exponent has digits. The fallbacks in to_float accepted "1.0_e1"
+    // and "1e" - another number than the program says, or none
+    let chars: Vec<char> = text.chars().collect();
+    for i in 0..chars.len() {
+        if chars[i] == '_' {
+            let prev_digit = i > 0 && chars[i - 1].is_ascii_digit();
+            let next_digit = i + 1 < chars.len() && chars[i + 1].is_ascii_digit();
+            if !prev_digit || !next_digit {
+                num_error(line, "invalid underscore placement in float literal", text);
+            }
+        }
+    }
+    let mut k = 0usize;
+    while k < chars.len() {
+        if chars[k] == 'e' || chars[k] == 'E' {
+            k += 1;
+            if k < chars.len() && (chars[k] == '+' || chars[k] == '-') {
+                k += 1;
+            }
+            if k >= chars.len() || !chars[k].is_ascii_digit() {
+                num_error(line, "invalid float literal", text);
+            }
+        }
+        k += 1;
+    }
+    let v = to_float(text);
+    // 1e400 overflows to infinity. No plane can carry a non-finite
+    // literal: the IR JSON token is undefined across front ends and
+    // the converters' own parsers spin on it. Same rejection as
+    // silu_fe.si and the python ast_processor.
+    if !v.is_finite() {
+        num_error(line, "float literal out of range", text);
+    }
+    v
 }
 
 fn const_num(tok: &Token) -> Val {
     let t = &tok.text;
     let b = t.as_bytes();
+    // 0x/0b/0o literals are always ints - their digits include e/E
     if b.len() >= 2 && b[0] == b'0' {
         let c = b[1] as char;
         if c == 'x' || c == 'X' || c == 'b' || c == 'B' || c == 'o' || c == 'O' {
-            return ns2("const", Val::i(int_literal(t, tok)));
+            return ns2("const", Val::i(int_value(t, tok.line)));
         }
     }
     if t.contains('.') || t.contains('e') || t.contains('E') {
-        let v = to_float(t);
-        // 1e400 overflows to infinity. No plane can carry a non-finite
-        // literal: the IR JSON token is undefined across front ends and
-        // the converters' own parsers spin on it. Same rejection as
-        // silu_fe.si and the python ast_processor.
-        if !v.is_finite() {
-            fe_error(&format!("float literal out of range: {} is not a finite f64", t), tok);
-        }
-        return ns2("const", Val::f(v));
+        return ns2("const", Val::f(float_value(t, tok.line)));
     }
-    ns2("const", Val::i(int_literal(t, tok)))
+    ns2("const", Val::i(int_value(t, tok.line)))
 }
 
-fn int_literal(text: &str, tok: &Token) -> i64 {
-    match to_int(text) {
-        Some(v) => v,
-        None => fe_error(
-            &format!("integer literal out of i64 range: {}", strip_uscores(text)), tok),
+fn str_value(tok: &Token) -> String {
+    // the value of one string piece: a raw prefix keeps every backslash
+    if tok.kind == TokKind::RawStr {
+        return tok.text.clone();
     }
+    unescape(&tok.text, tok.line)
+}
+
+fn bytes_value(tok: &Token) -> String {
+    if tok.kind == TokKind::RawBytes {
+        return tok.text.clone();
+    }
+    unescape(&tok.text, tok.line)
+}
+
+fn flush_text(out: &mut Vec<Val>, lit: &mut Vec<Val>, tag: &str, line: i64, is_raw: bool) {
+    // the pending literal pieces become one [tag, text] in front of the
+    // next expression (CPython merges neighbouring literal pieces into
+    // one constant); the text is unescaped here unless already decoded
+    if !lit.is_empty() {
+        let mut text = String::new();
+        for piece in lit.iter() {
+            text.push_str(&piece.as_str());
+        }
+        if !is_raw {
+            text = unescape(&text, line);
+        }
+        out.push(Val::List(vec![Val::s(tag), Val::s(&text)]));
+        lit.clear();
+    }
+}
+
+fn items_node(items: &[Val]) -> Val {
+    // one fmt(...) call over the pieces of an f-string: exactly the IR of
+    // ir_generator.visit_JoinedStr. Text pieces next to each other are
+    // one constant; nothing to format at all is the empty string (f"")
+    let mut parts: Vec<Val> = Vec::new();
+    let mut lit: Vec<Val> = Vec::new();
+    for it in items {
+        if it.get(0).as_str() == "text" {
+            lit.push(it.get(1));
+        } else {
+            flush_text(&mut parts, &mut lit, "const", 0, true);
+            parts.push(it.get(1));
+        }
+    }
+    flush_text(&mut parts, &mut lit, "const", 0, true);
+    if parts.is_empty() {
+        return ns2("const", Val::s(""));
+    }
+    Val::node("call", vec![ns2("name", Val::s("fmt")), Val::List(parts), Val::List(vec![])])
 }
 
 fn fe_const_str(tok: &Token) -> Val {
-    ns2("const", Val::s(&unescape(&tok.text)))
+    ns2("const", Val::s(&str_value(tok)))
 }
 
 fn const_bytes(tok: &Token) -> Val {
-    ns2("const_b", Val::s(&unescape(&tok.text)))
+    ns2("const_b", Val::s(&bytes_value(tok)))
+}
+
+fn is_names(node: &Val) -> bool {
+    // a plain assignment target: a name, or a tuple whose every element
+    // is a name (the chain `a = b, c = v` continues only over these)
+    if !node.is_node() {
+        return false;
+    }
+    if node.head() == "name" {
+        return true;
+    }
+    node.head() == "tuple"
+        && body_list(&node.get(1)).iter().all(|item| item.is_node() && item.head() == "name")
 }
 
 fn fe_error(msg: &str, tok: &Token) -> ! {
@@ -614,12 +850,17 @@ impl Parser {
             return self.parse_match();
         }
         if t.kind == TokKind::Op && t.text == "@" {
-            self.nxt();
-            let dn = self.expect_kind(TokKind::Name).text;
-            if dn != "export" {
-                fe_error("only @export is supported", &t);
+            // stacked `@export` lines count once (the reference front end
+            // takes any number of them)
+            while self.cur().kind == TokKind::Op && self.cur().text == "@" {
+                let dt = self.cur();
+                self.nxt();
+                let dn = self.expect_kind(TokKind::Name).text;
+                if dn != "export" {
+                    fe_error("only @export is supported", &dt);
+                }
+                self.expect_nl();
             }
-            self.expect_nl();
             let nd = self.cur();
             if !(nd.kind == TokKind::Kw && nd.text == "def") {
                 fe_error("@export must decorate a def", &nd);
@@ -687,6 +928,10 @@ impl Parser {
             }
             if has_module && mod_text == "c" && level == 0 {
                 self.expect("import");
+                let c_paren = self.at("(");
+                if c_paren {
+                    self.nxt();
+                }
                 let mut pairs_c: Vec<Val> = Vec::new();
                 loop {
                     let cn = self.expect_kind(TokKind::Name).text;
@@ -696,14 +941,33 @@ impl Parser {
                     }
                     pairs_c.push(Val::List(vec![Val::s(&cn), Val::s(&ca)]));
                     if !self.accept(",") { break; }
+                    if c_paren && self.at(")") { break; }
+                }
+                if c_paren {
+                    self.expect(")");
                 }
                 self.expect_nl();
                 return ns2("c_extern", Val::List(pairs_c));
             }
             self.expect("import");
+            // the names may sit in parentheses (with a trailing comma,
+            // over several lines): from os import (path, sep) used to be
+            // "expected token kind" - a legal program only the python
+            // front end accepted
+            let names_paren = self.at("(");
+            if names_paren {
+                self.nxt();
+            }
             let mut pairs: Vec<Val> = Vec::new();
             loop {
-                let nm = self.expect_kind(TokKind::Name).text;
+                // `from os import *`: inert like every foreign import
+                // (the reference front end keeps the star as a name)
+                let nm = if self.at("*") {
+                    self.nxt();
+                    "*".to_string()
+                } else {
+                    self.expect_kind(TokKind::Name).text
+                };
                 // `from m import x as y`: expansion inlines the module and
                 // leaves x under its own name, so the alias y is never
                 // bound. It used to parse and vanish - the IR called an
@@ -715,6 +979,10 @@ impl Parser {
                 }
                 pairs.push(Val::List(vec![Val::s(&nm), Val::Null]));
                 if !self.accept(",") { break; }
+                if names_paren && self.at(")") { break; }
+            }
+            if names_paren {
+                self.expect(")");
             }
             self.expect_nl();
             if has_module {
@@ -751,6 +1019,7 @@ impl Parser {
         let mut params: Vec<Val> = Vec::new();
         let mut annos: Vec<Val> = Vec::new();
         while !(self.cur().kind == TokKind::Op && self.cur().text == ")") {
+            self.reject_param_default();
             let pname = self.expect_kind(TokKind::Name).text;
             params.push(Val::s(&pname));
             annos.push(Val::Null);
@@ -759,6 +1028,7 @@ impl Parser {
                 annos.pop();
                 annos.push(a);
             }
+            self.reject_param_default();
             if !self.accept(",") { break; }
         }
         self.expect(")");
@@ -776,11 +1046,30 @@ impl Parser {
                                    Val::List(annos), ret_anno])
     }
 
+    fn reject_param_default(&mut self) {
+        // `= value`, `*args`, `**kwargs`: every parameter is required.
+        // Silu has no defaults; the self-hosted front end names it the
+        // same way (this parser used to answer "expected ')', got '='")
+        let t = self.cur();
+        if t.kind == TokKind::Op && (t.text == "=" || t.text == "*" || t.text == "**") {
+            fe_error("default parameter values are not part of Silu (every parameter is required)", &t);
+        }
+    }
+
     fn parse_annotation(&mut self) -> Val {
+        // Name / Name[...] / None - and anything else as the plain
+        // expression CPython makes of it (`int | None`, `"Node"`, `a.b`).
+        // The reference front end takes every annotation as an expression
         let t = self.cur();
         if t.kind == TokKind::Kw && t.text == "None" {
             self.nxt();
             return ns2("const", Val::Null);
+        }
+        let after = &self.toks[self.pos + 1];
+        let subscripted = t.kind == TokKind::Name
+            && after.kind == TokKind::Op && after.text == "[";
+        if !subscripted {
+            return self.parse_expr_nt();
         }
         let name = self.expect_kind(TokKind::Name).text;
         if self.accept("[") {
@@ -806,6 +1095,19 @@ impl Parser {
         let mut bases: Vec<String> = Vec::new();
         if self.accept("(") {
             while !(self.cur().kind == TokKind::Op && self.cur().text == ")") {
+                if self.cur().kind == TokKind::Name
+                    && self.toks[self.pos + 1].kind == TokKind::Op
+                    && self.toks[self.pos + 1].text == "="
+                {
+                    // a class keyword (`metaclass=type`): no semantics
+                    // here, as in the reference front end, which keeps
+                    // the positional bases only
+                    self.nxt();
+                    self.nxt();
+                    self.parse_expr_nt();
+                    if !self.accept(",") { break; }
+                    continue;
+                }
                 bases.push(self.expect_kind(TokKind::Name).text);
                 if !self.accept(",") { break; }
             }
@@ -847,6 +1149,13 @@ impl Parser {
     //    dedent to no open block's column start a new statement one
     //    level out.
     fn parse_block(&mut self, head_col: i64) -> Val {
+        let ot = self.cur();
+        if ot.kind != TokKind::Nl && ot.kind != TokKind::End {
+            // `if x: pass`, `def f(): return 1`, `else: ...`: CPython
+            // takes them; the reference front end's choke point refuses
+            // them ("expected end of line" here before)
+            fe_error("one-line suites are not part of Silu", &ot);
+        }
         self.expect_nl();
         let mut stmts: Vec<Val> = Vec::new();
         let mut base_col: Option<i64> = None;
@@ -925,32 +1234,91 @@ impl Parser {
         Val::node("if", vec![test, body, orelse])
     }
 
+    fn reject_loop_else(&mut self, head: &Token, what: &str) {
+        // `else` at the loop's own column belongs to the loop. Silu has
+        // no loop else; the self-hosted front end names it the same way
+        // (this parser fell through to "unexpected token 'else'")
+        let t = self.cur();
+        if t.kind == TokKind::Kw && t.text == "else" && t.col == head.col {
+            fe_error(&format!("'else' on a {} loop is not part of Silu", what), &t);
+        }
+    }
+
     fn parse_while(&mut self) -> Val {
         let head_w = self.cur();
         self.expect("while");
         let test = self.parse_expr_nt();
         self.expect(":");
         let body = self.parse_block(head_w.col);
+        self.reject_loop_else(&head_w, "while");
         Val::node("while", vec![test, body])
+    }
+
+    fn parse_for_target(&mut self) -> Val {
+        // a for-loop target: one name, or several separated by commas -
+        // in parentheses and with a trailing comma as in CPython, so
+        // `for (a, b) in` and `for a, b, in` are the `for a, b in` this
+        // parser already accepted (they used to be "expected token
+        // kind"). A subscript or attribute target (CPython assigns each
+        // element to it) has no IR form, and neither has a nested tuple:
+        // both are refused, in the words of the python front end's choke
+        // point and the interpreter's
+        let paren = self.at("(");
+        if paren {
+            self.nxt();
+        }
+        let t = self.cur();
+        if t.kind != TokKind::Name {
+            fe_error("Only simple names are supported in for-loop targets", &t);
+        }
+        let mut names: Vec<Val> = Vec::new();
+        let mut single = false;
+        loop {
+            let nt = self.cur();
+            if nt.kind != TokKind::Name {
+                fe_error("Only simple names are supported in for-loop targets", &nt);
+            }
+            names.push(Val::s(&nt.text));
+            self.nxt();
+            if !self.accept(",") {
+                single = true;
+                break;
+            }
+            let it = self.cur();
+            if (paren && self.at(")")) || (it.kind == TokKind::Kw && it.text == "in") {
+                // a trailing comma: `for (a, b,) in` / `for a, in`
+                break;
+            }
+        }
+        if paren {
+            self.expect(")");
+        }
+        if single && names.len() == 1 {
+            return ns2("name", names.remove(0));
+        }
+        ns2("tuple_unpack", Val::List(names))
     }
 
     fn parse_for(&mut self) -> Val {
         let head_f = self.cur();
         self.expect("for");
-        let first = self.expect_kind(TokKind::Name).text;
-        let mut target = ns2("name", Val::s(&first));
-        if self.cur().kind == TokKind::Op && self.cur().text == "," {
-            let mut names = vec![Val::s(&first)];
-            while self.cur().kind == TokKind::Op && self.cur().text == "," {
-                self.nxt();
-                names.push(Val::s(&self.expect_kind(TokKind::Name).text));
-            }
-            target = ns2("tuple_unpack", Val::List(names));
+        let target = self.parse_for_target();
+        if self.at("[") || self.at(".") {
+            // `for xs[0] in` / `for p.n in`: a subscript or attribute
+            // target has no IR form (it used to fail on "expected 'in'")
+            let t = self.cur();
+            fe_error("Only simple names are supported in for-loop targets", &t);
+        }
+        if self.at(",") {
+            // `for (a, b), c in`: a nested tuple target has no IR form
+            let t = self.cur();
+            fe_error("Only simple names are supported in tuple unpacking", &t);
         }
         self.expect("in");
         let iter_expr = self.parse_expr();
         self.expect(":");
         let body = self.parse_block(head_f.col);
+        self.reject_loop_else(&head_f, "for");
         Val::node("for", vec![target, iter_expr, body, Val::List(vec![])])
     }
 
@@ -1035,29 +1403,30 @@ impl Parser {
         Val::node("match", vec![subject, Val::List(cases)])
     }
 
-    fn parse_fstring(&mut self, raw: &str, tok: &Token) -> Val {
+    fn fstring_items(&mut self, raw: &str, tok: &Token, is_raw: bool) -> Vec<Val> {
+        // the pieces of f".." in source order: ["text", value] for
+        // literal text ({{ and }} unescaped, escapes decoded unless the
+        // literal is raw) and ["expr", node] for every {expr}, which is
+        // re-lexed and parsed as an expression
         let raw_chars: Vec<char> = raw.chars().collect();
-        let mut parts: Vec<Val> = Vec::new();
-        let mut lit = String::new();
+        let mut items: Vec<Val> = Vec::new();
+        let mut lit: Vec<Val> = Vec::new();
         let n = raw_chars.len();
         let mut i = 0usize;
         while i < n {
             let ch = raw_chars[i];
             if ch == '{' && i + 1 < n && raw_chars[i + 1] == '{' {
-                lit.push('{');
+                lit.push(Val::s("{"));
                 i += 2;
             } else if ch == '}' && i + 1 < n && raw_chars[i + 1] == '}' {
-                lit.push('}');
+                lit.push(Val::s("}"));
                 i += 2;
             } else if ch == '}' {
                 // CPython 3.12: "f-string: single '}' is not allowed". It
                 // used to become literal text
                 fe_error("f-string: single '}' is not allowed", tok);
             } else if ch == '{' {
-                if !lit.is_empty() {
-                    parts.push(ns2("const", Val::s(&unescape(&lit))));
-                    lit.clear();
-                }
+                flush_text(&mut items, &mut lit, "text", tok.line, is_raw);
                 let mut j = i + 1;
                 while j < n && raw_chars[j] != '}' {
                     j += 1;
@@ -1069,7 +1438,7 @@ impl Parser {
                 }
                 let expr_src: String = raw_chars[i + 1..j].iter().collect();
                 let sub_toks = tokenize(&expr_src);
-                // mirror silu_fe.parse_fstring / the python front end:
+                // mirror silu_fe.fstring_items / the python front end:
                 // format specs and conversions are unsupported - LOUD,
                 // never silently dropped. A depth-0 ":" is a spec, a
                 // depth-0 "!" a conversion; ":" inside [] () {} is a
@@ -1089,24 +1458,65 @@ impl Parser {
                     }
                 }
                 let mut sub_parser = Parser::new(sub_toks);
-                parts.push(sub_parser.parse_expr());
+                items.push(Val::List(vec![Val::s("expr"), sub_parser.parse_expr()]));
                 if sub_parser.cur().kind != TokKind::End {
                     // f"{x=}" lexes as Name '=' - silently dropped once
                     fe_error("f-string expression has trailing tokens (the {x=} debug form is not supported)", tok);
                 }
                 i = j + 1;
             } else {
-                lit.push(ch);
+                lit.push(Val::s(&ch.to_string()));
                 i += 1;
             }
         }
-        if !lit.is_empty() {
-            parts.push(ns2("const", Val::s(&unescape(&lit))));
+        flush_text(&mut items, &mut lit, "text", tok.line, is_raw);
+        items
+    }
+
+    fn string_literal(&mut self, toks: &[Token]) -> Val {
+        // adjacent string literals are ONE string, as in CPython: plain
+        // pieces concatenate, and as soon as one piece is an f-string the
+        // whole thing is what CPython's ast (and with it the python front
+        // end) makes of it - one fmt(...) call whose neighbouring literal
+        // pieces are merged into single constants. Bytes concatenate
+        // among themselves only. Every second literal used to fail here
+        // with "expected end of line": a legal program this front end and
+        // the self-hosted one refused.
+        let mut has_bytes = false;
+        let mut has_f = false;
+        let mut has_str = false;
+        for tk in toks {
+            if is_bytes_kind(tk.kind) {
+                has_bytes = true;
+            } else if is_fstr_kind(tk.kind) {
+                has_f = true;
+            } else {
+                has_str = true;
+            }
         }
-        if parts.is_empty() {
-            return ns2("const", Val::s(""));
+        if has_bytes && (has_str || has_f) {
+            fe_error("cannot mix bytes and nonbytes literals", &toks[0]);
         }
-        Val::node("call", vec![ns2("name", Val::s("fmt")), Val::List(parts), Val::List(vec![])])
+        if !has_f {
+            let mut out = String::new();
+            for tk in toks {
+                out.push_str(&if has_bytes { bytes_value(tk) } else { str_value(tk) });
+            }
+            if has_bytes {
+                return ns2("const_b", Val::s(&out));
+            }
+            return ns2("const", Val::s(&out));
+        }
+        let mut items: Vec<Val> = Vec::new();
+        for tk in toks {
+            if is_fstr_kind(tk.kind) {
+                let sub = self.fstring_items(&tk.text, tk, tk.kind == TokKind::RawFStr);
+                items.extend(sub);
+            } else {
+                items.push(Val::List(vec![Val::s("text"), Val::s(&str_value(tk))]));
+            }
+        }
+        items_node(&items)
     }
 
     fn parse_pattern(&mut self) -> Val {
@@ -1174,7 +1584,15 @@ impl Parser {
 
     fn parse_raise(&mut self) -> Val {
         self.expect("raise");
+        let t = self.cur();
+        if t.kind == TokKind::Nl || t.kind == TokKind::End {
+            fe_error("bare 'raise' is not part of Silu", &t);
+        }
         let value = self.parse_expr();
+        if self.cur().text == "from" {
+            let t2 = self.cur();
+            fe_error("'raise ... from ...' is not part of Silu", &t2);
+        }
         self.expect_nl();
         ns2("raise", value)
     }
@@ -1220,83 +1638,99 @@ impl Parser {
         }
         let expr = self.parse_expr();
         let t = self.cur();
-        let assign_ops = ["=", "+=", "-=", "*=", "/=", "//=", "%="];
+        let assign_ops = ["=", "+=", "-=", "*=", "/=", "//=", "%=",
+                          "|=", "&=", "^=", "<<=", ">>="];
         if t.kind == TokKind::Op && assign_ops.contains(&t.text.as_str()) {
+            // `**=` is left out on purpose: no backend has it (the python
+            // front end's choke point refuses it), so the next token ends
+            // the statement - "expected end of line"
             self.nxt();
             let mut value = self.parse_expr();
-            let mut chained = false;
-            let mut chain_targets: Vec<Val> = Vec::new();
-            while self.cur().kind == TokKind::Op
-                && self.cur().text == "="
-                && value.is_node()
-                && value.head() == "name"
-            {
-                if !chained {
-                    chained = true;
-                    chain_targets = vec![expr.clone(), value.clone()];
-                } else {
-                    chain_targets.push(value.clone());
-                }
+            // a = b = ... = v rolls into one multi_assign like the
+            // reference front end (one assign per target, same value). A
+            // tuple of names is a target like any other (c = a, b = 1, 2):
+            // it used to end the chain here, and `a, b = c = 1, 2` bound
+            // the tuple to a bogus assign of its name list
+            let mut chain_targets = vec![expr.clone()];
+            while self.cur().kind == TokKind::Op && self.cur().text == "="
+                && is_names(&value) {
+                chain_targets.push(value.clone());
                 self.nxt();
                 value = self.parse_expr();
-                if !(value.is_node() && value.head() == "name") {
-                    break;
-                }
             }
-            if chained {
-                let mut stmts: Vec<Val> = Vec::new();
-                for ct in &chain_targets {
-                    stmts.push(Val::node("assign", vec![ct.get(1), value.clone(), Val::Null]));
-                }
+            if chain_targets.len() > 1 {
+                let stmts: Vec<Val> = chain_targets.iter()
+                    .map(|ct| self.assign_to(ct, &value, &t))
+                    .collect();
                 self.expect_nl();
                 return ns2("multi_assign", Val::List(stmts));
             }
             self.expect_nl();
-            let op: Option<&str> = match t.text.as_str() {
-                "=" => None,
-                "+=" => Some("+"),
-                "-=" => Some("-"),
-                "*=" => Some("*"),
-                "/=" => Some("/"),
-                "//=" => Some("//"),
-                "%=" => Some("%"),
-                _ => None,
-            };
-            let _ = op;
+            if t.text == "=" {
+                return self.assign_to(&expr, &value, &t);
+            }
             let target = expr;
             let head = target.head().to_string();
             if head == "name" {
-                if t.text == "=" {
-                    return Val::node("assign", vec![target.get(1), value, Val::Null]);
-                }
                 return Val::node("aug_assign", vec![target, Val::s(&t.text), value]);
             }
             if head == "subscript" {
-                if t.text == "=" {
-                    return Val::node("subscript_assign",
-                                     vec![target.get(1), target.get(2), value]);
-                }
                 return Val::node("aug_assign", vec![target, Val::s(&t.text), value]);
             }
             if head == "attribute" {
-                if t.text == "=" {
-                    return Val::node("assign", vec![target, value, Val::Null]);
-                }
                 return Val::node("attribute_aug_assign",
                                  vec![target.get(1), target.get(2), Val::s(&t.text), value]);
             }
-            if head == "tuple" {
-                let items = body_list(&target.get(1));
-                let names: Vec<Val> = items.iter()
-                    .filter(|it| it.is_node() && it.head() == "name")
-                    .map(|it| it.get(1))
-                    .collect();
-                return Val::node("tuple_assign", vec![Val::List(names), value]);
-            }
             fe_error("unsupported assignment target", &t);
+        }
+        if t.kind == TokKind::Op
+            && (t.text == "**="
+                || (t.text == "@" && self.toks[self.pos + 1].text == "="))
+        {
+            // `**=` is the one augmented assignment no backend lowers
+            // (the C backend compiled it to a plain assignment)
+            let optxt = if t.text == "@" { "@=" } else { t.text.as_str() };
+            fe_error(&format!("the operator '{}' is not part of Silu", optxt), &t);
         }
         self.expect_nl();
         expr
+    }
+
+    fn assign_to(&self, target: &Val, value: &Val, t: &Token) -> Val {
+        // the assignment of value to ONE target: a name, obj[key],
+        // obj.attr, or a tuple of names. A tuple holding a subscript, an
+        // attribute or a nested tuple used to lose that element on this
+        // front end and the self-hosted one: `xs[0], xs[1] = 1, 2` became
+        // a tuple_assign of no names at all, the compiled program kept
+        // the old list where CPython prints the new one
+        if target.is_node() {
+            let head = target.head();
+            if head == "name" {
+                return Val::node("assign", vec![target.get(1), value.clone(), Val::Null]);
+            }
+            if head == "subscript" {
+                return Val::node("subscript_assign",
+                                 vec![target.get(1), target.get(2), value.clone()]);
+            }
+            if head == "attribute" {
+                return Val::node("assign", vec![target.clone(), value.clone(), Val::Null]);
+            }
+            if head == "tuple" {
+                let mut names: Vec<Val> = Vec::new();
+                for item in body_list(&target.get(1)) {
+                    if item.is_node() && item.head() == "name" {
+                        names.push(item.get(1));
+                    } else {
+                        fe_error("Only simple names are supported in tuple unpacking", t);
+                    }
+                }
+                return Val::node("tuple_assign", vec![Val::List(names), value.clone()]);
+            }
+            if head == "list" {
+                fe_error("Assignment to List not supported", t);
+            }
+        }
+        fe_error("unsupported assignment target", t);
     }
 
     fn parse_expr(&mut self) -> Val {
@@ -1492,7 +1926,7 @@ impl Parser {
             {
                 self.nxt();
                 self.nxt();
-                return ns2("const", Val::i(-9223372036854775808i64));
+                return ns2("const", Val::i(i64::MIN));
             }
             self.nxt();
             return ns2("-", self.parse_unary());
@@ -1502,8 +1936,10 @@ impl Parser {
             return ns2("+", self.parse_unary());
         }
         if t.kind == TokKind::Op && t.text == "~" {
-            self.nxt();
-            return ns2("~", self.parse_unary());
+            // no backend has `~`: the IR node used to parse and die in
+            // the converter; the reference front end's choke point names
+            // it here
+            fe_error("the operator '~' is not part of Silu", &t);
         }
         self.parse_pow()
     }
@@ -1520,9 +1956,22 @@ impl Parser {
                         && self.toks[self.pos + 1].text == "="
                     {
                         let k = self.nxt().text;
+                        // CPython refuses both of these at compile time;
+                        // they used to build a call whose keyword list had
+                        // the name twice, or a positional after a keyword
+                        for kw in &kwargs {
+                            if kw.get(0).as_str() == k {
+                                let t = self.cur();
+                                fe_error(&format!("keyword argument repeated: {}", k), &t);
+                            }
+                        }
                         self.expect("=");
                         kwargs.push(Val::List(vec![Val::s(&k), self.parse_expr_nt()]));
                     } else {
+                        if !kwargs.is_empty() {
+                            let t = self.cur();
+                            fe_error("positional argument follows keyword argument", &t);
+                        }
                         args.push(self.parse_expr_nt());
                     }
                     if !self.accept(",") { break; }
@@ -1540,9 +1989,8 @@ impl Parser {
                     if self.accept(":") && !self.at("]") {
                         step = self.parse_expr_nt();
                     }
-                    self.expect("]");
-                    node = Val::node("subscript",
-                                     vec![node, Val::node("slice", vec![lo, hi, step])]);
+                    let sl = Val::node("slice", vec![lo, hi, step]);
+                    node = ns3("subscript", node, self.slice_key(sl));
                 } else {
                     let mut index = self.parse_expr_nt();
                     if self.cur().kind == TokKind::Op && self.cur().text == "," {
@@ -1563,9 +2011,8 @@ impl Parser {
                         if self.accept(":") && !self.at("]") {
                             step2 = self.parse_expr_nt();
                         }
-                        self.expect("]");
-                        node = Val::node("subscript",
-                                         vec![node, Val::node("slice", vec![lo2, hi2, step2])]);
+                        let sl2 = Val::node("slice", vec![lo2, hi2, step2]);
+                        node = ns3("subscript", node, self.slice_key(sl2));
                     } else {
                         self.expect("]");
                         node = ns3("subscript", node, index);
@@ -1580,23 +2027,50 @@ impl Parser {
         }
     }
 
+    fn slice_key(&mut self, sl: Val) -> Val {
+        // the subscript key of a slice, through the closing ']'. `xs[a:b, c]`
+        // - and the trailing comma of `xs[a:b,]` - make the key a tuple
+        // holding the slice, as in CPython, where xs[0:2,] is a TypeError
+        // on a list, not a slice (the IR of the python front end says so)
+        if !self.at(",") {
+            self.expect("]");
+            return sl;
+        }
+        let mut kitems = vec![sl];
+        while self.accept(",") {
+            if self.at("]") {
+                break;
+            }
+            kitems.push(self.parse_expr_nt());
+        }
+        self.expect("]");
+        ns2("tuple", Val::List(kitems))
+    }
+
     fn parse_atom(&mut self) -> Val {
         let t = self.cur();
         if t.kind == TokKind::Num {
             self.nxt();
             return const_num(&t);
         }
-        if t.kind == TokKind::Str {
+        if is_literal_kind(t.kind) {
             self.nxt();
+            if is_literal_kind(self.cur().kind) {
+                // the next token is a literal too: implicit concatenation
+                let mut toks = vec![t.clone()];
+                while is_literal_kind(self.cur().kind) {
+                    toks.push(self.nxt());
+                }
+                return self.string_literal(&toks);
+            }
+            if is_fstr_kind(t.kind) {
+                let items = self.fstring_items(&t.text, &t, t.kind == TokKind::RawFStr);
+                return items_node(&items);
+            }
+            if is_bytes_kind(t.kind) {
+                return const_bytes(&t);
+            }
             return fe_const_str(&t);
-        }
-        if t.kind == TokKind::Bytes {
-            self.nxt();
-            return const_bytes(&t);
-        }
-        if t.kind == TokKind::FStr {
-            self.nxt();
-            return self.parse_fstring(&t.text, &t);
         }
         if t.kind == TokKind::Name {
             self.nxt();
@@ -1609,12 +2083,15 @@ impl Parser {
                     // `lambda: expr` has no parameters
                     let mut lparams: Vec<Val> = Vec::new();
                     if !self.at(":") {
+                        self.reject_param_default();
                         lparams.push(Val::s(&self.expect_kind(TokKind::Name).text));
                         while self.cur().kind == TokKind::Op && self.cur().text == "," {
                             self.nxt();
+                            self.reject_param_default();
                             lparams.push(Val::s(&self.expect_kind(TokKind::Name).text));
                         }
                     }
+                    self.reject_param_default();
                     self.expect(":");
                     let lbody = self.parse_expr_nt();
                     return Val::node("lambda", vec![Val::List(lparams), lbody]);
@@ -1792,12 +2269,26 @@ fn main() {
 }
 
 fn compile(src: &str) -> String {
+    // A source with nothing in it is refused, as the python front end
+    // refuses it ("Source code is empty"): this front end and the
+    // self-hosted one used to answer an empty module, which the
+    // self-hosted compiler cannot build (siluc1 emits an empty .ll for
+    // it). A file holding only comments is a program - an empty module
+    // that builds.
+    if src.trim().is_empty() {
+        eprintln!("silu-fe error line 1: source code is empty");
+        std::process::exit(1);
+    }
     let mut parser = Parser::new(tokenize(src));
     let module = parser.parse_module();
     let mut alias_names: Vec<String> = Vec::new();
     let mut alias_exports: Vec<Rc<RefCell<Vec<String>>>> = Vec::new();
+    // [names, owners] of every module-level name so far; the entry file
+    // registers first, under <main>
+    let mut bound = Bound { names: Vec::new(), owners: Vec::new() };
+    fe_claim_names(&mut bound, &fe_scope_names(&body_list(&module.get(1))), "<main>");
     let module = fe_expand_imports(module, &mut Vec::new(), &mut Vec::new(),
-                                   &mut alias_names, &mut alias_exports);
+                                   &mut alias_names, &mut alias_exports, &mut bound);
     let module = fe_rewrite_aliases(&module, &alias_names, &alias_exports);
     let module = hoist_module(&module);
     json_dumps(&module)
@@ -1884,24 +2375,41 @@ fn parse_file_module(path: &str) -> Val {
     parser.parse_module()
 }
 
+/// [names, owners] of every module-level name registered so far, for
+/// the import collision check (fe_claim_names)
+struct Bound {
+    names: Vec<String>,
+    owners: Vec<String>,
+}
+
 fn fe_expand_imports(modv: Val, seen: &mut Vec<String>, stack: &mut Vec<String>,
-                     alias_names: &mut Vec<String>, alias_exports: &mut Exports) -> Val {
+                     alias_names: &mut Vec<String>, alias_exports: &mut Exports,
+                     bound: &mut Bound) -> Val {
     let stmts = body_list(&modv.get(1));
+    // this file's own module-level names, taken before anything is
+    // spliced into it: the alias-reuse check is about this file alone
+    let own = fe_scope_names(&stmts);
     let mut out: Vec<Val> = Vec::new();
     for st in &stmts {
         if st.is_node() && st.head() == "import" {
             let pairs = body_list(&st.get(1));
             let mut kept: Vec<Val> = Vec::new();
             let mut dropped = false;
+            let mut imp_line = Val::Null;
             for pr in &pairs {
                 let nm = pr.get(0).as_str();
                 let path = format!("{}.si", nm);
                 if Path::new(&path).exists() {
+                    fe_check_alias_reuse(&fe_bound_alias(pr), &own);
                     if !dropped {
                         dropped = true;
                         if !out.is_empty() {
                             let last = out.last().unwrap().clone();
                             if last.is_node() && last.head() == "line" {
+                                // the statement's own line marker: it goes
+                                // back in front of the node when part of the
+                                // import stays (`import os, a` keeps `import os`)
+                                imp_line = last.get(1);
                                 out = fe_drop_tail(&out);
                             }
                         }
@@ -1914,9 +2422,14 @@ fn fe_expand_imports(modv: Val, seen: &mut Vec<String>, stack: &mut Vec<String>,
                         seen.push(path.clone());
                         stack.push(path.clone());
                         let sub_mod = parse_file_module(&path);
+                        // the file's OWN names, taken before its imports
+                        // splice into it (a diamond: b and c both inline
+                        // a; a's names are a's, not b's and c's)
+                        let sub_own = fe_scope_names(&body_list(&sub_mod.get(1)));
                         let sub_mod = fe_expand_imports(sub_mod, seen, stack,
-                                                        alias_names, alias_exports);
+                                                        alias_names, alias_exports, bound);
                         stack.pop();
+                        fe_claim_names(bound, &sub_own, &path);
                         for sst in body_list(&sub_mod.get(1)) {
                             out.push(sst);
                         }
@@ -1942,6 +2455,9 @@ fn fe_expand_imports(modv: Val, seen: &mut Vec<String>, stack: &mut Vec<String>,
                 }
             }
             if !kept.is_empty() {
+                if dropped {
+                    out.push(ns2("line", imp_line));
+                }
                 out.push(ns2("import", Val::List(kept)));
             }
         } else if st.is_node() && st.head() == "from_import" {
@@ -1957,6 +2473,7 @@ fn fe_expand_imports(modv: Val, seen: &mut Vec<String>, stack: &mut Vec<String>,
             }
             let fpath = format!("{}.si", fmod_str);
             if Path::new(&fpath).exists() {
+                fe_check_alias_reuse(&fmod_str, &own);
                 if !out.is_empty() {
                     let last = out.last().unwrap().clone();
                     if last.is_node() && last.head() == "line" {
@@ -1971,9 +2488,11 @@ fn fe_expand_imports(modv: Val, seen: &mut Vec<String>, stack: &mut Vec<String>,
                     seen.push(fpath.clone());
                     stack.push(fpath.clone());
                     let fmod_ir = parse_file_module(&fpath);
+                    let fmod_own = fe_scope_names(&body_list(&fmod_ir.get(1)));
                     let fmod_ir = fe_expand_imports(fmod_ir, seen, stack,
-                                                    alias_names, alias_exports);
+                                                    alias_names, alias_exports, bound);
                     stack.pop();
+                    fe_claim_names(bound, &fmod_own, &fpath);
                     for fst in body_list(&fmod_ir.get(1)) {
                         out.push(fst);
                     }
@@ -1998,11 +2517,12 @@ fn fe_expand_imports(modv: Val, seen: &mut Vec<String>, stack: &mut Vec<String>,
         }
     }
     let mod2 = ns2("module", Val::List(out));
-    fe_hoist_nested(mod2, seen, stack, alias_names, alias_exports)
+    fe_hoist_nested(mod2, seen, stack, alias_names, alias_exports, bound, &own)
 }
 
 fn fe_load_splice(path: &str, nm: &str, seen: &mut Vec<String>, stack: &mut [String],
-                  alias_names: &mut Vec<String>, alias_exports: &mut Exports) -> Vec<Val> {
+                  alias_names: &mut Vec<String>, alias_exports: &mut Exports,
+                  bound: &mut Bound) -> Vec<Val> {
     let mut stmts: Vec<Val> = Vec::new();
     if stack.iter().any(|s| s == path) {
         eprintln!("M4 import error: import cycle through '{}'", path);
@@ -2013,7 +2533,9 @@ fn fe_load_splice(path: &str, nm: &str, seen: &mut Vec<String>, stack: &mut [Str
         let mut nstack = stack.to_vec();
         nstack.push(path.to_string());
         let mut sub = parse_file_module(path);
-        sub = fe_expand_imports(sub, seen, &mut nstack, alias_names, alias_exports);
+        let sub_own = fe_scope_names(&body_list(&sub.get(1)));
+        sub = fe_expand_imports(sub, seen, &mut nstack, alias_names, alias_exports, bound);
+        fe_claim_names(bound, &sub_own, path);
         for s in body_list(&sub.get(1)) {
             stmts.push(s);
         }
@@ -2069,21 +2591,123 @@ fn fe_node_in_list(xs: &[Val], node: &Val) -> bool {
     xs.iter().any(|x| x == node)
 }
 
-fn fe_subst_pass_list(stmts: &[Val], consumed: &[Val]) -> Vec<Val> {
-    stmts.iter().map(|st| fe_subst_pass_stmt(st, consumed)).collect()
+fn fe_target_names(target: &Val, out: &mut Vec<String>) {
+    if let Some(name) = target.str_or() {
+        out.push(name);
+        return;
+    }
+    if !target.is_node() { return; }
+    if target.head() == "name" {
+        if let Some(name) = target.get(1).str_or() {
+            out.push(name);
+        }
+    } else if target.head() == "tuple_unpack" {
+        for nm in body_list(&target.get(1)) {
+            if let Some(name) = nm.str_or() {
+                out.push(name);
+            }
+        }
+    }
 }
 
-fn fe_subst_pass_stmt(st: &Val, consumed: &[Val]) -> Val {
+fn fe_scope_names_list(stmts: &[Val], out: &mut Vec<String>) {
+    for st in stmts {
+        if !st.is_node() { continue; }
+        let op = st.head();
+        if op == "func_def" || op == "class_def" || op == "enum_def" {
+            out.push(st.get(1).as_str());
+        } else if op == "export_stmt" {
+            out.push(st.get(2).get(1).as_str());
+        } else if op == "assign" || op == "ann_assign" {
+            if let Some(name) = st.get(1).str_or() {
+                out.push(name);
+            }
+        } else if op == "multi_assign" {
+            for sub in body_list(&st.get(1)) {
+                fe_scope_names_list(&[sub.clone()], out);
+            }
+        } else if op == "aug_assign" || op == "for" {
+            fe_target_names(&st.get(1), out);
+        } else if op == "tuple_assign" {
+            for nm in body_list(&st.get(1)) {
+                if let Some(name) = nm.str_or() {
+                    out.push(name);
+                }
+            }
+        } else if op == "if" {
+            fe_scope_names_list(&body_list(&st.get(2)), out);
+            fe_scope_names_list(&body_list(&st.get(3)), out);
+        } else if op == "while" {
+            fe_scope_names_list(&body_list(&st.get(2)), out);
+        } else if op == "match" {
+            for cs in body_list(&st.get(2)) {
+                fe_scope_names_list(&body_list(&cs.get(3)), out);
+            }
+        }
+    }
+}
+
+fn fe_scope_names(stmts: &[Val]) -> Vec<String> {
+    // the names a file binds in its own module scope, for the import
+    // collision check (importer._file_scope_names): every statement
+    // directly at module level and inside top-level if/while/for/match
+    // bodies - not inside a def or class body, which is another scope.
+    // Import nodes bind nothing the IR names (`from m import x` of an
+    // inlined module binds m's own name; a foreign import is inert).
+    let mut out = Vec::new();
+    fe_scope_names_list(stmts, &mut out);
+    out
+}
+
+fn fe_claim_names(bound: &mut Bound, names: &[String], label: &str) {
+    // register one file's module-level names. Imported files are
+    // inlined into ONE module, so a name two files bind would silently
+    // replace one other (m1.total, m2.total are distinct in Python);
+    // refuse it, in the reference front end's words
+    let mut sorted: Vec<String> = names.to_vec();
+    sorted.sort();
+    for nm in &sorted {
+        if let Some(k) = bound.names.iter().position(|bn| bn == nm) {
+            let owner = bound.owners[k].clone();
+            if owner == label {
+                // the same file binds it twice (`i = 0` and a later
+                // `i += 1`): one name, as in the reference front end's set
+                continue;
+            }
+            eprintln!(
+                "M4 import error: import collision: the name '{}' is bound at module level in both {} and {}; imported files are inlined into one module, so their module-level names must differ",
+                nm, owner, label);
+            std::process::exit(1);
+        }
+        bound.names.push(nm.clone());
+        bound.owners.push(label.to_string());
+    }
+}
+
+fn fe_subst_pass_list(stmts: &[Val], consumed: &[Val], partials: &[(Val, Val)]) -> Vec<Val> {
+    stmts.iter().map(|st| fe_subst_pass_stmt(st, consumed, partials)).collect()
+}
+
+fn fe_subst_pass_stmt(st: &Val, consumed: &[Val], partials: &[(Val, Val)]) -> Val {
     if !st.is_node() { return st.clone(); }
     let op = st.head();
     if op == "import" || op == "from_import" {
         if fe_node_in_list(consumed, st) {
             return n0("pass");
         }
+        if op == "import" {
+            // a mixed import (`import os, a`): the resolved names are
+            // gone, the node keeps the foreign ones
+            for (orig, repl) in partials {
+                if orig == st {
+                    return repl.clone();
+                }
+            }
+        }
         return st.clone();
     }
     if op == "func_def" {
-        let new_body = Val::List(fe_subst_pass_list(&body_list(&st.get(3)), consumed));
+        let new_body = Val::List(fe_subst_pass_list(&body_list(&st.get(3)), consumed, partials));
         if st.len() > 6 {
             return Val::node("func_def", vec![st.get(1), st.get(2), new_body,
                                               st.get(4), st.get(5), st.get(6)]);
@@ -2093,27 +2717,27 @@ fn fe_subst_pass_stmt(st: &Val, consumed: &[Val]) -> Val {
     }
     if op == "class_def" {
         return Val::node("class_def", vec![st.get(1), st.get(2),
-                                           Val::List(fe_subst_pass_list(&body_list(&st.get(3)), consumed))]);
+                                           Val::List(fe_subst_pass_list(&body_list(&st.get(3)), consumed, partials))]);
     }
     if op == "if" {
         return Val::node("if", vec![st.get(1),
-                                    Val::List(fe_subst_pass_list(&body_list(&st.get(2)), consumed)),
-                                    Val::List(fe_subst_pass_list(&body_list(&st.get(3)), consumed))]);
+                                    Val::List(fe_subst_pass_list(&body_list(&st.get(2)), consumed, partials)),
+                                    Val::List(fe_subst_pass_list(&body_list(&st.get(3)), consumed, partials))]);
     }
     if op == "while" {
         return Val::node("while", vec![st.get(1),
-                                       Val::List(fe_subst_pass_list(&body_list(&st.get(2)), consumed))]);
+                                       Val::List(fe_subst_pass_list(&body_list(&st.get(2)), consumed, partials))]);
     }
     if op == "for" {
         return Val::node("for", vec![st.get(1), st.get(2),
-                                     Val::List(fe_subst_pass_list(&body_list(&st.get(3)), consumed)),
+                                     Val::List(fe_subst_pass_list(&body_list(&st.get(3)), consumed, partials)),
                                      st.get(4)]);
     }
     if op == "match" {
         let mut ncases: Vec<Val> = Vec::new();
         for cs in body_list(&st.get(2)) {
             ncases.push(Val::node("match_case", vec![cs.get(1), cs.get(2),
-                                                     Val::List(fe_subst_pass_list(&body_list(&cs.get(3)), consumed))]));
+                                                     Val::List(fe_subst_pass_list(&body_list(&cs.get(3)), consumed, partials))]));
         }
         return Val::node("match", vec![st.get(1), Val::List(ncases)]);
     }
@@ -2121,10 +2745,12 @@ fn fe_subst_pass_stmt(st: &Val, consumed: &[Val]) -> Val {
 }
 
 fn fe_hoist_nested(modv: Val, seen: &mut Vec<String>, stack: &mut [String],
-                   alias_names: &mut Vec<String>, alias_exports: &mut Exports) -> Val {
+                   alias_names: &mut Vec<String>, alias_exports: &mut Exports,
+                   bound: &mut Bound, own: &[String]) -> Val {
     let stmts = body_list(&modv.get(1));
     let mut inserts: Vec<Vec<Val>> = Vec::new();
     let mut consumed: Vec<Val> = Vec::new();
+    let mut partials: Vec<(Val, Val)> = Vec::new();
     let mut any_consumed = false;
     for st in &stmts {
         let mut found: Vec<Val> = Vec::new();
@@ -2143,33 +2769,50 @@ fn fe_hoist_nested(modv: Val, seen: &mut Vec<String>, stack: &mut [String],
                 }
                 let fpath = format!("{}.si", fmod_str);
                 if Path::new(&fpath).exists() {
+                    fe_check_alias_reuse(&fmod_str, own);
                     let more = fe_load_splice(&fpath, &fmod_str, seen, stack,
-                                              alias_names, alias_exports);
+                                              alias_names, alias_exports, bound);
                     for s in more { spliced.push(s); }
                     consumed.push(nd.clone());
                     any_consumed = true;
                 }
             } else {
                 let pairs = body_list(&nd.get(1));
-                let mut all_ok = !pairs.is_empty();
+                let mut kept: Vec<Val> = Vec::new();
                 for pr in &pairs {
                     let nm = pr.get(0).as_str();
                     let path = format!("{}.si", nm);
                     if Path::new(&path).exists() {
-                        let more2 = fe_load_splice(&path, &nm, seen, stack,
-                                                   alias_names, alias_exports);
-                        for s2 in more2 { spliced.push(s2); }
                         let asn2 = pr.get(1);
+                        if !matches!(asn2, Val::Null) && asn2.as_str() != nm {
+                            fe_check_alias_reuse(&asn2.as_str(), own);
+                        } else {
+                            fe_check_alias_reuse(&nm, own);
+                        }
+                        let more2 = fe_load_splice(&path, &nm, seen, stack,
+                                                   alias_names, alias_exports, bound);
+                        for s2 in more2 { spliced.push(s2); }
+                        // after the splice: fe_load_splice is what registers
+                        // the module's own name the alias refers to
                         if !matches!(asn2, Val::Null) && asn2.as_str() != nm {
                             fe_register_alias(&asn2.as_str(), &nm, alias_names, alias_exports);
                         }
                     } else {
-                        all_ok = false;
+                        kept.push(pr.clone());
                     }
                 }
-                if all_ok {
-                    consumed.push(nd.clone());
-                    any_consumed = true;
+                // a mixed import (`import os, leafx` in a function): the
+                // resolved names are inlined at module level and the node
+                // keeps the foreign ones only - it used to keep every
+                // name, where the reference front end drops the resolved
+                // ones from the node
+                if kept.len() < pairs.len() {
+                    if kept.is_empty() {
+                        consumed.push(nd.clone());
+                        any_consumed = true;
+                    } else {
+                        partials.push((nd.clone(), ns2("import", Val::List(kept))));
+                    }
                 }
             }
         }
@@ -2190,8 +2833,8 @@ fn fe_hoist_nested(modv: Val, seen: &mut Vec<String>, stack: &mut [String],
         } else {
             for s3 in sp { out.push(s3); }
         }
-        if any_consumed {
-            out.push(fe_subst_pass_stmt(st, &consumed));
+        if any_consumed || !partials.is_empty() {
+            out.push(fe_subst_pass_stmt(st, &consumed, &partials));
         } else {
             out.push(st.clone());
         }
@@ -2199,34 +2842,157 @@ fn fe_hoist_nested(modv: Val, seen: &mut Vec<String>, stack: &mut [String],
     ns2("module", Val::List(out))
 }
 
-fn fe_rewrite_aliases(node: &Val, alias_names: &[String], alias_exports: &Exports) -> Val {
+/// the name an `import` pair binds: its alias, else the module's own
+fn fe_bound_alias(pr: &Val) -> String {
+    let asn = pr.get(1);
+    if !matches!(asn, Val::Null) && asn.as_str() != pr.get(0).as_str() {
+        asn.as_str()
+    } else {
+        pr.get(0).as_str()
+    }
+}
+
+fn fe_check_alias_reuse(name: &str, own: &[String]) {
+    // the name of a module this file imports is one the same file binds
+    // at module level (`import leafx` and a later `leafx = Q(3)`). After
+    // the inlining there is one module-level `leafx`; as the alias it is
+    // never read (every `leafx.X` became `X`), as the variable it would
+    // be read where Python still reads the module. Refuse, in the
+    // reference front end's words.
+    if hg_in_list(own, name) {
+        eprintln!("M4 import error: import alias reused: the name '{}' names an imported module and is bound again at module level; imported files are inlined into one module, so that name cannot also be a variable", name);
+        std::process::exit(1);
+    }
+}
+
+fn fe_alias_shadowed(alias_names: &[String], bound: &[String]) -> Vec<String> {
+    // the imported modules' names that `bound` (what one function binds)
+    // holds as plain variables
+    let mut out: Vec<String> = Vec::new();
+    for a in alias_names {
+        if hg_in_list(bound, a) {
+            out.push(a.clone());
+        }
+    }
+    out
+}
+
+fn fe_alias_scope(shadowed: &[String], more: &[String]) -> Vec<String> {
+    // shadowed + more in a fresh list: the aliases a nested scope cannot
+    // use as modules
+    let mut out: Vec<String> = shadowed.to_vec();
+    for nm in more {
+        if !hg_in_list(&out, nm) {
+            out.push(nm.clone());
+        }
+    }
+    out
+}
+
+fn fe_param_names(params: &Val) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for p in body_list(params) {
+        if let Some(name) = p.str_or() {
+            out.push(name);
+        }
+    }
+    out
+}
+
+fn fe_comp_target_names(node: &Val) -> Vec<String> {
+    // the targets of a comprehension's own `for` clause
+    let mut out: Vec<String> = Vec::new();
+    for gen in body_list(&node.get(2)) {
+        hoist_target_names(&gen.get(0), &mut out);
+    }
+    out
+}
+
+fn fe_rewrite_scope(node: &Val, alias_names: &[String], alias_exports: &Exports,
+                    shadowed: &[String]) -> Val {
+    // fe_rewrite_aliases over one scope. `shadowed` names the aliases
+    // that this scope, or a function enclosing it, binds as a variable:
+    // there `a.X` is an attribute of that variable and stays what it is
+    // (a parameter named like an imported module used to read the
+    // module's global instead of its own field).
     if node.is_scalar() {
         return node.clone();
     }
     if node.is_node() {
-        if node.head() == "attribute" && node.len() >= 3 {
+        let op = node.head();
+        if op == "attribute" && node.len() >= 3 {
             let base = node.get(1);
             if base.is_node() && base.head() == "name" {
                 let an = base.get(1).as_str();
                 let ai = fe_alias_index(alias_names, &an);
-                if ai >= 0 && export_list_contains(&alias_exports[ai as usize],
-                                                   &node.get(2).as_str()) {
+                if ai >= 0 && !hg_in_list(shadowed, &an)
+                    && export_list_contains(&alias_exports[ai as usize],
+                                            &node.get(2).as_str()) {
                     return ns2("name", node.get(2));
                 }
             }
         }
-        let mut out = vec![Val::s(node.head())];
+        if op == "func_def" && node.len() >= 4 {
+            let inner = fe_alias_scope(shadowed, &fe_alias_shadowed(
+                alias_names, &hoist_bound_names(&node.get(2), &node.get(3))));
+            let mut out = vec![Val::s(op)];
+            for (i, c) in body_list(node).into_iter().enumerate().skip(1) {
+                if i == 3 {
+                    out.push(fe_rewrite_scope(&c, alias_names, alias_exports, &inner));
+                } else {
+                    out.push(fe_rewrite_scope(&c, alias_names, alias_exports, shadowed));
+                }
+            }
+            return Val::List(out);
+        }
+        if op == "lambda" && node.len() >= 3 {
+            let inner = fe_alias_scope(shadowed,
+                &fe_alias_shadowed(alias_names, &fe_param_names(&node.get(1))));
+            return Val::List(vec![
+                Val::s("lambda"),
+                fe_rewrite_scope(&node.get(1), alias_names, alias_exports, shadowed),
+                fe_rewrite_scope(&node.get(2), alias_names, alias_exports, &inner),
+            ]);
+        }
+        if op == "list_comp" || op == "set_comp" || op == "dict_comp" {
+            let inner = fe_alias_scope(shadowed, &fe_alias_shadowed(
+                alias_names, &fe_comp_target_names(node)));
+            let mut ngens: Vec<Val> = Vec::new();
+            for g in body_list(&node.get(2)) {
+                // the iterable is evaluated where the comprehension
+                // stands; the conditions and the element inside it
+                let mut nconds: Vec<Val> = Vec::new();
+                for c in body_list(&g.get(2)) {
+                    nconds.push(fe_rewrite_scope(&c, alias_names, alias_exports, &inner));
+                }
+                ngens.push(Val::List(vec![
+                    g.get(0),
+                    fe_rewrite_scope(&g.get(1), alias_names, alias_exports, shadowed),
+                    Val::List(nconds),
+                ]));
+            }
+            return Val::List(vec![
+                Val::s(op),
+                fe_rewrite_scope(&node.get(1), alias_names, alias_exports, &inner),
+                Val::List(ngens),
+            ]);
+        }
+        let mut out = vec![Val::s(op)];
         for c in body_list(node).into_iter().skip(1) {
-            out.push(fe_rewrite_aliases(&c, alias_names, alias_exports));
+            out.push(fe_rewrite_scope(&c, alias_names, alias_exports, shadowed));
         }
         return Val::List(out);
     }
     // plain list
     let mut out2: Vec<Val> = Vec::new();
     for c in body_list(node) {
-        out2.push(fe_rewrite_aliases(&c, alias_names, alias_exports));
+        out2.push(fe_rewrite_scope(&c, alias_names, alias_exports, shadowed));
     }
     Val::List(out2)
+}
+
+fn fe_rewrite_aliases(node: &Val, alias_names: &[String], alias_exports: &Exports) -> Val {
+    fe_rewrite_scope(node, alias_names, alias_exports, &[])
 }
 
 // ---------- nested def / lambda hoisting ----------

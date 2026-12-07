@@ -66,7 +66,12 @@ def run_interpreter(source_code: str, **kwargs) -> None:
         from silu.importer import parse_with_imports
         from silu.interpreter import SiluInterpreter
 
-        tree = parse_with_imports(source_code)
+        # front_end=False: the interpreter's own rule table only. What
+        # no plane can run is refused; what the compilers cannot
+        # translate (for/else, a comparison chain with `in`, an integer
+        # literal beyond i64) it runs like CPython - it is the
+        # reference plane
+        tree = parse_with_imports(source_code, front_end=False)
         interpreter = SiluInterpreter(**kwargs)
         interpreter.visit(tree)
         # main's return value maps to the process exit code, matching
@@ -123,7 +128,8 @@ def run_check(filename: str) -> None:
         from silu.importer import expand_imports_tree
 
         tree = expand_imports_tree(
-            source_code, os.path.dirname(os.path.abspath(filename))
+            source_code, os.path.dirname(os.path.abspath(filename)),
+            front_end=False,
         )
         success, error_reason = check_interpreter_tree(tree)
         if success:

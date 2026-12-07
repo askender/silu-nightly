@@ -16,12 +16,16 @@ wrong silently:
     name - the lifted function then read the global instead
 """
 
+import ast
 import json
 import os
 import subprocess
 import sys
 
 import pytest
+
+from silu.ir_generator import SiluIRGenerator
+from silu.nested_hoist import HoistError, hoist_module
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -139,21 +143,43 @@ def test_a_sibling_is_resolved_ahead_of_its_def():
     # a loop target
     "t = 1\ndef outer() -> int:\n    for t in [5, 6]:\n        pass\n"
     "    def inner() -> int:\n        return t + 1\n    return inner()\n",
-    # a `with ... as` target
-    "fh = 1\ndef outer(p: str) -> int:\n    with open(p) as fh:\n"
-    "        pass\n    def inner() -> int:\n        return fh + 1\n"
-    "    return inner()\n",
     # a match capture
     "m = 1\ndef outer(v) -> int:\n    match v:\n        case [m, _]:\n"
     "            pass\n        case _:\n            m = 0\n"
     "    def inner() -> int:\n        return m + 1\n    return inner()\n",
-], ids=["assigned", "parameter", "loop-target", "with-as", "match-capture"])
+], ids=["assigned", "parameter", "loop-target", "match-capture"])
 def test_a_capture_stays_a_capture_under_a_module_global_of_that_name(source):
     # CPython reads the enclosing function's binding; a lifted function
     # cannot, so it must refuse instead of reading the global
     ir, err = _ir(source)
     assert ir is None
     assert "captures" in err
+
+
+WITH_AS = (
+    "fh = 1\ndef outer(p: str) -> int:\n    with open(p) as fh:\n"
+    "        pass\n    def inner() -> int:\n        return fh + 1\n"
+    "    return inner()\n"
+)
+
+
+def test_a_with_as_target_is_a_binding_of_its_function():
+    # The fifth binding form, apart from the four above: on the module
+    # node the pass counts the `with ... as` target as a binding of the
+    # enclosing function, so the nested function's read is a capture and
+    # is not excused by the module global of that name.
+    # End to end no program gets that far any more: `with` is outside
+    # Silu and the python front end's rule table now refuses it when it
+    # parses the file - the stage at which the self-hosted and Rust
+    # front ends refuse it too ("unexpected token 'with'"). Before, the
+    # python front end alone parsed the statement and reached the pass.
+    gen = SiluIRGenerator()
+    module = ("module", gen._visit_stmts(ast.parse(WITH_AS).body))
+    with pytest.raises(HoistError, match="captures"):
+        hoist_module(module)
+    ir, err = _ir(WITH_AS)
+    assert ir is None
+    assert "'with' statements are not part of Silu" in err
 
 
 def test_a_siblings_own_local_does_not_hide_the_module_global():

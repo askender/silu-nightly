@@ -9,14 +9,15 @@
 
 | 平面 | 定位 | 语法/内建接受面 |
 |---|---|---|
-| `silu interpret`（参考解释器） | 参考语义 Oracle | 语法子集与编译平面相同：子集外构造在执行第一条语句之前拒绝（2026-12-05 起，被导入的模块一并检查）；更宽的只在**内建与表达式**——lambda、生成器表达式、闭包、`sorted`、全部 str 方法、bigint |
-| 编译平面（`siluc` / 自举 `siluc1` → clang） | 产品编译器 | 严：本文标注"响亮拒绝"的构造在编译期直接报错，**绝不静默给错** |
+| `silu interpret`（参考解释器） | 参考语义 Oracle | 只被它自己跑不了的构造拒绝（执行第一条语句之前；被导入的模块一并检查）。它是参考平面：编译平面**翻译不了**的语法它按 CPython 运行——`for/else`、`x **= n`、多 `for` 推导式、单行块、带 `in`/`is` 的比较链、`...`、复数（2026-12-07 起；此前这些在解释器上也被拒绝）；内建与表达式更宽——lambda、生成器表达式、闭包、`sorted`、全部 str 方法、bigint |
+| 编译平面（`siluc` / 自举 `siluc1` → clang / C 后端 ir2c） | 产品编译器 | 严：本文标注"响亮拒绝"的构造在编译期直接报错，**绝不静默给错**；三个前端（Python、自举、Rust）拒绝同一批程序（`tests/test_frontend_agreement.py`） |
 
-语法层面三个平面一致：`for/else`、`while/else`、分号、默认参数、
-`try`、`with`、`yield`、`async`、星号与双星解包在任何平面都过不去。
-只被编译平面拒绝的**内建与表达式**（lambda、生成器表达式、`sorted`、
-全部 str 方法）在解释器里能跑——`silu verify` 会把这类分歧当成对拍
-差异报出来。
+任何平面都过不去的：`while/else`、分号、默认参数、`try`、
+`with`、`yield`、`async`、星号与双星解包。只被编译平面拒绝的，除了
+**内建与表达式**（lambda、生成器表达式、`sorted`、全部 str 方法），
+还有上面那批语法（`for/else`、`x **= n`、多 `for` 推导式、单行块、
+带 `in`/`is` 的比较链……）——它们在解释器里按 CPython 运行，`silu
+verify` 会把这类分歧当成对拍差异报出来。
 
 ## 1. 数值
 
@@ -26,7 +27,7 @@
 | 超范围运算 | 正确结果 | panic（默认）/回绕（`SILU_CHECKS=0`） | 正确的 bigint 结果 |
 | `2 ** -1` | `0.5` | panic `int pow with negative exponent` | `0.5` |
 | `INT64_MIN // -1` / `INT64_MIN % -1` | `9223372036854775808` / `0` | `//` panic `OverflowError: integer overflow in floordiv`；`%` 得 `0`（2026-12-06 起） | 与 CPython 一致 |
-| 超出 i64 的整数字面量 | 正确的 bigint | 前端报错 `integer literal out of i64 range`（自举前端目前是编译器自身的 OverflowError，待对齐） | 与 CPython 一致 |
+| 超出 i64 的整数字面量 | 正确的 bigint | 前端报错 `integer literal out of i64 range`（三个前端同一文案，2026-12-07 起） | 与 CPython 一致 |
 | `round` / `divmod` | 有 | 无（响亮拒绝） | 无（运行期 `NameError`） |
 | `abs` / `min` / `max` / `any` / `all` | 有 | 无（响亮拒绝） | 有 |
 | `sum` | 有 | 有 | 有 |
@@ -36,7 +37,7 @@
 | 浮点乘方 `**` | 溢出 `OverflowError`、`0.0**-1` `ZeroDivisionError`、负数非整次幂得复数 | 溢出与 `0.0**-1` 一致 panic；负数非整次幂响亮 `ValueError`（无复数类型） | 一致 |
 | `int(s)` / `int(s, base)` / `float(s)` | Python 字面量语法 | 一致（仅 ASCII，见下） | 一致 |
 | 数字字面量 | 含下划线、`0o`/`0b`/`0x`、`.5` | 一致（2026-12-03 起） | 一致 |
-| 链式比较 / 三元 | 有 | 一致 | 一致 |
+| 链式比较 / 三元 | 有 | 一致（2026-12-07 起：每个操作数求值一次，在第一个为假的链接处停止；此前所有平面都把全部操作数先求值）；链中带 `in`/`is` 响亮拒绝；Rust 神谕转换器没有降级，响亮拒绝 | 一致 |
 
 解释器与编译平面在整数溢出上的分歧是**有意保留**的：解释器是参考
 语义（Python 精确），编译平面按硬件整数 panic/回绕。`silu verify`
@@ -220,13 +221,19 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
 - **海象 `:=`**：全部平面响亮拒绝（解释器曾误解析为 None 再报运行
   时错，2026-11-28 起语法期拒绝）。
 - `__name__` / `if __name__ == "__main__"`：解释器可用；编译平面
-  `__name__` 未定义（响亮 NameError）。
+  `__name__` 未定义（响亮 NameError）——2026-12-07 起它是一个普通 if
+  （Python 前端与 C 后端曾把它编译成 `pass`，受保护的代码块静默消失）。
 
 ## 6. 语句与控制流
 
 | 构造 | CPython | Silu 解释器 | Silu 编译平面 |
 |---|---|---|---|
-| `for/else`、`while/else` | 有 | 响亮拒绝 | 响亮拒绝 |
+| `for/else` | 有 | 按 CPython 运行（参考平面，2026-12-07 起） | 响亮拒绝（入口文件与被导入的文件同一规则） |
+| `while/else` | 有 | 响亮拒绝 | 响亮拒绝 |
+| `x **= n` | 有 | 按 CPython 运行 | 响亮拒绝（`the operator '**=' is not part of Silu`；C 后端曾当成普通赋值答 5） |
+| 多 `for` 子句的推导式 | 有 | 按 CPython 运行 | 响亮拒绝（`a comprehension with more than one 'for' clause is not part of Silu`；pybuild 曾答错） |
+| `for xs[0] in ...` 这类非名字的 for 目标 | 有 | 响亮拒绝 | 响亮拒绝（同一文案；pybuild 与 C 后端曾答 `[9, 9]`） |
+| `...`、复数字面量、`def f[T]` 类型参数 | 有 | 按 CPython 运行 | 响亮拒绝 |
 | `try/except` / `finally` / `try/except*` | 有 | 响亮拒绝（执行前） | 响亮拒绝 |
 | `with` | 有 | 响亮拒绝（执行前） | 响亮拒绝 |
 | `async def` / `await` / `async for` | 有 | 响亮拒绝（执行前） | 响亮拒绝 |
@@ -247,7 +254,7 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
 | 增强赋值的求值顺序 | 先读目标（对象、下标、当前值），再求右值，最后存储 | 一致 | 一致（`siluc`/`pybuild`/`siluc1` 2026-12-05 起；ir2c 2026-12-07 重写起——下标曾求值两次） |
 | `input()` | 有 | 一致 | 一致 |
 | 文档字符串 / pass / 三引号 | 有 | 一致 | 一致 |
-| 单行块 `if x: print(1)` | 有 | 支持 | Python 前端接受；自举与 Rust 前端响亮拒绝（`expected end of line`） |
+| 单行块 `if x: print(1)` | 有 | 按 CPython 运行 | 响亮拒绝（三个前端一致，`one-line suites are not part of Silu`；2026-12-07 起 Python 前端也拒绝） |
 | `import m as a` | 有 | 支持 | 支持 |
 | `from m import x as y` | 有 | 响亮拒绝 | 响亮拒绝（内联导入无法绑定别名；`from c import fn as f` 这一种受支持） |
 
@@ -259,8 +266,16 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
 字面量（单引号、三引号、bytes、f-string）、f-string 里单个的 `}` 与
 未闭合的 `{` 都是语法错误。反斜杠加换行在字符串字面量里是行续接
 （两个字符都不保留）。相邻字符串拼接（`"a" "b"`）与反斜杠语句续行
-在自举与 Rust 前端被拒绝。空文件：Python 前端报错，自举与 Rust 前端
-得到空模块。
+在自举与 Rust 前端被拒绝。空文件：三个前端一致拒绝（2026-12-07 起；
+自举与 Rust 前端曾得到空模块）。
+
+**导入的内联模型**（三个前端一致，2026-12-07 起）：`a.X` 只在 `a` 没有被
+函数绑定（形参、局部量、循环/推导式/lambda 目标）的地方改写成 `X`——
+`import leafx` 之后的 `def h(leafx: Q)` 里 `leafx.SCALE` 读的是自己的
+参数（此前三个平面都读成模块的全局）。两个文件绑定同一个模块级名字
+（`import collision: the name 'X' is bound at module level in both ...`）、
+导入模块的名字在模块级再次被绑定（`import alias reused`）是编译期错误：
+内联成同一个模块保不住两个名字。
 
 ## 7. 输出时机（编译平面）
 
