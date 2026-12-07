@@ -5,6 +5,61 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+The wasm backend answers as CPython does on the second audit's probe
+set. 1,498 programs against CPython (the reference interpreter for a
+record class) went from 93 silent wrong answers, 66 programs that
+should raise and did not, and one that never ended to 988 that match,
+483 refused loudly (a trap where they run, or a construct the backend
+does not lower), 17 documented answers of the typed planes (an int in a
+float slot prints 2.0, the i64 model, ASCII-only case mapping) and 10
+where CPython raises and the backend exits 0: six are record programs
+the interpreter answers the same way, one is a 2,000-deep recursion the
+native planes run too, and three read a module global before the
+module assigns it - the typed planes answer 0 there as well (STATUS).
+The first audit's set (581 programs) stays at 422 / 148 / 9 / 2.
+
+What it took, each on a probe of that set:
+
+- a "defined" flag for a name bound only where control may not have
+  come (a loop body that ran zero times, one arm of an if, one match
+  case): a read where that place did not run traps - it answered the
+  zero local where CPython raises NameError / UnboundLocalError;
+- a local that may hold two kinds once the arms of an if / match join
+  is live: every binding writes the kind it holds and what follows is
+  emitted once per combination of the live names' kinds. One path read
+  the other path's value under its own kind (a str pointer printed
+  for a number); the arms of a branch start from the kinds, bindings
+  and open containers the branch started with;
+- operand kinds are checked where a value is used: `xs[None]` read
+  address 0 and printed the first element, `len(None)` and `len(1024)`
+  answered 0, `"a" < 1` compared bytes and `None < 1` the null word,
+  `"a" == 1` read the int as a pointer, `xs == 5` printed nothing and
+  trapped, `f() == None` lost f()'s side effects, a list[float] passed
+  to a list[int] parameter came back as int slots (its floats printed
+  as bit patterns);
+- an int coerces into a float slot (`[1.5, 2]` was a trap), a bool
+  dict key is kept (`{True: 5}` printed `{1: 5}`), `[] + ["a"]` and
+  `words == []` work, `"abc"[1:None]` was cut to the empty string;
+- a float power refuses what CPython refuses (it printed inf / nan),
+  `x /= 0.0` traps (it printed inf), `input()` at EOF traps, `x += 1`
+  on a module variable nothing bound yet traps (it came out as 1);
+- `for k in d: d[k + "x"] = 1` ran forever: a dict iterated while it
+  changes size traps; a for target's kind follows its iterable on
+  every pass; the shape of an empty container literal is settled by
+  the first store that can decide it (a branch under a constant-false
+  condition decides nothing, `xs = []; xs = ["a"]` is a list[str], an
+  empty literal bound through a tuple assignment is open too,
+  `recv().append(x)` names the container the call answers);
+- `top_kind` had arms of its own and had drifted from the one type
+  function: it is a call into `expr_type` now.
+
+Also in the file: the header states the verified behaviour and what is
+still loud; four top-level definitions that existed twice (`list_kind`,
+`bound_reset`, `bound_add`, `loop_kinds_reset` - the effective copy of
+the last one rebound the module tables inside a function, which is a
+local assignment and a no-op) are one each now; 53 probe programs
+answer the same before and after.
+
 The three front ends refuse the same programs, and the interpreter is
 the reference plane for everything it can run. The python front end
 rides CPython's parser, so every legal Python program passed it and
