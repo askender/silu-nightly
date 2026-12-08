@@ -5,6 +5,32 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+The C backend (`selfhost/ir2c.si`) no longer discards operands when
+returning statically-known boolean constants, fixes `aug_assign`
+evaluation order on unbound locals, and supports `match_as` captures and
+`if` guards:
+- Five sites (`none_compare`, `is`/`is not`, `equals_te`,
+  `membership_te`, `isinstance_text`) previously returned `"0"` / `"1"`
+  and dropped `TE.text`, silently skipping unbound-variable checks
+  (`x is None`, `x == "a"`, `x in ["a"]`, `isinstance(x, int)`) and
+  operand side effects (`f() is None`). All five now route through
+  `eval_const_bool` (evaluating side-effecting / checked operands left
+  to right before returning the constant); `box_te`, `empty_both_text`,
+  and `none_equals_te` similarly preserve evaluation order and void
+  calls, and `gen_aug_assign` evaluates `cur` before the RHS whenever
+  `cur` carries a check (`x += f()` raises `UnboundLocalError` before
+  `f()` runs).
+- `gen_match`, `flow_stmt`, `collect_assigned_names`, and
+  `definitely_returns` now handle `match_as` captures and `if` guards
+  (with unique `ms`/`md` temporaries for nested matches and CPython's
+  bind-before-guard fallthrough semantics; `match_as` with sub-patterns
+  is refused loudly).
+- Unbound probe suites on ir2c reach **0 silent wrong answers** across
+  all 93 shapes (61/68 function-level MATCH, remaining 7 loud refusals;
+  21/25 module-level MATCH); `probe_battery_baseline.json` shrinks by 1
+  (`pin/interp/match_binds_its_captures_before_the_guard/ir2c` -> MATCH);
+  `tests/test_ir2c_semantics.py` adds 15 regression tests.
+
 `silu/ir_to_source.py` now handles all active Silu IR tags cleanly and
 refuses unknown tags loudly (`ValueError`) instead of falling through
 to broken unindented syntax. Added handlers for `"delete"`, `"assert"`,

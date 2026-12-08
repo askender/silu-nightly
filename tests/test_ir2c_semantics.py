@@ -710,6 +710,211 @@ PROGRAMS = [
     print(f(), h(20))
 """),
                  id="parameter_shadows_a_late_module_variable"),
+    # constant-result boolean ops still evaluate their operands (unbound checks
+    # and side effects in left-to-right order)
+    pytest.param(textwrap.dedent("""\
+    def f(n):
+        if n:
+            x = 1
+        return x is None
+    print(f(1))
+    print(f(0))
+"""),
+                 id="unbound_local_is_none"),
+    pytest.param(textwrap.dedent("""\
+    def f(n):
+        if n:
+            x = 1
+        return x is not None
+    print(f(1))
+    print(f(0))
+"""),
+                 id="unbound_local_is_not_none"),
+    pytest.param(textwrap.dedent("""\
+    def f(n):
+        if n:
+            x = 1
+        return x == None
+    print(f(1))
+    print(f(0))
+"""),
+                 id="unbound_local_eq_none"),
+    pytest.param(textwrap.dedent("""\
+    def f(n):
+        if n:
+            x = 1
+        return x != None
+    print(f(1))
+    print(f(0))
+"""),
+                 id="unbound_local_ne_none"),
+    pytest.param(textwrap.dedent("""\
+    def f(n):
+        if n:
+            x = 1
+        return x == "a"
+    print(f(1))
+    print(f(0))
+"""),
+                 id="unbound_local_eq_str"),
+    pytest.param(textwrap.dedent("""\
+    def f(n):
+        if n:
+            x = 1
+        return x in ["a", "b"]
+    print(f(1))
+    print(f(0))
+"""),
+                 id="unbound_local_in_str_list"),
+    pytest.param(textwrap.dedent("""\
+    def f(n):
+        if n:
+            x = 1
+        return isinstance(x, int)
+    print(f(1))
+    print(f(0))
+"""),
+                 id="unbound_local_isinstance"),
+    pytest.param(textwrap.dedent("""\
+    def f():
+        return z is None
+    print("before")
+    print(f())
+    z = 1
+"""),
+                 id="late_module_var_is_none"),
+    pytest.param(textwrap.dedent("""\
+    def fi(tag):
+        print("fi", tag)
+        return 7
+    def fs(tag):
+        print("fs", tag)
+        return "a"
+    def fsl(tag):
+        print("fsl", tag)
+        return ["a", "b"]
+    def fv(tag):
+        print("fv", tag)
+    def fo(tag):
+        print("fo", tag)
+        return [1, "x"]
+    print(fi(1) is None, fi(2) is not None, None is fi(3))
+    print(fi(4) == None, fi(5) != None, None == fi(6))
+    print(fv(1) == None, fv(2) != None, fv(3) is None, fv(4) is not None)
+    print(fv(5) == fv(6), fv(7) is fv(8))
+    print(fi(7) == "a", fi(8) != "a", fi(9) == fs(1))
+    print(fi(10) == [1], fi(11) == {"a": 1}, [1] == fsl(1))
+    print(fi(12) is fs(2), fo(1) is fi(13))
+    print(fi(14) in ["a", "b"], fi(15) not in ["a", "b"], fi(16) in fsl(2))
+    print(isinstance(fi(17), int), isinstance(fi(18), str))
+    print(isinstance(fi(19), ()), isinstance(fo(2), ()))
+"""),
+                 id="const_bool_preserves_side_effects"),
+    # aug_assign evaluates target (including unbound check) BEFORE rhs
+    pytest.param(textwrap.dedent("""\
+    def side():
+        print("rhs ran")
+        return 1
+    def f(n):
+        if n:
+            x = 10
+        x += side()
+        return x
+    print(f(1))
+    print(f(0))
+"""),
+                 id="aug_assign_unbound_before_rhs"),
+    pytest.param(textwrap.dedent("""\
+    def side():
+        print("rhs str")
+        return "!"
+    def f(n):
+        if n:
+            s = "hi"
+        s += side()
+        return s
+    print(f(1))
+    print(f(0))
+"""),
+                 id="aug_assign_str_unbound_before_rhs"),
+    # match_as captures and match guards
+    pytest.param(textwrap.dedent("""\
+    def side(tag):
+        print("guard", tag)
+        return tag > 0
+    def classify(x: int) -> str:
+        match x:
+            case 0 if side(x):
+                return "zero-pos"
+            case 0:
+                return "zero"
+            case n if n > 10:
+                return "big:" + str(n)
+            case _ if x < 0:
+                return "neg:" + str(n)
+            case m:
+                return "mid:" + str(m) + ":" + str(n)
+    print(classify(0), classify(42), classify(-5), classify(3))
+    def partial(x: int):
+        match x:
+            case n if n > 10:
+                return n
+    print(partial(20), partial(5))
+    x: int = 42
+    match x:
+        case 0:
+            r = "zero"
+        case n if n > 10:
+            r = "big"
+        case _:
+            r = "small"
+    print(r, n)
+"""),
+                 id="match_capture_and_guard"),
+    pytest.param(textwrap.dedent("""\
+    def f(x: int):
+        match x:
+            case 0:
+                r = "zero"
+            case n if n > 10:
+                r = "big"
+            case _:
+                r = "small"
+        return n
+    print(f(42), f(3))
+    print(f(0))
+"""),
+                 id="match_capture_unbound_on_earlier_arm"),
+    pytest.param(textwrap.dedent("""\
+    def get_subj(v: int) -> int:
+        print("subj", v)
+        return v
+    def nested(a: int, b: int) -> int:
+        match get_subj(a):
+            case x if x > 0:
+                match get_subj(b):
+                    case y if y > x:
+                        return x * 10 + y
+                    case _:
+                        return x * 10 + y
+            case _:
+                return x
+    print(nested(2, 5), nested(5, 2), nested(-3, 1))
+    s = "hello"
+    match s:
+        case t if len(t) > 10:
+            t += "?"
+            print("long", s, t)
+        case _:
+            t += "!"
+            print("short", s, t)
+    s2 = "world"
+    match s2:
+        case u:
+            u += "!"
+            print(s2, u)
+"""),
+                 id="match_nested_and_str_capture"),
 ]
 
 
@@ -806,3 +1011,26 @@ def test_ir2c_matches_interpret(ir2c_bin, program, tmp_path):
                          capture_output=True, text=True, timeout=120, cwd=REPO)
     assert ref.returncode == 0, ref.stderr
     _assert_same(_through_ir2c(ir2c_bin, si, tmp_path), ref)
+
+
+def test_ir2c_refuses_match_as_subpattern(ir2c_bin, tmp_path):
+    si = tmp_path / "p.si"
+    si.write_text(textwrap.dedent("""\
+        def f(x: int) -> int:
+            match x:
+                case 0 as a:
+                    return a
+                case _:
+                    return 1
+        print(f(0))
+    """))
+    ir_json = tmp_path / "p.ir.json"
+    gen = subprocess.run(
+        [sys.executable, "-m", "silu", "ir", str(si), "--output", str(ir_json),
+         "--format", "json"],
+        capture_output=True, text=True, cwd=REPO)
+    assert gen.returncode == 0, gen.stderr
+    to_c = subprocess.run([ir2c_bin], input=ir_json.read_text(),
+                          capture_output=True, text=True, timeout=120)
+    assert to_c.returncode != 0
+    assert "match_as with sub-pattern" in (to_c.stdout + to_c.stderr)

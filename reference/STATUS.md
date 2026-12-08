@@ -15,9 +15,8 @@
 >   `value doesn't match function result type`，探针 m04/m07/m18，主树就有）；
 >   定值检查只拒绝不镜像；转换器缺 chained_compare 降级（响亮 bail）；
 >   `method base type` 等 bail。
-> ② **ir2c 既有缺口**：`x is None` 读可能未绑定的局部量答 0（a40_is_none）；
->   match 守卫里的捕获名被拒（`name 'n' is not defined`）；`tuple_assign`/
->   `multi_assign`/`list_comp` 仍响亮拒绝；ir2c 编不了自己的源码（响亮拒绝）。
+> ② **ir2c 既有缺口**：`tuple_assign`/`multi_assign`/`list_comp` 仍响亮拒绝；
+>   ir2c 编不了自己的源码（响亮拒绝）。（`x is None` 与 match 守卫捕获已根治）
 > ③ **wasm**：函数读晚绑定模块变量未量（此前 wasm 第二次审计 3 条 CPython 抛错
 >   而它退出 0）；局部量同时持有 float 与另一种值没有机器形状（WAT 类型不匹配，
 >   响亮）；能力组 11（dict 相等、str/list/dict 方法族、推导式、f-string、
@@ -1749,6 +1748,25 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **C 后端（ir2c）静态布尔保留操作数求值 + `aug_assign` 顺序 + `match_as`
+  捕获与守卫（2026-12-08，夜间第 3 轮续；优先级 B 根治）**：
+  ①五处静态确定布尔结果的发射臂（`none_compare`、`is`/`is not`、`equals_te`、
+  `membership_te`、`isinstance_text`）曾直接返回常量 `"0"`/`"1"` 并丢弃操作数
+  `TE.text`，跳过未绑定标志检查（`x is None`、`x == "a"`、`x in ["a"]`、
+  `isinstance(x, int)`、晚绑定 `g is None` 全部静默答错）及操作数副作用
+  （`f() is None` 等）→ 统一经 `eval_const_bool`（不碰 `seq_parts`，可重入）
+  按左到右 `(void)` 求值后再返回常量；连带修 `box_te`/`empty_both_text`/
+  `none_equals_te`/`isinstance(x, ())` 边界，以及 `gen_aug_assign` 在 `cur` 带
+  检查时先于右值求值（`x += f()` 在 `f()` 前抛 UnboundLocalError）。
+  ②`gen_match`、`flow_stmt`、`collect_assigned_names`、`definitely_returns`
+  补齐 `match_as` 捕获名与 `if` 守卫（唯一 `ms`/`md` 临时量防嵌套冲突；按
+  CPython 顺序在守卫前绑定捕获并在守卫失败时保留绑定；带子模式的 `match_as`
+  响亮拒绝）。**证据**：ir2c 在 93 个未绑定探针上达成 **0 静默错答案**
+  （函数级 61/68 MATCH，余 7 全响亮拒绝；模块级 21/25 MATCH；`a40_is_none`/
+  `a37`/`a38` 全转 MATCH）；探针电池收紧 1 条基线
+  （`pin/interp/match_binds_its_captures_before_the_guard/ir2c` → MATCH，
+  基线 516 → 515）；`tests/test_ir2c_semantics.py` +15 项，`gates --no-pytest`
+  + 592 passed / 2 skipped。
 - [x] **`silu/ir_to_source.py` 补齐全部活动 IR 标签 + 未知标签响亮拒绝
   （2026-12-08，夜间第 3 轮续；优先级 C 整洁与防线）**：此前 `del xs[i]`
   （`"delete"`）、`"assert"`、`"c_extern"`、`"funcref"`、位运算与 `is`/`in`

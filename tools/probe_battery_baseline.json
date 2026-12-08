@@ -1120,10 +1120,6 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: attribute base r in : List([Str(\"attribute\"), List([Str(\"name\"), Str(\"r\")]), Str(\"name\")])"
     },
-    "pin/interp/match_binds_its_captures_before_the_guard/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: name 'n' is not defined"
-    },
     "pin/interp/match_binds_its_captures_before_the_guard/rust": {
       "verdict": "REJECT",
       "why": "loud: the Rust oracle carries the definite-assignment analysis but lowers no flag - a read that may be unbound is refused by name (a match capture read after the match is not certainly bound)"
