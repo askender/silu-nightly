@@ -1754,6 +1754,15 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **参考解释器（`silu interpret`）5 处 CPython 偏差根治（2026-12-08，夜间第
+  3 轮续；优先级 A 参考平面一致）**：①`SiluInterpreter.visit_Assert` 仅在条件为
+  假时求值断言消息（保持 `BaseASTProcessor` 完整发射 IR）；②推导式元组解包
+  `_bind_pattern` 从 `zip` 改为精确长度校验（多/少值抛 `ValueError`，非可迭代抛
+  `TypeError`）；③`Environment._isinstance` 移除静默吞掉 `TypeError` 返回 False
+  的兜底（保留 `SiluClass` 与元组短路）；④枚举迁至独立 `SiluEnum` 类，移除
+  2025 年遗留的裸字典键 `.attr` 查找（曾遮蔽 `d.get`）与死代码 `._fields` 兜底。
+  新增 46 项 `tests/test_interpreter_soundness.py` 对拍真 CPython；
+  `gates --no-pytest` + 591 passed / 1 skipped 全绿。
 - [x] **定值分析 6 处边界 + 4 处语句遍历器一致性 + 4 条 AST 不变量守卫
   （2026-12-08，夜间第 3 轮续；优先级 A 结构性根因）**：补齐 `4af99fe` 经实测
   审计发现的 6 处定值分析漏洞与 4 处语句遍历器漂移（Python 转换器、自举孪生、

@@ -5,6 +5,15 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Fixed five verified discrepancies between the reference interpreter
+(`silu interpret`) and CPython: lazy `assert` message evaluation
+(`SiluInterpreter.visit_Assert`), exact-length comprehension tuple
+unpacking (`_bind_pattern`), propagating `TypeError` for non-type
+`isinstance` arg 2 (`Environment._isinstance`), and migrating enums to a
+dedicated `SiluEnum` class while removing legacy dict-key `.attr` lookup
+(which shadowed `d.get`) and the dead `._fields` fallback. Added 46
+CPython-compared regression tests in `tests/test_interpreter_soundness.py`.
+
 Closed six definite-assignment edge cases and four statement-walker
 consistency gaps in `silu/typed_codegen.py` (mirrored in
 `reference/rust/src/bin/silu-conv.rs`) and pinned them with AST

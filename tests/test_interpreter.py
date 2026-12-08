@@ -547,8 +547,9 @@ while True:
         for value, custom_type in custom_types:
             assert interpreter.env.vars["isinstance"](value, custom_type)
 
-        # Test isinstance with unknown type returns False
-        assert not interpreter.env.vars["isinstance"](42, CustomType("unknown"))
+        # Test isinstance with unknown non-type raises TypeError (like CPython)
+        with pytest.raises(TypeError):
+            interpreter.env.vars["isinstance"](42, CustomType("unknown"))
 
     def test_builtins_error_cases(self):
         interpreter = SiluInterpreter()
@@ -561,19 +562,20 @@ while True:
         with pytest.raises(ValueError):
             interpreter.env.vars["float"]("invalid")
 
-        # Test isinstance with unsupported type
+        # Test isinstance with unsupported non-type raises TypeError (like CPython)
         class UnsupportedType:
             pass
 
-        # This should not raise an error, just return False
-        assert not interpreter.env.vars["isinstance"](42, UnsupportedType())
+        with pytest.raises(TypeError):
+            interpreter.env.vars["isinstance"](42, UnsupportedType())
 
-        # Test isinstance with custom type that has wrong __name__
+        # Test isinstance with custom non-type that has wrong __name__ raises TypeError
         class CustomType:
             def __init__(self):
                 self.__name__ = 123  # Not a string
 
-        assert not interpreter.env.vars["isinstance"](42, CustomType())
+        with pytest.raises(TypeError):
+            interpreter.env.vars["isinstance"](42, CustomType())
 
     def test_function_definition_and_calls(self):
         """Test function definition and calling."""

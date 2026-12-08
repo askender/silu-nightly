@@ -538,7 +538,11 @@ class BaseASTProcessor(ast.NodeVisitor, ABC):
         return self.process_break_continue("continue")
 
     def visit_Assert(self, node: ast.Assert) -> Any:
-        """Visit an assert statement node."""
+        """Visit an assert statement node.
+
+        Visits both children up front for IR generation; SiluInterpreter
+        overrides this to evaluate node.msg only when node.test is false.
+        """
         test = self.visit(node.test)
         msg = self.visit(node.msg) if node.msg else None
         return self.process_assert(test, msg)

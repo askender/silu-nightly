@@ -220,6 +220,27 @@ class SiluInstance:
         return f"{self.__silu_class__.name}({fields})"
 
 
+class SiluEnum:
+    """A Silu enum namespace: members are plain ints (Rust bare-
+    discriminant enum), accessed as attributes (`Color.RED`)."""
+
+    __slots__ = ("__silu_name__", "__silu_members__")
+
+    def __init__(self, name: str, members: Dict[str, int]):
+        self.__silu_name__ = name
+        self.__silu_members__ = members
+
+    def __getattr__(self, attr: str) -> Any:
+        if attr in self.__silu_members__:
+            return self.__silu_members__[attr]
+        raise AttributeError(
+            f"'{self.__silu_name__}' object has no attribute '{attr}'"
+        )
+
+    def __repr__(self) -> str:
+        return f"<enum '{self.__silu_name__}'>"
+
+
 def _scope_bound_names(body) -> frozenset:
     """Names a function body binds anywhere in its own scope: assignment,
     aug/ann assignment, for/with targets, del, nested def/class names,
@@ -716,11 +737,8 @@ class Environment:
             actual_type = type_map[cls.__name__]
             return isinstance(obj, actual_type)
 
-        # For other cases, try direct isinstance
-        try:
-            return isinstance(obj, cls)
-        except TypeError:
-            return False
+        # Delegate to Python's isinstance so invalid arg 2 raises TypeError
+        return isinstance(obj, cls)
 
     def get(self, name: str) -> Any:
         """Get variable value, checking parent environments.
@@ -870,6 +888,10 @@ class SiluInterpreter(BaseASTProcessor):
             ann = next(f[1] for f in cls.fields if f[0] == attr)
             obj.__silu_fields__[attr] = _coerce_field_value(ann, value)
             return
+        if isinstance(obj, SiluEnum):
+            raise AttributeError(
+                f"cannot assign to enum '{obj.__silu_name__}'"
+            )
         setattr(obj, attr, value)
 
     def process_subscript_assign(self, obj: Any, key: Any, value: Any) -> None:
@@ -1077,9 +1099,9 @@ class SiluInterpreter(BaseASTProcessor):
         func = Function(kwargs["name"], kwargs["args"], kwargs["body"], self.env)
         self.env.set(kwargs["name"], func)
 
-    def _define_enum_class(self, name: str, kwargs: dict) -> dict:
+    def _define_enum_class(self, name: str, kwargs: dict) -> SiluEnum:
         """Enum base: members are plain ints (Rust bare-discriminant enum)."""
-        namespace = {"__name__": name}
+        members: Dict[str, int] = {}
         next_value = 0
         for stmt in kwargs["body"]:
             if isinstance(stmt, ast.Assign) and isinstance(
@@ -1093,12 +1115,12 @@ class SiluInterpreter(BaseASTProcessor):
                         f"enum '{name}': member "
                         f"'{stmt.targets[0].id}' must be an int"
                     )
-                namespace[stmt.targets[0].id] = value
+                members[stmt.targets[0].id] = value
                 next_value = value + 1
             elif isinstance(stmt, ast.Expr) and isinstance(
                 stmt.value, ast.Name
             ):
-                namespace[stmt.value.id] = next_value
+                members[stmt.value.id] = next_value
                 next_value += 1
             elif isinstance(stmt, ast.Pass):
                 continue
@@ -1107,8 +1129,9 @@ class SiluInterpreter(BaseASTProcessor):
                     f"enum '{name}': only 'NAME = value' or "
                     "bare NAME members are allowed"
                 )
-        self.env.set(name, namespace)
-        return namespace
+        enum_obj = SiluEnum(name, members)
+        self.env.set(name, enum_obj)
+        return enum_obj
 
     def _define_silu_class(self, name: str, kwargs: dict) -> SiluClass:
         """Silu class = dataclass semantics (Rust struct + impl):
@@ -1302,25 +1325,15 @@ class SiluInterpreter(BaseASTProcessor):
                 f"'{cls.name}' object has no attribute '{attr}'"
             )
 
-        # If object is a dictionary (our class representation)
-        if isinstance(obj, dict) and attr in obj:
-            return obj[attr]
-        # Special case for _fields attribute needed by some tests
-        elif attr == "_fields":
-            return []
-        # Regular object attribute access
-        elif hasattr(obj, attr):
-            return getattr(obj, attr)
-        # Handle dict-like classes (common in Python)
-        elif hasattr(obj, "__dict__") and attr in obj.__dict__:
-            return obj.__dict__[attr]
-        else:
-            # Get a meaningful name for error message
-            if isinstance(obj, dict) and "__name__" in obj:
-                name = obj["__name__"]
-            else:
-                name = type(obj).__name__
-            raise AttributeError(f"'{name}' object has no attribute '{attr}'")
+        # Enum namespace: bare int members (`Color.RED`)
+        if isinstance(obj, SiluEnum):
+            if attr in obj.__silu_members__:
+                return obj.__silu_members__[attr]
+            raise AttributeError(
+                f"'{obj.__silu_name__}' object has no attribute '{attr}'"
+            )
+
+        return getattr(obj, attr)
 
     def process_subscript(self, obj: Any, index: Any) -> Any:
         """Process subscript operation."""
@@ -1334,6 +1347,17 @@ class SiluInterpreter(BaseASTProcessor):
             raise ContinueException()
         else:
             raise NotImplementedError(f"Unsupported statement type: {statement_type}")
+
+    def visit_Assert(self, node: ast.Assert) -> Any:
+        """Evaluate the assertion message only when the condition fails,
+        matching CPython (`assert True, boom()` must not evaluate boom()).
+        The base class visits both children up front for IR generation."""
+        test = self.visit(node.test)
+        if not test:
+            if node.msg is not None:
+                raise AssertionError(self.visit(node.msg))
+            raise AssertionError()
+        return None
 
     def process_assert(self, test: Any, msg: Any = None) -> Any:
         """Process assert statements."""
@@ -1528,7 +1552,31 @@ class SiluInterpreter(BaseASTProcessor):
         if isinstance(target, ast.Name):
             self.env.set(target.id, value)
         elif isinstance(target, ast.Tuple):
-            for element, part in zip(target.elts, value):
+            try:
+                it = iter(value)
+            except TypeError:
+                raise TypeError(
+                    f"cannot unpack non-iterable {type(value).__name__} object"
+                )
+            expected = len(target.elts)
+            values = []
+            for _ in range(expected):
+                try:
+                    values.append(next(it))
+                except StopIteration:
+                    raise ValueError(
+                        f"not enough values to unpack "
+                        f"(expected {expected}, got {len(values)})"
+                    )
+            try:
+                next(it)
+            except StopIteration:
+                pass
+            else:
+                raise ValueError(
+                    f"too many values to unpack (expected {expected})"
+                )
+            for element, part in zip(target.elts, values):
                 self._bind_pattern(element, part)
         else:
             raise TypeError("unsupported comprehension target")
