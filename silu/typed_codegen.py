@@ -10120,34 +10120,106 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             self.current_builder.call(self.rawstr_free, [temp])
         return result
 
+    def _is_bounded_str_slice(self, item_node: Any) -> bool:
+        """`s[lo:hi]` (no step, or step 1) on a str-typed name: a key
+        that can be a view of the base's bytes instead of a slice."""
+        if not (
+            isinstance(item_node, list)
+            and len(item_node) >= 3
+            and item_node[0] == "subscript"
+            and isinstance(item_node[1], list)
+            and len(item_node[1]) >= 2
+            and item_node[1][0] == "name"
+            and self.var_kinds.get(item_node[1][1]) == RAWSTR
+            and isinstance(item_node[2], list)
+            and len(item_node[2]) >= 4
+            and item_node[2][0] == "slice"
+            and item_node[2][1] is not None
+            and item_node[2][2] is not None
+            and (
+                item_node[2][3] is None
+                or (
+                    isinstance(item_node[2][3], list)
+                    and len(item_node[2][3]) >= 2
+                    and item_node[2][3][:2] == ["const", 1]
+                )
+            )
+        ):
+            return False
+        return True
+
     def _typed_contains(self, op: str, item_node: Any, container_node: Any):
         """item in container: native scans for raw containers, boxed
-        pyobj_contains for everything else. Result is always i1."""
+        pyobj_contains for everything else. Result is always i1.
+
+        CPython's order: the item first, then the container - a side
+        effect in either runs in that order. Both are evaluated before
+        the answer is decided, so a cross-type item answers False the
+        way CPython does (`1.5 in xs` on a list[int], `1 in names` on a
+        list[str], `None in d`) where the element kind's unboxing died
+        on a TypeError, or the key view on a null dereference."""
+        item_tv = None
+        view = None
+        view_temp = None
+        if (
+            isinstance(container_node, list)
+            and len(container_node) >= 2
+            and container_node[0] == "name"
+            and self.var_kinds.get(container_node[1]) in RAWDICT_STR_KINDS
+            and self._is_bounded_str_slice(item_node)
+        ):
+            # d[s[lo:hi]]: the key is a view of the base's bytes (no
+            # allocation, see _rawstr_key_view_node) - the item, so it
+            # is evaluated first
+            view, view_temp = self._rawstr_key_view_node(item_node)
+        else:
+            item_tv = self._convert_node(item_node)
         container_tv = self._convert_node(container_node)
-        if container_tv[0] == RAWSTR:
-            needle_ptr, needle_temp = self._rawstr_operand(
-                self._convert_node(item_node)
+        if view is not None and container_tv[0] not in RAWDICT_STR_KINDS:
+            raise NotImplementedError(
+                "slice key on kind '" + str(container_tv[0]) + "'"
             )
+        if view is not None:
+            result = self.current_builder.call(
+                self.rawdict_str_has, [container_tv[1], view]
+            )
+            if view_temp is not None:
+                self.current_builder.call(self.rawstr_free, [view_temp])
+        elif container_tv[0] == RAWSTR:
+            # a str container keeps its TypeError for a non-str needle
+            needle_ptr, needle_temp = self._rawstr_operand(item_tv)
             result = self.current_builder.call(
                 self.rawstr_contains, [container_tv[1], needle_ptr]
             )
             if needle_temp is not None:
                 self.current_builder.call(self.rawstr_free, [needle_temp])
+        elif container_tv[0] in RAWDICT_STR_KINDS:
+            result = self._contains_str_slot(
+                container_tv[1], item_tv, self.rawdict_str_has, True
+            )
         elif container_tv[0] in RAWDICT_KINDS:
-            result = self._rawdict_key_call(
-                container_tv[0], container_tv[1],
-                item_node,
-                self.rawdict_has, self.rawdict_str_has,
-            (),
+            result = self._contains_int_slot(
+                container_tv[1], item_tv, self.rawdict_has
             )
         elif container_tv[0] == RAWLIST_S:
-            elem = self._coerce(self._convert_node(item_node), RAWSTR)
-            result = self.current_builder.call(
-                self.rawlist_str_contains, [container_tv[1], elem[1]]
+            result = self._contains_str_slot(
+                container_tv[1], item_tv, self.rawlist_str_contains, False
             )
+        elif (
+            container_tv[0] in RAWLIST_KINDS
+            and RAWLIST_KINDS[container_tv[0]] in (I64, F64)
+        ):
+            if RAWLIST_KINDS[container_tv[0]] == F64:
+                result = self._contains_float_slot(
+                    container_tv[1], item_tv, self.rawlist_contains_bits
+                )
+            else:
+                result = self._contains_int_slot(
+                    container_tv[1], item_tv, self.rawlist_contains_bits
+                )
         elif container_tv[0] in RAWLIST_KINDS:
             elem_kind = RAWLIST_KINDS[container_tv[0]]
-            elem = self._coerce(self._convert_node(item_node), elem_kind)
+            elem = self._coerce(item_tv, elem_kind)
             elem_bits = elem[1]
             if elem_kind == F64:
                 # bit-compare: a same-payload NaN matches (CPython's
@@ -10161,13 +10233,271 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             )
         else:
             container = self._box(container_tv)
-            item = self._box(self._convert_node(item_node))
+            item = self._box(item_tv)
             result = self.current_builder.call(
                 self.pyobj_contains, [container, item]
             )
         if op == "not in":
             result = self.current_builder.not_(result)
         return (I1, result)
+
+    def _contains_str_slot(
+        self, ptr: Any, item_tv: Tuple[str, Any], probe_fn: Any, as_view: bool
+    ) -> Any:
+        """i1: a str item against a str-keyed raw dict (as_view: a view
+        of the box's bytes) or a list[str] (an unboxed copy, freed
+        after the probe). A str slot or char view is borrowed (a
+        materialized one is a temporary, freed after the probe); a
+        dynamic item answers False unless it is a str box; any other
+        static kind is False, as CPython's `1 in ["a"]`."""
+        kind = item_tv[0]
+        if kind == OBJ or kind is None:
+            return self._contains_obj_str(
+                ptr, item_tv[1], probe_fn, as_view
+            )
+        if kind == BUF:
+            # a strbuf crosses the way it always did (or is refused)
+            needle = self._coerce(item_tv, RAWSTR)[1]
+            needle_temp = None
+        elif kind == RAWSTR or kind == RAWCHAR_VIEW:
+            needle, needle_temp = self._rawstr_operand(item_tv)
+        else:
+            return ir.const_(ir.IntType(1), 0)
+        result = self.current_builder.call(probe_fn, [ptr, needle])
+        if needle_temp is not None:
+            self.current_builder.call(self.rawstr_free, [needle_temp])
+        return result
+
+    def _pystr_stack_view(self, obj: Any) -> Any:
+        """A stack view of a str box's bytes - the pyobj key view of
+        _rawstr_key_view_tv without its tag check (the caller made
+        it, and answers False instead of a TypeError)."""
+        b = self.current_builder
+        i32 = ir.IntType(32)
+        str_struct = b.bitcast(
+            b.load(b.gep(obj, [ir.const_(i32, 0), ir.const_(i32, 1)])),
+            ir.PointerType(self.pyobj.string_type),
+        )
+        chars = b.load(
+            b.gep(str_struct, [ir.const_(i32, 0), ir.const_(i32, 1)])
+        )
+        box_len = b.load(
+            b.gep(str_struct, [ir.const_(i32, 0), ir.const_(i32, 0)])
+        )
+        wide_len = b.sext(box_len, ir.IntType(64))
+        return self._rawstr_stack_view(chars, wide_len)
+
+    def _contains_obj_str(
+        self, ptr: Any, obj: Any, probe_fn: Any, as_view: bool
+    ) -> Any:
+        """i1: a dynamic item against a str-keyed raw dict or a
+        list[str]. Null (None) and any non-str tag answer False - the
+        key view dereferenced the null, the unboxing died on a
+        TypeError."""
+        b = self.current_builder
+        func = self.current_function
+        pred = b.block
+        nn_block = func.append_basic_block("mbr_nn")
+        str_block = func.append_basic_block("mbr_str")
+        merge_block = func.append_basic_block("mbr_merge")
+        i32 = ir.IntType(32)
+        zero32 = ir.const_(i32, 0)
+        null_obj = ir.const_(ir.PointerType(self.pyobj.pyobj_type), None)
+        b.cbranch(b.icmp_signed("!=", obj, null_obj), nn_block, merge_block)
+
+        b.position_at_end(nn_block)
+        tag = b.load(b.gep(obj, [zero32, zero32]))
+        is_str = b.icmp_signed("==", tag, ir.const_(i32, 2))
+        b.cbranch(is_str, str_block, merge_block)
+
+        b.position_at_end(str_block)
+        if as_view:
+            hit = b.call(probe_fn, [ptr, self._pystr_stack_view(obj)])
+        else:
+            needle = b.call(self.pystr_to_rawstr, [obj])
+            hit = b.call(probe_fn, [ptr, needle])
+            b.call(self.rawstr_free, [needle])
+        b.branch(merge_block)
+
+        b.position_at_end(merge_block)
+        false = ir.const_(ir.IntType(1), 0)
+        result = b.phi(ir.IntType(1))
+        result.add_incoming(false, pred)
+        result.add_incoming(false, nn_block)
+        result.add_incoming(hit, str_block)
+        return result
+
+    def _contains_float_exact(
+        self, ptr: Any, value: Any, probe_fn: Any, trunc_block: Any,
+        probe_block: Any, merge_block: Any, extra: list,
+    ) -> Any:
+        """The float half of an int-domain membership probe, emitted
+        into the CURRENT block: a double that is a finite exact i64
+        probes (`1.0 in [1, 2]`), anything else is False (`1.5`, NaN,
+        1e30) - fptosi is poison for those, so it only runs behind the
+        range check. The three blocks are the caller's (created with
+        the rest of that probe's blocks); `extra` adds (value, block)
+        entries to the merge phi for the paths reaching it from
+        elsewhere. Leaves the builder in the merge block."""
+        b = self.current_builder
+        f64 = ir.DoubleType()
+        pred = b.block
+        not_nan = b.fcmp_ordered("==", value, value)
+        in_range = b.and_(
+            b.fcmp_ordered(
+                ">=", value, ir.const_(f64, -9223372036854775808.0)
+            ),
+            b.fcmp_ordered(
+                "<", value, ir.const_(f64, 9223372036854775808.0)
+            ),
+        )
+        fits = b.and_(not_nan, in_range)
+        b.cbranch(fits, trunc_block, merge_block)
+
+        b.position_at_end(trunc_block)
+        as_int = b.fptosi(value, ir.IntType(64))
+        exact = b.fcmp_ordered("==", b.sitofp(as_int, f64), value)
+        b.cbranch(exact, probe_block, merge_block)
+
+        b.position_at_end(probe_block)
+        hit = b.call(probe_fn, [ptr, as_int])
+        b.branch(merge_block)
+
+        b.position_at_end(merge_block)
+        false = ir.const_(ir.IntType(1), 0)
+        result = b.phi(ir.IntType(1))
+        result.add_incoming(false, pred)
+        result.add_incoming(false, trunc_block)
+        result.add_incoming(hit, probe_block)
+        for entry in extra:
+            result.add_incoming(entry[0], entry[1])
+        return result
+
+    def _contains_obj_int(self, ptr: Any, obj: Any, probe_fn: Any) -> Any:
+        """i1: a dynamic item against an int-element raw list or an
+        int-keyed raw dict, by its tag: int and bool (0, 3) probe as
+        i64, float (1) probes when it is an exact int, anything else -
+        a null (None) included - is False. The unboxings only run
+        behind their own tag check (they answer a TypeError)."""
+        b = self.current_builder
+        func = self.current_function
+        pred = b.block
+        nn_block = func.append_basic_block("mbr_nn")
+        int_block = func.append_basic_block("mbr_int")
+        fchk_block = func.append_basic_block("mbr_fchk")
+        flt_block = func.append_basic_block("mbr_flt")
+        trunc_block = func.append_basic_block("mbr_trunc")
+        probe_block = func.append_basic_block("mbr_probe")
+        merge_block = func.append_basic_block("mbr_merge")
+        i32 = ir.IntType(32)
+        zero32 = ir.const_(i32, 0)
+        null_obj = ir.const_(ir.PointerType(self.pyobj.pyobj_type), None)
+        b.cbranch(b.icmp_signed("!=", obj, null_obj), nn_block, merge_block)
+
+        b.position_at_end(nn_block)
+        tag = b.load(b.gep(obj, [zero32, zero32]))
+        intish = b.or_(
+            b.icmp_signed("==", tag, ir.const_(i32, 0)),
+            b.icmp_signed("==", tag, ir.const_(i32, 3)),
+        )
+        b.cbranch(intish, int_block, fchk_block)
+
+        b.position_at_end(int_block)
+        item_int = b.call(self.unbox_int, [obj])
+        int_hit = b.call(probe_fn, [ptr, item_int])
+        b.branch(merge_block)
+
+        b.position_at_end(fchk_block)
+        is_float = b.icmp_signed("==", tag, ir.const_(i32, 1))
+        b.cbranch(is_float, flt_block, merge_block)
+
+        b.position_at_end(flt_block)
+        false = ir.const_(ir.IntType(1), 0)
+        value = b.call(self.unbox_float, [obj])
+        return self._contains_float_exact(
+            ptr, value, probe_fn, trunc_block, probe_block, merge_block,
+            [(false, pred), (int_hit, int_block), (false, fchk_block)],
+        )
+
+    def _contains_int_slot(
+        self, ptr: Any, item_tv: Tuple[str, Any], probe_fn: Any
+    ) -> Any:
+        """i1: the item against an int-element raw list or an int-keyed
+        raw dict. An int or bool probes as i64, a float probes when it
+        is an exact int, a dynamic item by its tag, any other static
+        kind (a str, a container, an instance) is False - CPython's
+        `"a" in [1, 2]`; it used to be a coercion error, and a float
+        a TypeError or an OverflowError."""
+        kind = item_tv[0]
+        if kind == I64 or kind == I1:
+            return self.current_builder.call(
+                probe_fn, [ptr, self._coerce(item_tv, I64)[1]]
+            )
+        if kind == F64:
+            func = self.current_function
+            trunc_block = func.append_basic_block("mbr_trunc")
+            probe_block = func.append_basic_block("mbr_probe")
+            merge_block = func.append_basic_block("mbr_merge")
+            return self._contains_float_exact(
+                ptr, item_tv[1], probe_fn, trunc_block, probe_block,
+                merge_block, [],
+            )
+        if kind == OBJ or kind is None:
+            return self._contains_obj_int(ptr, item_tv[1], probe_fn)
+        return ir.const_(ir.IntType(1), 0)
+
+    def _contains_float_slot(
+        self, ptr: Any, item_tv: Tuple[str, Any], probe_fn: Any
+    ) -> Any:
+        """i1: the item against a list[float] (bit-compare: a
+        same-payload NaN matches, CPython's identity shortcut agrees).
+        An int, a bool or a float probes as a double, a dynamic item
+        by its tag (int and bool convert, the unboxing does it), any
+        other static kind is False."""
+        kind = item_tv[0]
+        if kind == I64 or kind == I1 or kind == F64:
+            elem = self._coerce(item_tv, F64)
+            return self.current_builder.call(
+                probe_fn,
+                [ptr, self.current_builder.bitcast(elem[1], ir.IntType(64))],
+            )
+        if kind != OBJ and kind is not None:
+            return ir.const_(ir.IntType(1), 0)
+        b = self.current_builder
+        func = self.current_function
+        pred = b.block
+        nn_block = func.append_basic_block("mbr_nn")
+        num_block = func.append_basic_block("mbr_num")
+        merge_block = func.append_basic_block("mbr_merge")
+        i32 = ir.IntType(32)
+        obj = item_tv[1]
+        null_obj = ir.const_(ir.PointerType(self.pyobj.pyobj_type), None)
+        b.cbranch(b.icmp_signed("!=", obj, null_obj), nn_block, merge_block)
+
+        b.position_at_end(nn_block)
+        tag = b.load(b.gep(obj, [ir.const_(i32, 0), ir.const_(i32, 0)]))
+        is_num = b.or_(
+            b.icmp_signed("==", tag, ir.const_(i32, 1)),
+            b.or_(
+                b.icmp_signed("==", tag, ir.const_(i32, 0)),
+                b.icmp_signed("==", tag, ir.const_(i32, 3)),
+            ),
+        )
+        b.cbranch(is_num, num_block, merge_block)
+
+        b.position_at_end(num_block)
+        value = b.call(self.unbox_float, [obj])
+        bits = b.bitcast(value, ir.IntType(64))
+        hit = b.call(probe_fn, [ptr, bits])
+        b.branch(merge_block)
+
+        b.position_at_end(merge_block)
+        false = ir.const_(ir.IntType(1), 0)
+        result = b.phi(ir.IntType(1))
+        result.add_incoming(false, pred)
+        result.add_incoming(false, nn_block)
+        result.add_incoming(hit, num_block)
+        return result
 
     # ================== declarations ==================
 
@@ -15155,6 +15485,108 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             )
         return (OBJ, null_obj)
 
+    def _pure_assign_operand(self, node: Any) -> bool:
+        """A side-effect-free subscript-assign operand: a scalar
+        constant, a name, a unary minus, an arithmetic combination of
+        those, or a slice of a name with such bounds (knucleotide's
+        dna[i:i+k]). Anything else - a call above all, a method, a
+        plain subscript with its bounds check - may run code of its
+        own between the operands."""
+        if not isinstance(node, (list, tuple)) or len(node) < 2:
+            return False
+        tag = node[0]
+        if tag == "const":
+            return not isinstance(node[1], (list, tuple, dict))
+        if tag == "name":
+            return isinstance(node[1], str)
+        if tag == "-" and len(node) == 2:
+            return self._pure_assign_operand(node[1])
+        if tag in ("+", "-", "*", "/", "//", "%", "|", "&", "^", "<<", ">>"):
+            if len(node) != 3:
+                return False
+            if not self._pure_assign_operand(node[1]):
+                return False
+            return self._pure_assign_operand(node[2])
+        if tag == "subscript" and len(node) >= 3:
+            base = node[1]
+            sl = node[2]
+            if not (
+                isinstance(base, (list, tuple))
+                and len(base) >= 2
+                and base[0] == "name"
+                and isinstance(base[1], str)
+                and isinstance(sl, (list, tuple))
+                and len(sl) >= 4
+                and sl[0] == "slice"
+                and sl[1] is not None
+                and sl[2] is not None
+            ):
+                return False
+            if sl[3] is not None:
+                if not (
+                    isinstance(sl[3], (list, tuple))
+                    and len(sl[3]) >= 2
+                    and sl[3][:2] == ["const", 1]
+                ):
+                    return False
+            if not self._pure_assign_operand(sl[1]):
+                return False
+            return self._pure_assign_operand(sl[2])
+        return False
+
+    def _is_counting_idiom(
+        self, node: Any, value_node: Any, value_kind: str
+    ) -> bool:
+        """d[k] = d.get(k, default) <op> rhs - the counting idiom, which
+        stores through the one probe of entry() instead of get + set's
+        two. Only when every operand is side-effect-free: the fused
+        order (container, key, default, current value, rhs) is not
+        CPython's (rhs first), which is harmless for names and
+        constants only. And only for an arithmetic op on an int or
+        float dict: the entry slot holds that kind's bits - a str value
+        was summed as an integer and a comparison stored its i1."""
+        if value_kind != I64 and value_kind != F64:
+            return False
+        if not (
+            isinstance(value_node, list)
+            and len(value_node) >= 3
+            and isinstance(value_node[1], list)
+            and len(value_node[1]) >= 3
+            and value_node[1][0] == "call"
+            and isinstance(value_node[1][1], list)
+            and len(value_node[1][1]) >= 3
+            and value_node[1][1][0] == "attribute"
+            and value_node[1][1][1] == node[1]
+            and value_node[1][1][2] == "get"
+            and isinstance(value_node[1][2], (list, tuple))
+            and len(value_node[1][2]) == 2
+            and value_node[1][2][0] == node[2]
+        ):
+            return False
+        binop = value_node[0]
+        if value_kind == I64:
+            ops = ("+", "-", "*", "//", "%", "|", "&", "^", "<<", ">>")
+        else:
+            ops = ("+", "-", "*", "/", "//", "%")
+        if binop not in ops:
+            return False
+        if len(value_node[1]) >= 4 and value_node[1][3]:
+            # keyword arguments: not this call's positional shape
+            return False
+        if not (
+            isinstance(node[1], (list, tuple))
+            and len(node[1]) >= 2
+            and node[1][0] == "name"
+        ):
+            return False
+        parts = (node[2], value_node[1][2][1], value_node[2])
+        for part in parts:
+            if self._node_contains_call(part):
+                return False
+            if not self._pure_assign_operand(part):
+                return False
+        return True
+
     def _conv_subscript_assign(self, node, op, null_obj):
         if len(node) >= 4:
             if (
@@ -15172,11 +15604,74 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     value[1], self._cursor_slot(node[1][1])
                 )
                 return (OBJ, null_obj)
+            value_node = node[3]
+            target_kind = None
+            if (
+                isinstance(node[1], (list, tuple))
+                and len(node[1]) >= 2
+                and node[1][0] == "name"
+            ):
+                target_kind = self.var_kinds.get(node[1][1])
+            if (
+                target_kind in RAWDICT_KINDS
+                and self._is_counting_idiom(
+                    node, value_node, RAWDICT_KINDS[target_kind]
+                )
+            ):
+                # decided before anything is evaluated: the fused order
+                # is its own (see _is_counting_idiom)
+                value_kind = RAWDICT_KINDS[target_kind]
+                obj_tv = self._convert_node(node[1])
+                binop = value_node[0]
+                default_bits_tv = self._coerce(
+                    self._convert_node(value_node[1][2][1]),
+                    value_kind,
+                )
+                default_bits = default_bits_tv[1]
+                if value_kind == F64:
+                    default_bits = self.current_builder.bitcast(
+                        default_bits, ir.IntType(64)
+                    )
+                right_tv = self._convert_node(value_node[2])
+                slot = self._rawdict_key_call(
+                    obj_tv[0], obj_tv[1], node[2],
+                    self.rawdict_int_entry, self.rawdict_str_entry,
+                    (default_bits,),
+                )
+                slot_i64 = self.current_builder.bitcast(
+                    slot, ir.PointerType(ir.IntType(64))
+                )
+                current_bits = self.current_builder.load(slot_i64)
+                if value_kind == F64:
+                    current_tv = (
+                        F64,
+                        self.current_builder.bitcast(
+                            current_bits, ir.DoubleType()
+                        ),
+                    )
+                else:
+                    current_tv = (I64, current_bits)
+                result = self._typed_binop(binop, current_tv, right_tv)
+                coerced = self._coerce(result, value_kind)
+                store_bits = coerced[1]
+                if value_kind == F64:
+                    store_bits = self.current_builder.bitcast(
+                        store_bits, ir.IntType(64)
+                    )
+                self.current_builder.store(store_bits, slot_i64)
+                return (OBJ, null_obj)
+
+            # CPython's order: the value first, then the container,
+            # then the key (an assignment evaluates right to left). A
+            # str value is copied into its slot kind right here, while
+            # the buffer it was read from is surely still valid: the
+            # container or the key may run code that reassigns it.
+            val_tv = self._convert_node(node[3])
             obj_tv = self._convert_node(node[1])
             if obj_tv[0] == RAWLIST_S:
                 # copy-on-write into the slot (old element freed)
+                value = self._coerce(val_tv, RAWSTR)
                 index = self._coerce(self._convert_node(node[2]), I64)[1]
-                value = self._coerce(self._convert_node(node[3]), RAWSTR)
                 self.current_builder.call(
                     self.rawlist_str_set,
                     [obj_tv[1], index, value[1]],
@@ -15184,10 +15679,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 return (OBJ, null_obj)
             if obj_tv[0] in RAWLIST_KINDS:
                 elem_kind = RAWLIST_KINDS[obj_tv[0]]
-                index = self._coerce(self._convert_node(node[2]), I64)[1]
                 value = self._convert_node_to_kind(
-                    node[3], self._convert_node(node[3]), elem_kind
+                    node[3], val_tv, elem_kind
                 )
+                index = self._coerce(self._convert_node(node[2]), I64)[1]
                 items_i64, index_eff = self._inline_list_slot(
                     obj_tv[1], index, "set",
                     "IndexError: list assignment index out of range",
@@ -15209,66 +15704,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             if obj_tv[0] in RAWDICT_KINDS:
                 value_kind = RAWDICT_KINDS[obj_tv[0]]
 
-                # d[k] = d.get(k, default) <op> rhs - the counting
-                # idiom. One probe via entry() (Rust's
-                # entry().or_insert) instead of get+set's two.
-                value_node = node[3]
-                if (
-                    isinstance(value_node, list)
-                    and len(value_node) >= 3
-                    and isinstance(value_node[1], list)
-                    and len(value_node[1]) >= 3
-                    and value_node[1][0] == "call"
-                    and isinstance(value_node[1][1], list)
-                    and len(value_node[1][1]) >= 3
-                    and value_node[1][1][0] == "attribute"
-                    and value_node[1][1][1] == node[1]
-                    and value_node[1][1][2] == "get"
-                    and isinstance(value_node[1][2], (list, tuple))
-                    and len(value_node[1][2]) == 2
-                    and value_node[1][2][0] == node[2]
-                ):
-                    binop = value_node[0]
-                    default_bits_tv = self._coerce(
-                        self._convert_node(value_node[1][2][1]),
-                        value_kind,
-                    )
-                    default_bits = default_bits_tv[1]
-                    if value_kind == F64:
-                        default_bits = self.current_builder.bitcast(
-                            default_bits, ir.IntType(64)
-                        )
-                    right_tv = self._convert_node(value_node[2])
-                    slot = self._rawdict_key_call(
-                        obj_tv[0], obj_tv[1], node[2],
-                        self.rawdict_int_entry, self.rawdict_str_entry,
-                        (default_bits,),
-                    )
-                    slot_i64 = self.current_builder.bitcast(
-                        slot, ir.PointerType(ir.IntType(64))
-                    )
-                    current_bits = self.current_builder.load(slot_i64)
-                    if value_kind == F64:
-                        current_tv = (
-                            F64,
-                            self.current_builder.bitcast(
-                                current_bits, ir.DoubleType()
-                            ),
-                        )
-                    else:
-                        current_tv = (I64, current_bits)
-                    result = self._typed_binop(binop, current_tv, right_tv)
-                    coerced = self._coerce(result, value_kind)
-                    store_bits = coerced[1]
-                    if value_kind == F64:
-                        store_bits = self.current_builder.bitcast(
-                            store_bits, ir.IntType(64)
-                        )
-                    self.current_builder.store(store_bits, slot_i64)
-                    return (OBJ, null_obj)
-
                 value = self._convert_node_to_kind(
-                    node[3], self._convert_node(node[3]), value_kind
+                    node[3], val_tv, value_kind
                 )
                 val_bits = value[1]
                 if value_kind == F64:
@@ -15287,7 +15724,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 return (OBJ, null_obj)
             obj = self._box(obj_tv)
             key = self._box(self._convert_node(node[2]))
-            value = self._box(self._convert_node(node[3]))
+            value = self._box(val_tv)
             self.current_builder.call(self.pyobj_subscript_set, [obj, key, value])
         return (OBJ, null_obj)
 

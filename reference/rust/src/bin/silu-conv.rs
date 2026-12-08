@@ -1706,130 +1706,19 @@ fn eval_i1(b: &mut FnB, e: &Val) -> String {
             format!("%\"{}\"", c)
         }
         "in" | "not in" => {
+            // CPython's order: the item, then the container. The probe
+            // the container's kind selects - and a cross-type item's
+            // False - is emit_membership's (the eval_expr copy agrees)
+            let fs = F_SLOTS.with(|f| f.borrow().clone());
+            let iv = eval_mod(b, &e.get(1), &fs);
             let dv = eval_mod(b, &e.get(2), &fs);
-            if !matches!(dv, Typed::Pyo(_) | Typed::PStr(_))
-                && is_str_expr(&e.get(2)) {
-                let d = to_raw(b, dv);
-                let kv = eval_mod(b, &e.get(1), &fs);
-                let owned = matches!(kv, Typed::PStr(_) | Typed::Pyo(_));
-                let k = to_raw(b, kv);
-                let c = b.nx();
-                b.line(format!(
-                    "  %\"{}\" = call i1 @\"rawstr_contains\"(i8* {}, i8* {})", c, d, k));
-                if owned {
-                    b.silent();
-                    b.line(format!("  call void @\"rawstr_free\"(i8* {})", k));
-                }
-                if e.head() == "not in" {
-                    let x = b.nx();
-                    b.line(format!("  %\"{}\" = xor i1 %\"{}\", -1", x, c));
-                    return format!("%\"{}\"", x);
-                }
-                return format!("%\"{}\"", c);
-            }
-            if matches!(dv, Typed::Pyo(_) | Typed::PStr(_)) {
-                let d = to_pyobj(b, dv);
-                let iv = eval_mod(b, &e.get(1), &fs);
-                let item = to_pyobj(b, iv);
-                let c = b.nx();
-                b.line(format!(
-                    "  %\"{}\" = call i1 @\"pyobj_contains\"({{i32, i8*}}* {}, {{i32, i8*}}* {})",
-                    c, d, item));
-                if e.head() == "not in" {
-                    let x = b.nx();
-                    b.line(format!("  %\"{}\" = xor i1 %\"{}\", -1", x, c));
-                    return format!("%\"{}\"", x);
-                }
-                return format!("%\"{}\"", c);
-            }
-            // rawlist membership: the container is a list slot (its
-            // load rides as Inst); int/float elems scan i64 bit
-            // patterns, str elems scan rawstr copies - the Python
-            // twin's _typed_contains list arms (g3 probe evidence).
-            // The item's str-coercion temp is NOT freed: the Python
-            // twin leaks it here too (byte-aligned; both planes would
-            // need to move together)
-            if e.get(2).head() == "name" {
-                let cn = e.get(2).get(1).str_of();
-                let is_list_slot =
-                    FN_L.with(|t| t.borrow().iter().any(|(k, _)| k == &cn))
-                    || LST_SLOTS.with(|t| t.borrow().iter().any(|f| f == &cn));
-                if is_list_slot {
-                    let d = match &dv {
-                        Typed::Inst(r) | Typed::Str(r) => r.clone(),
-                        _ => bail("list membership container"),
-                    };
-                    let elem = lst_elem_ty(&cn);
-                    let kv = eval_mod(b, &e.get(1), &fs);
-                    let arg = if elem == "str" {
-                        to_raw(b, kv)
-                    } else {
-                        match &kv {
-                            Typed::I64(r) => r.clone(),
-                            Typed::Bool(r) => {
-                                let z = b.nx();
-                                b.line(format!(
-                                    "  %\"{}\" = zext i1 {} to i64", z, r));
-                                format!("%\"{}\"", z)
-                            }
-                            Typed::F64(r) => {
-                                let bt = b.nx();
-                                b.line(format!(
-                                    "  %\"{}\" = bitcast double {} to i64", bt, r));
-                                format!("%\"{}\"", bt)
-                            }
-                            _ => bail(&format!("list membership item {} in {}: {:?}",
-                                elem, CUR_FN.with(|f| f.borrow().clone()), kv)),
-                        }
-                    };
-                    let c = b.nx();
-                    if elem == "str" {
-                        b.line(format!(
-                            "  %\"{}\" = call i1 @\"rawlist_str_contains\"(i8* {}, i8* {})",
-                            c, d, arg));
-                    } else {
-                        b.line(format!(
-                            "  %\"{}\" = call i1 @\"rawlist_contains_bits\"(i8* {}, i64 {})",
-                            c, d, arg));
-                    }
-                    if e.head() == "not in" {
-                        let x = b.nx();
-                        b.line(format!("  %\"{}\" = xor i1 %\"{}\", -1", x, c));
-                        return format!("%\"{}\"", x);
-                    }
-                    return format!("%\"{}\"", c);
-                }
-            }
-            let d = match dv {
-                Typed::Inst(r) | Typed::Str(r) => r,
-                _ => bail(&format!("membership container in {}: {:?}",
-                    CUR_FN.with(|f| f.borrow().clone()), e)),
-            };
-            // dict keys ride the checked view (const key view or the
-            // pyobj key view) - the get/store key shape, not to_raw
-            let karg = if e.get(1).head() == "const"
-                && matches!(e.get(1).get(1), Val::Str(_)) {
-                emit_const_key_view(b, &e.get(1).get(1).str_of())
-            } else {
-                let kv = eval_mod(b, &e.get(1), &fs);
-                match &kv {
-                    Typed::Str(r) => r.clone(),
-                    Typed::PStr(_) | Typed::Pyo(_) => {
-                        let py = to_pyobj(b, kv);
-                        emit_pyobj_key_view(b, &py)
-                    }
-                    _ => bail("dict key type"),
-                }
-            };
-            let c = b.nx();
-            b.line(format!(
-                "  %\"{}\" = call i1 @\"rawdict_str_has\"(i8* {}, i8* {})", c, d, karg));
+            let c = emit_membership(b, e, iv, dv);
             if e.head() == "not in" {
                 let x = b.nx();
-                b.line(format!("  %\"{}\" = xor i1 %\"{}\", -1", x, c));
+                b.line(format!("  %\"{}\" = xor i1 {}, -1", x, c));
                 return format!("%\"{}\"", x);
             }
-            format!("%\"{}\"", c)
+            c
         }
         "==" | "!=" | "<" | "<=" | ">" | ">=" => {
             // compare-context subscripts: dead value conversion (view
@@ -3727,8 +3616,12 @@ fn conv_assign(b: &mut FnB, st: &Val) {
     }
 }
 
-// subscript store: dict keeps (obj, value, key) + rawdict_set; list uses
-// (obj, key, value) + bounds-checked element store
+// subscript store: CPython's order - the value, then the container,
+// then the key (an assignment evaluates right to left; py
+// _conv_subscript_assign). dict keeps (value, obj, key) + rawdict_set;
+// list uses (value, obj, key) + bounds-checked element store. The
+// counting idiom (pure operands only, see is_counting_idiom) keeps its
+// fused one-probe order.
 fn conv_subscript_assign(b: &mut FnB, st: &Val) {
     if st.get(1).head() == "attribute" && st.get(1).get(1).head() == "name" {
         let bn = st.get(1).get(1).get(1).str_of();
@@ -3739,13 +3632,14 @@ fn conv_subscript_assign(b: &mut FnB, st: &Val) {
             .map(|(_, t)| t.clone()).unwrap_or_else(|| bail("subscript attr field"));
         if fty.starts_with("dict:str:") {
             let fs = F_SLOTS.with(|f| f.borrow().clone());
+            // the value first, then the container, then the key
+            let vv = eval_mod(b, &st.get(3), &fs);
+            let Typed::I64(v) = vv else { bail("subscript attr dict value") };
             let dv = eval_mod(b, &st.get(1), &fs);
             let d = match dv {
                 Typed::Inst(r) | Typed::Str(r) => r,
                 _ => bail("subscript attr dict"),
             };
-            let vv = eval_mod(b, &st.get(3), &fs);
-            let Typed::I64(v) = vv else { bail("subscript attr dict value") };
             let kv = eval_mod(b, &st.get(2), &fs);
             let k = to_raw(b, kv);
             b.silent();
@@ -3757,14 +3651,13 @@ fn conv_subscript_assign(b: &mut FnB, st: &Val) {
     if st.get(1).head() != "name" { bail("subscript_assign base"); }
     let obj = st.get(1).get(1).str_of();
     if DCT_SLOTS.with(|t| t.borrow().iter().any(|f| f == &obj)) {
-        // d[k] = d.get(k, def) + N idiom: entry slot pointer pattern
+        // d[k] = d.get(k, def) + N idiom: entry slot pointer pattern.
+        // Decided on the statement alone, before anything is evaluated
+        // - the fused order is its own
         let val = st.get(3);
-        if dct_key_ty(&obj) == "str" && val.head() == "+"
-            && val.get(1).head() == "call"
-            && val.get(1).get(1).head() == "attribute"
-            && val.get(1).get(1).get(2).str_of() == "get" {
+        if is_counting_idiom(st, &obj) {
             let dl = b.nx();
-            b.line(format!("  %\"{}\" = load i8*, i8** @\"{}\"", dl, obj));
+            b.line(format!("  %\"{}\" = load i8*, i8** {}", dl, dct_slot(&obj)));
             let fs = F_SLOTS.with(|f| f.borrow().clone());
             let kr = if let Some((bname, sl)) = as_slice_sub(&st.get(2)) {
                 emit_slice_view(b, &bname, &sl)
@@ -3773,12 +3666,12 @@ fn conv_subscript_assign(b: &mut FnB, st: &Val) {
                 to_raw(b, kv)
             };
             let gargs = val.get(1).get(2).items();
-            if gargs.len() != 2
-                || !matches!(gargs[1].get(1), Val::Int(_)) { bail("get idiom default"); }
+            let defv = eval_mod(b, &gargs[1], &fs);
+            let Typed::I64(def) = defv else { bail("get idiom default") };
             let en = b.nx();
             b.line(format!(
                 "  %\"{}\" = call i8* @\"rawdict_str_entry\"(i8* %\"{}\", i8* {}, i64 {})",
-                en, dl, kr, gargs[1].get(1).int_of()));
+                en, dl, kr, def));
             let bc = b.nx();
             b.line(format!("  %\"{}\" = bitcast i8* %\"{}\" to i64*", bc, en));
             let ld = b.nx();
@@ -3791,37 +3684,16 @@ fn conv_subscript_assign(b: &mut FnB, st: &Val) {
             return;
         }
         if dct_key_ty(&obj) == "str" {
-            // o[key] = value on a str-keyed dict. Value order: obj, then
-            // value, then key; rawdict_str_set. A Json value (tagged block
-            // pointer) is ptrtoint'd into the slot's i64 bits
-            // (jsonparse_json parse_object o[key]=parse_value evidence)
-            let l = b.nx();
-            b.line(format!("  %\"{}\" = load i8*, i8** {}", l, dct_slot(&obj)));
+            // o[key] = value on a str-keyed dict. Value order: the
+            // value, then obj, then the value's bits in the slot's
+            // kind (py converts them after the container, before the
+            // key), then key; rawdict_str_set. The bits follow the
+            // alias rule (dict_store_value_bits)
             let fs = F_SLOTS.with(|f| f.borrow().clone());
             let vv = eval_mod(b, &st.get(3), &fs);
-            let vbits = match vv {
-                Typed::Inst(r) | Typed::Str(r) => {
-                    let pt = b.nx();
-                    b.line(format!("  %\"{}\" = ptrtoint i8* {} to i64", pt, r));
-                    format!("%\"{}\"", pt)
-                }
-                Typed::PStr(_) | Typed::Pyo(_) => {
-                    // a pystr-domain value: to_raw first, then the
-                    // pointer rides the slot's i64 bits
-                    let raw = to_raw(b, vv);
-                    let pt = b.nx();
-                    b.line(format!("  %\"{}\" = ptrtoint i8* {} to i64", pt, raw));
-                    format!("%\"{}\"", pt)
-                }
-                Typed::I64(r) => r,
-                Typed::F64(r) => {
-                    let bt = b.nx();
-                    b.line(format!(
-                        "  %\"{}\" = bitcast double {} to i64", bt, r));
-                    format!("%\"{}\"", bt)
-                }
-                _ => bail("dict str value"),
-            };
+            let l = b.nx();
+            b.line(format!("  %\"{}\" = load i8*, i8** {}", l, dct_slot(&obj)));
+            let vbits = dict_store_value_bits(b, &st.get(3), vv, &dct_val_ty(&obj));
             let kr = {
                 let kv = eval_mod(b, &st.get(2), &fs);
                 match kv {
@@ -3841,50 +3713,59 @@ fn conv_subscript_assign(b: &mut FnB, st: &Val) {
                 l, kr, vbits));
             return;
         }
+        // the value first (evaluated), then the dict, then the value's
+        // bits in the slot's kind, then the key
+        let fs = F_SLOTS.with(|f| f.borrow().clone());
+        let vv = eval_expr(b, &st.get(3), &global_slot, &global_slot, &fs);
         let l = b.nx();
         b.line(format!("  %\"{}\" = load i8*, i8** @\"{}\"", l, obj));
-        let v = if DCT_SLOTS.with(|t| t.borrow().iter().any(|f| f == &obj))
-            && dct_val_ty(&obj) == "float" {
-            // float values bitcast into the slot's i64 bits (v4)
-            let fs = F_SLOTS.with(|f| f.borrow().clone());
-            let vv = eval_mod(b, &st.get(3), &fs);
-            match vv {
-                Typed::F64(r) => {
-                    let bt = b.nx();
+        let v = if dct_val_ty(&obj) == "float" {
+            // float values bitcast into the slot's i64 bits (v4); an
+            // int or a bool converts first (py _coerce to F64)
+            let value = match vv {
+                Typed::F64(r) => r,
+                Typed::I64(r) => to_f64_ref(b, &r),
+                Typed::Bool(r) => {
+                    let z = b.nx();
                     b.line(format!(
-                        "  %\"{}\" = bitcast double {} to i64", bt, r));
-                    format!("%\"{}\"", bt)
+                        "  %\"{}\" = zext i1 {} to i64", z, r));
+                    to_f64_ref(b, &format!("%\"{}\"", z))
                 }
-                Typed::I64(r) => r,
                 _ => bail("dict int-key value"),
-            }
+            };
+            let bt = b.nx();
+            b.line(format!(
+                "  %\"{}\" = bitcast double {} to i64", bt, value));
+            format!("%\"{}\"", bt)
         } else {
-            b.expr_i64_raw(&st.get(3), &global_slot)
+            let Typed::I64(r) = vv else { bail("expr_i64 type") };
+            r
         };
         let k = b.expr_i64_raw(&st.get(2), &global_slot);
         b.silent();
         b.line(format!(
-                "  call void @\"rawdict_set\"(i8* %\"{}\", i64 {}, i64 {})",
+            "  call void @\"rawdict_set\"(i8* %\"{}\", i64 {}, i64 {})",
             l, k, v));
     } else if is_py(&obj) {
-        // dynamic store: pyobj_subscript_set(obj, pykey, pyval)
+        // dynamic store: pyobj_subscript_set(obj, pykey, pyval) -
+        // the value first, then the container, then the key
         let fs = F_SLOTS.with(|f| f.borrow().clone());
+        let vv = eval_mod(b, &st.get(3), &fs);
         let dl = b.nx();
         b.line(format!(
             "  %\"{}\" = load {{i32, i8*}}*, {{i32, i8*}}** {}",
             dl, py_slot(&obj)));
         let kv = eval_mod(b, &st.get(2), &fs);
         let ps = match kv {
-                Typed::Str(r) | Typed::Inst(r) => {
-                    let ps = b.nx();
-                    b.line(format!(
-                        "  %\"{}\" = call {{i32, i8*}}* @\"rawstr_to_pystr\"(i8* {})",
-                        ps, r));
-                    format!("%\"{}\"", ps)
-                }
-                other => to_pyobj(b, other),
+            Typed::Str(r) | Typed::Inst(r) => {
+                let ps = b.nx();
+                b.line(format!(
+                    "  %\"{}\" = call {{i32, i8*}}* @\"rawstr_to_pystr\"(i8* {})",
+                    ps, r));
+                format!("%\"{}\"", ps)
+            }
+            other => to_pyobj(b, other),
         };
-        let vv = eval_mod(b, &st.get(3), &fs);
         let pv = to_pyobj(b, vv);
         b.silent();
         b.line(format!(
@@ -3892,21 +3773,718 @@ fn conv_subscript_assign(b: &mut FnB, st: &Val) {
             dl, ps, pv));
     } else if LST_SLOTS.with(|t| t.borrow().iter().any(|f| f == &obj))
         || FN_L.with(|t| t.borrow().iter().any(|(k, _)| k == &obj)) {
-        let l = b.nx(); // obj load, then key eval, then value eval
-        b.line(format!("  %\"{}\" = load i8*, i8** {}",
-            l, lst_slot(&obj)));
-        let k = b.expr_i64_raw(&st.get(2), &global_slot);
+        // the value first (evaluated), then the obj load, then the
+        // value's bits in the element kind (py converts them after the
+        // container, before the key), then the key eval
         let elem = lst_elem_ty(&obj);
         let fs = F_SLOTS.with(|f| f.borrow().clone());
+        let vv = eval_expr(b, &st.get(3), &global_slot, &global_slot, &fs);
+        let l = b.nx();
+        b.line(format!("  %\"{}\" = load i8*, i8** {}",
+            l, lst_slot(&obj)));
+        if elem == "str" {
+            // list[str]: the element slot takes its own copy of a raw
+            // str, or the unboxed copy of a pystr (py _coerce to
+            // RAWSTR); rawlist_str_set frees the old element
+            let v = match vv {
+                Typed::Str(r) => {
+                    let cp = b.nx();
+                    b.line(format!(
+                        "  %\"{}\" = call i8* @\"rawstr_copy\"(i8* {})", cp, r));
+                    format!("%\"{}\"", cp)
+                }
+                Typed::Inst(r) if is_str_expr(&st.get(3)) => {
+                    let cp = b.nx();
+                    b.line(format!(
+                        "  %\"{}\" = call i8* @\"rawstr_copy\"(i8* {})", cp, r));
+                    format!("%\"{}\"", cp)
+                }
+                Typed::PStr(_) | Typed::Pyo(_) => to_raw(b, vv),
+                _ => bail("list set value type"),
+            };
+            let k = b.expr_i64_raw(&st.get(2), &global_slot);
+            b.silent();
+            b.line(format!(
+                "  call void @\"rawlist_str_set\"(i8* %\"{}\", i64 {}, i8* {})",
+                l, k, v));
+            return;
+        }
         let v = if elem == "float" {
-            let v = eval_expr(b, &st.get(3), &global_slot, &global_slot, &fs);
-            let Typed::F64(r) = v else { bail("list set value type") };
-            r
+            // py _coerce to F64: an int or a bool converts first
+            match vv {
+                Typed::F64(r) => r,
+                Typed::I64(r) => to_f64_ref(b, &r),
+                Typed::Bool(r) => {
+                    let z = b.nx();
+                    b.line(format!(
+                        "  %\"{}\" = zext i1 {} to i64", z, r));
+                    to_f64_ref(b, &format!("%\"{}\"", z))
+                }
+                _ => bail("list set value type"),
+            }
         } else {
-            b.expr_i64_raw(&st.get(3), &global_slot)
+            let Typed::I64(r) = vv else { bail("expr_i64 type") };
+            r
         };
+        let k = b.expr_i64_raw(&st.get(2), &global_slot);
         b.list_set(&format!("%\"{}\"", l), &k, &v, &elem);
     } else { bail("subscript_assign target"); }
+}
+
+// ------------------------------------------------------------- membership
+// `item in container` / `not in` with both operands ALREADY evaluated.
+// CPython evaluates the item first and the container second; that is
+// the two `in` arms' job (eval_i1 and eval_expr, each in its own
+// evaluator) - this emits the probe the container's static kind
+// selects, the Python twin's _typed_contains and its _contains_*
+// helpers shape for shape. A cross-type item answers False where
+// CPython does: the element kind's unboxing used to die on a
+// TypeError, and the key view on a null (None). Returns the i1 of
+// `in` - an anonymous register, or the constant `0`; the caller
+// applies `not in`.
+fn emit_membership(b: &mut FnB, e: &Val, iv: Typed, dv: Typed) -> String {
+    let item = e.get(1);
+    let cont = e.get(2);
+    // str container: rawstr_contains over the needle - a raw slot is
+    // borrowed, a coerced value a temporary freed after the call (the
+    // str operand rule: a non-str item is refused by to_raw)
+    if !matches!(dv, Typed::Pyo(_) | Typed::PStr(_)) && is_str_expr(&cont) {
+        let d = to_raw(b, dv);
+        let owned = matches!(iv, Typed::PStr(_) | Typed::Pyo(_));
+        let k = to_raw(b, iv);
+        let c = b.nx();
+        b.line(format!(
+            "  %\"{}\" = call i1 @\"rawstr_contains\"(i8* {}, i8* {})", c, d, k));
+        if owned {
+            b.silent();
+            b.line(format!("  call void @\"rawstr_free\"(i8* {})", k));
+        }
+        return format!("%\"{}\"", c);
+    }
+    // dynamic container: pyobj_contains over both boxes
+    if matches!(dv, Typed::Pyo(_) | Typed::PStr(_)) {
+        let d = to_pyobj(b, dv);
+        let item_box = to_pyobj(b, iv);
+        let c = b.nx();
+        b.line(format!(
+            "  %\"{}\" = call i1 @\"pyobj_contains\"({{i32, i8*}}* {}, {{i32, i8*}}* {})",
+            c, d, item_box));
+        return format!("%\"{}\"", c);
+    }
+    if cont.head() == "name" {
+        let cn = cont.get(1).str_of();
+        let is_list_slot =
+            FN_L.with(|t| t.borrow().iter().any(|(k, _)| k == &cn))
+            || LST_SLOTS.with(|t| t.borrow().iter().any(|f| f == &cn));
+        if is_list_slot {
+            let d = match &dv {
+                Typed::Inst(r) | Typed::Str(r) => r.clone(),
+                _ => bail("list membership container"),
+            };
+            let elem = lst_elem_ty(&cn);
+            if elem == "str" {
+                return emit_str_membership(b, &item, iv, &d, "rawlist_str_contains", false);
+            }
+            if elem == "float" {
+                return emit_float_membership(b, iv, &d);
+            }
+            if elem == "int" {
+                return emit_int_membership(b, iv, &d, "rawlist_contains_bits");
+            }
+            // any other element kind (Json): the bit pattern of the
+            // coerced item, the shape this arm always had
+            let arg = match &iv {
+                Typed::I64(r) => r.clone(),
+                Typed::Bool(r) => {
+                    let z = b.nx();
+                    b.line(format!(
+                        "  %\"{}\" = zext i1 {} to i64", z, r));
+                    format!("%\"{}\"", z)
+                }
+                Typed::F64(r) => {
+                    let bt = b.nx();
+                    b.line(format!(
+                        "  %\"{}\" = bitcast double {} to i64", bt, r));
+                    format!("%\"{}\"", bt)
+                }
+                _ => bail("list membership item"),
+            };
+            let c = b.nx();
+            b.line(format!(
+                "  %\"{}\" = call i1 @\"rawlist_contains_bits\"(i8* {}, i64 {})",
+                c, d, arg));
+            return format!("%\"{}\"", c);
+        }
+        let is_dict = DCT_SLOTS.with(|t| t.borrow().iter().any(|f| f == &cn));
+        if is_dict && dct_key_ty(&cn) != "str" {
+            // an int-keyed raw dict probes with an int (rawdict_has) -
+            // the str-key probe on it was a wrong-bytes shape
+            let d = match &dv {
+                Typed::Inst(r) | Typed::Str(r) => r.clone(),
+                _ => bail("dict membership container"),
+            };
+            return emit_int_membership(b, iv, &d, "rawdict_has");
+        }
+    }
+    if !is_str_dict_expr(&cont) {
+        bail(&format!("membership container in {}: {:?}",
+            CUR_FN.with(|f| f.borrow().clone()), e));
+    }
+    let d = match dv {
+        Typed::Inst(r) | Typed::Str(r) => r,
+        _ => bail(&format!("membership container in {}: {:?}",
+            CUR_FN.with(|f| f.borrow().clone()), e)),
+    };
+    emit_str_membership(b, &item, iv, &d, "rawdict_str_has", true)
+}
+
+// the container is a str-keyed raw dict by its declaration: a dict
+// name (module-level or function-local) with str keys, or a dict:str:*
+// field. Anything else typed reaching the dict probe was read as a
+// hash table - a list handed to rawdict_str_has SIGSEGV'd
+fn is_str_dict_expr(e: &Val) -> bool {
+    if e.head() == "name" {
+        let n = e.get(1).str_of();
+        return DCT_SLOTS.with(|t| t.borrow().iter().any(|f| f == &n))
+            && dct_key_ty(&n) == "str";
+    }
+    if e.head() == "attribute" && e.get(1).head() == "name" {
+        let bn = e.get(1).get(1).str_of();
+        let fld = e.get(2).str_of();
+        return fn_ty_of(&bn).and_then(|c| class_fields(&c))
+            .and_then(|fs| fs.into_iter().find(|(f, _)| f == &fld))
+            .map(|(_, t)| t.starts_with("dict:str:"))
+            .unwrap_or(false);
+    }
+    false
+}
+
+// the pystr key view of emit_pyobj_key_view without its tag check (the
+// caller made it, and answers False instead of a TypeError): returns
+// the view pointer
+fn emit_str_view_of(b: &mut FnB, py: &str) -> String {
+    let gp1 = b.nx();
+    b.line(format!(
+        "  %\"{}\" = getelementptr {{i32, i8*}}, {{i32, i8*}}* {}, i32 0, i32 1",
+        gp1, py));
+    let pay = b.nx();
+    b.line(format!(
+        "  %\"{}\" = load i8*, i8** %\"{}\"", pay, gp1));
+    let pbc = b.nx();
+    b.line(format!(
+        "  %\"{}\" = bitcast i8* %\"{}\" to {{i32, i8*}}*", pbc, pay));
+    let pc1 = b.nx();
+    b.line(format!(
+        "  %\"{}\" = getelementptr {{i32, i8*}}, {{i32, i8*}}* %\"{}\", i32 0, i32 1",
+        pc1, pbc));
+    let chars = b.nx();
+    b.line(format!(
+        "  %\"{}\" = load i8*, i8** %\"{}\"", chars, pc1));
+    let pc0 = b.nx();
+    b.line(format!(
+        "  %\"{}\" = getelementptr {{i32, i8*}}, {{i32, i8*}}* %\"{}\", i32 0, i32 0",
+        pc0, pbc));
+    let len32 = b.nx();
+    b.line(format!(
+        "  %\"{}\" = load i32, i32* %\"{}\"", len32, pc0));
+    let sx = b.nx();
+    b.line(format!(
+        "  %\"{}\" = sext i32 %\"{}\" to i64", sx, len32));
+    let vn = entry_alloca(b, "str_view", "view");
+    for fld in [0u32, 1, 3] {
+        let g = b.nx();
+        b.line(format!(
+            "  %\"{}\" = getelementptr {{i64, i64, i8*, i64}}, {{i64, i64, i8*, i64}}* %\"{}\", i32 0, i32 {}",
+            g, vn, fld));
+        b.silent();
+        b.line(format!("  store i64 %\"{}\", i64* %\"{}\"", sx, g));
+    }
+    let g2 = b.nx();
+    b.line(format!(
+        "  %\"{}\" = getelementptr {{i64, i64, i8*, i64}}, {{i64, i64, i8*, i64}}* %\"{}\", i32 0, i32 2",
+        g2, vn));
+    b.silent();
+    b.line(format!("  store i8* %\"{}\", i8** %\"{}\"", chars, g2));
+    let vbc = b.nx();
+    b.line(format!(
+        "  %\"{}\" = bitcast {{i64, i64, i8*, i64}}* %\"{}\" to i8*",
+        vbc, vn));
+    format!("%\"{}\"", vbc)
+}
+
+// call i1 @probe(i8* d, i8* k) - the str-domain probes
+fn emit_str_probe(b: &mut FnB, d: &str, probe: &str, k: &str) -> String {
+    let c = b.nx();
+    b.line(format!(
+        "  %\"{}\" = call i1 @\"{}\"(i8* {}, i8* {})", c, probe, d, k));
+    format!("%\"{}\"", c)
+}
+
+// call i1 @probe(i8* d, i64 k) - the int- and float-domain bit probes
+fn emit_int_probe(b: &mut FnB, d: &str, probe: &str, k: &str) -> String {
+    let c = b.nx();
+    b.line(format!(
+        "  %\"{}\" = call i1 @\"{}\"(i8* {}, i64 {})", c, probe, d, k));
+    format!("%\"{}\"", c)
+}
+
+// the str domain: a str-keyed raw dict (as_view: a view of the str
+// box's bytes) or a list[str] (an unboxed copy, freed after the
+// probe). A raw str is borrowed; a dynamic item answers False unless
+// it is a str box (Null included); an int, a float or a bool is False
+// (CPython's `1 in ["a"]`); another typed value is not a key
+fn emit_str_membership(b: &mut FnB, item: &Val, iv: Typed, d: &str,
+                       probe: &str, as_view: bool) -> String {
+    let py = match &iv {
+        Typed::Pyo(r) | Typed::PStr(r) => r.clone(),
+        // the None literal rides as "null": a dynamic value (py's OBJ
+        // null constant), whose probe answers False
+        Typed::Inst(r) if r == "null" => r.clone(),
+        Typed::Str(_) => {
+            let k = to_raw(b, iv);
+            return emit_str_probe(b, d, probe, &k);
+        }
+        Typed::Inst(_) => {
+            // only a str-typed expression rides as a raw buffer (a
+            // `-> str` call); a container or an instance is not a key
+            if !is_str_expr(item) {
+                bail(&format!("membership item in {}: {:?}",
+                    CUR_FN.with(|f| f.borrow().clone()), item));
+            }
+            let k = to_raw(b, iv);
+            return emit_str_probe(b, d, probe, &k);
+        }
+        _ => return "0".to_string(),
+    };
+    let pred = b.blocks[b.cur].0.clone();
+    let nn_lbl = b.uniq_label("mbr_nn");
+    let nn_b = b.add_block(&nn_lbl);
+    let str_lbl = b.uniq_label("mbr_str");
+    let str_b = b.add_block(&str_lbl);
+    let merge_lbl = b.uniq_label("mbr_merge");
+    let merge_b = b.add_block(&merge_lbl);
+    let nn = b.nx();
+    b.line(format!(
+        "  %\"{}\" = icmp ne {{i32, i8*}}* {}, null", nn, py));
+    b.silent();
+    b.line(format!(
+        "  br i1 %\"{}\", label %\"{}\", label %\"{}\"", nn, nn_lbl, merge_lbl));
+    b.pos(nn_b);
+    let gp = b.nx();
+    b.line(format!(
+        "  %\"{}\" = getelementptr {{i32, i8*}}, {{i32, i8*}}* {}, i32 0, i32 0",
+        gp, py));
+    let tg = b.nx();
+    b.line(format!(
+        "  %\"{}\" = load i32, i32* %\"{}\"", tg, gp));
+    let eq = b.nx();
+    b.line(format!(
+        "  %\"{}\" = icmp eq i32 %\"{}\", 2", eq, tg));
+    b.silent();
+    b.line(format!(
+        "  br i1 %\"{}\", label %\"{}\", label %\"{}\"", eq, str_lbl, merge_lbl));
+    b.pos(str_b);
+    let hit = if as_view {
+        let view = emit_str_view_of(b, &py);
+        emit_str_probe(b, d, probe, &view)
+    } else {
+        let k = b.nx();
+        b.line(format!(
+            "  %\"{}\" = call i8* @\"pystr_to_rawstr\"({{i32, i8*}}* {})", k, py));
+        let hit = emit_str_probe(b, d, probe, &format!("%\"{}\"", k));
+        b.silent();
+        b.line(format!("  call void @\"rawstr_free\"(i8* %\"{}\")", k));
+        hit
+    };
+    b.silent();
+    b.line(format!("  br label %\"{}\"", merge_lbl));
+    b.pos(merge_b);
+    let ph = b.nx();
+    b.line(format!(
+        "  %\"{}\" = phi  i1 [0, %\"{}\"], [0, %\"{}\"], [{}, %\"{}\"]",
+        ph, pred, nn_lbl, hit, str_lbl));
+    format!("%\"{}\"", ph)
+}
+
+// the float half of an int-domain probe, emitted into the CURRENT
+// block (py _contains_float_exact): a double that is a finite exact
+// i64 probes (`1.0 in [1, 2]`), anything else is False (`1.5`, NaN,
+// 1e30) - fptosi is poison for those, so it only runs behind the range
+// check. trunc_b / probe_b / merge_b are the caller's blocks; `extra`
+// adds [value, block] entries to the merge phi for the paths reaching
+// it from elsewhere. Leaves the builder in the merge block.
+fn emit_float_exact(b: &mut FnB, value: &str, d: &str, probe: &str,
+                    trunc_b: usize, probe_b: usize, merge_b: usize,
+                    extra: &[(String, String)]) -> String {
+    let pred = b.blocks[b.cur].0.clone();
+    let not_nan = b.nx();
+    b.line(format!(
+        "  %\"{}\" = fcmp oeq double {}, {}", not_nan, value, value));
+    let lo = b.nx();
+    b.line(format!(
+        "  %\"{}\" = fcmp oge double {}, {}", lo, value,
+        double_bits(-9223372036854775808.0)));
+    let hi = b.nx();
+    b.line(format!(
+        "  %\"{}\" = fcmp olt double {}, {}", hi, value,
+        double_bits(9223372036854775808.0)));
+    let in_range = b.nx();
+    b.line(format!(
+        "  %\"{}\" = and i1 %\"{}\", %\"{}\"", in_range, lo, hi));
+    let fits = b.nx();
+    b.line(format!(
+        "  %\"{}\" = and i1 %\"{}\", %\"{}\"", fits, not_nan, in_range));
+    b.silent();
+    b.line(format!(
+        "  br i1 %\"{}\", label %\"{}\", label %\"{}\"",
+        fits, b.blocks[trunc_b].0, b.blocks[merge_b].0));
+    b.pos(trunc_b);
+    let as_int = b.nx();
+    b.line(format!(
+        "  %\"{}\" = fptosi double {} to i64", as_int, value));
+    let back = b.nx();
+    b.line(format!(
+        "  %\"{}\" = sitofp i64 %\"{}\" to double", back, as_int));
+    let exact = b.nx();
+    b.line(format!(
+        "  %\"{}\" = fcmp oeq double %\"{}\", {}", exact, back, value));
+    b.silent();
+    b.line(format!(
+        "  br i1 %\"{}\", label %\"{}\", label %\"{}\"",
+        exact, b.blocks[probe_b].0, b.blocks[merge_b].0));
+    b.pos(probe_b);
+    let hit = emit_int_probe(b, d, probe, &format!("%\"{}\"", as_int));
+    b.silent();
+    b.line(format!("  br label %\"{}\"", b.blocks[merge_b].0));
+    b.pos(merge_b);
+    let mut entries = vec![
+        format!("[0, %\"{}\"]", pred),
+        format!("[0, %\"{}\"]", b.blocks[trunc_b].0),
+        format!("[{}, %\"{}\"]", hit, b.blocks[probe_b].0),
+    ];
+    for (v, blk) in extra {
+        entries.push(format!("[{}, %\"{}\"]", v, blk));
+    }
+    let ph = b.nx();
+    b.line(format!(
+        "  %\"{}\" = phi  i1 {}", ph, entries.join(", ")));
+    format!("%\"{}\"", ph)
+}
+
+// a dynamic item against an int-element raw list or an int-keyed raw
+// dict, by its tag: int and bool (0, 3) probe as i64, float (1) probes
+// when it is an exact int, anything else - a null (None) included -
+// is False. The unboxings only run behind their own tag check (they
+// answer a TypeError).
+fn emit_obj_int_membership(b: &mut FnB, obj: &str, d: &str, probe: &str) -> String {
+    let pred = b.blocks[b.cur].0.clone();
+    let nn_lbl = b.uniq_label("mbr_nn");
+    let nn_b = b.add_block(&nn_lbl);
+    let int_lbl = b.uniq_label("mbr_int");
+    let int_b = b.add_block(&int_lbl);
+    let fchk_lbl = b.uniq_label("mbr_fchk");
+    let fchk_b = b.add_block(&fchk_lbl);
+    let flt_lbl = b.uniq_label("mbr_flt");
+    let flt_b = b.add_block(&flt_lbl);
+    let trunc_lbl = b.uniq_label("mbr_trunc");
+    let trunc_b = b.add_block(&trunc_lbl);
+    let probe_lbl = b.uniq_label("mbr_probe");
+    let probe_b = b.add_block(&probe_lbl);
+    let merge_lbl = b.uniq_label("mbr_merge");
+    let merge_b = b.add_block(&merge_lbl);
+    let nn = b.nx();
+    b.line(format!(
+        "  %\"{}\" = icmp ne {{i32, i8*}}* {}, null", nn, obj));
+    b.silent();
+    b.line(format!(
+        "  br i1 %\"{}\", label %\"{}\", label %\"{}\"", nn, nn_lbl, merge_lbl));
+    b.pos(nn_b);
+    let gp = b.nx();
+    b.line(format!(
+        "  %\"{}\" = getelementptr {{i32, i8*}}, {{i32, i8*}}* {}, i32 0, i32 0",
+        gp, obj));
+    let tag = b.nx();
+    b.line(format!(
+        "  %\"{}\" = load i32, i32* %\"{}\"", tag, gp));
+    let is_int = b.nx();
+    b.line(format!(
+        "  %\"{}\" = icmp eq i32 %\"{}\", 0", is_int, tag));
+    let is_bool = b.nx();
+    b.line(format!(
+        "  %\"{}\" = icmp eq i32 %\"{}\", 3", is_bool, tag));
+    let intish = b.nx();
+    b.line(format!(
+        "  %\"{}\" = or i1 %\"{}\", %\"{}\"", intish, is_int, is_bool));
+    b.silent();
+    b.line(format!(
+        "  br i1 %\"{}\", label %\"{}\", label %\"{}\"", intish, int_lbl, fchk_lbl));
+    b.pos(int_b);
+    let item_int = b.nx();
+    b.line(format!(
+        "  %\"{}\" = call i64 @\"unbox_int\"({{i32, i8*}}* {})", item_int, obj));
+    let int_hit = emit_int_probe(b, d, probe, &format!("%\"{}\"", item_int));
+    b.silent();
+    b.line(format!("  br label %\"{}\"", merge_lbl));
+    b.pos(fchk_b);
+    let is_float = b.nx();
+    b.line(format!(
+        "  %\"{}\" = icmp eq i32 %\"{}\", 1", is_float, tag));
+    b.silent();
+    b.line(format!(
+        "  br i1 %\"{}\", label %\"{}\", label %\"{}\"", is_float, flt_lbl, merge_lbl));
+    b.pos(flt_b);
+    let value = b.nx();
+    b.line(format!(
+        "  %\"{}\" = call double @\"unbox_float\"({{i32, i8*}}* {})", value, obj));
+    let extra = vec![
+        ("0".to_string(), pred),
+        (int_hit, int_lbl),
+        ("0".to_string(), fchk_lbl),
+    ];
+    emit_float_exact(b, &format!("%\"{}\"", value), d, probe,
+                     trunc_b, probe_b, merge_b, &extra)
+}
+
+// the int domain: an int-element raw list or an int-keyed raw dict.
+// An int or a bool probes as i64, a float when it is an exact int, a
+// dynamic item by its tag, anything else typed is False (CPython's
+// `"a" in [1, 2]`; a coercion error before)
+fn emit_int_membership(b: &mut FnB, iv: Typed, d: &str, probe: &str) -> String {
+    match &iv {
+        Typed::I64(r) => emit_int_probe(b, d, probe, r),
+        Typed::Bool(r) => {
+            let z = b.nx();
+            b.line(format!(
+                "  %\"{}\" = zext i1 {} to i64", z, r));
+            emit_int_probe(b, d, probe, &format!("%\"{}\"", z))
+        }
+        Typed::F64(r) => {
+            let trunc_lbl = b.uniq_label("mbr_trunc");
+            let trunc_b = b.add_block(&trunc_lbl);
+            let probe_lbl = b.uniq_label("mbr_probe");
+            let probe_b = b.add_block(&probe_lbl);
+            let merge_lbl = b.uniq_label("mbr_merge");
+            let merge_b = b.add_block(&merge_lbl);
+            emit_float_exact(b, r, d, probe, trunc_b, probe_b, merge_b, &[])
+        }
+        Typed::Pyo(r) | Typed::PStr(r) => emit_obj_int_membership(b, r, d, probe),
+        // the None literal rides as "null": a dynamic value (py's OBJ
+        // null constant), whose probe answers False
+        Typed::Inst(r) if r == "null" => emit_obj_int_membership(b, r, d, probe),
+        _ => "0".to_string(),
+    }
+}
+
+// the float domain: a list[float], a bit-compare. An int, a bool or a
+// float probes as a double, a dynamic item by its tag (int and bool
+// convert - the unboxing does it), anything else typed is False
+fn emit_float_membership(b: &mut FnB, iv: Typed, d: &str) -> String {
+    let value = match &iv {
+        Typed::F64(r) => r.clone(),
+        Typed::I64(r) => to_f64_ref(b, r),
+        Typed::Bool(r) => {
+            let z = b.nx();
+            b.line(format!(
+                "  %\"{}\" = zext i1 {} to i64", z, r));
+            to_f64_ref(b, &format!("%\"{}\"", z))
+        }
+        Typed::Pyo(r) | Typed::PStr(r) => return emit_obj_float_membership(b, r, d),
+        // the None literal rides as "null": a dynamic value (py's OBJ
+        // null constant), whose probe answers False
+        Typed::Inst(r) if r == "null" => return emit_obj_float_membership(b, r, d),
+        _ => return "0".to_string(),
+    };
+    let bt = b.nx();
+    b.line(format!(
+        "  %\"{}\" = bitcast double {} to i64", bt, value));
+    emit_int_probe(b, d, "rawlist_contains_bits", &format!("%\"{}\"", bt))
+}
+
+fn emit_obj_float_membership(b: &mut FnB, obj: &str, d: &str) -> String {
+    let pred = b.blocks[b.cur].0.clone();
+    let nn_lbl = b.uniq_label("mbr_nn");
+    let nn_b = b.add_block(&nn_lbl);
+    let num_lbl = b.uniq_label("mbr_num");
+    let num_b = b.add_block(&num_lbl);
+    let merge_lbl = b.uniq_label("mbr_merge");
+    let merge_b = b.add_block(&merge_lbl);
+    let nn = b.nx();
+    b.line(format!(
+        "  %\"{}\" = icmp ne {{i32, i8*}}* {}, null", nn, obj));
+    b.silent();
+    b.line(format!(
+        "  br i1 %\"{}\", label %\"{}\", label %\"{}\"", nn, nn_lbl, merge_lbl));
+    b.pos(nn_b);
+    let gp = b.nx();
+    b.line(format!(
+        "  %\"{}\" = getelementptr {{i32, i8*}}, {{i32, i8*}}* {}, i32 0, i32 0",
+        gp, obj));
+    let tag = b.nx();
+    b.line(format!(
+        "  %\"{}\" = load i32, i32* %\"{}\"", tag, gp));
+    let is_float = b.nx();
+    b.line(format!(
+        "  %\"{}\" = icmp eq i32 %\"{}\", 1", is_float, tag));
+    let is_int = b.nx();
+    b.line(format!(
+        "  %\"{}\" = icmp eq i32 %\"{}\", 0", is_int, tag));
+    let is_bool = b.nx();
+    b.line(format!(
+        "  %\"{}\" = icmp eq i32 %\"{}\", 3", is_bool, tag));
+    let intish = b.nx();
+    b.line(format!(
+        "  %\"{}\" = or i1 %\"{}\", %\"{}\"", intish, is_int, is_bool));
+    let is_num = b.nx();
+    b.line(format!(
+        "  %\"{}\" = or i1 %\"{}\", %\"{}\"", is_num, is_float, intish));
+    b.silent();
+    b.line(format!(
+        "  br i1 %\"{}\", label %\"{}\", label %\"{}\"", is_num, num_lbl, merge_lbl));
+    b.pos(num_b);
+    let value = b.nx();
+    b.line(format!(
+        "  %\"{}\" = call double @\"unbox_float\"({{i32, i8*}}* {})", value, obj));
+    let bits = b.nx();
+    b.line(format!(
+        "  %\"{}\" = bitcast double %\"{}\" to i64", bits, value));
+    let hit = emit_int_probe(b, d, "rawlist_contains_bits", &format!("%\"{}\"", bits));
+    b.silent();
+    b.line(format!("  br label %\"{}\"", merge_lbl));
+    b.pos(merge_b);
+    let ph = b.nx();
+    b.line(format!(
+        "  %\"{}\" = phi  i1 [0, %\"{}\"], [0, %\"{}\"], [{}, %\"{}\"]",
+        ph, pred, nn_lbl, hit, num_lbl));
+    format!("%\"{}\"", ph)
+}
+
+// py _pure_assign_operand: a side-effect-free subscript-assign
+// operand - a scalar constant, a name, a unary minus, an arithmetic
+// combination of those, or a slice of a name with such bounds
+// (knucleotide's dna[i:i+k]). Anything else - a call above all, a
+// method, a plain subscript with its bounds check - may run code of
+// its own between the operands.
+fn pure_assign_operand(v: &Val) -> bool {
+    match v.head() {
+        "const" => !matches!(v.get(1), Val::List(_)),
+        "name" => true,
+        "-" if v.get(2).head() == "" => pure_assign_operand(&v.get(1)),
+        "+" | "-" | "*" | "/" | "//" | "%" | "|" | "&" | "^" | "<<" | ">>" => {
+            v.get(2).head() != "" && pure_assign_operand(&v.get(1))
+                && pure_assign_operand(&v.get(2))
+        }
+        "subscript" => {
+            let sl = v.get(2);
+            if v.get(1).head() != "name" || sl.head() != "slice"
+                || sl.get(1).head() == "" || sl.get(2).head() == "" {
+                return false;
+            }
+            let step = sl.get(3);
+            if step.head() != ""
+                && !(step.head() == "const" && matches!(step.get(1), Val::Int(1))) {
+                return false;
+            }
+            pure_assign_operand(&sl.get(1)) && pure_assign_operand(&sl.get(2))
+        }
+        _ => false,
+    }
+}
+
+// py _is_counting_idiom: d[k] = d.get(k, default) <op> rhs with every
+// operand side-effect-free, on this dict's numeric kind. The fused
+// order (obj, key, default, current value, rhs) is not CPython's (rhs
+// first) - harmless for names and constants only; a call anywhere, a
+// keyword argument, another receiver or key took the general store.
+// This mirror fuses the int dict's `+` (the corpus idiom: wordcount,
+// knucleotide); the other ops and the float kind take the general
+// store, as they did.
+fn is_counting_idiom(st: &Val, obj: &str) -> bool {
+    let val = st.get(3);
+    if dct_key_ty(obj) != "str" || dct_val_ty(obj) != "int" {
+        return false;
+    }
+    if val.head() != "+" {
+        return false;
+    }
+    let call = val.get(1);
+    let callee = call.get(1);
+    if call.head() != "call" || callee.head() != "attribute"
+        || callee.get(1) != st.get(1)
+        || callee.get(2).str_of() != "get" {
+        return false;
+    }
+    let args = call.get(2);
+    if args.items().len() != 2 || args.get(0) != st.get(2) {
+        return false;
+    }
+    if call.items().len() >= 4 && !call.get(3).items().is_empty() {
+        return false; // keyword arguments: not this call's positional shape
+    }
+    pure_assign_operand(&st.get(2)) && pure_assign_operand(&args.get(1))
+        && pure_assign_operand(&val.get(2))
+}
+
+// the value of a str-keyed dict store as the i64 riding the slot (py
+// _conv_subscript_assign: _convert_node_to_kind(.., value_kind)). A
+// pystr-domain value unboxes (pystr_to_rawstr: a fresh buffer the
+// dict owns), an int passes through, a bool widens, a float rides its
+// bit pattern. A raw str COPIES - the alias rule (py _coerce
+// RAWSTR->RAWSTR: the dict owns its own buffer, a later `s += ..`
+// must not rewrite the entry), and so does a str-returning call; a
+// Json value is the tagged block's pointer (jsonparse_json
+// parse_object o[key]=parse_value evidence). Other typed producers
+// are not str values (loud, where the pointer rode the slot)
+fn dict_store_value_bits(b: &mut FnB, node: &Val, vv: Typed, vty: &str) -> String {
+    let raw_copy = |b: &mut FnB, r: &str| {
+        let cp = b.nx();
+        b.line(format!(
+            "  %\"{}\" = call i8* @\"rawstr_copy\"(i8* {})", cp, r));
+        let pt = b.nx();
+        b.line(format!(
+            "  %\"{}\" = ptrtoint i8* %\"{}\" to i64", pt, cp));
+        format!("%\"{}\"", pt)
+    };
+    match &vv {
+        Typed::Inst(r) | Typed::Str(r) => {
+            let is_str_call = node.head() == "call"
+                && node.get(1).head() == "name"
+                && FN_SIGS.with(|m| m.borrow().iter()
+                    .find(|(k, _, _rty)| k == &node.get(1).get(1).str_of())
+                    .map(|(_, _, rty)| rty == "str").unwrap_or(false));
+            if vty == "str" && (matches!(vv, Typed::Str(_)) || is_str_call) {
+                return raw_copy(b, &r);
+            }
+            if vty != "Json" {
+                bail("dict str value");
+            }
+            let pt = b.nx();
+            b.line(format!(
+                "  %\"{}\" = ptrtoint i8* {} to i64", pt, r));
+            format!("%\"{}\"", pt)
+        }
+        Typed::PStr(_) | Typed::Pyo(_) => {
+            // a pystr-domain value: to_raw first, then the
+            // pointer rides the slot's i64 bits
+            let raw = to_raw(b, vv);
+            let pt = b.nx();
+            b.line(format!(
+                "  %\"{}\" = ptrtoint i8* {} to i64", pt, raw));
+            format!("%\"{}\"", pt)
+        }
+        Typed::I64(r) => r.clone(),
+        Typed::Bool(r) => {
+            let z = b.nx();
+            b.line(format!(
+                "  %\"{}\" = zext i1 {} to i64", z, r));
+            format!("%\"{}\"", z)
+        }
+        Typed::F64(r) => {
+            let bt = b.nx();
+            b.line(format!(
+                "  %\"{}\" = bitcast double {} to i64", bt, r));
+            format!("%\"{}\"", bt)
+        }
+    }
 }
 
 fn emit_return_str_drops(b: &mut FnB, locals: &[String]) {
@@ -8742,142 +9320,18 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
             Typed::I64(format!("%\"{}\"", c))
         }
         "in" | "not in" => {
-            // value-context membership (print args, assignments): the
-            // eval_i1 family shapes byte-for-byte, returning Bool; the
-            // dict keys ride the checked view (the get/store key shape)
+            // value-context membership: the eval_i1 arm's shape, the
+            // result as Bool. CPython's order - the item, then the
+            // container - and the probe itself are emit_membership's
+            let iv = eval_expr(b, &e.get(1), slot_i, slot_f, fslots);
             let dv = eval_expr(b, &e.get(2), slot_i, slot_f, fslots);
-            if !matches!(dv, Typed::Pyo(_) | Typed::PStr(_))
-                && is_str_expr(&e.get(2)) {
-                let d = to_raw(b, dv);
-                let kv = eval_expr(b, &e.get(1), slot_i, slot_f, fslots);
-                let owned = matches!(kv, Typed::PStr(_) | Typed::Pyo(_));
-                let k = to_raw(b, kv);
-                let c = b.nx();
-                b.line(format!(
-                    "  %\"{}\" = call i1 @\"rawstr_contains\"(i8* {}, i8* {})", c, d, k));
-                if owned {
-                    b.silent();
-                    b.line(format!("  call void @\"rawstr_free\"(i8* {})", k));
-                }
-                if e.head() == "not in" {
-                    let x = b.nx();
-                    b.line(format!("  %\"{}\" = xor i1 %\"{}\", -1", x, c));
-                    return Typed::Bool(format!("%\"{}\"", x));
-                }
-                return Typed::Bool(format!("%\"{}\"", c));
-            }
-            if matches!(dv, Typed::Pyo(_) | Typed::PStr(_)) {
-                let d = to_pyobj(b, dv);
-                let iv = eval_expr(b, &e.get(1), slot_i, slot_f, fslots);
-                let item = to_pyobj(b, iv);
-                let c = b.nx();
-                b.line(format!(
-                    "  %\"{}\" = call i1 @\"pyobj_contains\"({{i32, i8*}}* {}, {{i32, i8*}}* {})",
-                    c, d, item));
-                if e.head() == "not in" {
-                    let x = b.nx();
-                    b.line(format!("  %\"{}\" = xor i1 %\"{}\", -1", x, c));
-                    return Typed::Bool(format!("%\"{}\"", x));
-                }
-                return Typed::Bool(format!("%\"{}\"", c));
-            }
-            if e.get(2).head() == "name" {
-                let cn = e.get(2).get(1).str_of();
-                let is_list_slot =
-                    FN_L.with(|t| t.borrow().iter().any(|(k, _)| k == &cn))
-                    || LST_SLOTS.with(|t| t.borrow().iter().any(|f| f == &cn));
-                if is_list_slot {
-                    let d = match &dv {
-                        Typed::Inst(r) | Typed::Str(r) => r.clone(),
-                        _ => bail("list membership container"),
-                    };
-                    let elem = lst_elem_ty(&cn);
-                    let kv = eval_expr(b, &e.get(1), slot_i, slot_f, fslots);
-                    let arg = if elem == "str" {
-                        to_raw(b, kv)
-                    } else {
-                        match &kv {
-                            Typed::I64(r) => r.clone(),
-                            Typed::Bool(r) => {
-                                let z = b.nx();
-                                b.line(format!(
-                                    "  %\"{}\" = zext i1 {} to i64", z, r));
-                                format!("%\"{}\"", z)
-                            }
-                            Typed::F64(r) => {
-                                let bt = b.nx();
-                                b.line(format!(
-                                    "  %\"{}\" = bitcast double {} to i64", bt, r));
-                                format!("%\"{}\"", bt)
-                            }
-                            _ => bail("list membership item"),
-                        }
-                    };
-                    let c = b.nx();
-                    if elem == "str" {
-                        b.line(format!(
-                            "  %\"{}\" = call i1 @\"rawlist_str_contains\"(i8* {}, i8* {})",
-                            c, d, arg));
-                    } else {
-                        b.line(format!(
-                            "  %\"{}\" = call i1 @\"rawlist_contains_bits\"(i8* {}, i64 {})",
-                            c, d, arg));
-                    }
-                    if e.head() == "not in" {
-                        let x = b.nx();
-                        b.line(format!("  %\"{}\" = xor i1 %\"{}\", -1", x, c));
-                        return Typed::Bool(format!("%\"{}\"", x));
-                    }
-                    return Typed::Bool(format!("%\"{}\"", c));
-                }
-                if DCT_SLOTS.with(|t| t.borrow().iter().any(|f| f == &cn)) {
-                    // the container name eval already loaded the slot
-                    // (dv) - reuse it; a second load shifted every slot
-                    let l = match &dv {
-                        Typed::Inst(r) | Typed::Str(r) => r.clone(),
-                        _ => bail("dict membership container"),
-                    };
-                    let karg = if e.get(1).head() == "const"
-                        && matches!(e.get(1).get(1), Val::Str(_)) {
-                        emit_const_key_view(b, &e.get(1).get(1).str_of())
-                    } else {
-                        let kv = eval_expr(b, &e.get(1), slot_i, slot_f, fslots);
-                        match &kv {
-                            Typed::Str(r) => r.clone(),
-                            Typed::PStr(_) | Typed::Pyo(_) => {
-                                let py = to_pyobj(b, kv);
-                                emit_pyobj_key_view(b, &py)
-                            }
-                            _ => bail("dict key type"),
-                        }
-                    };
-                    let c = b.nx();
-                    b.line(format!(
-                        "  %\"{}\" = call i1 @\"rawdict_str_has\"(i8* {}, i8* {})",
-                        c, l, karg));
-                    if e.head() == "not in" {
-                        let x = b.nx();
-                        b.line(format!("  %\"{}\" = xor i1 %\"{}\", -1", x, c));
-                        return Typed::Bool(format!("%\"{}\"", x));
-                    }
-                    return Typed::Bool(format!("%\"{}\"", c));
-                }
-            }
-            let d = match dv {
-                Typed::Inst(r) | Typed::Str(r) => r,
-                _ => bail("membership container"),
-            };
-            let kv = eval_expr(b, &e.get(1), slot_i, slot_f, fslots);
-            let k = to_raw(b, kv);
-            let c = b.nx();
-            b.line(format!(
-                "  %\"{}\" = call i1 @\"rawdict_str_has\"(i8* {}, i8* {})", c, d, k));
+            let c = emit_membership(b, e, iv, dv);
             if e.head() == "not in" {
                 let x = b.nx();
-                b.line(format!("  %\"{}\" = xor i1 %\"{}\", -1", x, c));
+                b.line(format!("  %\"{}\" = xor i1 {}, -1", x, c));
                 return Typed::Bool(format!("%\"{}\"", x));
             }
-            Typed::Bool(format!("%\"{}\"", c))
+            Typed::Bool(c)
         }
         "+" if is_str_expr(&e.get(1)) || is_str_expr(&e.get(2)) => {
             // str concat: eval both sides (pystr domain), to_rawstr each

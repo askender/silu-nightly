@@ -4,29 +4,23 @@
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
 > **换客户端第一站 = §四 顶部（2026-12-09，夜间第 4 轮交接快照）**：
-> 已全部推 `nightly main`（17 笔连续代码提交 `4af99fe..wave5-multi-assign`；`ir` 37/37×2、
+> 已全部推 `nightly main`（18 笔连续代码提交 `4af99fe..wave4-eval-order`；`ir` 37/37×2、
 > `ll` 36/36×2、前缀快照 `const_prefix.ll` 506,376 B / `tagged_prefix.ll` 8,881 B、探针电池
-> 445×6=2,670 格零发现，37 `parity` / 7 `panicmsg` 基线）：
+> 445×6=2,670 格零发现，37 `parity` / 7 `panicmsg` 基线；**零遗留活动工作树**）：
 > - 第 1–3 波（12 笔，`4af99fe..1d1f32f`）：定值分析与晚绑定检查（typed / Rust 神谕 /
 >   ir2c / wasm）、`ir_to_source` 全 IR 标签、ir2c 静态布尔与 `match_as` 捕获/守卫、Rust
 >   返回/装箱 ABI、`_bind_checks` 6 边界与 4 个语句遍历器、解释器 5 项 CPython 对齐、
 >   `typed_expr`/`typed_call`/`typed_match` 8 项、`unbox_*` 标签校验 + `pyobj_iter_keys`
 >   + NaN 真值 + `dict.items()` tag-9 元组、`typed_codegen` 5 项、`for`/推导式解包校验双实现。
-> - 第 4–5 波已落地（5 笔，`bf9637f..HEAD`）：`test_repr_equivalence` 接入 `ensure_siluc()`
+> - 第 4–5 波已落地（6 笔，`bf9637f..HEAD`）：`test_repr_equivalence` 接入 `ensure_siluc()`
 >   并扩至 15 组（`bf9637f`）；`(-1.0) ** 0.5` 负底数守卫 + 类型化字典字面量/`setdefault`
 >   键先于值双实现（`9ab7354`）；零语料差 7 项（`1bb92db`）；`silu/silu_ir_to_llvm.py`
 >   7 处非入口 `alloca` 提升 + `if_expr` PHI + 隔离 `main` 局部槽（`8b97865`）；
->   `multi_assign` 单次求值/别名/右值先于目标 + 清理重复 `import` 死分支（本提交）。
+>   `multi_assign` 单次求值/别名/右值先于目标 + 清理重复 `import` 死分支（`10d8200`）；
+>   双实现 `a in b` 顺序 + 跨类型 `in` + 计数惯用法纯操作数守卫 + `obj[idx] = val` 顺序（本提交）。
 >
-> **活动工作树（compact 后先 `git worktree list` 与核对各树状态再合入）**：
-> 1. `/Users/askender/aix1/silu-wt/wave4-eval-order`（分支 `wave4-eval-order`，基于 `1d1f32f`）：
->    双实现 `a in b` 求值顺序 + 跨类型 `in` + 计数惯用法守卫 + `obj()[idx()] = val()` 顺序
->    （`silu/typed_codegen.py:10116-10164,14738-14872` + `silu-conv.rs:1708-1833,3732-3910,8726-8862`
->    + `tests/test_wave4_eval_order.py`）。后台子代理推进中——compact 后先查工作树 `git status`/
->    `git diff`，复核并 rebase 到最新 `main`、跑门禁后落地。
->
-> **仍开着的线索（按价值排序，均已探针实证，排入第 5 波接续）**：
-> ① **Rust 神谕 3 处违反硬约束 3 的坏 IR**（待 `wave4-eval-order` 落地后开树，避免 `:3769` 冲突）：
+> **仍开着的线索（按价值排序，均已探针实证，第 5 波可直接并行开两棵互不冲突工作树）**：
+> ① **Rust 神谕 3 处违反硬约束 3 的坏 IR**（仅改 `reference/rust/src/bin/silu-conv.rs` + `tools/probe_battery_baseline.json`）：
 >   - B1（`silu-conv.rs:5459-5463`）：`for i in xs:` 复用已类型化局部 `i = 0` 发重名 `%"i" = alloca`
 >     → 复用 `:5482-5488` 类型化槽检查响亮 bail（或镜像 `siluc1` 降动态）。
 >   - B2（`silu-conv.rs:4789-4847`）：`case P(n=7):` 非捕获关键字/位置子模式发 `store ... @""`
@@ -37,7 +31,7 @@
 >   - 附注：`tools/probe_battery_baseline.json:2184` 的 `typed_list_index_miss_panics` 注记称 rs
 >     发 `substring not found` 已过时（实测 rs 已发 `list.index(x): x not in list`，仅剩 ir2c
 >     与 `.ll` 文案差异），顺带更新注记。
-> ② **typed 平面两项第 5 波结构根因**（待 `wave4-eval-order` 落地后开树，避免 `:14771`/`:14853` 冲突）：
+> ② **typed 平面两项第 5 波结构根因**（仅改 `silu/typed_codegen.py` + `silu/typed_call.py`）：
 >   - **`_convert_node_to_kind` 全仓 14 处调用点 Json 字面量双求值**：所有调用点先
 >     `self._convert_node(node)` 再在 `kind == JSON` 对 `list`/`dict` 字面量丢弃重求值
 >     （`j: Json = [f()]`、`d: dict[str, Json] = {"a": [f()]}`、`xs: list[Json] = [[f()]]`、
@@ -1772,6 +1766,18 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **成员检测顺序/跨类型 `in`、计数惯用法守卫与下标赋值顺序（2026-12-09，
+  夜间第 4 轮；优先级 A 根治，双实现同提交，36/36 语料 `.ll` 三转换器逐字节
+  一致）**：①`_typed_contains` 与 Rust `emit_membership` 改为先元素后容器
+  （保留 `dict[str, ...]` 切片键零拷贝视图），跨类型 `in` 对 `F64 -> int` 域
+  先验有限 + `[-2^63, 2^63)` + `sitofp(fptosi(x)) == x`、`OBJ` 先判空再查标签、
+  不匹配静态种类直出 `const i1 0`、`RAWSTR` 容器保持 CPython `TypeError`；
+  ②计数惯用法融合（`_is_counting_idiom`/`_pure_assign_operand` 及 Rust 镜像）
+  限定 `I64`/`F64` 算术运算、无 kwargs、裸名目标与纯操作数（`wordcount.si` /
+  `knucleotide.si` 0 字节变化）；③`_conv_subscript_assign` 与 Rust
+  `conv_subscript_assign` 全臂改为 `val -> obj -> idx`，`list[str]`/`dict[str,str]`
+  在求键前急拷 `RAWSTR` 防中途修改致 UAF。新增 208 项 `tests/test_wave4_eval_order.py`
+  （含真 ASan 与 `siluc1`/`silu-conv` 逐字节对拍），探针电池 445×6 零新分歧。
 - [x] **链式赋值（`multi_assign`）单次求值、容器/实例别名与右值先于目标顺序
   （2026-12-09，夜间第 4 轮；优先级 A 根治，36/36 语料 `.ll` 逐字节不变）**：
   ①`silu/typed_codegen.py` 重写 `multi_assign` 处理，先将共享右值单次求值到

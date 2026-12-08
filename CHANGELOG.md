@@ -5,6 +5,31 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Fixed membership evaluation order, cross-type membership soundness,
+counting-idiom fusion guards, and subscript-assignment evaluation order
+across `silu/typed_codegen.py` and `reference/rust/src/bin/silu-conv.rs`
+(keeping all 36 corpus `.ll` files byte-identical across Python,
+self-hosted `siluc1`, and Rust `silu-conv`, with `wordcount.si` and
+`knucleotide.si` 0 bytes changed):
+- `_typed_contains` and Rust `emit_membership`: evaluate item before
+  container (preserving bounded str-slice views on str-keyed rawdict
+  names); handle cross-type membership soundly across `list[int]`,
+  `list[float]`, `list[str]`, `dict[int, ...]`, `dict[str, ...]`, and
+  dynamic `object` items (`F64` into int domains checks finite +
+  `[-2^63, 2^63)` + `sitofp(fptosi(x)) == x`, `OBJ` checks null +
+  PyObject tag, mismatched static kinds emit `const i1 0`, `RAWSTR`
+  containers keep CPython `TypeError`).
+- Counting-idiom fusion (`_is_counting_idiom`, `_pure_assign_operand`
+  and Rust mirror): restrict `rawdict_*_entry` fusion to `I64`/`F64`
+  value kinds, valid arithmetic ops, no kwargs, plain-name targets, and
+  pure operands (preserving `dna[i:i+k]` slice keys).
+- Subscript assignment (`_conv_subscript_assign` and Rust
+  `conv_subscript_assign`): evaluate `val -> obj -> idx` across all
+  typed and dynamic arms, eagerly copying `RAWSTR` values before key
+  evaluation so mid-assignment mutations cannot cause use-after-free.
+- Added 208 tests (including real ASan and `siluc1` vs `silu-conv`
+  byte parity) in `tests/test_wave4_eval_order.py`.
+
 Fixed chained assignment (`multi_assign`) semantics in `silu/typed_codegen.py`
 and `silu/ir_interpreter.py` (keeping all 36 corpus `.ll` files
 byte-identical):
