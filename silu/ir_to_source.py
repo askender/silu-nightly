@@ -46,6 +46,14 @@ class IRToSourceConverter:
                 return self._convert_import(ir_node, indent_level)
             elif node_type == "from_import":
                 return self._convert_from_import(ir_node, indent_level)
+            elif node_type == "c_extern":
+                return self._convert_c_extern(ir_node, indent_level)
+            elif node_type == "delete":
+                return self._convert_delete(ir_node, indent_level)
+            elif node_type == "assert":
+                return self._convert_assert(ir_node, indent_level)
+            elif node_type == "funcref":
+                return str(ir_node[1])
             elif node_type == "raise":
                 return self._convert_raise(ir_node, indent_level)
             elif node_type == "match":
@@ -78,12 +86,6 @@ class IRToSourceConverter:
                 return self._convert_func_def(ir_node, indent_level)
             elif node_type == "c_for":
                 return self._convert_c_for(ir_node, indent_level)
-            elif node_type == "aug_assign":
-                return self._convert_aug_assign(ir_node, indent_level)
-            elif node_type == "attribute_aug_assign":
-                return self._convert_attribute_aug_assign(
-                    ir_node, indent_level
-                )
             elif node_type in ["p++", "p--", "++", "--"]:
                 return self._convert_increment_decrement(ir_node, indent_level)
             elif node_type == "return":
@@ -116,21 +118,46 @@ class IRToSourceConverter:
                 return self._get_indent(indent_level) + "break"
             elif node_type == "continue":
                 return self._get_indent(indent_level) + "continue"
-            elif node_type in ["==", "!=", "<", ">", "<=", ">="]:
+            elif node_type in (
+                "==",
+                "!=",
+                "<",
+                ">",
+                "<=",
+                ">=",
+                "is",
+                "is not",
+                "in",
+                "not in",
+            ):
                 return self._convert_comparison(ir_node)
-            elif node_type in ["and", "or"]:
+            elif node_type in ("and", "or"):
                 return self._convert_bool_op(ir_node)
-            elif node_type == "not":
+            elif node_type in ("not", "~"):
                 return self._convert_unary_op(ir_node)
-            elif node_type in ["+", "-", "*", "/", "//", "%", "**"]:
+            elif node_type in (
+                "+",
+                "-",
+                "*",
+                "/",
+                "//",
+                "%",
+                "**",
+                "|",
+                "&",
+                "^",
+                "<<",
+                ">>",
+            ):
                 # Check if it's unary or binary operation
                 if len(ir_node) == 2:
                     return self._convert_unary_op(ir_node)
                 else:
                     return self._convert_binary_op(ir_node)
             else:
-                # Try to handle as generic expression
-                return self._convert_expression(ir_node)
+                raise ValueError(
+                    f"ir_to_source: unsupported IR tag: {node_type!r}"
+                )
         elif isinstance(ir_node, str):
             # Handle string values - for standalone strings, check if identifier
             if ir_node.isidentifier():
@@ -170,11 +197,8 @@ class IRToSourceConverter:
                 self._pending_line = None
             before = getattr(self, "_out_line", 0)
             text = self.convert_to_source(stmt, indent_level)
-            # bare expression statements (name/const/binop/call) carry
-            # no leading indent at level 0 - add it positionally
-            if stmt[0] in ("name", "const", "call") and not text.startswith(
-                (" ", "\t")
-            ):
+            # bare expression statements carry no leading indent - add it
+            if indent and text and not text.startswith(indent):
                 text = indent + text
             if getattr(self, "_out_line", 0) == before:
                 # simple statement: no nested renderer advanced the
@@ -187,6 +211,14 @@ class IRToSourceConverter:
                 # produced (headers included) - emit without recount
                 lines.append(text)
         return lines
+
+    def _render_body(self, stmts, indent_level: int):
+        """Render a block body; emit indented pass if no statements remain."""
+        body_lines = self._render_stmts(stmts, indent_level)
+        if not body_lines:
+            body_lines = [self._get_indent(indent_level) + "pass"]
+            self._out_line = getattr(self, "_out_line", 0) + 1
+        return body_lines
 
     def _align_to(self, lines, target_line):
         """Blank-fill so the NEXT emitted line lands on target_line."""
@@ -250,13 +282,18 @@ class IRToSourceConverter:
         value_str = self.convert_to_source(value)
         return f"{indent}{obj_str}.{attr} {op} {value_str}"
 
+    def _format_unpack_targets(self, targets) -> str:
+        """Format tuple unpack targets, preserving trailing comma for 1-tuples."""
+        strs = [str(t) for t in targets]
+        if len(strs) == 1:
+            return f"{strs[0]},"
+        return ", ".join(strs)
+
     def _convert_tuple_assign(self, ir_node: Tuple, indent_level: int) -> str:
         """Convert tuple assignment IR to source code."""
         _, targets, value = ir_node
         indent = self._get_indent(indent_level)
-        # Convert targets tuple to comma-separated string
-        targets_str = ", ".join(targets)
-        # Convert value to source code
+        targets_str = self._format_unpack_targets(targets)
         value_str = self._convert_value_in_context(value, "value")
         return f"{indent}{targets_str} = {value_str}"
 
@@ -264,18 +301,39 @@ class IRToSourceConverter:
         """Convert multiple assignment IR to source code."""
         _, assignments = ir_node
 
-        # Extract the value from the first assignment
         first_assign = assignments[0]
-        _, _, value, _ = first_assign  # (assign, target, value, type_info)
-        value_str = self.convert_to_source(value)
+        if first_assign[0] == "assign":
+            value = first_assign[2]
+        elif first_assign[0] == "subscript_assign":
+            value = first_assign[3]
+        elif first_assign[0] == "tuple_assign":
+            value = first_assign[2]
+        else:
+            raise ValueError(
+                f"ir_to_source: unsupported multi_assign element: {first_assign[0]!r}"
+            )
+        value_str = self._convert_value_in_context(value, "value")
 
-        # Extract all target names
         targets = []
         for assign in assignments:
-            _, target, _, _ = assign
-            targets.append(target)
+            kind = assign[0]
+            if kind == "assign":
+                target = assign[1]
+                if isinstance(target, (tuple, list)):
+                    targets.append(self.convert_to_source(target))
+                else:
+                    targets.append(str(target))
+            elif kind == "subscript_assign":
+                obj_str = self._convert_identifier_or_value(assign[1])
+                key_str = self._convert_value_in_context(assign[2], "value")
+                targets.append(f"{obj_str}[{key_str}]")
+            elif kind == "tuple_assign":
+                targets.append(self._format_unpack_targets(assign[1]))
+            else:
+                raise ValueError(
+                    f"ir_to_source: unsupported multi_assign element: {kind!r}"
+                )
 
-        # Create the multiple assignment string: a = b = c = value
         targets_str = " = ".join(targets)
         indent = self._get_indent(indent_level)
 
@@ -293,16 +351,18 @@ class IRToSourceConverter:
         lines.append(f"{indent}if {condition_str}:")
         self._out_line = getattr(self, "_out_line", 0) + 1
 
-        lines.extend(self._render_stmts(body, indent_level + 1))
+        lines.extend(self._render_body(body, indent_level + 1))
 
         self._render_tail(orelse, indent_level, lines)
 
         return "\n".join(lines)
 
-    def _render_tail(self, orelse, indent_level: int, lines):
+    def _render_tail(
+        self, orelse, indent_level: int, lines, allow_elif: bool = True
+    ):
         """Render an if/for orelse: [line, if...] with a single nested
-        if is an elif chain (one physical line per arm, so the IR line
-        markers round-trip exactly); anything else is a plain else."""
+        if is an elif chain when allow_elif is True; anything else is a
+        plain else."""
         if not orelse:
             return
         first_line = None
@@ -319,7 +379,8 @@ class IRToSourceConverter:
         ]
         indent = self._get_indent(indent_level)
         if (
-            len(stmts) == 1
+            allow_elif
+            and len(stmts) == 1
             and isinstance(stmts[0], (tuple, list))
             and stmts[0][0] == "if"
         ):
@@ -332,7 +393,7 @@ class IRToSourceConverter:
             self._align_to(lines, first_line - 1)
         lines.append(f"{indent}else:")
         self._out_line = getattr(self, "_out_line", 0) + 1
-        lines.extend(self._render_stmts(orelse, indent_level + 1))
+        lines.extend(self._render_body(orelse, indent_level + 1))
 
     def _render_if_like(self, keyword, ir_node, indent_level: int, lines):
         """One if/elif header + body + (recursive) tail."""
@@ -341,7 +402,7 @@ class IRToSourceConverter:
         condition_str = self.convert_to_source(condition)
         lines.append(f"{indent}{keyword} {condition_str}:")
         self._out_line = getattr(self, "_out_line", 0) + 1
-        lines.extend(self._render_stmts(body, indent_level + 1))
+        lines.extend(self._render_body(body, indent_level + 1))
         self._render_tail(orelse, indent_level, lines)
 
     def _convert_while(self, ir_node: Tuple, indent_level: int) -> str:
@@ -354,7 +415,7 @@ class IRToSourceConverter:
         lines.append(f"{indent}while {condition_str}:")
         self._out_line = getattr(self, "_out_line", 0) + 1
 
-        lines.extend(self._render_stmts(body, indent_level + 1))
+        lines.extend(self._render_body(body, indent_level + 1))
 
         return "\n".join(lines)
 
@@ -371,7 +432,7 @@ class IRToSourceConverter:
             and target
             and target[0] == "tuple_unpack"
         ):
-            target_str = ", ".join(str(n) for n in target[1])
+            target_str = self._format_unpack_targets(target[1])
         else:
             target_str = self.convert_to_source(target)
         iter_str = self._convert_identifier_or_value(iter_val)
@@ -379,20 +440,20 @@ class IRToSourceConverter:
         lines.append(f"{indent}for {target_str} in {iter_str}:")
         self._out_line = getattr(self, "_out_line", 0) + 1
 
-        lines.extend(self._render_stmts(body, indent_level + 1))
+        lines.extend(self._render_body(body, indent_level + 1))
 
-        self._render_tail(orelse, indent_level, lines)
+        self._render_tail(orelse, indent_level, lines, allow_elif=False)
 
         return "\n".join(lines)
 
     def _convert_func_def(self, ir_node: Tuple, indent_level: int) -> str:
         """Convert function definition IR to source code."""
-        # Handle both Silu format (4 elements) and C format (5-6 elements)
+        # Handle both Silu format (4 elements) and C format (5-7 elements)
         if len(ir_node) == 4:
             # Silu format: ("func_def", name, args, body)
             _, name, args, body = ir_node
         elif len(ir_node) >= 5:
-            # C format: ("func_def", name, args, body, param_types, [return_type])
+            # C format: ("func_def", name, args, body, param_types, [return_type], ["export"])
             _, name, args, body = ir_node[:4]
         else:
             raise ValueError(
@@ -414,21 +475,24 @@ class IRToSourceConverter:
         if ret_anno is not None:
             suffix = f" -> {self._annotation_str(ret_anno)}"
         indent = self._get_indent(indent_level)
+        if len(ir_node) > 6 and ir_node[6] == "export":
+            lines.append(f"{indent}@export")
+            self._out_line = getattr(self, "_out_line", 0) + 1
         lines.append(f"{indent}def {name}({args_str}){suffix}:")
         self._out_line = getattr(self, "_out_line", 0) + 1
 
-        lines.extend(self._render_stmts(body, indent_level + 1))
+        lines.extend(self._render_body(body, indent_level + 1))
 
         return "\n".join(lines)
 
     def _annotation_str(self, ann) -> str:
         if ann is None:
             return ""
-        if isinstance(ann, (tuple, list)):
+        if isinstance(ann, (tuple, list)) and ann:
             if ann[0] == "name":
                 return str(ann[1])
-            if ann[0] == "const" and len(ann) > 1 and ann[1] is None:
-                return "None"
+            if ann[0] == "const" and len(ann) > 1:
+                return self._convert_literal(ann[1])
             if ann[0] == "subscript" and len(ann) >= 3:
                 base = self._annotation_str(ann[1])
                 inner = ann[2]
@@ -439,6 +503,9 @@ class IRToSourceConverter:
                 else:
                     items = self._annotation_str(inner)
                 return f"{base}[{items}]"
+            if ann[0] == "attribute" and len(ann) >= 3:
+                return f"{self._annotation_str(ann[1])}.{ann[2]}"
+            return self.convert_to_source(ann)
         return str(ann)
 
     def _convert_ann_assign(self, ir_node: Tuple, indent_level: int) -> str:
@@ -479,13 +546,38 @@ class IRToSourceConverter:
         return f"{indent}import {', '.join(parts)}"
 
     def _convert_from_import(self, ir_node: Tuple, indent_level: int) -> str:
-        _, module, names, _level = ir_node
+        _, module, names, level = ir_node
         indent = self._get_indent(indent_level)
+        dots = "." * (level or 0)
+        mod_str = f"{dots}{module or ''}"
         parts = []
         for item in names:
             n, asname = item if isinstance(item, (tuple, list)) else (item, None)
             parts.append(str(n) if asname is None else f"{n} as {asname}")
-        return f"{indent}from {module} import {', '.join(parts)}"
+        return f"{indent}from {mod_str} import {', '.join(parts)}"
+
+    def _convert_c_extern(self, ir_node: Tuple, indent_level: int) -> str:
+        _, names = ir_node
+        indent = self._get_indent(indent_level)
+        parts = []
+        for orig, local in names:
+            parts.append(str(orig) if local == orig else f"{orig} as {local}")
+        return f"{indent}from c import {', '.join(parts)}"
+
+    def _convert_delete(self, ir_node: Tuple, indent_level: int) -> str:
+        _, obj, key = ir_node
+        indent = self._get_indent(indent_level)
+        obj_str = self._parenthesize_for_postfix(obj)
+        key_str = self._convert_value_in_context(key, "value")
+        return f"{indent}del {obj_str}[{key_str}]"
+
+    def _convert_assert(self, ir_node: Tuple, indent_level: int) -> str:
+        _, test, msg = ir_node
+        indent = self._get_indent(indent_level)
+        test_str = self.convert_to_source(test)
+        if msg is None:
+            return f"{indent}assert {test_str}"
+        return f"{indent}assert {test_str}, {self.convert_to_source(msg)}"
 
     def _convert_raise(self, ir_node: Tuple, indent_level: int) -> str:
         _, exc = ir_node if len(ir_node) > 1 else (ir_node[0], None)
@@ -519,7 +611,7 @@ class IRToSourceConverter:
             else:
                 lines.append(f"{indent}    case {pat_str}:")
             self._out_line = getattr(self, "_out_line", 0) + 1
-            lines.extend(self._render_stmts(body, indent_level + 2))
+            lines.extend(self._render_body(body, indent_level + 2))
         return "\n".join(lines)
 
     def _pattern_str(self, pattern) -> str:
@@ -527,6 +619,8 @@ class IRToSourceConverter:
             kind = pattern[0]
             if kind == "match_value":
                 return self.convert_to_source(pattern[1])
+            if kind == "match_singleton":
+                return self._convert_literal(pattern[1])
             if kind == "match_as":
                 inner, name = pattern[1], pattern[2]
                 if inner is None and name is None:
@@ -537,6 +631,23 @@ class IRToSourceConverter:
                 return base if name is None else f"{base} as {name}"
             if kind == "match_or":
                 return " | ".join(self._pattern_str(p) for p in pattern[1])
+            if kind == "match_sequence":
+                return (
+                    "["
+                    + ", ".join(self._pattern_str(p) for p in pattern[1])
+                    + "]"
+                )
+            if kind == "match_mapping":
+                keys, pats, rest = pattern[1], pattern[2], pattern[3]
+                parts = [
+                    f"{self.convert_to_source(k)}: {self._pattern_str(p)}"
+                    for k, p in zip(keys, pats)
+                ]
+                if rest is not None:
+                    parts.append(f"**{rest}")
+                return "{" + ", ".join(parts) + "}"
+            if kind == "match_star":
+                return f"*{pattern[1] if pattern[1] is not None else '_'}"
             if kind == "match_class":
                 cls = self.convert_to_source(pattern[1])
                 parts = [self._pattern_str(p) for p in (pattern[2] or [])]
@@ -545,52 +656,51 @@ class IRToSourceConverter:
                 return f"{cls}({', '.join(parts)})"
         return str(pattern)
 
-    def _convert_dict_comp(self, ir_node: Tuple) -> str:
-        _, (key_node, value_node), generators = ir_node
+    def _comp_target_str(self, target) -> str:
+        if isinstance(target, str):
+            return target
+        if isinstance(target, (tuple, list)) and target:
+            if target[0] == "name":
+                return str(target[1])
+            if target[0] in ("tuple", "tuple_unpack"):
+                elts = [self._comp_target_str(e) for e in target[1]]
+                if len(elts) == 1:
+                    return f"{elts[0]},"
+                return ", ".join(elts)
+        return self.convert_to_source(target)
+
+    def _comp_generators_str(self, generators) -> str:
         parts = []
         for gen in generators:
             target, iter_val, conds = gen[0], gen[1], gen[2]
-            target_str = (
-                target[1] if isinstance(target, (tuple, list)) else str(target)
-            )
+            target_str = self._comp_target_str(target)
             bit = f"for {target_str} in {self.convert_to_source(iter_val)}"
             for cond in conds or ():
                 bit += f" if {self.convert_to_source(cond)}"
             parts.append(bit)
+        return " ".join(parts)
+
+    def _convert_dict_comp(self, ir_node: Tuple) -> str:
+        _, (key_node, value_node), generators = ir_node
         return (
             f"{{{self.convert_to_source(key_node)}: "
-            f"{self.convert_to_source(value_node)} {' '.join(parts)}}}"
+            f"{self.convert_to_source(value_node)} "
+            f"{self._comp_generators_str(generators)}}}"
         )
 
     def _convert_set_comp(self, ir_node: Tuple) -> str:
         _, elt, generators = ir_node
-        parts = []
-        for gen in generators:
-            target, iter_val, conds = gen[0], gen[1], gen[2]
-            target_str = (
-                target[1] if isinstance(target, (tuple, list)) else str(target)
-            )
-            bit = f"for {target_str} in {self.convert_to_source(iter_val)}"
-            for cond in conds or ():
-                bit += f" if {self.convert_to_source(cond)}"
-            parts.append(bit)
         return (
-            f"{{{self.convert_to_source(elt)} {' '.join(parts)}}}"
+            f"{{{self.convert_to_source(elt)} "
+            f"{self._comp_generators_str(generators)}}}"
         )
 
     def _convert_list_comp(self, ir_node: Tuple) -> str:
         _, elt, generators = ir_node
-        parts = []
-        for gen in generators:
-            target, iter_val, conds = gen[0], gen[1], gen[2]
-            target_str = (
-                target[1] if isinstance(target, (tuple, list)) else str(target)
-            )
-            bit = f"for {target_str} in {self.convert_to_source(iter_val)}"
-            for cond in conds or ():
-                bit += f" if {self.convert_to_source(cond)}"
-            parts.append(bit)
-        return f"[{self.convert_to_source(elt)} {' '.join(parts)}]"
+        return (
+            f"[{self.convert_to_source(elt)} "
+            f"{self._comp_generators_str(generators)}]"
+        )
 
     def _convert_class_def(self, ir_node: Tuple, indent_level: int) -> str:
         """Convert class definition IR to source code."""
@@ -603,17 +713,13 @@ class IRToSourceConverter:
         bases_str = ""
         if bases:
             bases_str = (
-                "(" + ", ".join(self._convert_expression(base) for base in bases) + ")"
+                "(" + ", ".join(self.convert_to_source(base) for base in bases) + ")"
             )
 
         lines.append(f"{indent}class {name}{bases_str}:")
         self._out_line = getattr(self, "_out_line", 0) + 1
 
-        if body:
-            lines.extend(self._render_stmts(body, indent_level + 1))
-        else:
-            # Empty class needs a pass statement
-            lines.append(f"{indent}    pass")
+        lines.extend(self._render_body(body, indent_level + 1))
 
         return "\n".join(lines)
 
@@ -671,7 +777,7 @@ class IRToSourceConverter:
     def _convert_call(self, ir_node: Tuple, indent_level: int = 0) -> str:
         """Convert function call IR to source code."""
         _, func, args, keywords = ir_node
-        func_str = self._convert_identifier_or_value(func)
+        func_str = self._parenthesize_for_postfix(func)
 
         arg_strs = []
         for arg in args:
@@ -696,15 +802,16 @@ class IRToSourceConverter:
         _, args, body = ir_node
 
         # Convert arguments
-        if isinstance(args, tuple):
+        if isinstance(args, (tuple, list)):
             args_str = ", ".join(args)
         else:
             args_str = str(args)
 
         # Convert body expression
         body_str = self.convert_to_source(body)
-
-        return f"lambda {args_str}: {body_str}"
+        if args_str:
+            return f"lambda {args_str}: {body_str}"
+        return f"lambda: {body_str}"
 
     def _convert_if_expr(self, ir_node: Tuple) -> str:
         """Convert if expression (ternary operator) IR to source code."""
@@ -713,6 +820,16 @@ class IRToSourceConverter:
         condition_str = self.convert_to_source(condition)
         true_str = self.convert_to_source(true_val)
         false_str = self.convert_to_source(false_val)
+
+        cond_prec = self._node_prec(condition)
+        if cond_prec is not None and cond_prec <= 1:
+            condition_str = f"({condition_str})"
+        true_prec = self._node_prec(true_val)
+        if true_prec is not None and true_prec <= 1:
+            true_str = f"({true_str})"
+        false_prec = self._node_prec(false_val)
+        if false_prec is not None and false_prec < 1:
+            false_str = f"({false_str})"
 
         return f"{true_str} if {condition_str} else {false_str}"
 
@@ -752,16 +869,33 @@ class IRToSourceConverter:
         ]
         return f"{{{', '.join(element_strs)}}}"
 
+    def _parenthesize_for_postfix(self, node: Any, is_attr: bool = False) -> str:
+        """Render an expression as the receiver of .attr / [idx] / (...)."""
+        s = self._convert_identifier_or_value(node)
+        prec = self._node_prec(node)
+        if prec is not None and prec < 14:
+            return f"({s})"
+        if (
+            is_attr
+            and isinstance(node, tuple)
+            and len(node) == 2
+            and node[0] == "const"
+            and isinstance(node[1], int)
+            and not isinstance(node[1], bool)
+        ):
+            return f"({s})"
+        return s
+
     def _convert_attribute(self, ir_node: Tuple) -> str:
         """Convert attribute access IR to source code."""
         _, obj, attr = ir_node
-        obj_str = self._convert_identifier_or_value(obj)
+        obj_str = self._parenthesize_for_postfix(obj, is_attr=True)
         return f"{obj_str}.{attr}"
 
     def _convert_subscript(self, ir_node: Tuple) -> str:
         """Convert subscript IR to source code."""
         _, obj, index = ir_node
-        obj_str = self._convert_identifier_or_value(obj)
+        obj_str = self._parenthesize_for_postfix(obj)
         index_str = self._convert_identifier_or_value(index)
         return f"{obj_str}[{index_str}]"
 
@@ -794,16 +928,23 @@ class IRToSourceConverter:
         parts = []
 
         if comparisons:
-            # First comparison
             op, left, right = comparisons[0]
-            parts.append(self.convert_to_source(left))
+            left_str = self.convert_to_source(left)
+            if self._needs_parentheses(left, op, side="right"):
+                left_str = f"({left_str})"
+            right_str = self.convert_to_source(right)
+            if self._needs_parentheses(right, op, side="right"):
+                right_str = f"({right_str})"
+            parts.append(left_str)
             parts.append(f" {op} ")
-            parts.append(self.convert_to_source(right))
+            parts.append(right_str)
 
-            # Subsequent comparisons
-            for op, left, right in comparisons[1:]:
+            for op, _left, right in comparisons[1:]:
+                right_str = self.convert_to_source(right)
+                if self._needs_parentheses(right, op, side="right"):
+                    right_str = f"({right_str})"
                 parts.append(f" {op} ")
-                parts.append(self.convert_to_source(right))
+                parts.append(right_str)
 
         return "".join(parts)
 
@@ -826,6 +967,10 @@ class IRToSourceConverter:
         op, left, right = ir_node
         left_str = self._convert_identifier_or_value(left)
         right_str = self._convert_identifier_or_value(right)
+        if self._needs_parentheses(left, op, side="right"):
+            left_str = f"({left_str})"
+        if self._needs_parentheses(right, op, side="right"):
+            right_str = f"({right_str})"
         return f"{left_str} {op} {right_str}"
 
     def _convert_bool_op(self, ir_node: Tuple) -> str:
@@ -845,41 +990,15 @@ class IRToSourceConverter:
         op, operand = ir_node
         operand_str = self.convert_to_source(operand)
 
-        # For 'not' operator, add parentheses if operand is a boolean operation
-        # that has lower precedence than 'not'
-        if op == "not" and self._needs_parentheses(operand, op):
-            operand_str = f"({operand_str})"
-
-        if op == "-":
-            return f"-{operand_str}"
-        elif op == "+":
-            return f"+{operand_str}"
-        elif op == "not":
+        op_prec = self._node_prec(operand)
+        if op == "not":
+            if op_prec is not None and op_prec < self._PRECEDENCE["not"]:
+                operand_str = f"({operand_str})"
             return f"not {operand_str}"
-        else:
-            return f"{op}{operand_str}"
 
-    def _convert_expression(self, ir_node: Any) -> str:
-        """Generic expression converter for unknown node types."""
-        if isinstance(ir_node, tuple) and len(ir_node) >= 2:
-            # Try to handle as operation
-            op = ir_node[0]
-            operands = ir_node[1:]
-
-            if len(operands) == 1:
-                # Unary operation
-                return f"{op}({self.convert_to_source(operands[0])})"
-            elif len(operands) == 2:
-                # Binary operation
-                left_str = self.convert_to_source(operands[0])
-                right_str = self.convert_to_source(operands[1])
-                return f"{left_str} {op} {right_str}"
-            else:
-                # Multiple operands
-                operand_strs = [self.convert_to_source(op) for op in operands]
-                return f"{op}({', '.join(operand_strs)})"
-
-        return str(ir_node)
+        if op_prec is not None and op_prec < self._UNARY_PREC:
+            operand_str = f"({operand_str})"
+        return f"{op}{operand_str}"
 
     def _convert_literal(self, value: Any) -> str:
         """Convert literal values to source code."""
@@ -895,28 +1014,49 @@ class IRToSourceConverter:
 
     # Operator precedence (higher number = tighter binding)
     _PRECEDENCE = {
-        "or": 1,
-        "and": 2,
-        "not": 3,
-        "==": 4,
-        "!=": 4,
-        "<": 4,
-        ">": 4,
-        "<=": 4,
-        ">=": 4,
-        "is": 4,
-        "is not": 4,
-        "in": 4,
-        "not in": 4,
-        "+": 5,
-        "-": 5,
-        "*": 6,
-        "/": 6,
-        "//": 6,
-        "%": 6,
-        "**": 7,
+        "lambda": 0,
+        "if_expr": 1,
+        "or": 2,
+        "and": 3,
+        "not": 4,
+        "==": 5,
+        "!=": 5,
+        "<": 5,
+        ">": 5,
+        "<=": 5,
+        ">=": 5,
+        "is": 5,
+        "is not": 5,
+        "in": 5,
+        "not in": 5,
+        "chained_compare": 5,
+        "|": 6,
+        "^": 7,
+        "&": 8,
+        "<<": 9,
+        ">>": 9,
+        "+": 10,
+        "-": 10,
+        "*": 11,
+        "/": 11,
+        "//": 11,
+        "%": 11,
+        "**": 13,
+        "attribute": 14,
+        "subscript": 14,
+        "call": 14,
     }
+    _UNARY_PREC = 12
     _RIGHT_ASSOC = {"**"}
+
+    def _node_prec(self, node: Any):
+        """Return precedence of an IR node, or None for atomic nodes."""
+        if not isinstance(node, tuple) or len(node) < 1:
+            return None
+        op = node[0]
+        if op in ("+", "-", "~") and len(node) == 2:
+            return self._UNARY_PREC
+        return self._PRECEDENCE.get(op)
 
     def _needs_parentheses(
         self, operand: Any, parent_op: str, side: str = "right"
@@ -926,15 +1066,11 @@ class IRToSourceConverter:
         Left-associative operators: a same-precedence RIGHT operand
         changes the tree (a - (b + c) vs a - b + c, a / (b * c) vs
         a / b * c) so it is parenthesized; a same-precedence left
-        operand is not. ** is right-associative - the mirror image.
-        Unary (not/-) callers use the conservative right-side rule."""
-        if not isinstance(operand, tuple) or len(operand) < 1:
+        operand is not. ** is right-associative - the mirror image."""
+        operand_prec = self._node_prec(operand)
+        if operand_prec is None:
             return False
-        operand_op = operand[0]
-        if operand_op not in self._PRECEDENCE:
-            return False
-        parent_prec = self._PRECEDENCE.get(parent_op, 10)
-        operand_prec = self._PRECEDENCE[operand_op]
+        parent_prec = self._PRECEDENCE.get(parent_op, 14)
         if parent_op in self._RIGHT_ASSOC:
             if side == "left":
                 return operand_prec <= parent_prec

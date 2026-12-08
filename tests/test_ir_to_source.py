@@ -547,3 +547,156 @@ class TestComplexExamples:
         expected = "\n".join(expected_lines)
 
         assert result == expected
+
+
+class TestIRToSourceRoundTripAndEdgeCases:
+    """Regression tests for IR tags, precedence, indentation, and round-tripping."""
+
+    def _roundtrip(self, src: str):
+        import ast
+        from silu.ir_generator import SiluIRGenerator
+        from silu.nested_hoist import hoist_module
+
+        ir1 = hoist_module(SiluIRGenerator().visit(ast.parse(src)))
+        src2 = IRToSourceConverter().convert_to_source(ir1)
+        ir2 = hoist_module(SiluIRGenerator().visit(ast.parse(src2)))
+        return ir1, src2, ir2
+
+    def test_delete_assert_c_extern_funcref(self):
+        conv = IRToSourceConverter()
+        assert conv.convert_to_source(
+            ("delete", ("name", "xs"), ("const", 0)), 1
+        ) == "    del xs[0]"
+        assert conv.convert_to_source(
+            ("assert", ("name", "ok"), None), 1
+        ) == "    assert ok"
+        assert conv.convert_to_source(
+            ("assert", ("name", "ok"), ("const", "bad")), 1
+        ) == "    assert ok, 'bad'"
+        assert conv.convert_to_source(
+            ("c_extern", (("sqrt", "sqrt"), ("fabs", "c_fabs"))), 0
+        ) == "from c import sqrt, fabs as c_fabs"
+        assert conv.convert_to_source(("funcref", "outer__inner")) == "outer__inner"
+
+    def test_bitwise_and_comparison_ops_precedence(self):
+        src = (
+            "a = (x | y) & z\n"
+            "b = x | (y ^ z)\n"
+            "c = (x << 2) + 1\n"
+            "d = x << (y + 1)\n"
+            "f = -(x + y)\n"
+            "g = (-x) ** 2\n"
+            "h = (x is None) == (y not in xs)\n"
+            "i = (a + b).x\n"
+            "j = (a if c else d)[0]\n"
+            "k = (lambda x: x + 1)(5)\n"
+        )
+        ir1, _src2, ir2 = self._roundtrip(src)
+        assert ir1 == ir2
+        conv = IRToSourceConverter()
+        assert (
+            conv.convert_to_source(("~", ("+", ("name", "x"), ("const", 1))))
+            == "~(x + 1)"
+        )
+
+    def test_export_func_and_annotations(self):
+        src = (
+            "@export\n"
+            "def add(x: int | None, y: 'Foo') -> int:\n"
+            "    return 1\n"
+        )
+        ir1, src2, ir2 = self._roundtrip(src)
+        assert "@export\n" in src2
+
+        def strip_lines(n):
+            if isinstance(n, tuple):
+                if n and n[0] == "line":
+                    return None
+                return tuple(
+                    x for x in (strip_lines(e) for e in n) if x is not None
+                )
+            return n
+
+        assert strip_lines(ir1) == strip_lines(ir2)
+
+    def test_comp_tuple_targets_and_single_unpack(self):
+        src = (
+            "xs = [a + b for a, b in pairs]\n"
+            "ds = {k: v for k, v in items}\n"
+            "ss = {a for a, b in pairs}\n"
+            "x, = xs\n"
+            "for y, in rows:\n"
+            "    pass\n"
+        )
+        ir1, _src2, ir2 = self._roundtrip(src)
+        assert ir1 == ir2
+
+    def test_multi_assign_complex_targets(self):
+        src = "a = xs[0] = b, c = val\n"
+        ir1, _src2, ir2 = self._roundtrip(src)
+        assert ir1 == ir2
+
+    def test_relative_from_import(self):
+        conv = IRToSourceConverter()
+        assert conv.convert_to_source(
+            ("from_import", None, (("foo", None),), 1), 0
+        ) == "from . import foo"
+        assert conv.convert_to_source(
+            ("from_import", "pkg", (("bar", "b"),), 2), 0
+        ) == "from ..pkg import bar as b"
+
+    def test_for_else_does_not_emit_elif(self):
+        src = (
+            "for x in xs:\n"
+            "    pass\n"
+            "else:\n"
+            "    if y:\n"
+            "        pass\n"
+        )
+        ir1, src2, ir2 = self._roundtrip(src)
+        assert "elif" not in src2
+        assert ir1 == ir2
+
+    def test_empty_hoisted_blocks_emit_pass(self):
+        conv = IRToSourceConverter()
+        for ir in [
+            ("if", ("name", "x"), (("line", 2),), ()),
+            ("while", ("name", "x"), (("line", 2),)),
+            ("for", "x", ("name", "xs"), (("line", 2),), ()),
+            ("func_def", "f", (), (("line", 2),), (), None),
+            (
+                "match",
+                ("name", "x"),
+                (("match_case", ("match_as", None, None), None, ()),),
+            ),
+        ]:
+            src = conv.convert_to_source(ir)
+            assert "pass" in src
+
+    def test_bare_expr_stmts_indented(self):
+        src = (
+            "def f(x):\n"
+            "    x + 1\n"
+            "    x[0]\n"
+            "    [i for i in x]\n"
+        )
+        ir1, _src2, ir2 = self._roundtrip(src)
+        assert ir1 == ir2
+
+    def test_match_patterns(self):
+        src = (
+            "match x:\n"
+            "    case True:\n"
+            "        pass\n"
+            "    case [a, *rest]:\n"
+            "        pass\n"
+            "    case {'k': v, **more}:\n"
+            "        pass\n"
+        )
+        ir1, _src2, ir2 = self._roundtrip(src)
+        assert ir1 == ir2
+
+    def test_unknown_ir_tag_raises(self):
+        conv = IRToSourceConverter()
+        with pytest.raises(ValueError, match="unsupported IR tag"):
+            conv.convert_to_source(("bogus_tag", 1, 2))

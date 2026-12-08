@@ -32,8 +32,7 @@
 > ⑥ **用户裁决**：None 作动态操作数的空指针入口检查；set 打印/迭代顺序；
 >   版本重钉与 tag。
 > ⑦ **其它**：AST 解释器跑转换器对深嵌套递归超限；Silu 对 def/class 静态提升
->   ——先调用后定义能跑，CPython 抛 NameError（语言差异）。`ir_to_source`
->   尚未处理 `delete` 语句（`del xs[i]` 还原成无缩进语法错）。
+>   ——先调用后定义能跑，CPython 抛 NameError（语言差异）。
 >
 > **v1.25.0 已重钉（2026-11-26）**：语义轮——容器边迭代边改、
 > 推导式作用域、dss 借用语义、ll 门禁 verifier；同日续**内存安全轮**
@@ -1750,6 +1749,18 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **`silu/ir_to_source.py` 补齐全部活动 IR 标签 + 未知标签响亮拒绝
+  （2026-12-08，夜间第 3 轮续；优先级 C 整洁与防线）**：此前 `del xs[i]`
+  （`"delete"`）、`"assert"`、`"c_extern"`、`"funcref"`、位运算与 `is`/`in`
+  落入通用二元渲染产出无缩进非法语法或破坏优先级；连带修 `@export`、推导式
+  元组目标、`multi_assign` 非名字目标、相对导入、一般注解、单元素解包尾逗号、
+  提升后空块补 `pass`、裸表达式缩进、表达式加括号与 `match_*` 模式，并将未知
+  标签静默兜底改为 `raise ValueError("ir_to_source: unsupported IR tag: ...")`。
+  仓库内 46 个 `selfhost/*.si` + `benchmarks/*.si` 文件 **45/46 首轮 round-trip
+  逐字节一致**（`nested_scope.si` 第二轮不动点）；`tests/test_ir_to_source.py`
+  +11 回归测试，更新 `test_ir_utils_integration.py` 两处旧合成假标签；
+  `tools/gates.sh --no-pytest` + 300 项相关 pytest + 241 项 `test_asan_runtime`
+  全绿。
 - [x] **C 后端（ir2c）函数读晚绑定模块变量 → NameError（2026-12-08，夜间第 3 轮
   续；优先级 B 根治，关闭上一轮线索 ①）**：`def f(): return z` / `print(f())` /
   `z = 5`——typed 平面（4af99fe）已抛 NameError、Rust 神谕按名拒绝，ir2c 仍读

@@ -5,6 +5,21 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+`silu/ir_to_source.py` now handles all active Silu IR tags cleanly and
+refuses unknown tags loudly (`ValueError`) instead of falling through
+to broken unindented syntax. Added handlers for `"delete"`, `"assert"`,
+`"c_extern"`, `"funcref"`, bitwise ops (`|`, `&`, `^`, `<<`, `>>`,
+unary `~`), and `is`/`is not`/`in`/`not in` with proper Python
+precedence and parenthesization; fixed `@export`, tuple comprehension
+targets, `multi_assign` targets, relative `from_import`, general
+annotations, 1-element unpack trailing commas, empty hoisted blocks
+(`pass`), bare expression statement indentation, `for/else` rendering,
+and match patterns (`match_singleton`/`sequence`/`mapping`/`star`).
+45/46 selfhost & benchmark `.si` files now round-trip to byte-identical
+IR on the first pass (and `nested_scope.si` reaches fixed point on the
+second pass after inserting `pass` in an empty hoisted loop body);
+`tests/test_ir_to_source.py` adds 11 regression tests.
+
 The C backend (`selfhost/ir2c.si`) now checks reads of module variables
 that a function reads before the module is guaranteed to have bound them
 (NameError in CPython; ir2c previously read the zero the file-scope

@@ -112,16 +112,16 @@ class TestIRToSourceIntegration:
                 "module",
                 [
                     ["assign", "x", 42, None],
-                    ["assign", "y", ["binop", "+", "x", 10], None],
-                    ["print", ["name", "y"]],
+                    ["assign", "y", ["+", "x", 10], None],
+                    ["call", ["name", "print"], [["name", "y"]], []],
                 ],
             ]
         )
 
         source = convert_ir_string_to_source(ir_json)
         assert "x = 42" in source, f"Expected 'x = 42' in source, got: {source}"
-        assert "y = binop('+', x, 10)" in source, (
-            f"Expected 'y = binop('+', x, 10)' in source, got: {source}"
+        assert "y = x + 10" in source, (
+            f"Expected 'y = x + 10' in source, got: {source}"
         )
 
     def test_convert_from_file(self):
@@ -131,8 +131,8 @@ class TestIRToSourceIntegration:
                 "module",
                 [
                     ["assign", "x", 42, None],
-                    ["assign", "y", ["binop", "+", "x", 10], None],
-                    ["print", ["name", "y"]],
+                    ["assign", "y", ["+", "x", 10], None],
+                    ["call", ["name", "print"], [["name", "y"]], []],
                 ],
             ]
         )
