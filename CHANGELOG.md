@@ -5,6 +5,17 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Hardened representation-independence testing in `tests/test_repr_equivalence.py`:
+- `_run_siluc1()` now calls `tools.selfhost_build.ensure_siluc()` before
+  running so the self-hosted compiler binary is never stale or silently
+  skipped when absent.
+- Expanded `PAIRS` from 7 to 15 typed-vs-untyped pairs verified against
+  CPython on both `pybuild` and `siluc1`, covering `list[float]`/`list[str]`,
+  `dict[int, int]`/`dict[str, float]` with `for pair in d.items():`,
+  container/`NaN` truthiness, multi-type `isinstance` tuples, mixed
+  `if_expr` + `INT64_MAX`/`INT64_MIN`, `str` `*=`/char-pool CoW, `for`/comp
+  tuple unpacking, and conditional binding + `match` guards.
+
 Fixed loop and comprehension semantics across `silu/typed_helpers.py`,
 `silu/typed_codegen.py`, and `reference/rust/src/bin/silu-conv.rs`:
 - Dict loop headers skip the dict fast path when the receiver is a user

@@ -1752,6 +1752,15 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **表示独立性门禁加固（2026-12-09，夜间第 4 轮；优先级 C）**：
+  `tests/test_repr_equivalence.py` 的 `_run_siluc1` 改由
+  `tools/selfhost_build.py::ensure_siluc()` 保障 `siluc1` 新鲜度（清掉
+  仓库内最后一处 `if os.path.exists(SILUC1):` 静默跳过/跑旧二进制盲点），
+  并将 `PAIRS` 从 7 组扩充到 15 组（覆盖 `list[float]`/`list[str]`、
+  `dict[int, int]`/`dict[str, float]` 及 `for pair in d.items():`、容器与
+  `NaN` 真值、多类型 `isinstance` 元组、混合 `if_expr` 与 `INT64` 边界、
+  `str *=` 与字符池 CoW、`for`/推导式元组解包、条件绑定与 `match` 守卫），
+  15 组全部在 `pybuild` 与新鲜 `siluc1` 上对拍真 CPython 通过。
 - [x] **字典循环守卫、`for pair in d.items():` 二元组与 `for`/推导式元组解包
   长度校验（2026-12-08，夜间第 3 轮续；优先级 A 根治，双实现同提交）**：
   ①字典循环头对定义了自有 `keys`/`values`/`items` 方法的用户类绕过字典快路

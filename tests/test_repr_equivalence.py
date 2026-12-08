@@ -14,7 +14,12 @@ import sys
 import pytest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SILUC1 = os.path.join(REPO, "siluc1")
+if REPO not in sys.path:
+    sys.path.insert(0, REPO)
+
+import tools.selfhost_build as _shb  # noqa: E402
+
+SILUC1 = _shb.SILUC1_BIN
 
 # (name, typed_source, untyped_source)
 PAIRS = [
@@ -102,6 +107,199 @@ PAIRS = [
         'v = pick(5)\nw = pick(-3)\n'
         'print(v, w, f"v={v} w={w}")\n',
     ),
+    (
+        "list_float_and_str_operations",
+        'fs: list[float] = [1.5, 2.5, 3.5]\n'
+        'fs.append(4.5)\n'
+        'p: float = fs.pop()\n'
+        'ws: list[str] = ["alpha", "你好"]\n'
+        'ws.append("z")\n'
+        'w: str = ws.pop()\n'
+        'print(p, len(fs), fs[0], fs[-1], fs[1:3], str(fs))\n'
+        'print(w, len(ws), ws[0], ws[1], "你好" in ws, "x" in ws, repr(ws))\n',
+        'fs = [1.5, 2.5, 3.5]\n'
+        'fs.append(4.5)\n'
+        'p = fs.pop()\n'
+        'ws = ["alpha", "你好"]\n'
+        'ws.append("z")\n'
+        'w = ws.pop()\n'
+        'print(p, len(fs), fs[0], fs[-1], fs[1:3], str(fs))\n'
+        'print(w, len(ws), ws[0], ws[1], "你好" in ws, "x" in ws, repr(ws))\n',
+    ),
+    (
+        "dict_int_int_and_items_pairs",
+        'di: dict[int, int] = {1: 10, 2: 20}\n'
+        'di[1] += 5\n'
+        'print(di.get(1), di.get(9, -1), di.setdefault(3, 30), 2 in di, 9 in di)\n'
+        'for pair in di.items():\n'
+        '    print(pair, isinstance(pair, tuple))\n'
+        'for k, v in di.items():\n'
+        '    print(k, v)\n'
+        'ds: dict[str, float] = {"x": 1.25, "y": 2.5}\n'
+        'for pair2 in ds.items():\n'
+        '    print(pair2, isinstance(pair2, tuple))\n'
+        'print(di.pop(2, -1), str(di), repr(di))\n',
+        'di = {1: 10, 2: 20}\n'
+        'di[1] += 5\n'
+        'print(di.get(1), di.get(9, -1), di.setdefault(3, 30), 2 in di, 9 in di)\n'
+        'for pair in di.items():\n'
+        '    print(pair, isinstance(pair, tuple))\n'
+        'for k, v in di.items():\n'
+        '    print(k, v)\n'
+        'ds = {"x": 1.25, "y": 2.5}\n'
+        'for pair2 in ds.items():\n'
+        '    print(pair2, isinstance(pair2, tuple))\n'
+        'print(di.pop(2, -1), str(di), repr(di))\n',
+    ),
+    (
+        "truthiness_containers_and_nan",
+        'xs: list[int] = [1]\n'
+        'xe: list[int] = []\n'
+        'd: dict[str, int] = {"a": 1}\n'
+        'de: dict[str, int] = {}\n'
+        's: str = "x"\n'
+        'se: str = ""\n'
+        'nan: float = float("nan")\n'
+        'z: float = 0.0\n'
+        'print(1 if xs else 0, 1 if xe else 0, 1 if d else 0, 1 if de else 0)\n'
+        'print(1 if s else 0, 1 if se else 0, 1 if nan else 0, 1 if z else 0)\n'
+        'print(not nan, not z, nan and 7, z or 9)\n',
+        'box = [[1], [], {"a": 1}, {}, "x", "", float("nan"), 0.0]\n'
+        'xs = box[0]\nxe = box[1]\nd = box[2]\nde = box[3]\n'
+        's = box[4]\nse = box[5]\nnan = box[6]\nz = box[7]\n'
+        'print(1 if xs else 0, 1 if xe else 0, 1 if d else 0, 1 if de else 0)\n'
+        'print(1 if s else 0, 1 if se else 0, 1 if nan else 0, 1 if z else 0)\n'
+        'print(not nan, not z, nan and 7, z or 9)\n',
+    ),
+    (
+        "isinstance_multi_type_tuples",
+        'i: int = 5\nf: float = 1.5\ns: str = "hi"\nb: bool = True\n'
+        'xs: list[int] = [1, 2]\nd: dict[str, int] = {"a": 1}\n'
+        'print(isinstance(i, (int, str)), isinstance(i, (float, str)))\n'
+        'print(isinstance(f, (int, float)), isinstance(f, (int, str)))\n'
+        'print(isinstance(s, (str, int)), isinstance(s, (int, float)))\n'
+        'print(isinstance(b, (bool, str)), isinstance(b, (int, str)), isinstance(b, (float, str)))\n'
+        'print(isinstance(xs, (list, tuple)), isinstance(xs, (dict, str)))\n'
+        'print(isinstance(d, (dict, list)), isinstance(d, (list, str)))\n',
+        'box = [5, 1.5, "hi", True, [1, 2], {"a": 1}]\n'
+        'i = box[0]\nf = box[1]\ns = box[2]\nb = box[3]\nxs = box[4]\nd = box[5]\n'
+        'print(isinstance(i, (int, str)), isinstance(i, (float, str)))\n'
+        'print(isinstance(f, (int, float)), isinstance(f, (int, str)))\n'
+        'print(isinstance(s, (str, int)), isinstance(s, (int, float)))\n'
+        'print(isinstance(b, (bool, str)), isinstance(b, (int, str)), isinstance(b, (float, str)))\n'
+        'print(isinstance(xs, (list, tuple)), isinstance(xs, (dict, str)))\n'
+        'print(isinstance(d, (dict, list)), isinstance(d, (list, str)))\n',
+    ),
+    (
+        "if_expr_mixed_and_int64_bounds",
+        'def id_any(x):\n    return x\n'
+        'a: int = 1\nf: float = 2.5\ns: str = "abc"\n'
+        'r1 = a if True else f\n'
+        'r2 = f if False else s\n'
+        'r3 = f if False else None\n'
+        'mx: int = (1 << 62) + ((1 << 62) - 1)\n'
+        'mn: int = -mx - 1\n'
+        'print(r1, isinstance(r1, int), r2, r3)\n'
+        'print(int(mx), int(id_any(mx)), int(id_any(mn)))\n',
+        'def id_any(x):\n    return x\n'
+        'box = [1, 2.5, "abc"]\n'
+        'a = box[0]\nf = box[1]\ns = box[2]\n'
+        'r1 = a if True else f\n'
+        'r2 = f if False else s\n'
+        'r3 = f if False else None\n'
+        'mx = (1 << 62) + ((1 << 62) - 1)\n'
+        'mn = -mx - 1\n'
+        'print(r1, isinstance(r1, int), r2, r3)\n'
+        'print(int(mx), int(id_any(mx)), int(id_any(mn)))\n',
+    ),
+    (
+        "str_aug_repeat_and_char_pool",
+        'def grow(s: str, n: int) -> str:\n'
+        '    s *= n\n'
+        '    s += "!"\n'
+        '    return s\n'
+        'src: str = "ab"\n'
+        'c: str = src[0]\n'
+        'c += "x"\n'
+        't: str = "aé"\n'
+        't = "éa"\n'
+        'print(grow("hi", 3), grow("hi", 0), c, src[0], t[0], t[1])\n',
+        'def grow(s, n):\n'
+        '    s *= n\n'
+        '    s += "!"\n'
+        '    return s\n'
+        'box = ["ab", "aé", "hi", 3, 0]\n'
+        'src = box[0]\n'
+        'c = src[0]\n'
+        'c += "x"\n'
+        't = box[1]\n'
+        't = "éa"\n'
+        'print(grow(box[2], box[3]), grow(box[2], box[4]), c, src[0], t[0], t[1])\n',
+    ),
+    (
+        "for_and_comp_tuple_unpacking",
+        'pairs = [(1, 2), (3, 4), (5, 6)]\n'
+        'xs: list[int] = [10, 20, 30]\n'
+        'acc: int = 0\n'
+        'for a, b in pairs:\n'
+        '    acc += a * 10 + b\n'
+        'eacc: int = 0\n'
+        'for idx, val in enumerate(xs):\n'
+        '    eacc += idx * 100 + val\n'
+        'lc = [a + b for a, b in pairs]\n'
+        'dc = {a: b * 2 for a, b in pairs}\n'
+        'print(acc, eacc, lc, dc[1], dc[5])\n',
+        'pairs = [(1, 2), (3, 4), (5, 6)]\n'
+        'xs = [10, 20, 30]\n'
+        'acc = 0\n'
+        'for a, b in pairs:\n'
+        '    acc += a * 10 + b\n'
+        'eacc = 0\n'
+        'for idx, val in enumerate(xs):\n'
+        '    eacc += idx * 100 + val\n'
+        'lc = [a + b for a, b in pairs]\n'
+        'dc = {a: b * 2 for a, b in pairs}\n'
+        'print(acc, eacc, lc, dc[1], dc[5])\n',
+    ),
+    (
+        "conditional_binding_and_match_guards",
+        'def f(n: int) -> int:\n'
+        '    for i in range(n):\n'
+        '        pass\n'
+        '    return i\n'
+        'def g(n: int) -> list:\n'
+        '    if n:\n'
+        '        x: int = 99\n'
+        '    return [x for x in range(3)]\n'
+        'def classify(v: int) -> str:\n'
+        '    match v:\n'
+        '        case 0:\n'
+        '            r: str = "zero"\n'
+        '        case m if m > 10:\n'
+        '            r = "big"\n'
+        '        case _:\n'
+        '            r = "small"\n'
+        '    return r\n'
+        'print(f(4), g(0), g(1), classify(0), classify(42), classify(5))\n',
+        'def f(n):\n'
+        '    for i in range(n):\n'
+        '        pass\n'
+        '    return i\n'
+        'def g(n):\n'
+        '    if n:\n'
+        '        x = 99\n'
+        '    return [x for x in range(3)]\n'
+        'def classify(v):\n'
+        '    match v:\n'
+        '        case 0:\n'
+        '            r = "zero"\n'
+        '        case m if m > 10:\n'
+        '            r = "big"\n'
+        '        case _:\n'
+        '            r = "small"\n'
+        '    return r\n'
+        'print(f(4), g(0), g(1), classify(0), classify(42), classify(5))\n',
+    ),
 ]
 
 
@@ -122,7 +320,19 @@ def _run_pybuild(tmp_path, tag, src):
     return run.stdout
 
 
+_SILUC1_READY = False
+
+
+def _ensure_siluc1():
+    """Fresh siluc1 rebuilt from all converter/frontend sources (never stale)."""
+    global _SILUC1_READY
+    if not _SILUC1_READY:
+        _shb.ensure_siluc()
+        _SILUC1_READY = True
+
+
 def _run_siluc1(tmp_path, tag, src):
+    _ensure_siluc1()
     ll = tmp_path / f"{tag}.ll"
     b = tmp_path / f"{tag}_si"
     r = subprocess.run(
@@ -154,6 +364,5 @@ def test_typed_and_untyped_match_cpython(tmp_path, name, typed_src, untyped_src)
 
     assert _run_pybuild(tmp_path, f"{name}_typed", typed_src) == cpy_t
     assert _run_pybuild(tmp_path, f"{name}_untyped", untyped_src) == cpy_u
-    if os.path.exists(SILUC1):
-        assert _run_siluc1(tmp_path, f"{name}_typed", typed_src) == cpy_t
-        assert _run_siluc1(tmp_path, f"{name}_untyped", untyped_src) == cpy_u
+    assert _run_siluc1(tmp_path, f"{name}_typed", typed_src) == cpy_t
+    assert _run_siluc1(tmp_path, f"{name}_untyped", untyped_src) == cpy_u
