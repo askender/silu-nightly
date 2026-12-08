@@ -4859,6 +4859,9 @@ fn conv_block(b: &mut FnB, stmts: &[Val], loops: &mut Vec<String>) -> bool {
                         b.pos(ni);
                         continue;
                     }
+                    if !matches!(c.get(2), Val::Null) {
+                        bail("match guard");
+                    }
                     if pat.head() == "match_value" {
                         let mv = pat.get(1);
                         let variant = mv.get(2).str_of();
@@ -4873,10 +4876,14 @@ fn conv_block(b: &mut FnB, stmts: &[Val], loops: &mut Vec<String>) -> bool {
                         b.line(format!(
                             "  br i1 %\"{}\", label %\"{}\", label %\"{}\"",
                             eq, body_lbl, next_lbl));
-                    } else {
+                    } else if pat.head() == "match_as"
+                        && matches!(pat.get(1), Val::Null)
+                        && matches!(pat.get(2), Val::Null) {
                         // wildcard: case_next brs to the wildcard BODY
                         b.silent();
                         b.line(format!("  br label %\"{}\"", body_lbl));
+                    } else {
+                        bail("unsupported match pattern");
                     }
                     let bi = b.blocks.iter().position(|(l, _)| l == &body_lbl)
                         .unwrap_or_else(|| bail("case body missing"));
@@ -10134,6 +10141,14 @@ fn infer_ret(body: &[Val], params: &[Val],
                     let r = scan(&st.get(3).items(), binds);
                     found = merge(found, r);
                 }
+                "match" => {
+                    for c in st.get(2).items() {
+                        if c.head() == "match_case" {
+                            let r = scan(&c.get(3).items(), binds);
+                            found = merge(found, r);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -10251,14 +10266,31 @@ fn locals_of(node: &Val, out: &mut Vec<String>) {
     if items.is_empty() { return; }
     if let Val::Str(tag) = &items[0] {
         match tag.as_str() {
+            "func_def" | "class_def" | "enum_def" => return,
             "assign" | "ann_assign" if items.len() >= 2 => {
                 if let Val::Str(n) = &items[1] { out.push(n.clone()); }
             }
             "tuple_assign" | "tuple_unpack" if items.len() >= 2 => {
                 bound_names(node, out)
             }
+            "multi_assign" if items.len() >= 2 => {
+                for sub in items[1].items() { locals_of(&sub, out); }
+                return;
+            }
             "aug_assign" if items.len() >= 2 => bound_names(&items[1], out),
             "for" if items.len() >= 2 => bound_names(&items[1], out),
+            "match" if items.len() >= 3 => {
+                for case in items[2].items() {
+                    if case.head() == "match_case" {
+                        let c = case.items();
+                        if c.len() >= 4 {
+                            pattern_captures(&c[1], out);
+                            locals_of(&c[3], out);
+                        }
+                    }
+                }
+                return;
+            }
             "match_as" if items.len() >= 3 => {
                 if let Val::Str(n) = &items[2] { out.push(n.clone()); }
             }
@@ -10296,7 +10328,7 @@ fn read_nodes(node: &Val, out: &mut Vec<String>, shadow: &[String]) {
                 if p.len() >= 2 { read_nodes(&p[1], out, shadow); }
             }
         }
-        "list_comp" => {
+        "list_comp" | "dict_comp" | "set_comp" => {
             let mut inner = shadow.to_vec();
             for gen in items[2].items() {
                 let g = gen.items();
@@ -10327,6 +10359,47 @@ fn note_reads(node: &Val, assigned: &[String], watch: &[String],
     }
 }
 
+// note expression reads inside a match pattern (e.g. `case c.v:`),
+// never treating capture names (`match_as`) as reads
+fn note_pattern_reads(pattern: &Val, assigned: &[String], watch: &[String],
+                      unbound: &mut Vec<String>) {
+    let items = pattern.items();
+    if items.is_empty() { return; }
+    match pattern.head() {
+        "match_value" if items.len() > 1 => {
+            note_reads(&items[1], assigned, watch, unbound);
+        }
+        "match_as" if items.len() > 1 && !matches!(items[1], Val::Null) => {
+            note_pattern_reads(&items[1], assigned, watch, unbound);
+        }
+        "match_or" | "match_sequence" if items.len() > 1 => {
+            for sub in items[1].items() {
+                note_pattern_reads(&sub, assigned, watch, unbound);
+            }
+        }
+        "match_mapping" if items.len() > 2 => {
+            for key in items[1].items() {
+                note_reads(&key, assigned, watch, unbound);
+            }
+            for sub in items[2].items() {
+                note_pattern_reads(&sub, assigned, watch, unbound);
+            }
+        }
+        "match_class" if items.len() > 2 => {
+            note_reads(&items[1], assigned, watch, unbound);
+            for sub in items[2].items() {
+                note_pattern_reads(&sub, assigned, watch, unbound);
+            }
+            if items.len() > 4 {
+                for sub in items[4].items() {
+                    note_pattern_reads(&sub, assigned, watch, unbound);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn pattern_captures(pattern: &Val, out: &mut Vec<String>) {
     let items = pattern.items();
     if items.is_empty() { return; }
@@ -10346,44 +10419,211 @@ fn is_nonempty_literal(value: &Val) -> bool {
     }
 }
 
+fn is_mutable_literal(value: &Val) -> bool {
+    let items = value.items();
+    if items.len() < 2 { return false; }
+    matches!(value.head(), "list" | "dict")
+}
+
+// note names used in a way that could mutate or alias a mutable container
+fn note_escapes(node: &Val, escaped: &mut Vec<String>) {
+    let items = node.items();
+    if items.is_empty() { return; }
+    if !matches!(items[0], Val::Str(_)) {
+        for child in &items { note_escapes(child, escaped); }
+        return;
+    }
+    match node.head() {
+        "name" => {
+            if let Some(Val::Str(n)) = items.get(1) { escaped.push(n.clone()); }
+        }
+        "const" | "funcref" => {}
+        "call" => {
+            let callee = items[1].items();
+            let args = items[2].items();
+            let kwargs = items[3].items();
+            if callee.len() >= 2 && callee[0].str_of() == "name"
+                && callee[1].str_of() == "len"
+                && args.len() == 1 && kwargs.is_empty()
+                && args[0].head() == "name" {
+                return;
+            }
+            note_escapes(&items[1], escaped);
+            note_escapes(&items[2], escaped);
+            for pair in kwargs {
+                let p = pair.items();
+                if p.len() >= 2 { note_escapes(&p[1], escaped); }
+            }
+        }
+        "subscript" if items.len() >= 3 => {
+            if items[1].head() != "name" { note_escapes(&items[1], escaped); }
+            note_escapes(&items[2], escaped);
+        }
+        "in" | "not in" if items.len() >= 3 => {
+            note_escapes(&items[1], escaped);
+            if items[2].head() != "name" { note_escapes(&items[2], escaped); }
+        }
+        "list_comp" | "dict_comp" | "set_comp" if items.len() >= 3 => {
+            for gen in items[2].items() {
+                let g = gen.items();
+                if g.len() < 3 { continue; }
+                if g[1].head() != "name" { note_escapes(&g[1], escaped); }
+                note_escapes(&g[2], escaped);
+            }
+            note_escapes(&items[1], escaped);
+        }
+        _ => { for child in &items[1..] { note_escapes(child, escaped); } }
+    }
+}
+
 // `once` gets a name bound by an assignment of a non-empty literal,
-// `again` every other binding
-fn literal_bindings(node: &Val, once: &mut Vec<String>, again: &mut Vec<String>) {
+// `mutable` those that are lists or dicts, `again` every other binding,
+// and `escaped` any name used in a way that could mutate or alias it
+fn literal_bindings(node: &Val, once: &mut Vec<String>, mutable: &mut Vec<String>,
+                    again: &mut Vec<String>, escaped: &mut Vec<String>) {
     let items = node.items();
     if items.is_empty() { return; }
     if let Val::Str(tag) = &items[0] {
         match tag.as_str() {
-            "func_def" | "class_def" | "enum_def" | "list_comp" => return,
+            "func_def" | "class_def" | "enum_def" => {
+                if items.len() > 3 { note_escapes(&items[3], escaped); }
+                return;
+            }
+            "list_comp" | "dict_comp" | "set_comp" => {
+                note_escapes(node, escaped);
+                return;
+            }
             "assign" | "ann_assign" => {
+                let value = items.get(2).unwrap_or(&Val::Null);
                 if let Val::Str(n) = &items[1] {
                     if once.contains(n) {
                         again.push(n.clone());
-                    } else if is_nonempty_literal(items.get(2).unwrap_or(&Val::Null)) {
+                    } else if is_nonempty_literal(value) {
                         once.push(n.clone());
+                        if is_mutable_literal(value) { mutable.push(n.clone()); }
                     } else {
                         again.push(n.clone());
                     }
-                    return;
+                } else {
+                    note_escapes(&items[1], escaped);
                 }
+                if !matches!(value, Val::Null) { note_escapes(value, escaped); }
+                return;
             }
-            "tuple_assign" => {
-                for n in items[1].items() {
-                    if let Val::Str(s) = n { again.push(s.clone()); }
+            "tuple_assign" | "tuple_unpack" => {
+                bound_names(node, again);
+                if items.len() > 2 { note_escapes(&items[2], escaped); }
+                return;
+            }
+            "multi_assign" if items.len() >= 2 => {
+                for sub in items[1].items() {
+                    locals_of(&sub, again);
+                    let s = sub.items();
+                    if s.len() >= 2 {
+                        if matches!(s[1], Val::Str(_)) {
+                            if s.len() > 2 && !matches!(s[2], Val::Null) {
+                                note_escapes(&s[2], escaped);
+                            }
+                        } else if sub.head() == "tuple_assign" {
+                            if s.len() > 2 { note_escapes(&s[2], escaped); }
+                        } else {
+                            note_escapes(&sub, escaped);
+                        }
+                    }
+                }
+                return;
+            }
+            "aug_assign" if items.len() >= 2 => {
+                bound_names(&items[1], again);
+                note_escapes(&items[1], escaped);
+                if items.len() > 3 { note_escapes(&items[3], escaped); }
+                return;
+            }
+            "for" if items.len() >= 4 => {
+                bound_names(&items[1], again);
+                if items[2].head() != "name" { note_escapes(&items[2], escaped); }
+                literal_bindings(&items[3], once, mutable, again, escaped);
+                if items.len() > 4 {
+                    literal_bindings(&items[4], once, mutable, again, escaped);
+                }
+                return;
+            }
+            "if" if items.len() >= 3 => {
+                note_escapes(&items[1], escaped);
+                literal_bindings(&items[2], once, mutable, again, escaped);
+                if items.len() > 3 {
+                    literal_bindings(&items[3], once, mutable, again, escaped);
+                }
+                return;
+            }
+            "while" if items.len() >= 3 => {
+                note_escapes(&items[1], escaped);
+                literal_bindings(&items[2], once, mutable, again, escaped);
+                return;
+            }
+            "match" if items.len() >= 3 => {
+                note_escapes(&items[1], escaped);
+                for case in items[2].items() {
+                    if case.head() == "match_case" {
+                        let c = case.items();
+                        if c.len() >= 4 {
+                            pattern_captures(&c[1], again);
+                            note_escapes(&c[1], escaped);
+                            if !matches!(c[2], Val::Null) { note_escapes(&c[2], escaped); }
+                            literal_bindings(&c[3], once, mutable, again, escaped);
+                        }
+                    }
+                }
+                return;
+            }
+            "line" | "pass" | "break" | "continue" | "mark_bound" => return,
+            _ => {
+                note_escapes(node, escaped);
+                return;
+            }
+        }
+    }
+    for child in &items { literal_bindings(child, once, mutable, again, escaped); }
+}
+
+// the names of a body that exactly one statement binds - with a
+// non-empty literal that is never mutated or aliased. A loop over one
+// of them provably runs
+fn literal_bound_names(body: &[Val], params: &[String]) -> Vec<String> {
+    let mut once = Vec::new();
+    let mut mutable = Vec::new();
+    let mut again = params.to_vec();
+    let mut escaped = Vec::new();
+    for st in body {
+        literal_bindings(st, &mut once, &mut mutable, &mut again, &mut escaped);
+    }
+    once.into_iter()
+        .filter(|n| !again.contains(n) && !(mutable.contains(n) && escaped.contains(n)))
+        .collect()
+}
+
+// True when `stmts` contains a `break` or `continue` at this loop's own
+// level (inner loops and nested defs own theirs)
+fn has_break(stmts: &[Val]) -> bool {
+    for st in stmts {
+        match st.head() {
+            "break" | "continue" => return true,
+            "for" | "while" | "func_def" | "class_def" | "enum_def" => {}
+            "if" => {
+                let items = st.items();
+                if items.len() >= 3 && has_break(&items[2].items()) { return true; }
+                if items.len() > 3 && has_break(&items[3].items()) { return true; }
+            }
+            "match" => {
+                for case in st.get(2).items() {
+                    let c = case.items();
+                    if c.len() > 3 && has_break(&c[3].items()) { return true; }
                 }
             }
             _ => {}
         }
     }
-    for child in &items { literal_bindings(child, once, again); }
-}
-
-// the names of a body that exactly one statement binds - with a
-// non-empty literal. A loop over one of them provably runs
-fn literal_bound_names(body: &[Val], params: &[String]) -> Vec<String> {
-    let mut once = Vec::new();
-    let mut again = params.to_vec();
-    for st in body { literal_bindings(st, &mut once, &mut again); }
-    once.into_iter().filter(|n| !again.contains(n)).collect()
+    false
 }
 
 // does this loop provably run at least once?
@@ -10480,9 +10720,12 @@ fn flow_stmt(st: &Val, assigned: &[String], watch: &[String],
             if items.len() > 4 {
                 flow_stmts(&items[4].items(), &body_set, watch, literals, unbound);
             }
-            // it runs: what the body binds before its end is bound after
+            // it runs: loop targets are bound, and body assignments too
+            // only when no break/continue can exit before them
             if loop_runs(&items[2], literals) {
-                (true, if body_reaches { body_out } else { body_set })
+                if body_reaches && !has_break(&items[3].items()) {
+                    (true, body_out)
+                } else { (true, body_set) }
             } else { (true, assigned.to_vec()) }
         }
         "assign" | "ann_assign" => {
@@ -10509,14 +10752,12 @@ fn flow_stmt(st: &Val, assigned: &[String], watch: &[String],
         "multi_assign" => flow_stmts(&items[1].items(), assigned, watch, literals, unbound),
         "aug_assign" => {
             let target = &items[1];
+            note_reads(target, assigned, watch, unbound);
+            if items.len() > 3 { note_reads(&items[3], assigned, watch, unbound); }
             if target.head() == "name" {
-                // the current value is read before the store
-                note_reads(target, assigned, watch, unbound);
                 let n = target.get(1).str_of();
                 return (true, names_with(assigned, &[n]));
             }
-            note_reads(target, assigned, watch, unbound);
-            note_reads(&items[3], assigned, watch, unbound);
             (true, assigned.to_vec())
         }
         "return" | "raise" => {
@@ -10531,6 +10772,7 @@ fn flow_stmt(st: &Val, assigned: &[String], watch: &[String],
             for case in items[2].items() {
                 if case.head() != "match_case" { continue; }
                 let c = case.items();
+                note_pattern_reads(c.get(1).unwrap_or(&Val::Null), assigned, watch, unbound);
                 let mut captures = Vec::new();
                 pattern_captures(c.get(1).unwrap_or(&Val::Null), &mut captures);
                 let case_set = names_with(assigned, &captures);

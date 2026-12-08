@@ -1152,3 +1152,118 @@ def test_a_maybe_unbound_read_checks_a_flag_its_binding_lowers():
 def test_a_definitely_assigned_function_has_no_flag(src):
     assert "unbound " not in _user_ll(src)
 
+
+# --- statement-walker and comprehension-tag coverage invariants -----------
+# Definite-assignment analysis (_locals_of, _read_nodes, _flow_stmt) and
+# scope/signature walks (_collect_rebound_names, rebound_names, find_returns)
+# all walk the same IR statement/expression vocabulary. Omitting a tag in any
+# one walker silently dropped shadowing, return types, or unbound checks
+# (e.g. dict_comp/set_comp target shadowing in _read_nodes; tuple_assign /
+# multi_assign / match in _collect_rebound_names and rebound_names; match in
+# find_returns).
+
+REQUIRED_BINDING_STMT_TAGS = {
+    "assign",
+    "ann_assign",
+    "aug_assign",
+    "tuple_assign",
+    "multi_assign",
+    "for",
+    "match",
+}
+REQUIRED_COMP_TAGS = {"list_comp", "dict_comp", "set_comp"}
+REQUIRED_RETURN_WALKER_TAGS = {"return", "if", "while", "for", "match"}
+
+
+def _own_compared_str_literals(fn_node: ast.FunctionDef) -> set:
+    """String literals appearing in `ast.Compare` nodes owned directly by
+    `fn_node` (not descending into nested function definitions)."""
+    out = set()
+
+    def walk(node):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return
+        if isinstance(node, ast.Compare):
+            for part in [node.left] + list(node.comparators):
+                if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                    out.add(part.value)
+                elif isinstance(part, (ast.Tuple, ast.List, ast.Set)):
+                    for elt in part.elts:
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                            out.add(elt.value)
+        for child in ast.iter_child_nodes(node):
+            walk(child)
+
+    for stmt in fn_node.body:
+        walk(stmt)
+    return out
+
+
+def _typed_codegen_functions():
+    """All FunctionDef nodes in silu/typed_codegen.py keyed by name
+    (values are lists since nested helpers like `find_returns` can appear
+    more than once)."""
+    path = os.path.join(REPO, "silu", "typed_codegen.py")
+    tree = ast.parse(open(path, encoding="utf-8").read())
+    by_name = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef):
+            by_name.setdefault(node.name, []).append(node)
+    return by_name
+
+
+def test_read_nodes_covers_all_comprehension_tags():
+    funcs = _typed_codegen_functions()
+    assert "_read_nodes" in funcs and len(funcs["_read_nodes"]) == 1
+    tags = _own_compared_str_literals(funcs["_read_nodes"][0])
+    missing = REQUIRED_COMP_TAGS - tags
+    assert not missing, f"_read_nodes missing comprehension tags: {sorted(missing)}"
+
+
+@pytest.mark.parametrize(
+    "fn_name",
+    ["_locals_of", "_flow_stmt", "_collect_rebound_names", "rebound_names"],
+)
+def test_binding_statement_walkers_cover_all_binding_tags(fn_name):
+    funcs = _typed_codegen_functions()
+    assert fn_name in funcs and len(funcs[fn_name]) == 1, fn_name
+    tags = _own_compared_str_literals(funcs[fn_name][0])
+    missing = REQUIRED_BINDING_STMT_TAGS - tags
+    assert not missing, f"{fn_name} missing statement tags: {sorted(missing)}"
+
+
+def test_find_returns_walkers_cover_match():
+    funcs = _typed_codegen_functions()
+    assert "find_returns" in funcs and len(funcs["find_returns"]) >= 1
+    for fn in funcs["find_returns"]:
+        tags = _own_compared_str_literals(fn)
+        missing = REQUIRED_RETURN_WALKER_TAGS - tags
+        assert not missing, (
+            f"find_returns (line {fn.lineno}) missing tags: {sorted(missing)}"
+        )
+
+
+def test_direct_load_var_callers_guard_reads_with_check_name_read():
+    """Any method calling `self._load_var(...)` directly (bypassing
+    `_convert_node`'s `name` arm) must also call `self._check_name_read`,
+    so fast paths like `s = s + rhs` and `ch = s[i]` never skip
+    UnboundLocalError / late-module checks."""
+    exempt = {"_char_alias_kill_all"}  # disabled alias path
+    funcs = _typed_codegen_functions()
+    stray = []
+    for name, nodes in funcs.items():
+        if name in exempt:
+            continue
+        for fn in nodes:
+            calls = {
+                n.func.attr
+                for n in ast.walk(fn)
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+            }
+            if "_load_var" in calls and "_check_name_read" not in calls:
+                stray.append(f"{name} (line {fn.lineno})")
+    assert not stray, (
+        f"{stray}: calls _load_var directly without _check_name_read"
+    )
+
+

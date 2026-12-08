@@ -13,14 +13,12 @@
 > 全部已推 `nightly main`。
 > **仍开着的线索（按价值排序，都已有探针复现）**：
 > ① **优先级 A·typed 平面根因审计清单（2026-12-08 全部 CPython 实测复现）**：
->   (a) `_bind_checks` 6 处边界（`aug_assign` RHS 未扫、`s = s + "b"`/`ch = s[0]`
->   快路绕过检查、`clear()` 后 `for`、`break` 前 `for`、`match` 值模式、
->   `dict_comp`/`set_comp` 目标遮蔽）；(b) 静默错答/崩溃高危项（`_to_i1_cond`
->   容器/实例 SIGSEGV + `NaN` 假值、`isinstance(x, (T1, T2))` 多类型元组恒 False、
->   `int`/`float` 对容器兜底 0、`s -= "b"` 误追加、`1.0 | 2` 强转 int、
->   `s[idx()] == "a"` 二次求值、跨种类 `RAWLIST` 传参、boxed `int(INT64_MAX)`
->   误溢、`_emit_unbox` 缺 PyObject 标签检查、`pyobj_iter_keys` 静默返回 `[]`、
->   `for pair in d.items():` 丢值与未检查元组解包）。
+>   静默错答/崩溃高危项（`_to_i1_cond` 容器/实例 SIGSEGV + `NaN` 假值、
+>   `isinstance(x, (T1, T2))` 多类型元组恒 False、`int`/`float` 对容器兜底 0、
+>   `s -= "b"` 误追加、`1.0 | 2` 强转 int、`s[idx()] == "a"` 二次求值、跨种类
+>   `RAWLIST` 传参、boxed `int(INT64_MAX)` 误溢、`_emit_unbox` 缺 PyObject 标签
+>   检查、`pyobj_iter_keys` 静默返回 `[]`、`for pair in d.items():` 丢值与未检查
+>   元组解包）。（`_bind_checks` 6 处边界 + 4 处语句遍历器漂移已根治并加 AST 守卫）
 > ② **Rust 神谕**：定值检查只拒绝不镜像；转换器缺 chained_compare 降级（响亮
 >   bail）；`method base type` 等 bail。（`rty == "none"` 非法 `ret i64` 与
 >   返回/装箱 ABI 错位已根治）
@@ -1756,6 +1754,21 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **定值分析 6 处边界 + 4 处语句遍历器一致性 + 4 条 AST 不变量守卫
+  （2026-12-08，夜间第 3 轮续；优先级 A 结构性根因）**：补齐 `4af99fe` 经实测
+  审计发现的 6 处定值分析漏洞与 4 处语句遍历器漂移（Python 转换器、自举孪生、
+  Rust 神谕三侧同步）：①`aug_assign` 名字目标的右值现经 `_note_reads`；
+  ②可变非空字面量容器（`list`/`dict`）发生 `.clear()`/`.pop()`/`del`/逃逸调用
+  或别名时不计入必然执行循环；③含 `break`/`continue` 的 `for` 不向外传播循环体
+  绑定；④`match` 模式读点（`case c.v:`）经 `_note_pattern_reads` 检查；
+  ⑤统一 `self._check_name_read` 接入 `_conv_assign` 的 `ch = s[i]`、`s = s + rhs`
+  快路与 `typed_call.py` 的 `_funcref_var`/`_call_obj_var`；⑥`_read_nodes`
+  补齐 `dict_comp`/`set_comp` 目标遮蔽；⑦`_locals_of`、`_collect_rebound_names`、
+  `rebound_names`、`find_returns` 补齐 `tuple_assign`/`multi_assign`/`match`，
+  Rust 神谕 `match` 通配回落遇守卫/非通配模式响亮 bail。**防线**：
+  `tests/test_ir_invariants.py` 新增 4 条源码级 AST 不变量锁定三推导式标签、
+  全部绑定遍历器、返回遍历器与直接 `_load_var` 读点守卫；新增 38 项
+  `tests/test_bind_edges.py`；`ll conv vs rustconv`/`pyll` 保持 **36/36**。
 - [x] **Rust 神谕修复 `rty == "none"` 非法 `ret i64` 坏 `.ll` + 返回类型/装箱
   ABI 统一（2026-12-08，夜间第 3 轮续；硬约束 3 根治）**：未注解（与
   `-> object`）函数返回模块或局部 `int` 变量（探针 `m04`/`m07`/`m18`）时，

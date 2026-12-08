@@ -5,6 +5,34 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Closed six definite-assignment edge cases and four statement-walker
+consistency gaps in `silu/typed_codegen.py` (mirrored in
+`reference/rust/src/bin/silu-conv.rs`) and pinned them with AST
+structural invariants:
+- `_flow_stmt` / `_read_nodes` / `_literal_bound_names`: scan
+  `aug_assign` RHS for name targets; disqualify mutable non-empty
+  literal containers (`list`/`dict`) that mutate or escape (`.clear()`,
+  `.pop()`, `del`, calls other than `len`, aliasing) from guaranteeing
+  `for` execution; stop propagating `for`-body bindings past loops
+  containing `break`/`continue`; scan `match` value patterns
+  (`case c.v:`) without treating captures as reads; shadow targets in
+  `dict_comp` and `set_comp` as well as `list_comp`.
+- Shared `self._check_name_read(name_node)` wired into `_conv_assign`'s
+  `ch = s[i]` and `s = s + rhs` fast paths, `_conv_aug_assign`, and
+  `silu/typed_call.py`'s `_funcref_var` / `_call_obj_var` (also
+  covering late-bound module funcref calls).
+- Statement walkers `_locals_of`, `_collect_rebound_names`,
+  `rebound_names`, and `find_returns` aligned to cover `tuple_assign`,
+  `multi_assign`, and `match` (fixing silent wrong answers and type
+  errors when shadowing or returning through those forms); Rust oracle
+  `match` wildcard fallback tightened to bail loudly on guarded /
+  non-wildcard patterns.
+- `tests/test_ir_invariants.py`: +4 AST invariants locking
+  comprehension tags, binding-walker coverage, `find_returns` match
+  coverage, and `_load_var` fast-path guards; `tests/test_bind_edges.py`
+  adds 38 regression tests; `ll conv vs rustconv` and `pyll` remain
+  36/36 identical.
+
 The Rust oracle (`reference/rust/src/bin/silu-conv.rs`) no longer emits
 invalid `ret i64` inside `{i32, i8*}*`-returning functions (`rty ==
 "none"`) and aligns return-type resolution and boxing with the Python

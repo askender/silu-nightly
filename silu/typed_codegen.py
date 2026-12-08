@@ -106,15 +106,31 @@ def _locals_of(node: Any, out: List[str]) -> None:
         return
     if isinstance(node[0], str):
         tag = node[0]
+        if tag in ("func_def", "class_def", "enum_def"):
+            return
         if tag in ("assign", "ann_assign") and len(node) >= 2:
             if isinstance(node[1], str):
                 out.append(node[1])
         elif tag in ("tuple_assign", "tuple_unpack") and len(node) >= 2:
             _bound_names(node, out)
+        elif tag == "multi_assign" and len(node) >= 2:
+            for sub in node[1]:
+                _locals_of(sub, out)
+            return
         elif tag == "aug_assign" and len(node) >= 2:
             _bound_names(node[1], out)
         elif tag == "for" and len(node) >= 2:
             _bound_names(node[1], out)
+        elif tag == "match" and len(node) >= 3:
+            for case in node[2]:
+                if (
+                    isinstance(case, (list, tuple))
+                    and len(case) >= 4
+                    and case[0] == "match_case"
+                ):
+                    _pattern_captures(case[1], out)
+                    _locals_of(case[3], out)
+            return
         elif tag == "match_as" and len(node) >= 3 and isinstance(node[2], str):
             out.append(node[2])
     for child in node:
@@ -154,7 +170,7 @@ def _read_nodes(node: Any, out: List[Any], shadow: List[str]) -> None:
         for pair in node[3]:
             _read_nodes(pair[1], out, shadow)
         return
-    if tag == "list_comp":
+    if tag in ("list_comp", "dict_comp", "set_comp"):
         inner: List[str] = list(shadow)
         for gen in node[2]:
             _read_nodes(gen[1], out, inner)
@@ -179,6 +195,35 @@ def _note_reads(node: Any, assigned: List[str], ctx: Any) -> None:
             ctx[2].append(read)
 
 
+def _note_pattern_reads(pattern: Any, assigned: List[str], ctx: Any) -> None:
+    """note expression reads inside a match pattern (e.g. `case c.v:`),
+    never treating capture names (`match_as`) as reads"""
+    if not isinstance(pattern, (list, tuple)) or not pattern:
+        return
+    tag = pattern[0]
+    if not isinstance(tag, str):
+        return
+    if tag == "match_value" and len(pattern) > 1:
+        _note_reads(pattern[1], assigned, ctx)
+    elif tag == "match_as" and len(pattern) > 1 and pattern[1] is not None:
+        _note_pattern_reads(pattern[1], assigned, ctx)
+    elif tag in ("match_or", "match_sequence") and len(pattern) > 1:
+        for sub in pattern[1]:
+            _note_pattern_reads(sub, assigned, ctx)
+    elif tag == "match_mapping" and len(pattern) > 2:
+        for key in pattern[1]:
+            _note_reads(key, assigned, ctx)
+        for sub in pattern[2]:
+            _note_pattern_reads(sub, assigned, ctx)
+    elif tag == "match_class" and len(pattern) > 2:
+        _note_reads(pattern[1], assigned, ctx)
+        for sub in pattern[2]:
+            _note_pattern_reads(sub, assigned, ctx)
+        if len(pattern) > 4:
+            for sub in pattern[4]:
+                _note_pattern_reads(sub, assigned, ctx)
+
+
 def _is_nonempty_literal(value: Any) -> bool:
     """a list / dict / tuple / str literal with at least one element"""
     if not isinstance(value, (list, tuple)) or len(value) < 2:
@@ -193,42 +238,234 @@ def _is_nonempty_literal(value: Any) -> bool:
     return False
 
 
-def _literal_bindings(node: Any, once: List[str], again: List[str]) -> None:
+def _is_mutable_literal(value: Any) -> bool:
+    """a list or dict literal (can be emptied in place without rebinding)"""
+    if not isinstance(value, (list, tuple)) or len(value) < 2:
+        return False
+    return value[0] in ("list", "dict")
+
+
+def _note_escapes(node: Any, escaped: List[str]) -> None:
+    """note names used in a way that could mutate or alias a mutable
+    container (anything other than iterating it, checking len/in, or
+    reading an element by subscript)"""
+    if not isinstance(node, (list, tuple)) or not node:
+        return
+    if not isinstance(node[0], str):
+        for child in node:
+            _note_escapes(child, escaped)
+        return
+    tag = node[0]
+    if tag == "name":
+        if len(node) >= 2 and isinstance(node[1], str):
+            escaped.append(node[1])
+        return
+    if tag in ("const", "funcref"):
+        return
+    if tag == "call":
+        if (
+            isinstance(node[1], (list, tuple))
+            and len(node[1]) >= 2
+            and node[1][0] == "name"
+            and node[1][1] == "len"
+            and len(node[2]) == 1
+            and not node[3]
+            and isinstance(node[2][0], (list, tuple))
+            and len(node[2][0]) >= 2
+            and node[2][0][0] == "name"
+        ):
+            return
+        _note_escapes(node[1], escaped)
+        _note_escapes(node[2], escaped)
+        for pair in node[3]:
+            if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                _note_escapes(pair[1], escaped)
+        return
+    if tag == "subscript" and len(node) >= 3:
+        if not (
+            isinstance(node[1], (list, tuple))
+            and len(node[1]) >= 2
+            and node[1][0] == "name"
+        ):
+            _note_escapes(node[1], escaped)
+        _note_escapes(node[2], escaped)
+        return
+    if tag in ("in", "not in") and len(node) >= 3:
+        _note_escapes(node[1], escaped)
+        if not (
+            isinstance(node[2], (list, tuple))
+            and len(node[2]) >= 2
+            and node[2][0] == "name"
+        ):
+            _note_escapes(node[2], escaped)
+        return
+    if tag in ("list_comp", "dict_comp", "set_comp") and len(node) >= 3:
+        for gen in node[2]:
+            if not (
+                isinstance(gen[1], (list, tuple))
+                and len(gen[1]) >= 2
+                and gen[1][0] == "name"
+            ):
+                _note_escapes(gen[1], escaped)
+            _note_escapes(gen[2], escaped)
+        _note_escapes(node[1], escaped)
+        return
+    for child in node[1:]:
+        _note_escapes(child, escaped)
+
+
+def _literal_bindings(
+    node: Any,
+    once: List[str],
+    mutable: List[str],
+    again: List[str],
+    escaped: List[str],
+) -> None:
     """note the bindings in a tree: `once` gets a name bound by an
-    assignment of a non-empty literal, `again` every other binding"""
+    assignment of a non-empty literal, `mutable` those that are lists or
+    dicts, `again` every other binding, and `escaped` any name used in a
+    way that could mutate or alias a mutable container"""
     if not isinstance(node, (list, tuple)) or not node:
         return
     if isinstance(node[0], str):
         tag = node[0]
-        if tag in ("func_def", "class_def", "enum_def", "list_comp"):
+        if tag in ("func_def", "class_def", "enum_def"):
+            if len(node) > 3:
+                _note_escapes(node[3], escaped)
             return
-        if tag in ("assign", "ann_assign") and isinstance(node[1], str):
-            name = node[1]
-            if name in once:
-                again.append(name)
-            elif _is_nonempty_literal(node[2] if len(node) > 2 else None):
-                once.append(name)
+        if tag in ("list_comp", "dict_comp", "set_comp"):
+            _note_escapes(node, escaped)
+            return
+        if tag in ("assign", "ann_assign"):
+            value = node[2] if len(node) > 2 else None
+            if isinstance(node[1], str):
+                name = node[1]
+                if name in once:
+                    again.append(name)
+                elif _is_nonempty_literal(value):
+                    once.append(name)
+                    if _is_mutable_literal(value):
+                        mutable.append(name)
+                else:
+                    again.append(name)
             else:
-                again.append(name)
+                _note_escapes(node[1], escaped)
+            if value is not None:
+                _note_escapes(value, escaped)
             return
-        if tag == "tuple_assign":
-            for name in node[1]:
-                again.append(name)
+        if tag in ("tuple_assign", "tuple_unpack"):
+            _bound_names(node, again)
+            if len(node) > 2:
+                _note_escapes(node[2], escaped)
+            return
+        if tag == "multi_assign" and len(node) >= 2:
+            for sub in node[1]:
+                _locals_of(sub, again)
+                if isinstance(sub, (list, tuple)) and len(sub) >= 2:
+                    if isinstance(sub[1], str):
+                        if len(sub) > 2 and sub[2] is not None:
+                            _note_escapes(sub[2], escaped)
+                    elif sub[0] == "tuple_assign":
+                        if len(sub) > 2:
+                            _note_escapes(sub[2], escaped)
+                    else:
+                        _note_escapes(sub, escaped)
+            return
+        if tag == "aug_assign" and len(node) >= 2:
+            _bound_names(node[1], again)
+            _note_escapes(node[1], escaped)
+            if len(node) > 3:
+                _note_escapes(node[3], escaped)
+            return
+        if tag == "for" and len(node) >= 4:
+            _bound_names(node[1], again)
+            if not (
+                isinstance(node[2], (list, tuple))
+                and len(node[2]) >= 2
+                and node[2][0] == "name"
+            ):
+                _note_escapes(node[2], escaped)
+            _literal_bindings(node[3], once, mutable, again, escaped)
+            if len(node) > 4:
+                _literal_bindings(node[4], once, mutable, again, escaped)
+            return
+        if tag == "if" and len(node) >= 3:
+            _note_escapes(node[1], escaped)
+            _literal_bindings(node[2], once, mutable, again, escaped)
+            if len(node) > 3:
+                _literal_bindings(node[3], once, mutable, again, escaped)
+            return
+        if tag == "while" and len(node) >= 3:
+            _note_escapes(node[1], escaped)
+            _literal_bindings(node[2], once, mutable, again, escaped)
+            return
+        if tag == "match" and len(node) >= 3:
+            _note_escapes(node[1], escaped)
+            for case in node[2]:
+                if (
+                    isinstance(case, (list, tuple))
+                    and len(case) >= 4
+                    and case[0] == "match_case"
+                ):
+                    _pattern_captures(case[1], again)
+                    _note_escapes(case[1], escaped)
+                    if case[2] is not None:
+                        _note_escapes(case[2], escaped)
+                    _literal_bindings(case[3], once, mutable, again, escaped)
+            return
+        if tag in ("line", "pass", "break", "continue", "mark_bound"):
+            return
+        _note_escapes(node, escaped)
+        return
     for child in node:
-        _literal_bindings(child, once, again)
+        _literal_bindings(child, once, mutable, again, escaped)
 
 
 def _literal_bound_names(body: Any, params: Any) -> List[str]:
     """The names of a body that exactly one statement binds - with a
-    non-empty literal. A loop over one of them provably runs"""
+    non-empty literal that is never mutated or aliased. A loop over one
+    of them provably runs"""
     once: List[str] = []
+    mutable: List[str] = []
     again: List[str] = _params_of(params)
-    _literal_bindings(body, once, again)
+    escaped: List[str] = []
+    _literal_bindings(body, once, mutable, again, escaped)
     out: List[str] = []
     for name in once:
-        if name not in again:
+        if name not in again and not (name in mutable and name in escaped):
             out.append(name)
     return out
+
+
+def _has_break(stmts: Any) -> bool:
+    """True when `stmts` contains a `break` or `continue` at this loop's
+    own level (inner loops and nested defs own theirs). A guaranteed-run
+    `for` loop whose body can exit early before its assignments cannot
+    guarantee those assignments ran."""
+    if not isinstance(stmts, (list, tuple)):
+        return False
+    for st in stmts:
+        if not isinstance(st, (list, tuple)) or not st or not isinstance(st[0], str):
+            continue
+        tag = st[0]
+        if tag in ("break", "continue"):
+            return True
+        if tag in ("for", "while", "func_def", "class_def", "enum_def"):
+            continue
+        if tag == "if" and len(st) >= 3:
+            if _has_break(st[2]):
+                return True
+            if len(st) > 3 and _has_break(st[3]):
+                return True
+        elif tag == "match" and len(st) >= 3:
+            for case in st[2]:
+                if (
+                    isinstance(case, (list, tuple))
+                    and len(case) > 3
+                    and _has_break(case[3])
+                ):
+                    return True
+    return False
 
 
 def _pattern_captures(pattern: Any, out: List[str]) -> None:
@@ -361,8 +598,11 @@ def _flow_stmt(st: Any, assigned: List[str], ctx: Any) -> Tuple[bool, List[str]]
         if len(st) > 4:
             _flow_stmts(st[4], body_set, ctx)
         if _loop_runs(st[2], ctx[3]):
-            # it runs: what the body binds before its end is bound after
-            return True, body_out if body_reaches else body_set
+            # it runs: loop targets are bound, and body assignments too
+            # only when no break/continue can exit before them
+            if body_reaches and not _has_break(st[3]):
+                return True, body_out
+            return True, body_set
         return True, assigned
     if tag in ("assign", "ann_assign"):
         target = st[1]
@@ -389,15 +629,17 @@ def _flow_stmt(st: Any, assigned: List[str], ctx: Any) -> Tuple[bool, List[str]]
         return _flow_stmts(st[1], assigned, ctx)
     if tag == "aug_assign":
         target = st[1]
+        # the target (current value or container/index) and the RHS are
+        # both read before the store binds the target
+        _note_reads(target, assigned, ctx)
+        if len(st) > 3:
+            _note_reads(st[3], assigned, ctx)
         if (
             isinstance(target, (list, tuple))
+            and target
             and target[0] == "name"
         ):
-            # the current value is read before the store
-            _note_reads(target, assigned, ctx)
             return True, _names_with(assigned, [target[1]])
-        _note_reads(target, assigned, ctx)
-        _note_reads(st[3], assigned, ctx)
         return True, assigned
     if tag in ("return", "raise"):
         for value in st[1:]:
@@ -417,6 +659,7 @@ def _flow_stmt(st: Any, assigned: List[str], ctx: Any) -> Tuple[bool, List[str]]
                 or case[0] != "match_case"
             ):
                 continue
+            _note_pattern_reads(case[1], assigned, ctx)
             captures: List[str] = []
             _pattern_captures(case[1], captures)
             case_set = _names_with(assigned, captures)
@@ -8420,6 +8663,24 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             "NameError: name '" + name + "' is not defined",
         )
 
+    def _check_name_read(self, name_node: Any) -> None:
+        """Emit the unbound-local or late-module check for a name node
+        (used by `_convert_node`'s `name` arm and every fast path that
+        loads a variable slot directly)."""
+        name = name_node[1]
+        if len(name_node) > 2 and name_node[2] == _UNBOUND_MARK:
+            self._unbound_check(name)
+        elif (
+            name in self._module_unbound_flags
+            and name not in self._scope_local_vars
+            and name not in self._unbound_flags
+            and self.current_function is not None
+            and self.current_function.name != "main"
+        ):
+            self._module_name_check(
+                self._module_unbound_flags[name], name
+            )
+
     def _declare_module_flags(self, body: Any) -> None:
         """The module-level flags: one per variable the module reads
         where no assignment is guaranteed to have run, and per variable
@@ -10431,10 +10692,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self._scope_rebound = rebound
 
     def _collect_rebound_names(self, stmts: list, sink: set):
-        """Names assigned/declared/iterated anywhere in this body: a
-        function-local binding shadows any same-named module global, so
+        """Names assigned/declared/iterated/captured anywhere in this body:
+        a function-local binding shadows any same-named module global, so
         the name-keyed module scope must not answer for it."""
-        for stmt in stmts if isinstance(stmts, list) else []:
+        for stmt in stmts if isinstance(stmts, (list, tuple)) else []:
             if not isinstance(stmt, (list, tuple)) or not stmt:
                 continue
             op = stmt[0]
@@ -10448,32 +10709,38 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     and target[0] == "name"
                 ):
                     sink.add(target[1])
-                if op == "for" and len(stmt) >= 4:
-                    self._collect_rebound_names(stmt[3], sink)
+            elif op in ("tuple_assign", "tuple_unpack") and len(stmt) >= 2:
+                tnames: List[str] = []
+                _bound_names(stmt, tnames)
+                for n in tnames:
+                    sink.add(n)
+            elif op == "multi_assign" and len(stmt) >= 2:
+                self._collect_rebound_names(stmt[1], sink)
             elif op == "for" and len(stmt) >= 4:
-                t = stmt[1]
-                if isinstance(t, str):
-                    sink.add(t)
-                elif (
-                    isinstance(t, (list, tuple))
-                    and len(t) >= 2
-                    and t[0] == "name"
-                ):
-                    sink.add(t[1])
-                elif (
-                    isinstance(t, (list, tuple))
-                    and len(t) >= 2
-                    and t[0] == "tuple_unpack"
-                ):
-                    for part in t[1]:
-                        if isinstance(part, str):
-                            sink.add(part)
+                fnames: List[str] = []
+                _bound_names(stmt[1], fnames)
+                for n in fnames:
+                    sink.add(n)
                 self._collect_rebound_names(stmt[3], sink)
+                if len(stmt) >= 5:
+                    self._collect_rebound_names(stmt[4], sink)
             elif op == "if" and len(stmt) >= 4:
                 self._collect_rebound_names(stmt[2], sink)
                 self._collect_rebound_names(stmt[3], sink)
             elif op == "while" and len(stmt) >= 3:
                 self._collect_rebound_names(stmt[2], sink)
+            elif op == "match" and len(stmt) >= 3:
+                for case in stmt[2] if isinstance(stmt[2], (list, tuple)) else []:
+                    if (
+                        isinstance(case, (list, tuple))
+                        and len(case) >= 4
+                        and case[0] == "match_case"
+                    ):
+                        caps: List[str] = []
+                        _pattern_captures(case[1], caps)
+                        for c in caps:
+                            sink.add(c)
+                        self._collect_rebound_names(case[3], sink)
             elif op == "func_def":
                 if len(stmt) >= 2 and isinstance(stmt[1], str):
                     sink.add(stmt[1])
@@ -11637,7 +11904,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             self._scan_calls(func_def[3] if len(func_def) > 3 else [], calls)
 
         def rebound_names(stmts: list, sink: set):
-            for stmt in stmts if isinstance(stmts, list) else []:
+            for stmt in stmts if isinstance(stmts, (list, tuple)) else []:
                 if not isinstance(stmt, (list, tuple)) or not stmt:
                     continue
                 op = stmt[0]
@@ -11649,16 +11916,38 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     # one (`x /= 4` is `x = x / 4`): the parameter must
                     # not be pinned to the callers' kind
                     sink.add(target_name)
+                elif op in ("tuple_assign", "tuple_unpack") and len(stmt) >= 2:
+                    tnames: List[str] = []
+                    _bound_names(stmt, tnames)
+                    for n in tnames:
+                        sink.add(n)
+                elif op == "multi_assign" and len(stmt) >= 2:
+                    rebound_names(stmt[1], sink)
                 elif op == "for" and len(stmt) >= 4:
-                    target_name = _target_name(stmt[1])
-                    if target_name is not None:
-                        sink.add(target_name)
+                    fnames: List[str] = []
+                    _bound_names(stmt[1], fnames)
+                    for n in fnames:
+                        sink.add(n)
                     rebound_names(stmt[3], sink)
+                    if len(stmt) >= 5:
+                        rebound_names(stmt[4], sink)
                 elif op == "if" and len(stmt) >= 4:
                     rebound_names(stmt[2], sink)
                     rebound_names(stmt[3], sink)
                 elif op == "while" and len(stmt) >= 3:
                     rebound_names(stmt[2], sink)
+                elif op == "match" and len(stmt) >= 3:
+                    for case in stmt[2] if isinstance(stmt[2], (list, tuple)) else []:
+                        if (
+                            isinstance(case, (list, tuple))
+                            and len(case) >= 4
+                            and case[0] == "match_case"
+                        ):
+                            caps: List[str] = []
+                            _pattern_captures(case[1], caps)
+                            for c in caps:
+                                sink.add(c)
+                            rebound_names(case[3], sink)
                 elif op == "func_def":
                     # a nested def rebinds its own name here; its body
                     # is a separate scope
@@ -11666,7 +11955,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                         sink.add(stmt[1])
 
         def find_returns(stmts: list, sink: list):
-            for stmt in stmts if isinstance(stmts, list) else []:
+            for stmt in stmts if isinstance(stmts, (list, tuple)) else []:
                 if not isinstance(stmt, (list, tuple)) or not stmt:
                     continue
                 if stmt[0] == "return":
@@ -11678,6 +11967,14 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     find_returns(stmt[2], sink)
                 elif stmt[0] == "for" and len(stmt) >= 4:
                     find_returns(stmt[3], sink)
+                elif stmt[0] == "match" and len(stmt) >= 3:
+                    for case in stmt[2] if isinstance(stmt[2], (list, tuple)) else []:
+                        if (
+                            isinstance(case, (list, tuple))
+                            and len(case) >= 4
+                            and case[0] == "match_case"
+                        ):
+                            find_returns(case[3], sink)
 
         sigs: Dict[str, Tuple[List[str], Optional[str]]] = {}
         for name, func_def in self.function_defs.items():
@@ -11858,6 +12155,14 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     find_returns(stmt[2], sink)
                 elif stmt[0] == "for" and len(stmt) >= 4:
                     find_returns(stmt[3], sink)
+                elif stmt[0] == "match" and len(stmt) >= 3:
+                    for case in stmt[2] if isinstance(stmt[2], (list, tuple)) else []:
+                        if (
+                            isinstance(case, (list, tuple))
+                            and len(case) >= 4
+                            and case[0] == "match_case"
+                        ):
+                            find_returns(case[3], sink)
 
         for func_name, func_def in self.function_defs.items():
             # a written return annotation naming a class wins outright
@@ -12482,22 +12787,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             )
 
         if op == "name":
-            if len(node) > 2 and node[2] == _UNBOUND_MARK:
-                # no assignment of this name is guaranteed to have run
-                # (_bind_checks marked the read)
-                self._unbound_check(node[1])
-            elif (
-                node[1] in self._module_unbound_flags
-                and node[1] not in self._scope_local_vars
-                and node[1] not in self._unbound_flags
-                and self.current_function is not None
-                and self.current_function.name != "main"
-            ):
-                # a function's read of a variable the module binds only
-                # after it may have called this function
-                self._module_name_check(
-                    self._module_unbound_flags[node[1]], node[1]
-                )
+            self._check_name_read(node)
             if node[1] in self._char_aliases:
                 # live char-view alias: replay the window (register
                 # arithmetic, no allocation)
@@ -13467,6 +13757,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             # back-edges and expression coercions. Revisit with a
             # proper lifetime model - a copy per char is correct.)
             str_name = value_node[1][1]
+            self._check_name_read(value_node[1])
             str_tv = self._load_var(str_name)
             index_frozen = self._coerce(
                 self._convert_node(value_node[2]), I64
@@ -13493,6 +13784,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             # of a fresh quadratic copy. A rhs naming s itself
             # (`s = s + s`) appends from s's own buffer: rawstr_append
             # grows that case by copy, never realloc.
+            self._check_name_read(value_node[1])
             data_ptr, byte_len, temp = self._rawstr_append_operand(value_node[2])
             slot_value = self._load_var(target)[1]
             # the append returns the buffer that holds the result: the
@@ -13769,10 +14061,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             and len(target_node) >= 2
             and target_node[0] == "name"
         )
-        if plain_target and len(target_node) > 2 and target_node[2] == _UNBOUND_MARK:
+        if plain_target:
             # the current value is the first thing read (may-be-unbound:
             # _bind_checks), and the arms below read the slot themselves
-            self._unbound_check(target_node[1])
+            self._check_name_read(target_node)
         stream_literal = (
             plain_target
             and self.var_kinds.get(target_node[1]) == RAWSTR
