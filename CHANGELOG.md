@@ -5,6 +5,27 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+The C backend (`selfhost/ir2c.si`) now checks reads of module variables
+that a function reads before the module is guaranteed to have bound them
+(NameError in CPython; ir2c previously read the zero the file-scope
+static starts as). `begin_module_flow` records into `MOD_LATE` every
+module variable read free by a function or method that is not certainly
+bound before the module's first statement calling a function, method or
+module-level callable, declares its file-scope `v___set_<name>` flag,
+sets the flag on every module-level binding via `flag_set`, and checks
+it in functions whenever the read name is neither a local nor a
+parameter (`not self.var_declared(nm)`). Attribute access on a named
+record instance now evaluates its base through `self.expr` instead of
+raw `v_<base>->field`, so late module instances and conditionally bound
+local instances (`a09_instance`) check their flag instead of
+dereferencing null. Module-level probe battery on ir2c: 21/25 match
+CPython with 0 silent wrong answers (remaining 4: Silu's static hoisting
+of `def`/`class` and two loud compile-time refusals); the two
+`MUST_PANIC_TYPED` pins in `tests/test_semantics_vs_cpython.py` move
+into `MUST_PANIC` (now covered by the 6-plane probe battery: 439x6,
+panicmsg 57/64), and `tests/test_ir2c_semantics.py` adds 3 tests
+(including a parameter shadowing a late module variable).
+
 A local that may be read before any statement assigning it ran raises
 UnboundLocalError on the typed planes, and a module variable the module
 has not bound yet - or that a function reads while the module binds it

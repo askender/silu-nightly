@@ -180,7 +180,7 @@ print(d, d.pop("b"))      # CPython: {} 2   Silu（编译）: {'b': 2} 2
   （`is read before it is assigned ... Python raises UnboundLocalError`），
   不是回落去读模块全局。
 - **读取可能未赋值的局部量 / 模块变量是运行期错误（2026-12-08 起，typed
-  平面）**：赋值在可能没执行到的分支、可能跑零次的循环、不必匹配的
+  平面与 C 后端）**：赋值在可能没执行到的分支、可能跑零次的循环、不必匹配的
   match case 里时，编译器做定值分析：可能未绑定的读点先查一个标志（每条
   绑定该名字的语句清零），未绑定就抛 `UnboundLocalError`；模块变量抛
   `NameError`（模块层可能未绑定就读，或函数读了模块在第一次调用之后才

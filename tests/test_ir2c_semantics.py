@@ -18,6 +18,8 @@ compile-time refusal of a correct program:
 * a method call on a record: the receiver first, then the arguments;
 * `x is None` / `x == None` on a record field or a list element is a
   real test (it answered the constant False / True).
+* a function's read of a module variable the module binds only after
+  it may have called the function raises NameError (it answered 0).
 
 Every program runs on a reference first - CPython, or for a record
 class (whose implicit constructor is not Python) the reference
@@ -673,6 +675,41 @@ PROGRAMS = [
     print(r2[0], r2[1])
 """),
                  id="mix5"),
+    # a function's read of a module variable the module binds only after
+    # it may have called the function: the slot used to answer 0 (the
+    # module's own reads were checked already, a function's were not)
+    pytest.param(textwrap.dedent("""\
+    def f():
+        return z
+    print("before")
+    print(f())
+    z = 5
+"""),
+                 id="function_reads_a_late_module_variable"),
+    pytest.param(textwrap.dedent("""\
+    def f():
+        return z
+    print("start")
+    z = 5
+    print(f())
+    def g():
+        return t
+    c = 0
+    if c:
+        t = 2
+    print(g())
+"""),
+                 id="late_module_variable_bound_where_read"),
+    pytest.param(textwrap.dedent("""\
+    def f():
+        return z
+    def h(z):
+        return z + 1
+    print(h(10))
+    z = 5
+    print(f(), h(20))
+"""),
+                 id="parameter_shadows_a_late_module_variable"),
 ]
 
 

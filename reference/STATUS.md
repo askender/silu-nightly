@@ -3,24 +3,23 @@
 > 交接快照：当前状态、未决事项、调查现场、关键教训。
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
-> **换客户端第一站 = §四 顶部九条（2026-12-08，夜间第 3 轮）**：always-inline
+> **换客户端第一站 = §四 顶部十条（2026-12-08，夜间第 3 轮）**：always-inline
 > 按函数大小设阈值 → 构建锁线程安全 → C 后端重写落地 → C 后端链式比较 →
 > 三前端一致 + 比较链惰性 → wasm 第二次审计修复 → typed 平面换种类再注解的
 > 段错误 → Rust 神谕动态列表实参的错字节 → typed 平面"可能未赋值"的读取
-> （UnboundLocalError / NameError）。全部已推 `nightly main`；每个提交都在
-> "主树 + 该提交"的工作树里跑过完整 gates。
+> （UnboundLocalError / NameError）→ C 后端（ir2c）函数读晚绑定模块变量。
+> 全部已推 `nightly main`；每个提交都在"主树 + 该提交"的工作树里跑过完整
+> gates。
 > **仍开着的线索（按价值排序，都已有探针复现）**：
-> ① **ir2c·函数读晚绑定的模块变量**：`def f(): return z` / `print(f())` /
->   `z = 5`——typed 平面与 Rust 神谕本轮已对（NameError / 按名拒绝），ir2c
->   仍打 0，wasm 未量。ir2c 已有函数局部量与模块层读的定值分析，缺的是
->   "函数读模块层晚绑定名字"（全局标志）；钉在
->   `tests/test_semantics_vs_cpython.py` 的 `MUST_PANIC_TYPED`，补上后并入
->   `MUST_PANIC`（进电池）。
-> ② **Rust 神谕**：未注解函数 `return <模块 int 变量>` 产出坏 .ll（clang：
+> ① **Rust 神谕**：未注解函数 `return <模块 int 变量>` 产出坏 .ll（clang：
 >   `value doesn't match function result type`，探针 m04/m07/m18，主树就有）；
 >   定值检查只拒绝不镜像；转换器缺 chained_compare 降级（响亮 bail）；
 >   `method base type` 等 bail。
-> ③ **wasm**：局部量同时持有 float 与另一种值没有机器形状（WAT 类型不匹配，
+> ② **ir2c 既有缺口**：`x is None` 读可能未绑定的局部量答 0（a40_is_none）；
+>   match 守卫里的捕获名被拒（`name 'n' is not defined`）；`tuple_assign`/
+>   `multi_assign`/`list_comp` 仍响亮拒绝；ir2c 编不了自己的源码（响亮拒绝）。
+> ③ **wasm**：函数读晚绑定模块变量未量（此前 wasm 第二次审计 3 条 CPython 抛错
+>   而它退出 0）；局部量同时持有 float 与另一种值没有机器形状（WAT 类型不匹配，
 >   响亮）；能力组 11（dict 相等、str/list/dict 方法族、推导式、f-string、
 >   切片…）仍响亮。
 > ④ **.ll 平面**：list.index 未命中文案是固定串 `list.index(x): x not in
@@ -32,9 +31,9 @@
 >   操作数求值。
 > ⑥ **用户裁决**：None 作动态操作数的空指针入口检查；set 打印/迭代顺序；
 >   版本重钉与 tag。
-> ⑦ **其它**：AST 解释器跑转换器对深嵌套递归超限；ir2c 编不了自己的源码
->   （响亮拒绝）；Silu 对 def/class 静态提升——先调用后定义能跑，CPython 抛
->   NameError（语言差异）。
+> ⑦ **其它**：AST 解释器跑转换器对深嵌套递归超限；Silu 对 def/class 静态提升
+>   ——先调用后定义能跑，CPython 抛 NameError（语言差异）。`ir_to_source`
+>   尚未处理 `delete` 语句（`del xs[i]` 还原成无缩进语法错）。
 >
 > **v1.25.0 已重钉（2026-11-26）**：语义轮——容器边迭代边改、
 > 推导式作用域、dss 借用语义、ll 门禁 verifier；同日续**内存安全轮**
@@ -1751,6 +1750,30 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **C 后端（ir2c）函数读晚绑定模块变量 → NameError（2026-12-08，夜间第 3 轮
+  续；优先级 B 根治，关闭上一轮线索 ①）**：`def f(): return z` / `print(f())` /
+  `z = 5`——typed 平面（4af99fe）已抛 NameError、Rust 神谕按名拒绝，ir2c 仍读
+  文件作用域静态变量初值 0。根治（`selfhost/ir2c.si`）：`begin_module_flow`
+  通过 `names_functions_read` + `calls_a_function` 计算 `MOD_LATE`（原地
+  `MOD_LATE.clear()`/`append`，防在函数内赋值成局部量），声明文件作用域
+  `v___set_<name> = 0`，`flag_set` 在模块层对 `MOD_LATE` 置 1；函数内 name 臂
+  在 `self.cur_fn != "<module>" and names_has(MOD_LATE, nm) and not
+  self.var_declared(nm) and not self.in_fn_assigned(nm)` 时查标志抛
+  `silu_name_error`（用 `var_declared` 而非 `loc_names`——参数不在 `loc_names`
+  里，审查阶段即抓出同名形参误检漏洞）。顺带把 `attribute` 臂的命名实例基座从
+  裸 `v_<base>->field` 改为走 `self.expr(node.arr[1])`，让晚绑定模块实例与条件
+  绑定局部实例（`a09_instance`）都走标志检查而非空指针解引用。**证据**：模块级
+  25 探针 ir2c 13 → 21 MATCH，**0 静默错答案**（余 4 = Silu 的 def/class 静态
+  提升 + 两条响亮编译拒）；函数级 68 探针 58 MATCH（`a09_instance` 转 MATCH，
+  余 9 响亮拒绝 + 1 既有 `a40_is_none`）；`tests/test_semantics_vs_cpython.py`
+  删除 `MUST_PANIC_TYPED`，两条钉并入 `MUST_PANIC` 进 6 平面电池（439×6 零发现，
+  panicmsg 57/64，基线 +3 条均为 rust 拒绝 / interpret 响亮）；
+  `tests/test_ir2c_semantics.py` +3 用例（含同名形参遮蔽晚绑定模块变量，57 通过）
+  与 `test_asan_ir2c.py`、`test_selfhost_m4.py`（含 `ir2c.si` round-trip）全绿。
+  **教训**：(a) 清空模块级列表用 `.clear()` 而非 `del xs[i]`——`ir_to_source`
+  未处理 `delete` 语句，会破坏 `test_round_trip_ir_fixed_point`；(b) 在 ir2c
+  里判"名字是否是当前函数的局部/形参"必须用 `var_declared(nm)`（`loc_names`
+  不含形参）。
 - [x] **读取"可能未赋值"的局部变量 / 模块变量——typed 平面整类静默错误
   （2026-12-08，夜间第 3 轮；优先级 A 结构性根因，12-04 记的"最高优先"项）**：
   `def f(n): if n: x = 1 / return x`——解释器与 CPython 抛 UnboundLocalError，
@@ -2455,9 +2478,8 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   多重 `for` 子句的推导式 `[a + b for a in r1 for b in r2]` 各平面
   响亮拒绝（silu_fe 语法错误、pybuild `name 'b' is not defined`）。
 - [x] **读取"可能未赋值"的局部变量——主编译器整类静默错误
-  （2026-12-04 实测，最高优先；2026-12-08 已修，见 §四 顶部——typed 平面
-  运行期标志 + Rust 神谕按名拒绝；ir2c 在重写里自带标志；仍开的只有
-  "ir2c 的函数读晚绑定模块变量"）**：`def f(c: bool) -> int:`
+  （2026-12-04 实测，最高优先；2026-12-08 已全平面收口，见 §四 顶部——typed
+  平面运行期标志 + Rust 神谕按名拒绝 + ir2c 局部/模块/晚绑定标志全覆盖）**：`def f(c: bool) -> int:`
   `    if c:` `        x = 1` `    return x` 这类程序，interpret 平面与
   CPython 一致（UnboundLocalError），而 **siluc / pybuild / siluc1 /
   rust / ir2c 五个编译平面：int/float 局部打印垃圾值且退出码 0

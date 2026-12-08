@@ -724,6 +724,12 @@ MUST_PANIC = [
     ("unbound_module_after_empty_for",
      "for i in range(0):\n    pass\nprint(i)\n", "",
      "NameError: name 'i' is not defined"),
+    ("function_reads_module_variable_before_its_assignment",
+     "def f():\n    return z\n\nprint('before')\nprint(f())\nz = 5\n",
+     "before\n", "NameError: name 'z' is not defined"),
+    ("function_reads_module_variable_bound_on_one_path",
+     "def f():\n    return t\n\nc = 0\nif c:\n    t = 2\nprint(f())\n", "",
+     "NameError: name 't' is not defined"),
     ("pow_overflow_panics",
      "a = 10\nb = 40\nprint('before')\nprint(a ** b)\n",
      "before\n", "OverflowError"),
@@ -983,25 +989,9 @@ def test_unsupported_construct_is_a_compile_error(plane, name, src, text):
     assert text in message, message
 
 
-# The same contract, on the typed planes only for now: a function that
-# reads a module variable the module binds only after it may have called
-# the function (NameError in CPython). The typed planes check a flag the
-# module's bindings lower; the C backend (ir2c) still reads the zero the
-# variable starts as, so these stay out of the probe battery until it
-# does the same (reference/STATUS.md)
-MUST_PANIC_TYPED = [
-    ("function_reads_module_variable_before_its_assignment",
-     "def f():\n    return z\n\nprint('before')\nprint(f())\nz = 5\n",
-     "before\n", "NameError: name 'z' is not defined"),
-    ("function_reads_module_variable_bound_on_one_path",
-     "def f():\n    return t\n\nc = 0\nif c:\n    t = 2\nprint(f())\n", "",
-     "NameError: name 't' is not defined"),
-]
-
-
 @pytest.mark.parametrize("plane", PLANES)
-@pytest.mark.parametrize("name,src,before,text", MUST_PANIC + MUST_PANIC_TYPED,
-                         ids=[c[0] for c in MUST_PANIC + MUST_PANIC_TYPED])
+@pytest.mark.parametrize("name,src,before,text", MUST_PANIC,
+                         ids=[c[0] for c in MUST_PANIC])
 def test_documented_divergence_panics_loudly(plane, name, src, before, text):
     rc, out = _plane(plane)(src)
     assert rc is not None, out  # build error

@@ -555,6 +555,61 @@ def names_meet_lists(a: list[str], b: list[str]) -> list[str]:
     return out
 
 
+def calls_a_function(node: JValue, locs: list[str]) -> int:
+    # does this statement hold a call to a function of the program, or
+    # a method? (a call to anything else reads no module variable
+    # unless its arguments call again, and those are met too)
+    if node.kind != JKind.ARR:
+        return 0
+    if len(node.arr) > 1 and node.arr[0].kind == JKind.STR:
+        t: str = node.arr[0].s
+        if t == "call":
+            callee: JValue = elem(node, 1)
+            ct: str = tag(callee)
+            if ct == "attribute" or ct == "funcref":
+                return 1
+            if ct == "name":
+                cn: str = elem(callee, 1).s
+                if find_func(cn) is not None or names_has(locs, cn):
+                    return 1
+        if t == "func_def" or t == "class_def" or t == "enum_def":
+            return 0
+    i: int = 0
+    while i < len(node.arr):
+        if calls_a_function(elem(node, i), locs) == 1:
+            return 1
+        i += 1
+    return 0
+
+
+def names_functions_read(top: JValue, out: list[str]) -> int:
+    # the names the functions (and methods) of the module read as free
+    # names: not a parameter of theirs, not assigned in their body
+    i: int = 0
+    while i < len(top.arr):
+        st: JValue = elem(top, i)
+        t: str = tag(st)
+        if t == "class_def":
+            names_functions_read(elem(st, 3), out)
+        elif t == "func_def":
+            locs: list[str] = []
+            params: JValue = elem(st, 2)
+            j: int = 0
+            while j < len(params.arr):
+                locs.append(elem(params, j).s)
+                j += 1
+            collect_assigned_names(elem(st, 3), locs)
+            reads: list[str] = []
+            collect_reads(elem(st, 3), reads)
+            j = 0
+            while j < len(reads):
+                if not names_has(locs, reads[j]) and not names_has(out, reads[j]):
+                    out.append(reads[j])
+                j += 1
+        i += 1
+    return 0
+
+
 def collect_reads(node: JValue, out: list[str]) -> int:
     # every name an expression tree reads
     if node.kind != JKind.ARR:
@@ -745,6 +800,13 @@ DEF_NAMES: list[str] = []
 # module variables that may hold None (filled once the module body is
 # generated): the functions reading them check
 MOD_NONE: list[str] = []
+# the module variables a function reads although no assignment of them
+# is guaranteed to have reached before the module's first statement that
+# calls a function (begin_module_flow): called from there, the function
+# reads them unbound - NameError in CPython. Each has the flag
+# v___set_<name>, declared with the module's other declarations, which
+# go to file scope: the functions see it
+MOD_LATE: list[str] = []
 # the parsed module (module_globals reads the annotated module variables);
 # a list because a function cannot assign a module variable
 MOD_ROOT: list[JValue] = []
@@ -1581,6 +1643,16 @@ class Gen:
                     # at module level CPython raises NameError
                     unbound = "silu_name_error"
                 base = "({ if (!v___set_" + nm + ") " + unbound + "(\"" + nm + "\"); v_" + nm + "; })"
+            if (
+                self.cur_fn != "<module>"
+                and names_has(MOD_LATE, nm)
+                and not self.var_declared(nm)
+                and not self.in_fn_assigned(nm)
+            ):
+                # a function's read of a module variable the module binds
+                # only after it may have called this function: the flag
+                # is the module's, at file scope (NameError in CPython)
+                base = "({ if (!v___set_" + nm + ") silu_name_error(\"" + nm + "\"); v_" + nm + "; })"
             if self.var_may_none(nm) and is_ptr_ty(vt0):
                 return TE(self.none_check(nm, vt0, base), vt0, False, nm, base)
             return te(base, vt0)
@@ -1594,7 +1666,8 @@ class Gen:
                 if find_class(vt2) is not None:
                     fc: ClassInfo = find_class(vt2)
                     ft2: str = self.field_type(fc, node.arr[2].s)
-                    return te("v_" + base_nm + "->" + node.arr[2].s, ft2)
+                    base_r: TE = self.expr(node.arr[1])
+                    return te("(" + base_r.text + ")->" + node.arr[2].s, ft2)
             if tag(node.arr[1]) == "name" and self.var_type(node.arr[1].arr[1].s) == "any":
                 return te("0", "any")
             cls: str = self.class_of_expr(node.arr[1])
@@ -3830,7 +3903,11 @@ class Gen:
 
     def flag_set(self, nm: str) -> str:
         # the statement marking that the local nm is bound now (definite
-        # assignment), "" when nm needs no tracking
+        # assignment), "" when nm needs no tracking. At module level a
+        # variable a function reads late (MOD_LATE) is tracked too: its
+        # flag is the one the functions check
+        if self.cur_fn == "<module>" and names_has(MOD_LATE, nm):
+            return "v___set_" + nm + " = 1;"
         if not self.name_in(self.unsafe, nm):
             return ""
         return "v___set_" + nm + " = 1;"
@@ -4222,6 +4299,45 @@ class Gen:
         i = 0
         while i < len(self.unsafe):
             self.decls.append("int64_t v___set_" + self.unsafe[i] + " = 0;")
+            i += 1
+        # the module variables a function reads that are not certainly
+        # bound before the module's first calling statement
+        read: list[str] = []
+        names_functions_read(top, read)
+        # (in place: an assignment to MOD_LATE here would make it a local)
+        MOD_LATE.clear()
+        i = 0
+        while i < len(read):
+            if names_has(self.loc_names, read[i]):
+                MOD_LATE.append(read[i])
+            i += 1
+        if len(MOD_LATE) > 0:
+            bound: Flow = flow_of([])
+            i = 0
+            while i < len(top.arr):
+                st: JValue = elem(top, i)
+                t: str = tag(st)
+                if t != "func_def" and t != "class_def" and t != "enum_def":
+                    if calls_a_function(st, self.loc_names) == 1:
+                        break
+                    scratch: list[str] = []
+                    bound = flow_stmt(st, bound, self.loc_names, scratch)
+                i += 1
+            late: list[str] = []
+            i = 0
+            while i < len(MOD_LATE):
+                if not names_has(bound.bound, MOD_LATE[i]):
+                    late.append(MOD_LATE[i])
+                i += 1
+            MOD_LATE.clear()
+            i = 0
+            while i < len(late):
+                MOD_LATE.append(late[i])
+                i += 1
+        i = 0
+        while i < len(MOD_LATE):
+            if not self.name_in(self.unsafe, MOD_LATE[i]):
+                self.decls.append("int64_t v___set_" + MOD_LATE[i] + " = 0;")
             i += 1
         return 0
 

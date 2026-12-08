@@ -1536,6 +1536,18 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: pow exponent"
     },
+    "pin/panic/function_reads_module_variable_before_its_assignment/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: a module variable may be read before any statement that assigns it has run (z) - definite assignment is not lowered here"
+    },
+    "pin/panic/function_reads_module_variable_bound_on_one_path/interpret": {
+      "verdict": "REJECT",
+      "why": "loud: Runtime Error: Name 't' is not defined"
+    },
+    "pin/panic/function_reads_module_variable_bound_on_one_path/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: a module variable may be read before any statement that assigns it has run (t) - definite assignment is not lowered here"
+    },
     "pin/panic/pow_negative_exponent_is_an_error/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: pow exponent"
