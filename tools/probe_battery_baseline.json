@@ -310,7 +310,7 @@
     },
     "class/init_and_methods/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: attribute base p in : List([Str(\"attribute\"), List([Str(\"name\"), Str(\"p\")]), Str(\"x\")])"
+      "why": "loud: silu-conv: unsupported in R2 milestone: field"
     },
     "class/init_and_methods/siluc": {
       "verdict": "REJECT",
@@ -322,11 +322,7 @@
     },
     "class/record_ctor_keywords/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: eval expr: List([Str(\"attribute\"), List([Str(\"call\"), List([Str(\"name\"), Str(\"P\")]), List([]), List([List([Str(\"y\"), List([Str(\"const\"), Int(5)])])])]), Str(\"x\""
-    },
-    "class/record_methods/rust": {
-      "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: method base type"
+      "why": "loud: silu-conv: unsupported in R2 milestone: class default ctor: non-strbuf field"
     },
     "class/record_typed_lists/rust": {
       "verdict": "REJECT",
@@ -647,10 +643,6 @@
     "flow/raise_valueerror/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: raise target"
-    },
-    "flow/short_circuit_calls/rust": {
-      "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: ret type none in yes: Bool(\"true\")"
     },
     "flow/ternary/rust": {
       "verdict": "REJECT",
@@ -1127,10 +1119,6 @@
     "pin/interp/maybe_unbound_but_bound_at_run_time/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: a local of 'f' may be read before any statement that assigns it has run (i) - definite assignment is not lowered here"
-    },
-    "pin/interp/module_level_field_store/rust": {
-      "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: attribute assign class"
     },
     "pin/interp/reannotate_a_parameter/rust": {
       "verdict": "REJECT",
@@ -2109,9 +2097,6 @@
     },
     "list/comparison/parity": {
       "why": "print of a dynamic comparison: py prints the box pyobj_eq returns (pyobj_print), rs tests its truthiness (pyobj_truthy, select True/False) - same output while the runtime answers a bool box"
-    },
-    "misc/global_read_from_function/parity": {
-      "why": "module-level global: rs infers the typed slot, py keeps a boxed pyobj - same output, rs is the more specific inference"
     },
     "pin/match/float_parse_python_grammar/parity": {
       "why": "int()/float() of a box: py emits the num_string/num_tag dispatch (a numeric box is converted, not parsed), rs assumes a string and calls pystr_to_rawstr directly - right for this probe, every argument is a string; the dispatch is not mirrored (cfe6ddf)"

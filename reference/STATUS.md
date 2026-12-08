@@ -3,18 +3,27 @@
 > 交接快照：当前状态、未决事项、调查现场、关键教训。
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
-> **换客户端第一站 = §四 顶部十条（2026-12-08，夜间第 3 轮）**：always-inline
+> **换客户端第一站 = §四 顶部十四条（2026-12-08，夜间第 3 轮）**：always-inline
 > 按函数大小设阈值 → 构建锁线程安全 → C 后端重写落地 → C 后端链式比较 →
 > 三前端一致 + 比较链惰性 → wasm 第二次审计修复 → typed 平面换种类再注解的
 > 段错误 → Rust 神谕动态列表实参的错字节 → typed 平面"可能未赋值"的读取
-> （UnboundLocalError / NameError）→ C 后端（ir2c）函数读晚绑定模块变量。
-> 全部已推 `nightly main`；每个提交都在"主树 + 该提交"的工作树里跑过完整
-> gates。
+> （UnboundLocalError / NameError）→ C 后端（ir2c）函数读晚绑定模块变量 →
+> `ir_to_source` 补齐活动 IR 标签 → C 后端静态布尔保留操作数 + `match_as`
+> 捕获/守卫 → wasm 伴生全局 `$def.<name>` → Rust 神谕返回类型/装箱对齐。
+> 全部已推 `nightly main`。
 > **仍开着的线索（按价值排序，都已有探针复现）**：
-> ① **Rust 神谕**：未注解函数 `return <模块 int 变量>` 产出坏 .ll（clang：
->   `value doesn't match function result type`，探针 m04/m07/m18，主树就有）；
->   定值检查只拒绝不镜像；转换器缺 chained_compare 降级（响亮 bail）；
->   `method base type` 等 bail。
+> ① **优先级 A·typed 平面根因审计清单（2026-12-08 全部 CPython 实测复现）**：
+>   (a) `_bind_checks` 6 处边界（`aug_assign` RHS 未扫、`s = s + "b"`/`ch = s[0]`
+>   快路绕过检查、`clear()` 后 `for`、`break` 前 `for`、`match` 值模式、
+>   `dict_comp`/`set_comp` 目标遮蔽）；(b) 静默错答/崩溃高危项（`_to_i1_cond`
+>   容器/实例 SIGSEGV + `NaN` 假值、`isinstance(x, (T1, T2))` 多类型元组恒 False、
+>   `int`/`float` 对容器兜底 0、`s -= "b"` 误追加、`1.0 | 2` 强转 int、
+>   `s[idx()] == "a"` 二次求值、跨种类 `RAWLIST` 传参、boxed `int(INT64_MAX)`
+>   误溢、`_emit_unbox` 缺 PyObject 标签检查、`pyobj_iter_keys` 静默返回 `[]`、
+>   `for pair in d.items():` 丢值与未检查元组解包）。
+> ② **Rust 神谕**：定值检查只拒绝不镜像；转换器缺 chained_compare 降级（响亮
+>   bail）；`method base type` 等 bail。（`rty == "none"` 非法 `ret i64` 与
+>   返回/装箱 ABI 错位已根治）
 > ② **ir2c 既有缺口**：`tuple_assign`/`multi_assign`/`list_comp` 仍响亮拒绝；
 >   ir2c 编不了自己的源码（响亮拒绝）。（`x is None` 与 match 守卫捕获已根治）
 > ③ **wasm**：局部量同时持有 float 与另一种值没有机器形状（WAT 类型不匹配，
@@ -1747,6 +1756,27 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **Rust 神谕修复 `rty == "none"` 非法 `ret i64` 坏 `.ll` + 返回类型/装箱
+  ABI 统一（2026-12-08，夜间第 3 轮续；硬约束 3 根治）**：未注解（与
+  `-> object`）函数返回模块或局部 `int` 变量（探针 `m04`/`m07`/`m18`）时，
+  `conv_stmt` `"return"` 臂在 `rty == "none"` 下漏过装箱臂、落进兜底 `else`
+  在 `{i32, i8*}*` 函数里发出 `ret i64`（clang / llvmlite 拒绝）。根治
+  （`reference/rust/src/bin/silu-conv.rs`）：①`"return"` 臂把 `rty == "none"`
+  并入装箱与延迟清理路径（连修 `rty == "none"` 含局部 `str` 返回 `Typed::Pyo`
+  的 double-free），并将 `ret i64` 严格门控到 `rty == "int"`（其余响亮
+  `bail`）；②`sig_of` 与 `convert_func` 统一到 `resolve_fn_rty` / `rty_to_ll` /
+  `emit_default_ret` + `ANNOTATED_RETS`，消除 `bool`/`strbuf`/`Json`/实例
+  调用-被调 ABI 错位、`match` 尾块 `ret i64 0` 以及 `def main():` 返回 None
+  误发 `call i64`；③`to_pyobj_expr` 补齐已装箱值、raw dict、记录实例处理及
+  不可装箱 `Json` 响亮拒绝（原落入 `rawstr_to_pystr` 段错误）；④对齐
+  `infer_ret_of`/`infer_ret` 与顶层 `and`/`or`。**证据**：`ll conv vs
+  rustconv` 保持 **36/36 逐字节一致**；43 例返回矩阵 42/42 经 llvmlite +
+  clang + 运行对拍通过（38/42 与 `siluc1` 逐字节一致，含 `/tmp/ub/mods` 全部
+  7 个被接受探针），1 例不可装箱 `Json` 响亮 bail；新增 33 项
+  `tests/test_rust_return_types.py` 与 6 枚电池探针；6 平面电池（445×6）
+  0 findings 且**净收紧 4 条基线**（3 条 rust `REJECT` → `MATCH` 逐字节一致，
+  消除 `misc/global_read_from_function/parity`，parity 分歧 38 → 37，一致
+  64 → 74）；`gates --no-pytest` + 458 项受影响 pytest 全绿。
 - [x] **wasm 后端晚绑定模块变量全局标志 `$def.<name>` + 3 处相关守卫
   （2026-12-08，夜间第 3 轮续；优先级 B 根治）**：wasm 第二次审计仅余的 3 条
   真实 `NO-RAISE`（`p750`/`p760`/`p761`：函数在模块赋值前读模块全局退出 0）

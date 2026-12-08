@@ -5,6 +5,30 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+The Rust oracle (`reference/rust/src/bin/silu-conv.rs`) no longer emits
+invalid `ret i64` inside `{i32, i8*}*`-returning functions (`rty ==
+"none"`) and aligns return-type resolution and boxing with the Python
+converter:
+- `conv_stmt` `"return"` now handles `rty == "none"` alongside `"pyobj"`
+  (boxing via `to_pyobj_expr` and deferring local rawstr cleanup until
+  after boxing, also fixing a double-free on `rty == "none"` returning a
+  boxed value with a local `str`) and guards `ret i64` to `rty == "int"`
+  with an explicit `bail(...)` otherwise.
+- Unified `sig_of` and `convert_func` via `resolve_fn_rty` / `rty_to_ll`
+  / `emit_default_ret` backed by `ANNOTATED_RETS`, fixing caller/callee
+  ABI mismatches (`bool`, `strbuf`, `Json`, record instances), trailing
+  `match` blocks emitting `ret i64 0`, `walk_module` invoking `def
+  main():` with `call i64`, and `to_pyobj_expr` falling through to
+  `rawstr_to_pystr` on raw dicts/instances/`Json`.
+- Aligned `infer_ret_of` / `infer_ret` (`const` local binds, `bool`,
+  unary `-`, comparisons, `/`, `none` propagation on unknown globals,
+  `for` bodies) and top-level `and`/`or`.
+- `ll conv vs rustconv` stays 36/36 identical; added 33 tests in
+  `tests/test_rust_return_types.py` and 6 probes in `tools/probe_battery.py`;
+  probe battery (445x6) reaches 0 findings while shrinking baseline by 4
+  entries (3 rust `REJECT` -> `MATCH` byte-identical to `siluc1`; parity
+  divergences 38 -> 37, identical 64 -> 74).
+
 The wasm backend (`selfhost/wasm_backend.si`) now tracks module global
 definedness across user functions using companion wasm globals
 `(global $def.<name> (mut i64) (i64.const 0))`, closing the 3 remaining

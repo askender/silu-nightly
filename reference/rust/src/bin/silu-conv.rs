@@ -137,6 +137,119 @@ thread_local! {
     static LST_ELEM: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
     static FN_SIGS: RefCell<Vec<(String, Vec<String>, String)>> =
         const { RefCell::new(Vec::new()) }; // (name, arg types, ret type)
+    // explicit (non-object) return annotations collected before sig_of so
+    // infer_ret_of is independent of function declaration order and never
+    // reads another function's inferred return (mirrors py's annotated_ret)
+    static ANNOTATED_RETS: RefCell<Vec<(String, String)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+fn rty_to_ll(rty: &str) -> &'static str {
+    match rty {
+        "pyobj" | "none" => "{i32, i8*}*",
+        "float" => "double",
+        "bool" => "i1",
+        "int" => "i64",
+        t if t.starts_with("inst:") || t == "str" || t == "json"
+            || t == "buf" || t.starts_with("list:") => "i8*",
+        other => bail(&format!("unknown LLVM return type '{}'", other)),
+    }
+}
+
+fn emit_default_ret(b: &mut FnB, rty: &str) {
+    match rty {
+        "float" => b.line(format!("  ret double {}", double_bits(0.0))),
+        "bool" => b.line("  ret i1 false".into()),
+        t if t.starts_with("inst:") || t == "str" || t == "json"
+            || t == "buf" || t.starts_with("list:") =>
+            b.line("  ret i8* null".into()),
+        "none" | "pyobj" => b.line("  ret {i32, i8*}* null".into()),
+        "int" => b.line("  ret i64 0".into()),
+        other => bail(&format!("default ret for type '{}'", other)),
+    }
+}
+
+fn explicit_ret_anno(ret_anno: &Val) -> Option<String> {
+    if matches!(ret_anno, Val::Null) { return None; }
+    if ret_anno.head() == "const" && matches!(ret_anno.get(1), Val::Null) {
+        return None;
+    }
+    if ret_anno.head() == "subscript" && ret_anno.get(1).get(1).str_of() == "list" {
+        let el = ret_anno.get(2).get(1).str_of();
+        return Some(format!("list:{}", if el == "Json" { "json".into() } else { el }));
+    }
+    if ret_anno.head() == "name" {
+        let t = ret_anno.get(1).str_of();
+        if is_obj_annotation(&t) { return None; }
+        if t == "strbuf" { return Some("buf".into()); }
+        if t == "Json" { return Some("json".into()); }
+        if is_class(&t) { return Some(format!("inst:{}", t)); }
+        if is_enum(&t) { return Some("int".into()); }
+        if matches!(t.as_str(), "int" | "float" | "bool" | "str") {
+            return Some(t);
+        }
+    }
+    None
+}
+
+// single source of truth for a function's ABI return type (used by both
+// sig_of and convert_func so caller and callee can never disagree)
+fn resolve_fn_rty(name: &str, body: &[Val], params: &[Val],
+                  annos: &[Val], ret_anno: &Val, atys: &[String]) -> String {
+    let rty = if matches!(ret_anno, Val::Null) {
+        let inferred = infer_ret(body, params, annos);
+        match inferred.as_str() {
+            "list:str" => "list:str".to_string(),
+            "str" => "str".to_string(),
+            "int" => "int".to_string(),
+            "float" => "float".to_string(),
+            "bool" => "bool".to_string(),
+            "json" => "json".to_string(),
+            "buf" => "buf".to_string(),
+            "pyobj" => "pyobj".to_string(),
+            _ => "none".to_string(),
+        }
+    } else if ret_anno.head() == "const"
+        && matches!(ret_anno.get(1), Val::Null) {
+        "none".to_string()
+    } else if ret_anno.head() == "subscript"
+        && ret_anno.get(1).get(1).str_of() == "list" {
+        let el = ret_anno.get(2).get(1).str_of();
+        format!("list:{}", if el == "Json" { "json".into() } else { el })
+    } else {
+        let t = ret_anno.get(1).str_of();
+        if t == "strbuf" { "buf".to_string() }
+        else if t == "Json" { "json".to_string() }
+        else if is_obj_annotation(&t) {
+            let inferred = infer_ret(body, params, annos);
+            match inferred.as_str() {
+                "list:str" => "list:str".to_string(),
+                "str" => "str".to_string(),
+                "int" => "int".to_string(),
+                "float" => "float".to_string(),
+                "bool" => "bool".to_string(),
+                "json" => "json".to_string(),
+                "buf" => "buf".to_string(),
+                "pyobj" => "pyobj".to_string(),
+                _ => "none".to_string(),
+            }
+        } else {
+            if t != "int" && t != "float" && t != "bool"
+                && !is_class(&t) && t != "str" && t != "strbuf"
+                && !is_enum(&t) {
+                bail(&format!("ret type {} in {}", t, name));
+            }
+            if is_class(&t) { format!("inst:{}", t) }
+            else if is_enum(&t) { "int".to_string() }
+            else { t }
+        }
+    };
+    // any object or strbuf parameter selects the dynamic function ABI
+    if atys.iter().any(|t| t == "pyobj" || t == "buf") {
+        "pyobj".to_string()
+    } else {
+        rty
+    }
 }
 
 fn enum_val(enum_: &str, variant: &str) -> Option<i64> {
@@ -3303,6 +3416,8 @@ fn conv_assign(b: &mut FnB, st: &Val) {
                         b.silent();
                         b.line(format!("  store i8* {}, i8** %\"{}\"", r, name));
                     } else {
+                        GLOBAL_TY.with(|t| t.borrow_mut()
+                            .push((name.clone(), cls)));
                         tail_push(format!("@\"{}\" = global i8* null", name));
                         b.silent();
                         b.line(format!("  store i8* {}, i8** @\"{}\"", r, name));
@@ -3929,16 +4044,7 @@ fn conv_match_switch(
     if is_last && IN_FN.with(|v| *v.borrow()) {
         let rty = FN_RET.with(|r| r.borrow().clone());
         b.silent();
-        match rty.as_str() {
-            "float" => b.line(format!(
-                "  ret double {}", double_bits(0.0))),
-            t if t.starts_with("inst:") || t == "str"
-                || t.starts_with("list:") =>
-                b.line("  ret i8* null".into()),
-            "none" | "pyobj" =>
-                b.line("  ret {i32, i8*}* null".into()),
-            _ => b.line("  ret i64 0".into()),
-        }
+        emit_default_ret(b, &rty);
         return true;
     }
     false
@@ -4404,7 +4510,7 @@ fn conv_block(b: &mut FnB, stmts: &[Val], loops: &mut Vec<String>) -> bool {
                 // Json returns box first, then free the str locals (the
                 // tagged_new_ptr/copy precede the ch free, parse_value
                 // evidence); other returns free before the value dispatch
-                if rty != "json" && rty != "pyobj" {
+                if rty != "json" && rty != "pyobj" && rty != "none" {
                 for nm in locals.iter() {
                     if FN_PARAM_NAMES.with(|p| p.borrow().contains(nm)) {
                         continue;
@@ -4445,7 +4551,7 @@ fn conv_block(b: &mut FnB, stmts: &[Val], loops: &mut Vec<String>) -> bool {
                     } else {
                         bail(&format!("returning a boxed value from a {} function", rty));
                     }
-                } else if rty == "pyobj" {
+                } else if rty == "pyobj" || rty == "none" {
                     let r = to_pyobj_expr(b, &st.get(1), v);
                     emit_return_str_drops(b, &locals);
                     b.silent();
@@ -4560,12 +4666,15 @@ fn conv_block(b: &mut FnB, stmts: &[Val], loops: &mut Vec<String>) -> bool {
                         }
                         _ => bail("ret ptr type"),
                     }
-                } else {
+                } else if rty == "int" {
                     let Typed::I64(r) = &v else {
                         bail(&format!("ret type {} in {}: {:?}", rty,
                             CUR_FN.with(|f| f.borrow().clone()), v)) };
                     b.silent();
                     b.line(format!("  ret i64 {}", r));
+                } else {
+                    bail(&format!("unsupported ret type {} in {}: {:?}", rty,
+                        CUR_FN.with(|f| f.borrow().clone()), v));
                 }
                 return true;
             }
@@ -4796,16 +4905,7 @@ fn conv_block(b: &mut FnB, stmts: &[Val], loops: &mut Vec<String>) -> bool {
                         // the enclosing block's fallthrough rule
                         let rty = FN_RET.with(|r| r.borrow().clone());
                         b.silent();
-                        match rty.as_str() {
-                            "float" => b.line(format!(
-                                "  ret double {}", double_bits(0.0))),
-                            t if t.starts_with("inst:") || t == "str"
-                                || t.starts_with("list:") =>
-                                b.line("  ret i8* null".into()),
-                            "none" | "pyobj" =>
-                                b.line("  ret {i32, i8*}* null".into()),
-                            _ => b.line("  ret i64 0".into()),
-                        }
+                        emit_default_ret(b, &rty);
                         return true;
                     }
                 }
@@ -5598,14 +5698,23 @@ fn walk_module(stmts: &[Val]) -> Vec<Val> {
         st.head() == "func_def" && st.get(1).str_of() == "main"
     });
     if has_user_main {
-        // main wraps __silu_user_main: call, trunc, ret
+        let main_rty = FN_SIGS.with(|m| m.borrow().iter()
+            .find(|(k, _, _)| k == "main")
+            .map(|(_, _, r)| r.clone()))
+            .unwrap_or_else(|| "int".into());
+        let rll = rty_to_ll(&main_rty);
         let c = b.nx();
         b.line(format!(
-            "  %\"{}\" = call i64 @\"__silu_user_main\"()", c));
-        let t = b.nx();
-        b.line(format!("  %\"{}\" = trunc i64 %\"{}\" to i32", t, c));
-        b.silent();
-        b.line(format!("  ret i32 %\"{}\"", t));
+            "  %\"{}\" = call {} @\"__silu_user_main\"()", c, rll));
+        if main_rty == "int" {
+            let t = b.nx();
+            b.line(format!("  %\"{}\" = trunc i64 %\"{}\" to i32", t, c));
+            b.silent();
+            b.line(format!("  ret i32 %\"{}\"", t));
+        } else {
+            b.silent();
+            b.line("  ret i32 0".into());
+        }
     } else {
         b.silent(); // ret
         b.line("  ret i32 0".into());
@@ -5711,53 +5820,7 @@ fn convert_func(fd: &Val) -> String {
             "function '{}' can fall off the end without returning, but its '-> {}' result cannot be None - return on every path or annotate '-> object'",
             fd.get(1).str_of(), annotation_text(&ret_anno)));
     }
-    let rty = if matches!(ret_anno, Val::Null) {
-        let inferred = infer_ret(&body, &params, &annos);
-        match inferred.as_str() {
-            "str" => "str".to_string(),
-            "int" => "int".to_string(),
-            "float" => "float".to_string(),
-            "pyobj" => "pyobj".to_string(),
-            _ => "none".to_string(),
-        }
-    }
-              else if ret_anno.head() == "const"
-                  && matches!(ret_anno.get(1), Val::Null) {
-                  "none".to_string()
-              }
-              else if ret_anno.head() == "subscript"
-                  && ret_anno.get(1).get(1).str_of() == "list" {
-                  let el = ret_anno.get(2).get(1).str_of();
-                  format!("list:{}", if el == "Json" { "json".into() } else { el })
-              }
-              else {
-                  let t = ret_anno.get(1).str_of();
-                  if t == "strbuf" { "buf".to_string() }
-                  else if t == "Json" { "json".to_string() }
-                  else if is_obj_annotation(&t) {
-                      let inferred = infer_ret(&body, &params, &annos);
-                      match inferred.as_str() {
-                          "list:str" => "list:str".to_string(),
-                          "str" => "str".to_string(),
-                          "int" => "int".to_string(),
-                          "float" => "float".to_string(),
-                          "pyobj" => "pyobj".to_string(),
-                          _ => "none".to_string(),
-                      }
-                  }
-                  else {
-                  if t != "int" && t != "float" && t != "bool"
-                      && !is_class(&t) && t != "str" && t != "strbuf" {
-                      bail(&format!("ret type {} in {}", t, name));
-                  }
-                  if is_class(&t) { format!("inst:{}", t) } else { t.to_string() }
-                  }
-              };
-    // any object parameter selects the dynamic function ABI, independent of
-    // the source-level return annotation
-    let rty = if atys.iter().any(|t| t == "pyobj" || t == "buf") {
-        "pyobj".to_string()
-    } else { rty };
+    let rty = resolve_fn_rty(&name, &body, &params, &annos, &ret_anno, &atys);
 
     // whatever this function registers under a module global's name
     // stays inside it (restored at its end)
@@ -5833,13 +5896,7 @@ fn convert_func(fd: &Val) -> String {
         "pyobj" => "{i32, i8*}*",
         _ => "i64",
     };
-    let rty_ll = match rty.as_str() {
-        "pyobj" => "{i32, i8*}*",
-        "float" => "double", "bool" => "i1", "none" => "{i32, i8*}*",
-        t if t.starts_with("inst:") || t == "str" || t == "json"
-            || t == "buf" || t.starts_with("list:") => "i8*",
-        _ => "i64",
-    };
+    let rty_ll = rty_to_ll(&rty);
     let header = format!(
         "define internal {} @\"{}\"({}){}\n",
         rty_ll, name,
@@ -6058,9 +6115,6 @@ fn convert_func(fd: &Val) -> String {
         }
         if rty != "str" { b.silent(); }
         match rty.as_str() {
-            "float" => b.line(format!(
-                "  ret double {}", double_bits(0.0))),
-            "bool" => b.line("  ret i1 false".into()),
             "str" => {
                 let gname = add_str("");
                 let g = b.nx();
@@ -6074,11 +6128,7 @@ fn convert_func(fd: &Val) -> String {
                 b.silent();
                 b.line(format!("  ret i8* %\"{}\"", c));
             }
-            t if t.starts_with("inst:") || t.starts_with("list:") =>
-                b.line("  ret i8* null".into()),
-            "none" | "pyobj" =>
-                b.line("  ret {i32, i8*}* null".into()),
-            _ => b.line("  ret i64 0".into()),
+            _ => emit_default_ret(&mut b, &rty),
         }
     }
     IN_FN.with(|v| *v.borrow_mut() = false);
@@ -6123,7 +6173,11 @@ fn expr_class(e: &Val) -> Option<String> {
         "name" => fn_ty_of(&e.get(1).str_of()),
         "call" => {
             let fname = if e.get(1).head() == "name" {
-                e.get(1).get(1).str_of()
+                let cn = e.get(1).get(1).str_of();
+                if is_class(&cn) && !is_dyn_class(&cn) {
+                    return Some(cn);
+                }
+                cn
             } else if e.get(1).head() == "attribute"
                 && e.get(1).get(1).head() == "name" {
                 let bn = e.get(1).get(1).get(1).str_of();
@@ -6905,8 +6959,9 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
             Typed::Inst(format!("%\"{}\"", c))
         }
         "and" | "or" => {
-            if FN_RET.with(|r| r.borrow().as_str() == "pyobj"
-                || r.borrow().as_str() == "none") {
+            if !IN_FN.with(|v| *v.borrow())
+                || FN_RET.with(|r| r.borrow().as_str() == "pyobj"
+                    || r.borrow().as_str() == "none") {
                 Typed::Pyo(emit_sc_value(b, e))
             } else {
                 Typed::Bool(emit_sc(b, e, false))
@@ -8424,19 +8479,13 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                     }
                 }
                 let c = b.nx();
-                let rll = match rty.as_str() {
-                    "float" => "double",
-                    "bool" => "i1",
-                    "none" | "pyobj" => "{i32, i8*}*",
-                    t if t.starts_with("inst:") || t == "str"
-                        || t == "buf" => "i8*",
-                    _ => "i64",
-                };
+                let rll = rty_to_ll(&rty);
                 b.line(format!("  %\"{}\" = call {} @\"{}\"({})",
                     c, rll, target, parts.join(", ")));
                 if rty == "float" { return Typed::F64(format!("%\"{}\"", c)); }
                 if rty == "bool" { return Typed::Bool(format!("%\"{}\"", c)); }
-                if rty.starts_with("inst:") || rty == "str" {
+                if rty.starts_with("inst:") || rty == "str"
+                    || rty == "json" || rty.starts_with("list:") {
                     return Typed::Inst(format!("%\"{}\"", c));
                 }
                 if rty == "buf" {
@@ -8615,14 +8664,7 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                 }
             }
             let c = b.nx();
-            let rll = match rty.as_str() {
-                "float" => "double", "bool" => "i1",
-                "none" | "pyobj" => "{i32, i8*}*",
-                t if t == "str" || t == "json" || t == "buf"
-                    || t.starts_with("inst:")
-                    || t.starts_with("list:") => "i8*",
-                _ => "i64",
-            };
+            let rll = rty_to_ll(&rty);
             b.line(format!("  %\"{}\" = call {} @\"{}\"({})",
                 c, rll, fname, parts.join(", ")));
             if rty == "buf" {
@@ -9405,7 +9447,76 @@ fn raw_other_list_expr(e: &Val) -> Option<String> {
     local.or(module)
 }
 
+fn raw_dict_expr_tag(e: &Val) -> Option<&'static str> {
+    if e.head() != "name" { return None; }
+    let n = e.get(1).str_of();
+    let is_local = FN_D.with(|d| d.borrow().iter().any(|k| k == &n));
+    let is_mod = !has_fn_slot(&n)
+        && DCT_SLOTS.with(|d| d.borrow().iter().any(|k| k == &n));
+    if !is_local && !is_mod { return None; }
+    if dct_val_is_json(&n) {
+        bail("cannot box dict[str, Json] into a dynamic value");
+    }
+    match (dct_key_ty(&n).as_str(), dct_val_ty(&n).as_str()) {
+        ("int", "int") => Some("rawdict_to_pydict_ii"),
+        ("int", "float") => Some("rawdict_to_pydict_if"),
+        ("str", "int") => Some("rawdict_to_pydict_si"),
+        ("str", "float") => Some("rawdict_to_pydict_sf"),
+        ("str", "str") => Some("rawdict_to_pydict_ss"),
+        (k, v) => bail(&format!("cannot box typed dict[{}, {}]", k, v)),
+    }
+}
+
+fn inst_cls_of_expr(e: &Val) -> Option<String> {
+    match e.head() {
+        "name" => {
+            let n = e.get(1).str_of();
+            fn_ty_of(&n).or_else(|| if has_fn_slot(&n) { None } else { global_ty_of(&n) })
+        }
+        "call" if e.get(1).head() == "name" => {
+            let cn = e.get(1).get(1).str_of();
+            if is_class(&cn) && !is_dyn_class(&cn) {
+                return Some(cn);
+            }
+            FN_SIGS.with(|s| s.borrow().iter()
+                .find(|(k, _, _)| k == &cn)
+                .and_then(|(_, _, r)| r.strip_prefix("inst:").map(str::to_string)))
+        }
+        "call" if e.get(1).head() == "attribute" && e.get(1).get(1).head() == "name" => {
+            let bn = e.get(1).get(1).get(1).str_of();
+            let cls = fn_ty_of(&bn)
+                .or_else(|| if has_fn_slot(&bn) { None } else { global_ty_of(&bn) })?;
+            let target = format!("{}__{}", cls, e.get(1).get(2).str_of());
+            FN_SIGS.with(|s| s.borrow().iter()
+                .find(|(k, _, _)| k == &target)
+                .and_then(|(_, _, r)| r.strip_prefix("inst:").map(str::to_string)))
+        }
+        _ => None,
+    }
+}
+
+fn is_json_expr(e: &Val) -> bool {
+    match e.head() {
+        "name" => {
+            let n = e.get(1).str_of();
+            FN_JSON.with(|j| j.borrow().iter().any(|k| k == &n))
+                || (!has_fn_slot(&n)
+                    && JSON_SLOTS.with(|j| j.borrow().iter().any(|k| k == &n)))
+        }
+        "call" if e.get(1).head() == "name" => {
+            let cn = e.get(1).get(1).str_of();
+            matches!(cn.as_str(), "json_list" | "json_dict")
+                || FN_SIGS.with(|s| s.borrow().iter()
+                    .any(|(k, _, r)| k == &cn && r == "json"))
+        }
+        _ => false,
+    }
+}
+
 fn to_pyobj_expr(b: &mut FnB, e: &Val, v: Typed) -> String {
+    if let Typed::Pyo(r) | Typed::PStr(r) = v {
+        return r;
+    }
     if raw_str_list_expr(e) {
         let r = match v {
             Typed::Inst(r) | Typed::Str(r) => r,
@@ -9421,6 +9532,9 @@ fn to_pyobj_expr(b: &mut FnB, e: &Val, v: Typed) -> String {
         return format!("%\"{}\"", c);
     }
     if let Some(elem) = raw_other_list_expr(e) {
+        if elem != "int" && elem != "float" {
+            bail(&format!("boxing typed list[{}] into a dynamic value", elem));
+        }
         let r = match v {
             Typed::Inst(r) | Typed::Str(r) => r,
             other => bail(&format!("typed list object conversion in {}: {:?} / {:?}",
@@ -9435,6 +9549,33 @@ fn to_pyobj_expr(b: &mut FnB, e: &Val, v: Typed) -> String {
             "  %\"{}\" = call {{i32, i8*}}* @\"{}\"(i8* {}, i64 %\"{}\")",
             c, conv, r, l));
         return format!("%\"{}\"", c);
+    }
+    if let Some(conv) = raw_dict_expr_tag(e) {
+        let r = match v {
+            Typed::Inst(r) | Typed::Str(r) => r,
+            other => bail(&format!("typed dict object conversion in {}: {:?} / {:?}",
+                CUR_FN.with(|f| f.borrow().clone()), e, other)),
+        };
+        let c = b.nx();
+        b.line(format!(
+            "  %\"{}\" = call {{i32, i8*}}* @\"{}\"(i8* {})", c, conv, r));
+        return format!("%\"{}\"", c);
+    }
+    if let Some(cls) = inst_cls_of_expr(e) {
+        let r = match v {
+            Typed::Inst(r) | Typed::Str(r) => r,
+            other => bail(&format!("instance object conversion in {}: {:?} / {:?}",
+                CUR_FN.with(|f| f.borrow().clone()), e, other)),
+        };
+        let c = b.nx();
+        b.line(format!(
+            "  %\"{}\" = call {{i32, i8*}}* @\"pyobj_make_instance\"(i64 {}, i8* {})",
+            c, class_cid(&cls), r));
+        return format!("%\"{}\"", c);
+    }
+    if is_json_expr(e) {
+        bail(&format!("cannot box Json value into a dynamic value in {}",
+            CUR_FN.with(|f| f.borrow().clone())));
     }
     to_pyobj(b, v)
 }
@@ -9826,6 +9967,7 @@ fn conv_print(b: &mut FnB, st: &Val) {
 fn infer_ret_of(e: &Val, binds: &[(String, String)]) -> String {
     match e.head() {
         "const" => match &e.items()[1] {
+            Val::Bool(_) => "bool".into(),
             Val::Int(_) => "int".into(),
             Val::Float(_) => "float".into(),
             Val::Str(_) => "str".into(),
@@ -9834,18 +9976,29 @@ fn infer_ret_of(e: &Val, binds: &[(String, String)]) -> String {
         "name" => binds.iter().rev()
             .find(|(k, _)| k == &e.get(1).str_of())
             .map(|(_, t)| t.clone()).unwrap_or_else(|| "none".into()),
-        "+" | "-" | "*" | "/" | "//" | "%" => {
+        "-" if e.items().len() == 2 => infer_ret_of(&e.get(1), binds),
+        "+" | "-" | "*" | "**" | "/" | "//" | "%" => {
             let a = infer_ret_of(&e.get(1), binds);
             let b = infer_ret_of(&e.get(2), binds);
             if a == "pyobj" || b == "pyobj" { "pyobj".into() }
-            else if a == "str" || b == "str" { "str".into() }
-            else if a == "float" || b == "float" { "float".into() }
+            else if a == "none" || b == "none" { "none".into() }
+            else if e.head() == "/" { "float".into() }
+            else if e.head() == "*"
+                && ((a == "str" && (b == "int" || b == "bool"))
+                    || (b == "str" && (a == "int" || a == "bool"))) {
+                "str".into()
+            } else if a == "str" || b == "str" {
+                if a == b { "str".into() } else { "none".into() }
+            } else if a == "float" || b == "float" { "float".into() }
             else { "int".into() }
         }
+        "==" | "!=" | "<" | "<=" | ">" | ">=" | "not"
+            | "in" | "not in" | "is" | "is not" => "bool".into(),
         "list" => {
             let items = e.get(1).items();
             let computed = items.iter().any(|el| el.head() != "const");
-            if computed && items.iter().all(is_str_expr) {
+            if computed && !items.is_empty()
+                && items.iter().all(|el| infer_ret_of(el, binds) == "str") {
                 "list:str".into()
             } else { "pyobj".into() }
         }
@@ -9856,67 +10009,116 @@ fn infer_ret_of(e: &Val, binds: &[(String, String)]) -> String {
             } else if e.get(1).head() == "attribute"
                 && e.get(1).get(1).head() == "name" {
                 let bn = e.get(1).get(1).get(1).str_of();
-                match fn_ty_of(&bn) {
+                let cls = binds.iter().rev()
+                    .find(|(k, _)| k == &bn)
+                    .map(|(_, t)| t.clone())
+                    .filter(|t| is_class(t))
+                    .or_else(|| fn_ty_of(&bn));
+                match cls {
                     Some(c) => format!("{}__{}", c, e.get(1).get(2).str_of()),
                     None => String::new(),
                 }
             } else { String::new() };
             if !target.is_empty() {
-                let sig = FN_SIGS.with(|s| s.borrow().iter()
-                    .find(|(n, _, _)| n == &target).map(|(_, _, r)| r.clone()));
-                if let Some(r) = sig {
+                let anno = ANNOTATED_RETS.with(|s| s.borrow().iter()
+                    .find(|(n, _)| n == &target).map(|(_, r)| r.clone()));
+                if let Some(r) = anno {
                     return if r.starts_with("inst:") { "inst".into() } else { r };
                 }
             }
-            if e.get(1).head() == "name"
-                && is_class(&e.get(1).get(1).str_of()) {
-                if is_dyn_class(&e.get(1).get(1).str_of()) { "pyobj".into() }
-                else { "inst".into() }
-            } else if e.get(1).head() == "name"
-                && PY_RETS.with(|r| r.borrow().iter()
-                    .any(|x| *x == e.get(1).get(1).str_of())) {
-                "pyobj".into()
-            } else { "int".into() }
+            if e.get(1).head() == "name" {
+                let cn = e.get(1).get(1).str_of();
+                if is_class(&cn) {
+                    if is_dyn_class(&cn) { "pyobj".into() } else { "inst".into() }
+                } else if PY_RETS.with(|r| r.borrow().iter().any(|x| x == &cn)) {
+                    "pyobj".into()
+                } else if cn == "len" {
+                    "int".into()
+                } else if matches!(cn.as_str(),
+                    "chr" | "str" | "unescape" | "json_quote"
+                    | "read_file" | "read_stdin" | "read_line" | "input") {
+                    "str".into()
+                } else {
+                    "none".into()
+                }
+            } else if e.get(1).head() == "attribute"
+                && matches!(e.get(1).get(2).str_of().as_str(), "to_str" | "join") {
+                "str".into()
+            } else {
+                "none".into()
+            }
         }
-        _ => "int".into(),
+        _ => "none".into(),
     }
 }
 
 // pre-scan a function body for binding declarations + returns
 fn infer_ret(body: &[Val], params: &[Val],
              annos: &[Val]) -> String {
+    fn anno_to_bind(a: &Val) -> String {
+        if matches!(a, Val::Null) { return "pyobj".into(); }
+        if a.head() == "subscript" { return "list".into(); }
+        let t = a.get(1).str_of();
+        if t.is_empty() || is_obj_annotation(&t) { "pyobj".into() }
+        else if t == "strbuf" { "buf".into() }
+        else if t == "Json" { "json".into() }
+        else if is_enum(&t) { "int".into() }
+        else { t }
+    }
+    fn bind_var(binds: &mut Vec<(String, String)>, nm: String, ty: String) {
+        if let Some((_, prev)) = binds.iter_mut().rev().find(|(k, _)| k == &nm) {
+            if *prev != ty {
+                *prev = "pyobj".into();
+            }
+        } else {
+            binds.push((nm, ty));
+        }
+    }
     let mut binds: Vec<(String, String)> = Vec::new();
     for (p, a) in params.iter().zip(annos.iter()) {
-        let t = if a.head() == "subscript" { "list".to_string() }
-                else { a.get(1).str_of() };
-        binds.push((p.str_of(), t));
+        binds.push((p.str_of(), anno_to_bind(a)));
     }
-    fn scan(stmts: &[Val], binds: &mut Vec<(String, String)>) -> String {
-        fn merge(a: String, b: String) -> String {
-            if a == "none" { return b; }
-            if b == "none" { return a; }
-            if a == b { a } else { "pyobj".into() }
+    fn scan(stmts: &[Val], binds: &mut Vec<(String, String)>) -> Option<String> {
+        fn merge(a: Option<String>, b: Option<String>) -> Option<String> {
+            match (a, b) {
+                (None, x) | (x, None) => x,
+                (Some(x), Some(y)) => {
+                    if x == "none" || y == "none" { Some("pyobj".into()) }
+                    else if x == y { Some(x) }
+                    else { Some("pyobj".into()) }
+                }
+            }
         }
-        let mut found = "none".to_string();
+        let mut found: Option<String> = None;
         for st in stmts.iter() {
             if !matches!(st, Val::List(_)) { continue; }
             match st.head() {
-                "ann_assign" => binds.push((
-                    st.get(1).str_of(), st.get(3).get(1).str_of())),
+                "ann_assign" => {
+                    if let Val::Str(nm) = st.get(1) {
+                        binds.push((nm, anno_to_bind(&st.get(3))));
+                    }
+                }
                 "assign" => {
-                    let rh = st.get(2);
-                    let t = match rh.head() {
-                        "list" => Some("pyobj".to_string()),
-                        "dict" => Some("pyobj".to_string()),
-                        "call" | "name" => Some(infer_ret_of(&rh, binds)),
-                        _ => None,
-                    };
-                    if let Some(t) = t {
-                        binds.push((st.get(1).str_of(), t))
+                    if let Val::Str(nm) = st.get(1) {
+                        let rh = st.get(2);
+                        let t = match rh.head() {
+                            "list" | "dict" => "pyobj".to_string(),
+                            _ => infer_ret_of(&rh, binds),
+                        };
+                        if t != "none" {
+                            bind_var(binds, nm, t);
+                        } else if binds.iter().any(|(k, _)| k == &nm) {
+                            bind_var(binds, nm, "pyobj".into());
+                        }
                     }
                 }
                 "return" => {
-                    found = merge(found, infer_ret_of(&st.get(1), binds));
+                    let rt = if matches!(st.get(1), Val::Null) {
+                        "none".into()
+                    } else {
+                        infer_ret_of(&st.get(1), binds)
+                    };
+                    found = merge(found, Some(rt));
                 }
                 "if" => {
                     let r = scan(&st.get(2).items(), binds);
@@ -9928,12 +10130,16 @@ fn infer_ret(body: &[Val], params: &[Val],
                     let r = scan(&st.get(2).items(), binds);
                     found = merge(found, r);
                 }
+                "for" => {
+                    let r = scan(&st.get(3).items(), binds);
+                    found = merge(found, r);
+                }
                 _ => {}
             }
         }
         found
     }
-    let found = scan(body, &mut binds);
+    let found = scan(body, &mut binds).unwrap_or_else(|| "none".into());
     if found != "none" && !definitely_returns(body) {
         return "pyobj".into();
     }
@@ -11090,9 +11296,10 @@ fn eval_mod(b: &mut FnB, e: &Val, fslots: &[String]) -> Typed {
         }
         if !local
             && (LST_SLOTS.with(|t| t.borrow().iter().any(|f| f == &n))
-            || DCT_SLOTS.with(|t| t.borrow().iter().any(|f| f == &n))) {
-            // container globals: i8* slot (same as the eval_expr arm;
-            // the i64 fallback was a wrong-type read)
+            || DCT_SLOTS.with(|t| t.borrow().iter().any(|f| f == &n))
+            || global_ty_of(&n).is_some()) {
+            // container/instance globals: i8* slot (same as the eval_expr
+            // arm; the i64 fallback was a wrong-type read)
             b.line(format!("  %\"{}\" = load i8*, i8** @\"{}\"", l, n));
             return Typed::Inst(format!("%\"{}\"", l));
         }
@@ -11822,10 +12029,30 @@ fn main() {
             }
         }
     }
+    // explicit return annotations first (mirrors py's annotated_ret)
+    for st in stmts.iter() {
+        if st.head() == "func_def" {
+            if let Some(r) = explicit_ret_anno(&st.get(5)) {
+                ANNOTATED_RETS.with(|m| m.borrow_mut().push((st.get(1).str_of(), r)));
+            }
+        }
+        if st.head() == "class_def" {
+            let cname = st.get(1).str_of();
+            for b2 in st.get(3).items().iter() {
+                if b2.head() == "func_def" {
+                    if let Some(r) = explicit_ret_anno(&b2.get(5)) {
+                        let nm = format!("{}__{}", cname, b2.get(1).str_of());
+                        ANNOTATED_RETS.with(|m| m.borrow_mut().push((nm, r)));
+                    }
+                }
+            }
+        }
+    }
     // pyobj-returning functions: fixpoint (ctor returns, then callers)
     {
         let fdefs: Vec<&Val> = stmts.iter()
-            .filter(|st| st.head() == "func_def").collect();
+            .filter(|st| st.head() == "func_def"
+                && explicit_ret_anno(&st.get(5)).is_none()).collect();
         loop {
             let mut added = false;
             for fd in fdefs.iter() {
@@ -11872,13 +12099,14 @@ fn main() {
     }
     // signatures first: main may call functions defined later
     let sig_of = |fd: &Val, prefix: Option<&str>| {
-        let atys: Vec<String> = fd.get(4).items().iter().enumerate()
-            .map(|(i, a)| {
-                if i == 0 {
-                    if let Some(cls) = prefix {
-                        return format!("inst:{}", cls);
-                    }
-                }
+        let mut annos = fd.get(4).items().to_vec();
+        if let Some(cls) = prefix {
+            if !annos.is_empty() {
+                annos[0] = Val::List(vec![Val::Str("name".into()), Val::Str(cls.into())]);
+            }
+        }
+        let atys: Vec<String> = annos.iter()
+            .map(|a| {
                 if matches!(a, Val::Null) {
                     return "pyobj".into();
                 }
@@ -11896,34 +12124,12 @@ fn main() {
                     else { t }
                 }
             }).collect();
-        let rt0 = if matches!(fd.get(5), Val::Null) {
-            infer_ret(&fd.get(3).items(), &fd.get(2).items(),
-                      &fd.get(4).items())
-        }
-                 else if fd.get(5).head() == "const"
-                     && matches!(fd.get(5).get(1), Val::Null) {
-                     "none".into()
-                 }
-                 else if fd.get(5).head() == "subscript"
-                     && fd.get(5).get(1).get(1).str_of() == "list" {
-                     let el = fd.get(5).get(2).get(1).str_of();
-                     format!("list:{}", if el == "Json" { "json".into() } else { el })
-                 } else if is_obj_annotation(&fd.get(5).get(1).str_of()) {
-                     infer_ret(&fd.get(3).items(), &fd.get(2).items(),
-                         &fd.get(4).items())
-                 } else { fd.get(5).get(1).str_of() };
-        let rt = if rt0 == "Json" { "json".into() }
-                 else if is_obj_annotation(&rt0) { "pyobj".into() }
-                 else if is_class(&rt0) { format!("inst:{}", rt0) }
-                 else if rt0 == "strbuf" { "buf".into() }
-                 else { rt0 };
         let name = match prefix {
             Some(c) => format!("{}__{}", c, fd.get(1).str_of()),
             None => fd.get(1).str_of(),
         };
-        let rt = if atys.iter().any(|t| t == "pyobj") {
-            "pyobj".into()
-        } else { rt };
+        let rt = resolve_fn_rty(&name, &fd.get(3).items(), &fd.get(2).items(),
+            &annos, &fd.get(5), &atys);
         FN_SIGS.with(|m| m.borrow_mut().push((name, atys, rt)));
     };
     for st in stmts.iter() {

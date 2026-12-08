@@ -2050,6 +2050,55 @@ EXPLORATORY = [
         ys.append(3)
         print(f(ys))
     '''),
+    # --- unannotated / -> object functions returning a module variable or
+    # local scalar: the Rust oracle emitted `ret i64 ...` inside a
+    # `{i32, i8*}*`-returning function (clang rejected the .ll), freed
+    # local rawstrs before boxing (or double-freed on bare return), and
+    # inferred `int` for `z + 1` where the Python plane stays boxed
+    _probe("func/return_module_int_after_def", "match", r'''
+        def f():
+            return z
+        z = 5
+        print(f())
+    '''),
+    _probe("func/return_module_int_after_print", "match", r'''
+        def f():
+            return z
+        print("start")
+        z = 5
+        print(f())
+    '''),
+    _probe("func/return_local_shadowing_module_int", "match", r'''
+        z = 1
+        def f():
+            z = 2
+            return z
+        print(f())
+        z = 5
+        print(f(), z)
+    '''),
+    _probe("func/return_module_int_as_object", "match", r'''
+        z = 5
+        def f() -> object:
+            return z
+        print(f())
+    '''),
+    _probe("func/return_module_float_and_str", "match", r'''
+        a = 2.5
+        b = "hi"
+        def fa():
+            return a
+        def fb():
+            return b
+        print(fa(), fb())
+    '''),
+    _probe("func/return_module_int_with_local_str", "match", r'''
+        z = 5
+        def f():
+            s = "hi"
+            return z
+        print(f())
+    '''),
 ]
 
 
