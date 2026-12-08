@@ -3,56 +3,29 @@
 > 交接快照：当前状态、未决事项、调查现场、关键教训。
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
-> **换客户端第一站 = §四 顶部（2026-12-09，夜间第 4 轮交接快照）**：
-> 已全部推 `nightly main`（18 笔连续代码提交 `4af99fe..wave4-eval-order`；`ir` 37/37×2、
-> `ll` 36/36×2、前缀快照 `const_prefix.ll` 506,376 B / `tagged_prefix.ll` 8,881 B、探针电池
-> 445×6=2,670 格零发现，37 `parity` / 7 `panicmsg` 基线；**零遗留活动工作树**）：
-> - 第 1–3 波（12 笔，`4af99fe..1d1f32f`）：定值分析与晚绑定检查（typed / Rust 神谕 /
->   ir2c / wasm）、`ir_to_source` 全 IR 标签、ir2c 静态布尔与 `match_as` 捕获/守卫、Rust
->   返回/装箱 ABI、`_bind_checks` 6 边界与 4 个语句遍历器、解释器 5 项 CPython 对齐、
->   `typed_expr`/`typed_call`/`typed_match` 8 项、`unbox_*` 标签校验 + `pyobj_iter_keys`
->   + NaN 真值 + `dict.items()` tag-9 元组、`typed_codegen` 5 项、`for`/推导式解包校验双实现。
-> - 第 4–5 波已落地（6 笔，`bf9637f..HEAD`）：`test_repr_equivalence` 接入 `ensure_siluc()`
->   并扩至 15 组（`bf9637f`）；`(-1.0) ** 0.5` 负底数守卫 + 类型化字典字面量/`setdefault`
->   键先于值双实现（`9ab7354`）；零语料差 7 项（`1bb92db`）；`silu/silu_ir_to_llvm.py`
->   7 处非入口 `alloca` 提升 + `if_expr` PHI + 隔离 `main` 局部槽（`8b97865`）；
->   `multi_assign` 单次求值/别名/右值先于目标 + 清理重复 `import` 死分支（`10d8200`）；
->   双实现 `a in b` 顺序 + 跨类型 `in` + 计数惯用法纯操作数守卫 + `obj[idx] = val` 顺序（本提交）。
+> **换客户端第一站 = §四 顶部（2026-12-09，夜间第 5 轮推进中）**：
+> 已全部推 `nightly main`（19 笔连续代码提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> `ll` 36/36×2、前缀快照 `const_prefix.ll` 509,519 B / `tagged_prefix.ll` 8,881 B、探针电池
+> 445×6=2,670 格零发现，37 `parity` / 7 `panicmsg` 基线）：
+> - 第 1–4 波（18 笔，`4af99fe..7aab417`）已全部推 `nightly main` 且 CI 绿。
+> - 第 5 波已落地（本提交）：`wave5-typed-slots`（类型化容器/实例槽绑定、`pylist_to_rawlist*`/
+>   `pyobj_unwrap_instance` 标签校验、模块级跨种类再注解编译期 `TypeError`、`const_prefix.ll`
+>   重生成至 509,519 B，36 语料用户函数 0 字节变化，新增 184 项测试）。
 >
-> **夜间第 5 轮进行中（2026-12-09，HEAD=`7aab417` 之后；5 棵并行工作树均基于 `7aab417`，
-> 落地前各自 rebase；compact/换客户端后先 `git worktree list` 再逐棵复核合入）**：
+> **夜间第 5 轮其余在途工作树（4 棵运行中 + `wave5-comp-scope` 已复核待与 Rust 同提交）**：
 > 1. `/Users/askender/aix1/silu-wt/wave5-rust-oracle`（仅 `silu-conv.rs` + 新
->    `tests/test_rust_oracle_ir_validity.py` + 基线陈旧注记/条目）：Rust 神谕"退出码 0 但
->    非法 IR / 静默错答"族——B1/B9 `for`/`enumerate`/元组解包目标复用类型化槽（函数级重名
->    `alloca`、模块级坏 IR）、B2 类模式（非捕获子模式 `case P(n=7)` 发 `@""`、位置子模式被
->    忽略、守卫丢失）、B3 `emit_slice_view` 硬编码全局、B4 **推导式目标泄漏**（Rust 同样
->    打印 `3`）、B5 `dict[str, Json]` 下标赋值运行期错报、B6 模块级换种类再注解、
->    B7 `','.join(...)` 实参双求值、B8 `enumerate(调用)` 计数器未定义；新门禁"`silu-conv`
->    接受 ⇒ `.ll` 必过 llvmlite verifier"（子代理自建 1,663 程序矩阵：修前 44 非法 IR + 16 崩溃）。
-> 2. `/Users/askender/aix1/silu-wt/wave5-comp-scope`（仅 `typed_codegen.py`/`typed_call.py` +
->    新 `tests/test_wave5_comp_scope.py`）：推导式独有目标名作用域回收（`pybuild`/`siluc1`
->    打印 `3`，CPython/解释器 `NameError`）、Json 目标容器字面量双求值
->    （`xs: list[Json] = [[f()]]` 实测 `called` 两次）、`json_tag([f()])` 的 `tagged_new_scalar`
->    `AttributeError` 改干净拒绝。**与 1 同一提交落地**（推导式作用域是双实现）。
-> 3. `/Users/askender/aix1/silu-wt/wave5-typed-slots`（`typed_codegen.py` 的 `_coerce`/循环目标
->    绑定/模块级 `ann_assign`/运行时解箱器 + 可能重生成前缀快照 + 新
->    `tests/test_wave5_typed_slots.py`）：**显式注解的类型化容器槽被另一种类的值绑定**——
->    `q: list[int] = [1]; for q in [1, 2]: pass; print(q)` 在 `pybuild`/`siluc1` **SIGSEGV**
->    （`enumerate`/元组解包目标/函数内/`for q in mk()` 同）；`for q in [(1, "a")]` 答 `[1, 1]`
->    （应 `(1, 'a')`）；`q = (1, 2)` 答 `[1, 2]`；`q = {'a': 1}` SIGSEGV；模块级换种类再注解
->    `a = 1; a: str = "x"`（`pybuild` llvmlite 内部错误、`siluc1` SIGSEGV、
->    `a = 1; a: list[int] = [1, 2]` 打印指针）。根因：`_coerce` 容器臂与 `pylist_to_rawlist*`
->    不校验 PyObject 标签 + 模块级 `_declare_var` 种类不符静默返回。
-> 4. `/Users/askender/aix1/silu-wt/wave5-ir2c-kinds`（仅 `selfhost/ir2c.si` + 新
->    `tests/test_wave5_ir2c_kinds.py`）：ir2c 静默种类强转——`xf = [0.0, 0.0]; xf[0] = 2` 答
->    `[2.0, 0.0]`（应 `[2, 0.0]`）、未注解形参收到 `bool` 打印 `1`、
->    `q: list[int] = [1]; q = (1, 2)` 答 `[1, 2]`、形参持有 `None` 作成员检测项 SIGSEGV。
-> 5. `/Users/askender/aix1/silu-wt/wave5-none-literal`（`typed_codegen.py`/`typed_expr.py` + 新
->    `tests/test_wave5_none_literal.py`）：**`None` 字面量作动态操作数**（`1 in None`、
->    `for x in None`、`None[0]`、`None + 1`、`-None` 等在 `pybuild`/`siluc1` SIGSEGV/SIGTRAP；
->    `None < 1` 静默答 `False`）改为与 `len(None)` 同款的编译期响亮拒绝（CPython 文案）；
->    **动态 None（形参/变量持有）的运行期空指针入口检查仍是用户裁决项**，
->    `tests/test_asan_open_reports.py` 的 3 条 strict xfail 不动。
+>    `tests/test_rust_oracle_ir_validity.py` + 基线陈旧注记/条目）：Rust 神谕 B1–B10 坏 IR /
+>    静默错答族 + "`silu-conv` 接受 ⇒ `.ll` 必过 verifier"门禁。
+> 2. `/Users/askender/aix1/silu-wt/wave5-comp-scope`（已复核全绿，130 新测试 + 1,087 通过）：
+>    推导式独有目标退役 + Json 容器字面量 `_eval_to_kind` 单次求值 + 惰性 tagged 运行时。
+>    **与 1 同一提交落地**（推导式作用域双实现；rebase 到 `wave5-typed-slots` 时保留退役槽的标量注解装箱）。
+> 3. `/Users/askender/aix1/silu-wt/wave5-ir2c-kinds`（仅 `selfhost/ir2c.si` + 新测试）：
+>    ir2c 静默种类强转 + `obj` 下标索引校验 + 形参持 `None` 成员检测崩。
+> 4. `/Users/askender/aix1/silu-wt/wave5-none-literal`（`typed_codegen.py`/`typed_expr.py`/
+>    `pyobj_runtime.py` + 新测试）：`None` 字面量操作数编译期拒绝（按约定删 `add_none`/`iterate_none`
+>    strict xfail 钉）+ 动态 list/tuple/str 非整数键编译期与运行期标签校验。
+> 5. `/Users/askender/aix1/silu-wt/wave5-wasm-kinds`（仅 `selfhost/wasm_backend.si` + wasm 示例）：
+>    wasm 注解列表槽 `for` 复用打旧列表 + 浮点列表吞 int（唯一跑 `tools/wasm_gates.sh` 的树）。
 >
 > **主会话审计结论（2026-12-09，脚本在 `/tmp/main_sweep/`：`sweep.py` 目标名碰撞 1,170 程序、
 > `order_sweep.py` 求值顺序约 150 形状×5 平面、`probe2-5.py` 定点复现）**：`siluc1` 对电池
@@ -1793,6 +1766,19 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **类型化槽位绑定、容器/实例解箱与模块级跨种类再注解加固（2026-12-09，
+  夜间第 5 轮 `wave5-typed-slots`；优先级 A 根治，36 语料用户函数 0 字节变化，
+  `const_prefix.ll` `506,376 -> 509,519 B`）**：①`pylist_to_rawlist` /
+  `pylist_to_rawlist_f64` / `pylist_to_rawlist_str` 镜像 `_emit_unbox_int` 先判空
+  与外层 `tag == 4`（`TypeError: expected a list`）再验元素标签（`rawlist_f64`
+  对 int/bool 拓宽）；懒发射 `pyobj_unwrap_instance` 保留 `None` 空指针透传、
+  非空盒验 `tag == 6`（`TypeError: expected an instance`）；②`_coerce`/`_unbox`
+  统一抛 `TypeError`，新增 `_literal_shape`/`_refuse_known_kind`/`_is_instance_word`/
+  `_refuse_int_word`（及 `typed_call.py` 3 处实参转换）在编译期拒不兼容字面量与
+  非实例字 `i64`；③`_bind_loop_var` 编译期拒动态 `obj` 循环元素入裸容器槽；
+  ④`_declare_var` 编译期拒模块级跨种类再注解（同种类、实例类细化与函数级不变），
+  并守卫模块级 `ch = s[i]` 快路。新增 184 项 `tests/test_wave5_typed_slots.py`
+  （含双平面真 ASan），`ll` 36/36×2、电池 445×6 零发现、核心 13 套件 1,301 通过。
 - [x] **成员检测顺序/跨类型 `in`、计数惯用法守卫与下标赋值顺序（2026-12-09，
   夜间第 4 轮；优先级 A 根治，双实现同提交，36/36 语料 `.ll` 三转换器逐字节
   一致）**：①`_typed_contains` 与 Rust `emit_membership` 改为先元素后容器

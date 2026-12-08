@@ -5,6 +5,41 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Hardened typed-slot bindings, runtime list/instance unboxers, and
+module-level re-annotations in `silu/typed_codegen.py` and
+`silu/typed_call.py` (regenerating `reference/rust/const_prefix.ll` to
+509,519 B; all 36 corpus `.ll` files unchanged outside the 3 list
+unboxer runtime functions and 0 user-function bytes changed):
+- `pylist_to_rawlist`, `pylist_to_rawlist_f64`, and
+  `pylist_to_rawlist_str`: mirror `_emit_unbox_int` by checking for null
+  and `tag == 4` on the outer box (`TypeError: expected a list`), and
+  validate element tags (`int`/`bool`/`instance` for `rawlist_i64`,
+  `float` or widened `int`/`bool` for `rawlist_f64`, panicking
+  `TypeError: expected an int value` / `expected a float value`),
+  eliminating SIGSEGVs on dicts/strings/None and silent corruption of
+  tuples and mixed lists.
+- `pyobj_unwrap_instance` (lazy helper in `_unbox`): keep `None`
+  passing through as a null instance pointer while validating `tag == 6`
+  on non-null boxes (`TypeError: expected an instance`).
+- `_coerce`, `_unbox`, `_literal_shape` / `_refuse_known_kind`, and
+  `_is_instance_word` / `_refuse_int_word`: unify refusal exceptions to
+  `TypeError`; refuse statically known incompatible literals/names
+  (`dict`, `tuple`, `set`, `str`, scalars) into typed container slots
+  and non-word `i64` expressions into instance slots (including call
+  arguments in `silu/typed_call.py`) at compile time.
+- `_bind_loop_var`: refuse dynamic (`obj`) loop elements bound into
+  explicitly annotated `rawlist_*` / `rawdict_*` slots at compile time
+  with `TypeError: for-loop target '<name>' has type <kind>; cannot assign obj`.
+- `_declare_var` and `_conv_assign`: refuse module-level kind-changing
+  re-annotations cleanly on both `pybuild` and `siluc1`
+  (`TypeError: name '<name>' already holds a value of kind <old> and
+  cannot be redeclared as <new>`), while preserving same-kind
+  re-annotations, instance-class refinements, and function-level
+  re-annotations; guard the `ch = s[i]` fast arm at module scope when
+  `ch` already holds another kind.
+- Added 184 tests (including real ASan across both `pybuild` and
+  `siluc1`) in `tests/test_wave5_typed_slots.py`.
+
 Fixed membership evaluation order, cross-type membership soundness,
 counting-idiom fusion guards, and subscript-assignment evaluation order
 across `silu/typed_codegen.py` and `reference/rust/src/bin/silu-conv.rs`

@@ -750,6 +750,7 @@ class TypedCallMixin:
                     # borrow, not copy (see the method-call site)
                     raw_args.append(arg_tv[1])
                 else:
+                    self._refuse_int_word(arg_node, arg_tv, kind)
                     raw_args.append(self._coerce(arg_tv, kind)[1])
             call = self.current_builder.call(fn, raw_args)
             if ret_kind == INSTANCE:
@@ -1328,6 +1329,8 @@ class TypedCallMixin:
                     # borrow, not copy (the callee only reads)
                     raw_args.append(arg_tv[1])
                 else:
+                    # an int is an instance parameter's only as a word
+                    self._refuse_int_word(arg_node, arg_tv, kind)
                     raw_args.append(self._coerce(arg_tv, kind)[1])
             if len(raw_args) == len(param_kinds):
                 call = self.current_builder.call(func, raw_args)
@@ -1394,7 +1397,9 @@ class TypedCallMixin:
                     boxed_args.append(arg_tv[1])
                 else:
                     # proven raw scalar/str parameter: coerce in place
-                    # (str coercion copies at the boundary)
+                    # (str coercion copies at the boundary). An int is
+                    # an instance parameter's only as a word
+                    self._refuse_int_word(arg_node, arg_tv, expected)
                     boxed_args.append(
                         self._coerce(arg_tv, expected)[1]
                     )
