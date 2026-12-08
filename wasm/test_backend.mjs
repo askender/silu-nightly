@@ -120,6 +120,43 @@ const TRAP_PROBES = [
   ["list_aug_global_cond_false", "c = 0\nif c:\n    xs = [1]\nxs += [2]\nprint(xs)\n"],
   ["list_aug_local_unbound", "def f():\n    xs += [1]\n    xs = [2]\n    return xs\nprint(f())\n"],
   ["for_self_unbound", "for x in x:\n    print(x)\n"],
+  ["nonlist_append", "q = 5\nq.append(1)\nprint(q)\n"],
+];
+
+// Must-refuse probes: backend must exit 3 with a named compile-time
+// refusal (no WAT emitted) rather than binding an annotated slot or
+// module global under a stale/mismatched kind.
+const REFUSE_PROBES = [
+  ["fn_typed_list_for", "def f():\n    q: list[int] = [1]\n    for q in [1, 2]:\n        pass\n    return q\nprint(f())\n", "for-loop target 'q' is an annotated list[int] slot"],
+  ["mod_typed_list_for", "q: list[int] = [1]\nfor q in [1, 2]:\n    pass\nprint(q)\n", "for-loop target 'q' is an annotated list[int] slot"],
+  ["fn_typed_dict_for", 'def f():\n    q: dict[str, int] = {"a": 1}\n    for q in [1, 2]:\n        pass\n    return q\nprint(f())\n', "for-loop target 'q' is an annotated dict[str, int] slot"],
+  ["fn_typed_str_for", 'def f():\n    q: str = "a"\n    for q in [1, 2]:\n        pass\n    return q\nprint(f())\n', "for-loop target 'q' is an annotated str slot"],
+  ["fn_typed_float_for", "def f():\n    q: float = 1.5\n    for q in [1, 2]:\n        pass\n    return q\nprint(f())\n", "for-loop target 'q' is an annotated float slot"],
+  ["fn_typed_int_for_f", "def f():\n    q: int = 1\n    for q in [1.5, 2.5]:\n        pass\n    return q\nprint(f())\n", "for-loop target 'q' is an annotated int slot"],
+  ["fn_typed_list_bool_for", "def f():\n    q: list[bool] = [True]\n    for q in [1, 2]:\n        pass\n    return q\nprint(f())\n", "for-loop target 'q' is an annotated list[bool] slot"],
+  ["fn_ann_param_for", "def f(q: list[int]):\n    for q in [1, 2]:\n        pass\n    return q\nprint(f([1]))\n", "for-loop target 'q' is an annotated list[int] slot"],
+  ["mod_reann_str", 'a = 1\na: str = "x"\nprint(a)\n', "module variable 'a' is annotated str here and already has kind int"],
+  ["mod_reann_float", "a = 1\na: float = 2\nprint(a)\n", "module variable 'a' is annotated float here and already has kind int"],
+];
+
+// Loud-trap probes for unsupported dynamic shapes: CPython succeeds, but
+// wasm has no boxed container or mixed numeric slot, so it must trap
+// loudly (exit != 0) rather than silently coercing and printing the wrong
+// value.
+const LOUD_TRAP_PROBES = [
+  ["float_list_store_int", "xf = [0.0, 0.0]\nxf[0] = 2\nprint(xf)\n"],
+  ["float_list_append_int", "xf = [0.0]\nxf.append(2)\nprint(xf)\n"],
+  ["float_list_lit_mixed", "xf = [1.5, 2]\nprint(xf)\n"],
+  ["float_list_aug_int", "xf = [0.0]\nxf += [2]\nprint(xf)\n"],
+  ["float_dict_lit_mixed", 'd = {"a": 1.5, "b": 2}\nprint(d)\n'],
+  ["float_dict_store_int", 'd = {"a": 1.5}\nd["b"] = 2\nprint(d)\n'],
+  ["int_list_store_float", "xi = [1, 2]\nxi[0] = 2.5\nprint(xi)\n"],
+  ["int_list_store_bool", "xi = [1, 2]\nxi[0] = True\nprint(xi)\n"],
+  ["float_slot_bool", "q: float = 1.5\nq = True\nprint(q)\n"],
+  ["unann_param_bool_int", "def p(x):\n    print(x)\np(True)\np(1)\n"],
+  ["ann_param_bool_to_int", "def f(n: int):\n    print(n)\nf(True)\n"],
+  ["ann_ret_int_from_bool", "def f() -> bool:\n    return 2\nprint(f())\n"],
+  ["dict_int_get_bool_default", 'd = {"a": 1}\nprint(d.get("b", True))\n'],
 ];
 
 let trapPass = 0;
@@ -148,7 +185,48 @@ for (const [name, src] of trapList) {
   }
 }
 
-console.log(`--- L2 backend gate: ${pass}/${files.length} match CPython${trapList.length ? ` + ${trapPass}/${trapList.length} trap` : ""} ---`);
+let refusePass = 0;
+const refuseList = argv.length ? [] : REFUSE_PROBES;
+for (const [name, src, want] of refuseList) {
+  try {
+    const json = execFileSync(REPO + "silu_fe", { input: src, maxBuffer: 1 << 26 });
+    const res = spawnSync(BACKEND, { input: json, maxBuffer: 1 << 26 });
+    const msg = (res.stdout.toString() + res.stderr.toString()).trim();
+    if (res.status !== 3) throw new Error(`expected exit 3, got ${res.status} (${msg.slice(0, 80)})`);
+    if (!msg.includes("wasm_backend refuse:") || !msg.includes(want)) {
+      throw new Error(`refusal text mismatch: want ${JSON.stringify(want)}, got ${JSON.stringify(msg.slice(0, 100))}`);
+    }
+    refusePass++;
+    console.log(`REFUSE ${name} (${msg.slice(0, 80)})`);
+  } catch (e) {
+    failures.push("refuse:" + name);
+    console.log(`FAIL refuse:${name}: ${String(e.message).slice(0, 140)}`);
+  }
+}
+
+let loudPass = 0;
+const loudList = argv.length ? [] : LOUD_TRAP_PROBES;
+for (const [name, src] of loudList) {
+  try {
+    const json = execFileSync(REPO + "silu_fe", { input: src, maxBuffer: 1 << 26 });
+    const wat = execFileSync(BACKEND, { input: json, maxBuffer: 1 << 26 });
+    const watPath = "/tmp/l2_prog.wat";
+    const wasmPath = "/tmp/l2_prog.wasm";
+    writeFileSync(watPath, wat);
+    execFileSync("wat2wasm", [watPath, "-o", wasmPath]);
+    const { done } = await runWasm({ wasmBytes: new Uint8Array(readFileSync(wasmPath)), stdin: new Uint8Array() });
+    const r = await done;
+    const out = dec.decode(r.stdout);
+    if (r.exitCode === 0) throw new Error("expected loud trap, wasm exited 0 with " + JSON.stringify(out.slice(0, 60)));
+    loudPass++;
+    console.log(`LOUD-TRAP ${name} (exit ${r.exitCode})`);
+  } catch (e) {
+    failures.push("loud:" + name);
+    console.log(`FAIL loud:${name}: ${String(e.message).slice(0, 140)}`);
+  }
+}
+
+console.log(`--- L2 backend gate: ${pass}/${files.length} match CPython${trapList.length ? ` + ${trapPass}/${trapList.length} trap + ${refusePass}/${refuseList.length} refuse + ${loudPass}/${loudList.length} loud` : ""} ---`);
 if (failures.length) {
   console.log("failures:", failures.join(", "));
   process.exit(1);

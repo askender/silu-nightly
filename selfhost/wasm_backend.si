@@ -58,9 +58,18 @@
 #   stored into a typed container, an annotated container parameter
 #   given a container of another shape (one the callee only hands to
 #   len() takes any container)
-# - an int coerces into a float slot (a list[float] element, a
-#   float-valued dict, a float parameter); a bool dict key is stored as
-#   a bool and prints True / False ({True: 1, 1: 2} is {True: 2})
+# - an int coerces into a float variable, parameter, or return slot (by
+#   design, matching the native planes: x: float = 1.5; x = 9 prints 9.0),
+#   NEVER into a float container element: list[float] and float-valued
+#   dict literals/stores/appends take floats ONLY (a second element kind
+#   makes a dynamic container, which has no machine shape here: loud trap,
+#   never a coercion that changes a printed value). A bool never coerces
+#   into a float slot (loud trap), and annotated int/bool/float parameters
+#   and returns take a number of their own kind (int -> float by design;
+#   unannotated parameters receiving both bool and int conflict and trap).
+#   A bool dict key is stored as a bool and prints True / False
+#   ({True: 1, 1: 2} is {True: 2}); a .get default must match the dict's
+#   value kind exactly; list[bool] annotations map to lb
 # - a local read before anything bound it traps (UnboundLocalError) -
 #   also a name bound only where control may not have come (a loop body
 #   that ran zero times, one arm of an if, one match case): such a name
@@ -69,20 +78,33 @@
 #   function reading a module global before the module binds it traps
 #   (NameError) too
 # - a local that may hold two kinds once the arms of an if / match join
-#   is LIVE: every binding of it writes the kind it holds, and what
-#   follows is emitted once per combination of the live names' kinds,
-#   each copy behind a test of the kinds. The arms of a branch start
-#   from the kinds, the bindings and the open containers the branch
-#   started with; a copy that would pass or answer another kind through
-#   a function boundary traps there, on that path only
-# - a for target's kind follows its iterable on every pass; a dict
-#   iterated while it changes size traps (RuntimeError); a float power
-#   refuses what CPython refuses (0.0 ** negative, a negative base to a
-#   non-integral exponent, an infinite result); x /= 0.0 traps; a
+#   (including an open match with no wildcard, which keeps a fall-through
+#   arm) or after a for/while loop that may have run zero times (when the
+#   loop target or a pre-bound local took another kind inside it) is LIVE:
+#   every binding of it writes the index of the kind among that name's own
+#   kinds, and what follows is emitted once per combination of the frozen
+#   live set, each copy behind a test of those tags. The arms of a branch
+#   start from the kinds, the bindings and the open containers the branch
+#   started with; a copy that would pass or answer another kind through a
+#   function boundary traps there, on that path only
+# - every for arm (range, list[int/str/float/bool], dict, str) re-types
+#   an unannotated local target to the iterable's element kind (marking a
+#   pre-bound target of another kind LIVE if the loop may run zero times);
+#   a dict iterated while it changes size traps (RuntimeError); a float
+#   power refuses what CPython refuses (0.0 ** negative, a negative base
+#   to a non-integral exponent, an infinite result); x /= 0.0 traps; a
 #   module aug-assign on a name nothing bound yet traps (NameError)
-# - a module variable rebound to another kind traps (one wasm global,
-#   one shape); arithmetic on a str or container operand, x / 0, an int
-#   power with a negative exponent, and input() at EOF trap
+# - COMPILE-TIME REFUSALS (`wasm_backend refuse: <reason> (line N)`,
+#   exit 3, no WAT emitted): (1) a for-loop target naming an explicitly
+#   annotated slot (module-level or function-local, including annotated
+#   parameters) when the loop binds another kind (a certainly-empty
+#   literal loop binds nothing; inside a function int/bool share one
+#   slot); (2) a module-level ann_assign naming a module variable that
+#   already has a different registered kind (one wasm global, one shape).
+# - a module variable rebound (without annotation) to another kind traps
+#   (one wasm global, one shape); .append on a known non-list receiver,
+#   arithmetic on a str or container operand, x / 0, an int power with a
+#   negative exponent, and input() at EOF trap
 # - the shape of an open (empty-literal) container is settled by the
 #   first store that can decide it, in source order: a store under a
 #   constant-false condition decides nothing, a rebinding to a
@@ -845,11 +867,17 @@ def kn_new(g: Gen, nm: str, ty: str) -> int:
 
 
 def ktag_store(g: Gen, k: int, ty: str) -> int:
-    # tag k <- the index of ty among the name's kinds (a kind not seen
-    # before joins the list)
+    # tag k <- the index of ty among the name's OWN kinds (a kind not
+    # seen before joins the list). The index is local to the name: the
+    # kinds of every name sit in one flat list, and when an EARLIER name
+    # gains a kind every later name's segment moves up - a tag written
+    # as a position in the flat list was stale from then on (two live
+    # names, the first rebound to a third kind: the second one's tag
+    # tested a position it never had, and the function answered 0)
     idx: int = 0
     if k > 0:
         idx = KN_OFF[k - 1]
+    base: int = idx
     while idx < KN_OFF[k] and KN_KINDS[idx] != ty:
         idx += 1
     if idx == KN_OFF[k]:
@@ -870,7 +898,7 @@ def ktag_store(g: Gen, k: int, ty: str) -> int:
         while j < len(KN_OFF):
             KN_OFF[j] = KN_OFF[j] + 1
             j += 1
-    g.emit("(local.set " + KN_TAG[k] + " (i64.const " + str(idx) + "))")
+    g.emit("(local.set " + KN_TAG[k] + " (i64.const " + str(idx - base) + "))")
     return 0
 
 
@@ -942,13 +970,34 @@ def emit_rest_variants(g: Gen, stmts: JValue, frm: int) -> int:
     # were emitted; 0 = nothing follows here, the list around asks again
     if frm >= len(stmts.arr):
         return 0
+    # the live names' slots and which kinds they may hold here - read
+    # ONCE, before any copy is emitted. A copy may bind a live
+    # name to a kind it never held (x = "z" after the join): that kind
+    # joins the name's list while the copies are emitted, and every
+    # later name's kinds move up with it. Read again per copy, the
+    # enumeration followed the growth - a copy tested the tag of the
+    # NEW kind, and the path that had not run was left without a copy
+    # (`q = [1]; for q in xs: ...; q = "z"` answered an empty str where
+    # the loop had no turn)
+    ks: list[int] = []
+    ns: list[int] = []
+    ko: list[int] = []
+    kd: list[str] = []
     total: int = 1
     j: int = 0
     while j < len(LIVE_NAME):
         if LIVE_FLAG[j] == 1:
             k: int = kn_slot(LIVE_NAME[j])
-            n: int = KN_OFF[k] - kn_count_before(k)
+            b: int = kn_count_before(k)
+            n: int = KN_OFF[k] - b
             total = total * n
+            ks.append(k)
+            ns.append(n)
+            ko.append(len(kd))
+            q: int = b
+            while q < KN_OFF[k]:
+                kd.append(KN_KINDS[q])
+                q += 1
         j += 1
     if total * VCOUNT[0] > 24:
         # too many copies: loud, not one kind for all
@@ -988,27 +1037,29 @@ def emit_rest_variants(g: Gen, stmts: JValue, frm: int) -> int:
         rest: int = c
         cond: str = ""
         j = 0
+        p: int = 0
         while j < len(LIVE_NAME):
             if LIVE_FLAG[j] == 1:
-                k = kn_slot(LIVE_NAME[j])
-                n = KN_OFF[k] - kn_count_before(k)
+                k = ks[p]
+                n = ns[p]
                 # the preferred kind is copy 0; the others follow
                 p0: int = 0
-                q: int = kn_count_before(k)
-                while q < KN_OFF[k]:
-                    if KN_KINDS[q] == LIVE_PREF[j]:
-                        p0 = q - kn_count_before(k)
-                    q += 1
+                q2: int = 0
+                while q2 < n:
+                    if kd[ko[p] + q2] == LIVE_PREF[j]:
+                        p0 = q2
+                    q2 += 1
                 idx: int = (rest % n + p0) % n
                 rest = rest // n
                 LIVE_FLAG[j] = 0
-                g.set_type(LIVE_NAME[j], kn_kind(k, idx))
-                # the tag holds the kind's index in the whole list
-                one: str = "(i64.eq (local.get " + KN_TAG[k] + ") (i64.const " + str(kn_count_before(k) + idx) + "))"
+                g.set_type(LIVE_NAME[j], kd[ko[p] + idx])
+                # the tag holds the kind's index among the name's own kinds
+                one: str = "(i64.eq (local.get " + KN_TAG[k] + ") (i64.const " + str(idx) + "))"
                 if cond == "":
                     cond = one
                 else:
                     cond = "(i32.and " + cond + " " + one + ")"
+                p += 1
             j += 1
         if c > 0:
             NONFIRST[0] = NONFIRST[0] + 1
@@ -1043,13 +1094,15 @@ NONFIRST: list[int] = [0]
 
 def same_slot(ak: str, pt: str) -> int:
     # may a value of kind ak go into a slot (a parameter, a return) of
-    # kind pt? An unknown kind passes either way, an int and a bool
-    # share a slot, a number coerces into a float one
+    # kind pt? An unknown kind passes either way; an INT coerces into a
+    # float one (by design, as on the native planes). An int and a bool
+    # are two kinds, and a bool is not an int: across a function
+    # boundary the value is printed under the SLOT's kind - an int into
+    # a bool slot printed True, a bool into an int or float slot 1 /
+    # 1.0, where CPython keeps True / 2
     if ak == pt or ak == "" or pt == "":
         return 1
-    if (ak == "i" or ak == "b") and (pt == "i" or pt == "b"):
-        return 1
-    if pt == "f" and (ak == "i" or ak == "b"):
+    if pt == "f" and ak == "i":
         return 1
     return 0
 
@@ -1430,22 +1483,157 @@ def stmt_list(s: JValue, i: int) -> JValue:
     return jarr([])
 
 
-def iter_elem_type(node: JValue) -> str:
-    # the kind a for-target takes over this iterable
-    if is_range_call(node) == 1:
-        return "i"
-    it: str = top_type(node)
-    if it == "s" or it == "ls":
+def iter_kind(bt: str) -> str:
+    # the kind a for-target takes over an iterable of kind bt; "" when
+    # bt is not an iterable this backend runs (an unknown or scalar kind)
+    if bt == "s" or bt == "ls":
         return "s"
-    if it == "lf":
+    if bt == "lf":
         return "f"
-    if it == "lb":
+    if bt == "lb":
         return "b"
-    if is_dict(it) == 1:
-        if int_keyed(it) == 1:
+    if bt == "li":
+        return "i"
+    if is_dict(bt) == 1:
+        if int_keyed(bt) == 1:
             return "i"
         return "s"
-    return "i"
+    return ""
+
+
+def iter_elem_type(node: JValue) -> str:
+    # the kind a for-target takes over this iterable (the module-level
+    # readers' default is int, as it always was)
+    if is_range_call(node) == 1:
+        return "i"
+    k: str = iter_kind(top_type(node))
+    if k == "":
+        return "i"
+    return k
+
+
+def kind_name(k: str) -> str:
+    # a kind tag as the source spells it (refusal messages)
+    if k == "i":
+        return "int"
+    if k == "f":
+        return "float"
+    if k == "b":
+        return "bool"
+    if k == "s":
+        return "str"
+    if k == "N":
+        return "None"
+    if k == "J":
+        return "Json"
+    if k == "li":
+        return "list[int]"
+    if k == "ls":
+        return "list[str]"
+    if k == "lf":
+        return "list[float]"
+    if k == "lb":
+        return "list[bool]"
+    if k == "ds":
+        return "dict[str, int]"
+    if k == "dsi":
+        return "dict[int, int]"
+    if k == "dss":
+        return "dict[str, str]"
+    if k == "dsf":
+        return "dict[str, float]"
+    if k == "dsis":
+        return "dict[int, str]"
+    if k == "dsif":
+        return "dict[int, float]"
+    return k
+
+
+# a compile-time refusal: the first message recorded while the module is
+# emitted for real (never in an inference round, whose kinds are still
+# provisional); main prints it and answers 3 instead of any WAT. LINE is
+# the source line of the statement being emitted
+REFUSE: list[str] = [""]
+LINE: list[int] = [0]
+
+
+def refuse(g: Gen, msg: str) -> int:
+    if REFUSE[0] == "":
+        REFUSE[0] = "wasm_backend refuse: " + msg + " (line " + str(LINE[0]) + ")"
+    return 0
+
+
+def loop_binds_annotated(annk: str, ekk: str, isglob: int) -> int:
+    # would a for-loop target that names a slot an annotation fixed
+    # (kind annk) receive a value of another kind (ekk)? Inside a
+    # function an int and a bool are one slot - the name is re-typed to
+    # the element's exact kind and prints CPython's answer; a module
+    # global keeps one shape, so there they are two kinds
+    if annk == "":
+        return 0
+    if isglob == 0 and (annk == "i" or annk == "b") and (ekk == "i" or ekk == "b"):
+        return 0
+    if annk == ekk:
+        return 0
+    return 1
+
+
+def refuse_loop_target(g: Gen, nm: str, annk: str, ekk: str) -> int:
+    return refuse(g, "for-loop target '" + nm + "' is an annotated " + kind_name(annk) + " slot; the loop binds a " + kind_name(ekk))
+
+
+def mark_loop_targets(stmts: JValue, ann: list[str]) -> int:
+    # every for statement whose target is a plain name carries, in its
+    # node's unused `key` field, the kind the name is ANNOTATED with at
+    # that point of its scope: an annotated parameter (ann holds them
+    # as [name, kind, ...]) or a name an ann_assign annotated earlier in
+    # the same body - in statement order, and it stays annotated once
+    # the block it was written in closes (the typed planes give the
+    # slot its shape for the whole function). "" = an unannotated name.
+    # The for arm and the range loop read it when they are emitted for
+    # real (a loop binding another kind is a compile-time refusal)
+    i: int = 0
+    while i < len(stmts.arr):
+        s: JValue = elem(stmts, i)
+        tg: str = tag(s)
+        if tg == "ann_assign" and elem(s, 1).kind == JKind.STR:
+            nm: str = elem_str(s, 1)
+            seen: int = 0
+            j: int = 0
+            while j + 1 < len(ann):
+                if ann[j] == nm:
+                    # the latest annotation is the one in force
+                    ann[j + 1] = ann_type(elem(s, 3))
+                    seen = 1
+                j += 2
+            if seen == 0:
+                ann.append(nm)
+                ann.append(ann_type(elem(s, 3)))
+        elif tg == "for":
+            if tag(elem(s, 1)) == "name":
+                s.key = ""
+                tn: str = elem(elem(s, 1), 1).s
+                j2: int = 0
+                while j2 + 1 < len(ann):
+                    if ann[j2] == tn:
+                        s.key = ann[j2 + 1]
+                    j2 += 2
+            mark_loop_targets(elem(s, 3), ann)
+            mark_loop_targets(stmt_list(s, 4), ann)
+        elif tg == "while":
+            mark_loop_targets(elem(s, 2), ann)
+            mark_loop_targets(stmt_list(s, 3), ann)
+        elif tg == "if":
+            mark_loop_targets(elem(s, 2), ann)
+            mark_loop_targets(elem(s, 3), ann)
+        elif tg == "match":
+            cases: JValue = elem(s, 2)
+            ci: int = 0
+            while ci < len(cases.arr):
+                mark_loop_targets(elem(elem(cases, ci), 3), ann)
+                ci += 1
+        i += 1
+    return 0
 
 
 def set_global_type(vname: str, gty: str, derived: int) -> int:
@@ -1631,6 +1819,8 @@ def ann_type(node: JValue) -> str:
                     # list[str]: len(subscript) must count bytes of the
                     # element, not dereference it as an int slot
                     return "ls"
+                if et == "bool":
+                    return "lb"
                 return "li"
             if elem_str(elem(node, 1), 1) == "dict":
                 # dict[K, V]: ["tuple", [[K],[V]]], each T a ["name","x"]
@@ -2121,7 +2311,10 @@ def walk_dirty(n: JValue, sp: list[str], fi: int) -> int:
         # trailing empty lists (call args stubs etc) have no tag
         return 0
     t: str = tag(n)
-    if (t == "assign" or t == "ann_assign") and tag(elem(n, 2)) == "+":
+    # x: T with no value carries a null where the value sits: it binds
+    # nothing (tag() of it read the null record - the backend crashed
+    # on every function holding a declaration-only annotation)
+    if (t == "assign" or t == "ann_assign") and elem(n, 2).kind == JKind.ARR and tag(elem(n, 2)) == "+":
         tgt: str = elem_str(n, 1)
         r: JValue = elem(n, 2)
         if tag(elem(r, 1)) == "name" and elem(elem(r, 1), 1).s == tgt:
@@ -2354,10 +2547,13 @@ def emit_expr(g: Gen, node: JValue) -> str:
             et2: str = expr_type(g, el)
             if lt == "ls" and et2 != "s":
                 return "(unreachable)"
-            if lt == "lf" and is_number(g, el) == 0:
-                # an int element coerces, as the append arm does and as
-                # the native planes do ([1.5, 2] printed 2.0 there; it
-                # trapped here, p610)
+            if lt == "lf" and et2 != "f" and et2 != "":
+                # a float list holds floats ONLY. An int element was
+                # coerced ([1.5, 2] printed [1.5, 2.0]: CPython and the
+                # native planes print [1.5, 2]) - a second element kind
+                # makes a dynamic list, which this backend has no
+                # shape for: loud, never a coercion that changes a
+                # printed value. An element of unknown kind passes
                 return "(unreachable)"
             if lt == "lb" and et2 != "b":
                 return "(unreachable)"
@@ -2394,12 +2590,16 @@ def emit_expr(g: Gen, node: JValue) -> str:
         pi: int = 0
         while pi < len(pairs.arr):
             pair: JValue = elem(pairs, pi)
-            pf: str = dict_family(expr_type(g, elem(pair, 0)), expr_type(g, elem(pair, 1)))
-            if pf != fam:
-                # an int value in a float-valued dict coerces like a
-                # list[float] element ({"a": 1.5, "b": 2})
-                if float_valued(fam) == 0 or (pf != "ds" and pf != "dsi"):
-                    return "(unreachable)"
+            vk0: str = expr_type(g, elem(pair, 1))
+            pf: str = dict_family(expr_type(g, elem(pair, 0)), vk0)
+            if pf != fam and (vk0 != "" or int_keyed(pf) != int_keyed(fam)):
+                # every pair names the shape of the first. An int value
+                # in a float-valued dict was coerced ({"a": 1.5, "b": 2}
+                # printed {'a': 1.5, 'b': 2.0}; CPython and the native
+                # planes print {'a': 1.5, 'b': 2}): a second value kind
+                # is a dynamic dict, which has no shape here - loud. A
+                # value of unknown kind passes
+                return "(unreachable)"
             kk: str = emit_expr(g, elem(pair, 0))
             kb: str = ""
             if int_keyed(fam) == 0:
@@ -2545,7 +2745,9 @@ def emit_expr(g: Gen, node: JValue) -> str:
                         dok = 1
                     if float_valued(ct2) == 1 and dvt == "f":
                         dok = 1
-                    if str_valued(ct2) == 0 and float_valued(ct2) == 0 and (dvt == "i" or dvt == "b" or dvt == ""):
+                    if str_valued(ct2) == 0 and float_valued(ct2) == 0 and (dvt == "i" or dvt == ""):
+                        # (a bool default on an int dict printed 1 / 0
+                        # where CPython answers True / False)
                         dok = 1
                     if dok == 0:
                         return "(unreachable)"
@@ -2616,6 +2818,10 @@ def emit_expr(g: Gen, node: JValue) -> str:
                 ft: str = CALL_T[foff + j]
                 slot: str = "(i64.add (local.get " + lv + ") (i64.const " + str(8 * (j + 1)) + "))"
                 if ft == "f":
+                    if expr_type(g, elem(args, j)) == "b":
+                        # a bool into a float field: it would read back
+                        # 1.0 (as into a float name - only an int converts)
+                        return "(unreachable)"
                     g.emit("(i64.store " + slot + " (i64.reinterpret_f64 " + to_f(g, elem(args, j)) + "))")
                 elif ft == "s":
                     # an argument of UNKNOWN kind (an unannotated
@@ -2660,6 +2866,12 @@ def emit_expr(g: Gen, node: JValue) -> str:
             if (pt == "i" or pt == "b") and param_annotated(fi, i) == 1 and is_number(g, elem(args, i)) == 0:
                 # an annotated int/bool parameter takes a number: a
                 # list or a None went through as a pointer
+                return "(unreachable)"
+            if param_annotated(fi, i) == 1 and (pt == "i" or pt == "b" or pt == "f") and (ak == "i" or ak == "b" or ak == "f") and same_slot(ak, pt) == 0:
+                # ... and a number of its own kind: an int into a bool
+                # parameter printed True, a bool into an int one 1, a
+                # bool into a float one 1.0 (an int into a float one
+                # converts, by design)
                 return "(unreachable)"
             if pt == "f":
                 folded = folded + " " + to_f(g, elem(args, i))
@@ -3292,9 +3504,19 @@ def emit_range_for(g: Gen, stmt: JValue) -> int:
     # step 0: ValueError in CPython
     g.emit("(if (i64.eqz (local.get " + c + ")) (then unreachable))")
     isglob: int = is_module_global(g, tgt)
+    var: str = "$" + tgt
+    if INF[0] == 0 and loop_binds_annotated(stmt.key, "i", isglob) == 1:
+        refuse_loop_target(g, tgt, stmt.key, "i")
+    prebound: int = 0
+    prekind: str = ""
+    if isglob == 0 and var in BOUND:
+        prebound = 1
+        prekind = g.get_type(var)
+    ttp: list[str] = db_copy(g.ttypes)
+    bbp: list[str] = db_copy(BOUND)
     if isglob == 0:
-        g.set_type("$" + tgt, "i")
-    bound_add("$" + tgt)
+        g.set_type(var, "i")
+    bound_add(var)
     k: str = g.fresh()
     g.emit("(local.set " + k + " (local.get " + a + "))")
     g.tmp += 1
@@ -3312,8 +3534,9 @@ def emit_range_for(g: Gen, stmt: JValue) -> int:
     g.emit("(else (br_if " + rex + " (i64.ge_s (local.get " + k + ") (local.get " + b + ")))))")
     if isglob == 1:
         gtn: str = g.get_type("$" + tgt)
-        if gtn != "" and gtn != "i" and gtn != "b":
-            # a range run through a global of another kind
+        if gtn != "" and gtn != "i":
+            # a range run through a global of another kind (a bool one
+            # included: the global would print every int as True)
             g.emit("(unreachable)")
         g.emit("(global.set $" + tgt + " (local.get " + k + "))")
     else:
@@ -3327,6 +3550,9 @@ def emit_range_for(g: Gen, stmt: JValue) -> int:
     g.emit("(br " + rtx + ")))")
     g.loop_exit = saved_re
     g.loop_top = saved_rt
+    # an empty range leaves the target what it was
+    loop_target_after(g, var, isglob, prebound, prekind, "i", -1)
+    loop_body_after(g, elem(stmt, 3), var, -1, ttp, bbp)
     return 0
 
 
@@ -3368,9 +3594,93 @@ def global_type(name: str) -> str:
     return ""
 
 
+def loop_runs(it: JValue) -> int:
+    # does this iterable give its loop a turn? 1 = certainly (a
+    # non-empty list / dict / str literal), 0 = certainly not (an empty
+    # one), -1 = not known before the program runs
+    if it.kind != JKind.ARR or len(it.arr) == 0:
+        return -1
+    tg: str = tag(it)
+    if tg == "list" or tg == "dict":
+        if is_empty_literal(it) == 1:
+            return 0
+        return 1
+    if tg == "const" and elem(it, 1).kind == JKind.STR:
+        if len(elem(it, 1).s) == 0:
+            return 0
+        return 1
+    return -1
+
+
+def loop_target_after(g: Gen, var: str, isglob: int, prebound: int, prekind: str, ekk: str, runs: int) -> int:
+    # after a for-loop its target holds an element when the loop had a
+    # turn, and what it held before when it had none. A target bound
+    # before the loop to another kind is LIVE when both can happen (the
+    # loop's binding wrote the element kind's tag, a turn-less loop
+    # leaves the old one: what follows is emitted once per kind), keeps
+    # its old kind when the loop certainly has no turn, and is simply
+    # re-typed when it certainly has one. (The target kept the kind of
+    # its first binding for good: `q = [1]; for q in [1, 2]` printed the
+    # old list - [] - where CPython prints 2, and a float list read
+    # through it printed pointers.)
+    if isglob == 1 or prebound == 0 or prekind == "" or prekind == ekk:
+        return 0
+    if runs == 0:
+        g.set_type(var, prekind)
+        return 0
+    if runs == 1:
+        return 0
+    live_mark(g, var, ekk)
+    return 0
+
+
+def loop_body_after(g: Gen, body: JValue, skip: str, runs: int, ttp: list[str], bbp: list[str]) -> int:
+    # after a loop, a local its body REBINDS to another kind holds the
+    # new kind where the body bound it and its old one where it did not:
+    # the body of a while (or of a for over anything but a non-empty
+    # literal) may never run, and a break, a continue or a closed if can
+    # leave a binding undone. Such a name is LIVE (each of its bindings
+    # wrote the kind's tag: what follows is emitted once per kind); a
+    # loop that certainly has no turn leaves every kind as it was. ttp /
+    # bbp: the kinds and the bindings before the loop; skip: the for
+    # target, which loop_target_after settled. (The name simply kept the
+    # kind of the body's last binding: `x = "a"; while c: x = 1` answered
+    # a pointer.) Only a REBINDING counts - the shape a body store gives
+    # an open container is the container's own, and holds on every path
+    if CTX[0] == 1:
+        return 0
+    dbn: list[str] = []
+    cbn: list[str] = []
+    scan_defs(body, dbn, cbn)
+    i: int = 0
+    while i < len(ttp) and i < len(g.ttypes):
+        nm: str = g.tnames[i]
+        if nm != skip and ttp[i] != "" and g.ttypes[i] != ttp[i] and (nm in g.names or nm in g.pars) and lst_has(bbp, nm) == 1 and (lst_has(dbn, nm) == 1 or lst_has(cbn, nm) == 1):
+            if runs == 0:
+                g.set_type(nm, ttp[i])
+            else:
+                live_mark(g, nm, g.ttypes[i])
+        i += 1
+    return 0
+
+
+def match_open(stmt: JValue) -> int:
+    # can this match's subject fall through every case (no wildcard
+    # among them)? That fall-through is an arm of its own: the kinds and
+    # the bindings the match started with
+    cases: JValue = elem(stmt, 2)
+    ci: int = 0
+    while ci < len(cases.arr):
+        if tag(elem(elem(cases, ci), 1)) == "match_as":
+            return 0
+        ci += 1
+    return 1
+
+
 def emit_stmt(g: Gen, stmt: JValue) -> int:
     t: str = tag(stmt)
     if t == "line":
+        LINE[0] = elem(stmt, 1).n
         return 0
     if t == "subscript_assign":
         if tag(elem(stmt, 1)) == "name" and open_has(OPEN, "$" + elem(elem(stmt, 1), 1).s) == 1:
@@ -3394,8 +3704,12 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
             # = 1 stored under the key 0)
             g.emit("(unreachable)")
             return 0
-        if (str_valued(bt) == 1 and vt4 != "s") or (float_valued(bt) == 1 and is_number(g, elem(stmt, 3)) == 0):
-            # a value of another kind than the container's elements
+        if (str_valued(bt) == 1 and vt4 != "s") or (float_valued(bt) == 1 and vt4 != "f" and vt4 != ""):
+            # a value of another kind than the container's elements. A
+            # float slot here is an ELEMENT: an int stored into it was
+            # coerced (xf[0] = 2 printed [2.0, 0.0] where CPython prints
+            # [2, 0.0]) - unlike a float VARIABLE, which converts
+            # assigned ints by design, an element keeps its own kind
             g.emit("(unreachable)")
             return 0
         if (bt == "li" or bt == "ds" or bt == "dsi") and vt4 != "i" and vt4 != "" and vt4 != "J":
@@ -3465,13 +3779,39 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
         nm: str = "$" + elem_str(stmt, 1)
         if t == "ann_assign" and elem(stmt, 2).kind != JKind.ARR:
             # x: int with no value: declares the type, binds nothing
-            g.set_type(nm, ann_type(elem(stmt, 3)))
+            # (a module global keeps its registered kind; annotating it
+            # with another kind is a compile-time refusal)
+            if nm in g.names or nm in g.pars or elem_str(stmt, 1) not in GNAMES:
+                g.set_type(nm, ann_type(elem(stmt, 3)))
+            elif INF[0] == 0:
+                annk0: str = ann_type(elem(stmt, 3))
+                gt00: str = g.get_type(nm)
+                if annk0 != "" and gt00 != "" and annk0 != gt00:
+                    refuse(g, "module variable '" + elem_str(stmt, 1) + "' is annotated " + kind_name(annk0) + " here and already has kind " + kind_name(gt00))
             return 0
+        # a module global's entry is its REGISTERED kind (GTYPES): an
+        # annotation must not re-type it. `q = "x"; q: int = 1` kept the
+        # str global, stored the 1 as the str "1" - and read the name
+        # under the annotation: print(q) answered a pointer (1114). A
+        # second annotation of another kind is a compile-time refusal
         if t == "ann_assign":
-            g.set_type(nm, ann_type(elem(stmt, 3)))
+            if nm in g.names or nm in g.pars or elem_str(stmt, 1) not in GNAMES:
+                g.set_type(nm, ann_type(elem(stmt, 3)))
+            elif INF[0] == 0:
+                annk1: str = ann_type(elem(stmt, 3))
+                gt01: str = g.get_type(nm)
+                if annk1 != "" and gt01 != "" and annk1 != gt01:
+                    refuse(g, "module variable '" + elem_str(stmt, 1) + "' is annotated " + kind_name(annk1) + " here and already has kind " + kind_name(gt01))
         vt: str = expr_type(g, elem(stmt, 2))
         cur3: str = g.get_type(nm)
-        if cur3 == "f" and (vt == "i" or vt == "b"):
+        if cur3 == "f" and vt == "b":
+            # a bool bound to a float name: by design the name stays
+            # float and converts INTS (`x: float = 1.5; x = 9` prints
+            # 9.0 on every compiled plane) - a bool converted the same
+            # way printed 1.0 where CPython prints True: loud
+            g.emit("(unreachable)")
+            return 0
+        if cur3 == "f" and vt == "i":
             # a float name (local or parameter) stays float: an int
             # bound to it is coerced, as on the native planes
             # (`x = 1.5; x = 2` prints 2.0; the re-typed store did not
@@ -3631,7 +3971,10 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
                     fop = "f64.mul"
                 resx = "(i64.reinterpret_f64 (" + fop + " " + curf + " (local.get " + vf + ")))"
             else:
-                if is_number(g, elem(stmt, 3)) == 0:
+                if is_number(g, elem(stmt, 3)) == 0 or expr_type(g, elem(stmt, 3)) == "f":
+                    # also a float right-hand side: the sum would be a
+                    # float in an int element (xi[0] += 2.5 - the emitted
+                    # WAT did not even assemble)
                     g.emit("(unreachable)")
                     return 0
                 vl2: str = g.fresh()
@@ -3850,6 +4193,13 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
                     open_del(OPEN, "$" + elem(recvn, 1).s)
                     ct3 = nk
                 if is_list(ct3) == 0:
+                    if ct3 != "":
+                        # a receiver KNOWN not to be a list (an int, a str,
+                        # a dict, None): CPython raises AttributeError.
+                        # It was read as a list pointer - `q = 5;
+                        # q.append(1)` printed 5 and went on
+                        g.emit("(unreachable)")
+                        return 0
                     # a receiver of unknown shape (an unannotated
                     # parameter): a str or float element cannot be
                     # stored soundly - it was a raw pointer in an int
@@ -3857,11 +4207,13 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
                     if vt3 == "s" or vt3 == "f" or vt3 == "N":
                         g.emit("(unreachable)")
                         return 0
-                elif (ct3 == "li" and vt3 != "i" and vt3 != "" and vt3 != "J") or (ct3 == "ls" and vt3 != "s" and vt3 != "") or (ct3 == "lf" and is_number(g, valn) == 0) or (ct3 == "lb" and vt3 != "b" and vt3 != ""):
+                elif (ct3 == "li" and vt3 != "i" and vt3 != "" and vt3 != "J") or (ct3 == "ls" and vt3 != "s" and vt3 != "") or (ct3 == "lf" and vt3 != "f" and vt3 != "") or (ct3 == "lb" and vt3 != "b" and vt3 != ""):
                     # a mixed list has no machine shape here: None
-                    # stored into an int list printed as 0, a bool as 1.
-                    # (A Json value is an opaque handle in an i64 slot:
-                    # list[Json] reads as li and takes it.)
+                    # stored into an int list printed as 0, a bool as 1,
+                    # an int or a bool into a float list as 1.0 ([0.0, 2]
+                    # printed [0.0, 2.0]). (A Json value is an opaque
+                    # handle in an i64 slot: list[Json] reads as li and
+                    # takes it.)
                     g.emit("(unreachable)")
                     return 0
                 # receiver first, then the value (CPython order), each
@@ -4002,6 +4354,10 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
             if (pt3 == "i" or pt3 == "b") and param_annotated(fi, i) == 1 and is_number(g, elem(args, i)) == 0:
                 g.emit("(unreachable)")
                 return 0
+            if param_annotated(fi, i) == 1 and (pt3 == "i" or pt3 == "b" or pt3 == "f") and (ak3 == "i" or ak3 == "b" or ak3 == "f") and same_slot(ak3, pt3) == 0:
+                # a number of the parameter's own kind (as the expression call site)
+                g.emit("(unreachable)")
+                return 0
             if pt3 == "f":
                 # the statement-level call site lacked the float
                 # coercion its expression-level twin had (an int
@@ -4099,6 +4455,16 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
                 g.emit("(unreachable)")
                 g.emit("(br $fn_exit)")
                 return 0
+        if (g.rtype == "i" or g.rtype == "b" or g.rtype == "f") and FUNCS[CURFN[0]].rann == 1 and (rty == "i" or rty == "b" or rty == "f") and same_slot(rty, g.rtype) == 0:
+            # an annotated int / bool / float answer of its own kind:
+            # the caller prints it under the annotation - an int returned
+            # from a -> bool function printed True, a bool from a -> int
+            # one 1, a bool from a -> float one 1.0 (an int from a ->
+            # float one converts, by design; a -> Json answer boxes
+            # whatever it is given)
+            g.emit("(unreachable)")
+            g.emit("(br $fn_exit)")
+            return 0
         if g.rtype == "f":
             g.emit("(local.set $rv " + to_f(g, elem(stmt, 1)) + ")")
         elif g.rtype == "s":
@@ -4150,19 +4516,39 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
             g.emit("(unreachable)")
             return 0
         bt: str = expr_type(g, elem(stmt, 2))
-        var: str = "$" + elem(elem(stmt, 1), 1).s
+        tgt: str = elem(elem(stmt, 1), 1).s
+        var: str = "$" + tgt
+        # the kind every turn binds the target to
+        ekk: str = iter_kind(bt)
         # the loop variable is a local - or the wasm global, when the
         # name is a module variable not shadowed here (it used to name
         # an undeclared local and the module did not validate)
         setop: str = "local.set"
-        if is_module_global(g, elem(elem(stmt, 1), 1).s) == 1:
+        isglob: int = is_module_global(g, tgt)
+        if isglob == 1:
             setop = "global.set"
             # one wasm global, one shape: a str run through a global
             # every function reads as an int is a pointer to them
             gtk: str = g.get_type(var)
-            ekk: str = iter_elem_type(elem(stmt, 2))
-            if gtk != "" and gtk != ekk:
+            ekg: str = iter_elem_type(elem(stmt, 2))
+            if gtk != "" and gtk != ekg:
                 g.emit("(unreachable)")
+        # a loop target that names a slot an annotation fixed takes only
+        # the annotated kind: another kind is refused with the program,
+        # never bound under the stale one (a loop that certainly has no
+        # turn binds nothing)
+        runs: int = loop_runs(elem(stmt, 2))
+        if ekk != "" and runs != 0 and INF[0] == 0 and loop_binds_annotated(stmt.key, ekk, isglob) == 1:
+            refuse_loop_target(g, tgt, stmt.key, ekk)
+        # what the target holds before the loop (loop_target_after)
+        prebound: int = 0
+        prekind: str = ""
+        if isglob == 0 and var in BOUND:
+            prebound = 1
+            prekind = g.get_type(var)
+        # the kinds and the bindings before the loop (loop_body_after)
+        ttp: list[str] = db_copy(g.ttypes)
+        bbp: list[str] = db_copy(BOUND)
         lst: str = emit_expr(g, elem(stmt, 2))
         bound_add(var)
         if bt == "s":
@@ -4182,7 +4568,8 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
             loop_kinds_enter(g)
             g.emit("(block " + se + " (loop " + st)
             g.emit("(br_if " + se + " (i64.ge_u (local.get " + sii + ") (call $str_clen (local.get " + si + "))))")
-            g.set_type(var, "s")
+            if isglob == 0:
+                g.set_type(var, "s")
             g.emit("(" + setop + " " + var + " (call $s_copy (call $str_get (local.get " + si + ") (local.get " + sii + "))))")
             df_set(g, var)
             g.emit("(block " + sc)
@@ -4193,6 +4580,8 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
             g.emit("(br " + st + ")))")
             g.loop_exit = saved_se
             g.loop_top = saved_st
+            loop_target_after(g, var, isglob, prebound, prekind, "s", runs)
+            loop_body_after(g, elem(stmt, 3), var, runs, ttp, bbp)
             return 0
         if is_list(bt) == 0 and is_dict(bt) == 0:
             # an iterable of unknown or scalar kind: loud (it was read
@@ -4223,11 +4612,16 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
             g.emit("(if (i64.ne (call $ds_len (local.get " + di + ")) (local.get " + dn + ")) (then unreachable))")
             g.emit("(br_if " + de + " (i64.ge_u (local.get " + dii + ") (call $ds_len (local.get " + di + "))))")
             if bt == "ds" or bt == "dsf" or bt == "dss":
-                g.set_type(var, "s")
+                if isglob == 0:
+                    g.set_type(var, "s")
                 # owned copy: extending the loop var in the body must
                 # never touch the dict's stored key
                 g.emit("(" + setop + " " + var + " (call $s_copy (call $ds_key (local.get " + di + ") (local.get " + dii + "))))")
             else:
+                if isglob == 0:
+                    # an int-keyed dict binds ints (a dict-bound name kept
+                    # its kind: `for q in {2: 2}` printed the old dict)
+                    g.set_type(var, "i")
                 # the loop variable is typed int: a key that was stored
                 # as a bool would be read as 1 / 0 (loud, never that)
                 g.emit("(if (call $dsi_key_bool (local.get " + di + ") (local.get " + dii + ")) (then unreachable))")
@@ -4244,6 +4638,8 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
             g.emit("(br " + dt + ")))")
             g.loop_exit = saved_de
             g.loop_top = saved_dt
+            loop_target_after(g, var, isglob, prebound, prekind, ekk, runs)
+            loop_body_after(g, elem(stmt, 3), var, runs, ttp, bbp)
             return 0
         li: str = g.fresh()
         idx: str = g.fresh()
@@ -4261,14 +4657,22 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
         g.emit("(block " + fe + " (loop " + ft)
         g.emit("(br_if " + fe + " (i64.ge_u (local.get " + idx + ") (call $li_len (local.get " + li + "))))")
         if bt == "lf":
-            g.set_type(var, "f")
+            if isglob == 0:
+                g.set_type(var, "f")
             g.emit("(" + setop + " " + var + " (f64.reinterpret_i64 (call $li_get (local.get " + li + ") (local.get " + idx + "))))")
         elif bt == "ls":
-            g.set_type(var, "s")
+            if isglob == 0:
+                g.set_type(var, "s")
             g.emit("(" + setop + " " + var + " (call $s_copy (call $li_get (local.get " + li + ") (local.get " + idx + "))))")
         else:
-            if bt == "lb":
-                g.set_type(var, "b")
+            if isglob == 0:
+                # a list[int] binds ints - the name is re-typed like
+                # every other binding re-types it (it kept the kind of
+                # its first binding and read the element as a list)
+                if bt == "lb":
+                    g.set_type(var, "b")
+                else:
+                    g.set_type(var, "i")
             g.emit("(" + setop + " " + var + " (call $li_get (local.get " + li + ") (local.get " + idx + ")))")
         df_set(g, var)
         # the body's own block: `continue` lands after it, before the step
@@ -4280,6 +4684,8 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
         g.emit("(br " + ft + ")))")
         g.loop_exit = saved_fe
         g.loop_top = saved_ft
+        loop_target_after(g, var, isglob, prebound, prekind, ekk, runs)
+        loop_body_after(g, elem(stmt, 3), var, runs, ttp, bbp)
         return 0
     if t == "while":
         g.tmp += 1
@@ -4293,6 +4699,9 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
         # a continue lands on the loop-end check like in a for loop
         wc: str = "$wc" + g.show_int(g.tmp)
         g.loop_top = wc
+        # the kinds and the bindings before the loop (loop_body_after)
+        ttw: list[str] = db_copy(g.ttypes)
+        bbw: list[str] = db_copy(BOUND)
         g.emit("(block " + we + " (loop " + wt)
         loop_kinds_enter(g)
         cond: str = emit_truth(g, elem(stmt, 1))
@@ -4304,6 +4713,8 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
         g.emit("(br " + wt + ")))")
         g.loop_exit = saved_we
         g.loop_top = saved_wt
+        # the body may never have run: a name it rebound to another kind
+        loop_body_after(g, elem(stmt, 2), "", -1, ttw, bbw)
         return 0
     if t == "match":
         # P8: int-literal cases dispatch through a br_table; anything
@@ -4315,6 +4726,13 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
             sl: str = g.fresh()
             g.emit("(local.set " + sl + " " + emit_expr(g, elem(stmt, 1)) + ")")
             emit_match_cases(g, sl, elem(stmt, 2), 0)
+        if match_open(stmt) == 1:
+            # no wildcard case: a subject that matches none falls through
+            # - an arm of its own, with the kinds and the bindings the
+            # match started with (a name a capture retyped kept that
+            # kind on this path and answered a pointer)
+            br_restore(g)
+            br_end(g, jarr([]))
         br_merge(g)
         return 0
     if t == "break":
@@ -6337,6 +6755,20 @@ def main() -> int:
             FDIRTY.append(0)
             FDIRECT.append(0)
         i += 1
+    # which annotated slot each for-loop target names (mark_loop_targets;
+    # a loop binding an annotated slot to another kind is a refusal)
+    mi: int = 0
+    while mi < len(FUNCS):
+        annp: list[str] = []
+        pj: int = 0
+        while pj < len(FUNCS[mi].params.arr):
+            if elem(FUNCS[mi].ptypes, pj).kind != JKind.NIL:
+                annp.append(FUNCS[mi].params.arr[pj].s)
+                annp.append(ann_type(elem(FUNCS[mi].ptypes, pj)))
+            pj += 1
+        mark_loop_targets(FUNCS[mi].body, annp)
+        mi += 1
+    mark_loop_targets(stmts, [])
     # pass 0: module-level variables -> wasm globals
     infer_globals(stmts)
     ar: Arena = Arena(1024, [])
@@ -6406,6 +6838,11 @@ def main() -> int:
     while si < len(ar.segs):
         out = out + ar.segs[si] + "\n"
         si += 1
+    if REFUSE[0] != "":
+        # a shape this backend refuses with the program (never wrong
+        # bytes, never a bare trap): the message names it
+        print(REFUSE[0])
+        return 3
     out = out + RT_FUNCS
     out = out + body.out
     out = out + ")"

@@ -4,24 +4,20 @@
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
 > **换客户端第一站 = §四 顶部（2026-12-09，夜间第 5 轮推进中）**：
-> 已全部推 `nightly main`（20 笔连续代码提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> 已全部推 `nightly main`（21 笔连续代码提交 `4af99fe..HEAD`；`ir` 37/37×2、
 > `ll` 36/36×2、前缀快照 `const_prefix.ll` 509,519 B / `tagged_prefix.ll` 8,881 B、探针电池
 > 445×6=2,670 格零发现，35 `parity` / 7 `panicmsg` 基线）：
 > - 第 1–4 波（18 笔，`4af99fe..7aab417`）已全部推 `nightly main` 且 CI 绿。
-> - 第 5 波已落地（2 笔，`483100a..HEAD`）：①`wave5-typed-slots`（`483100a`：类型化容器/实例槽
->   与列表/实例解箱器标签校验、模块级跨种类再注解、`const_prefix.ll` 509,519 B）；
->   ②`wave5-comp-scope` + `wave5-rust-oracle` 双实现同提交（本提交：双侧推导式目标退役、Json
->   容器字面量 `_eval_to_kind` 单次求值 + 惰性 tagged 运行时、Rust 神谕 B1–B10 与 1,663 矩阵
->   `INVALID 44→0`/`CRASH 16→0`、基线减 3 条 `parity 37→35`、新增 130+92 项测试）。
+> - 第 5 波已落地（3 笔，`483100a..HEAD`）：①`wave5-typed-slots`（`483100a`）；
+>   ②`wave5-comp-scope` + `wave5-rust-oracle` 双实现同提交（`b35534c`，基线 -3、`parity 37→35`）；
+>   ③`wave5-wasm-kinds`（本提交：`selfhost/wasm_backend.si` `for` 目标重定型/编译期拒绝/LIVE 修复、
+>   浮点容器不再静默强转、`wasm/examples/for_reuse_kinds.si` + 23 新探针、`tools/wasm_gates.sh` 8/8 绿）。
 >
-> **夜间第 5 轮其余在途工作树（3 棵运行中）**：
-> 1. `/Users/askender/aix1/silu-wt/wave5-ir2c-kinds`（仅 `selfhost/ir2c.si` + 新测试）：
->    ir2c 静默种类强转 + `obj` 下标索引校验 + 形参持 `None` 成员检测崩。
-> 2. `/Users/askender/aix1/silu-wt/wave5-none-literal`（`typed_codegen.py`/`typed_expr.py`/
->    `pyobj_runtime.py` + 新测试）：`None` 字面量操作数编译期拒绝（按约定删 `add_none`/`iterate_none`
->    strict xfail 钉）+ 动态 list/tuple/str 非整数键编译期与运行期标签校验（合入时重生成前缀快照）。
-> 3. `/Users/askender/aix1/silu-wt/wave5-wasm-kinds`（仅 `selfhost/wasm_backend.si` + wasm 示例）：
->    wasm 注解列表槽 `for` 复用打旧列表 + 浮点列表吞 int（唯一跑 `tools/wasm_gates.sh` 的树）。
+> **夜间第 5 轮其余待落地工作树（2 棵均已复核完备）**：
+> 1. `/Users/askender/aix1/silu-wt/wave5-ir2c-kinds`（已复核，122 例矩阵 0 WRONG/BADCODE/CRASH，
+>    基线 -4 条 `ir2c`，1,649 pytest 通过）。
+> 2. `/Users/askender/aix1/silu-wt/wave5-none-literal`（已复核，`None` 字面量编译期拒绝 +
+>    `pyobj_subscript_key` 运行期键校验 + `add_none`/`iterate_none` 删钉，合入时重生成前缀快照）。
 >
 > **主会话审计结论（2026-12-09，脚本在 `/tmp/main_sweep/`：`sweep.py` 目标名碰撞 1,170 程序、
 > `order_sweep.py` 求值顺序约 150 形状×5 平面、`probe2-5.py` 定点复现）**：`siluc1` 对电池
@@ -1762,6 +1758,18 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **wasm 后端种类规则与 `for` 循环目标修复（2026-12-09，夜间第 5 轮
+  `wave5-wasm-kinds`，`tools/wasm_gates.sh` 8/8 全绿）**：①全部 `for` 臂对未注解
+  局部量按元素种类重定型（修 `list[int]` / int 键 dict 循环打印残留 `[]`），可能
+  零次执行的 `for`/`while` 与无通配 `match` 落空纳入 LIVE（同步修 `emit_rest_variants`
+  冻结集合、`ktag_store` 局部下标与 `walk_dirty` 无值注解段错误），显式注解槽被不同
+  元素种类 `for` 复用或模块变量跨种类 `ann_assign` 改为编译期响亮拒绝（exit 3）；
+  ②`list[float]` 与 float 值 dict 字面量/赋值/`append` 不再静默强转 `int`/`bool`
+  为 `2.0`（改运行期 trap，保留注解 `float` 槽接受 `int` 既定设计），`same_slot`
+  精确匹配，修 `ann_type` 映射 `list[bool] -> lb`、非 list `.append` 与 int dict `.get`
+  的 bool 默认值。扫描 `wasm_progs.txt` WRONG `7→1`（仅既定浮点槽）、`wasm_progs2.txt`
+  WRONG `5→0`、大审计集再清 11 例。新增 `wasm/examples/for_reuse_kinds.si` 及
+  `wasm/test_backend.mjs` 10 `REFUSE_PROBES` + 13 `LOUD_TRAP_PROBES`。
 - [x] **双实现推导式作用域收口 + Json 字面量单次求值/惰性 tagged 运行时 +
   Rust 神谕 B1–B10 IR 合法性加固（2026-12-09，夜间第 5 轮双实现同提交，
   36/36 语料 `.ll` 三转换器逐字节一致，探针电池基线 -3 条、`parity 37→35`）**：

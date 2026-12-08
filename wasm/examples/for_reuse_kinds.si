@@ -1,0 +1,74 @@
+# unannotated for-target reuse (including zero-run LIVE loops), loop-body
+# kind rebinding, open match fall-through, list[bool] annotations, and
+# declaration-only annotations inside a function.
+def reuse_list_int():
+    q = [1]
+    for q in [1, 2]:
+        pass
+    return q
+
+def reuse_dict_int():
+    q = [1]
+    d = {10: 1, 20: 2}
+    for q in d:
+        pass
+    return q
+
+def reuse_zero_or_run(xs):
+    q = [1]
+    for q in xs:
+        pass
+    print(q)
+
+def while_rebind(n: int):
+    x = [1]
+    i = 0
+    while i < n:
+        x = 7
+        i += 1
+    print(x)
+
+def open_match_rebind(k: int):
+    x = [1]
+    match k:
+        case 1:
+            x = 9
+    print(x)
+
+def show_bools(xs: list[bool]):
+    print(xs)
+
+def decl_only(n: int) -> int:
+    x: int
+    x = n + 1
+    return x
+
+def ann_same_kind() -> int:
+    q: int = 0
+    for q in [3, 4]:
+        pass
+    return q
+
+def ann_zero_run():
+    q: list[int] = [1, 2]
+    for q in []:
+        pass
+    return q
+
+print(reuse_list_int())
+print(reuse_dict_int())
+reuse_zero_or_run([])
+reuse_zero_or_run([1, 2])
+while_rebind(0)
+while_rebind(2)
+open_match_rebind(0)
+open_match_rebind(1)
+bs: list[bool] = [True, False]
+print(bs)
+bs2: list[bool] = []
+bs2.append(True)
+bs2.append(False)
+show_bools(bs2)
+print(decl_only(41))
+print(ann_same_kind())
+print(ann_zero_run())

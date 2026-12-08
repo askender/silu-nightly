@@ -5,6 +5,33 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Fixed `for`-loop target kind tracking, container element kind enforcement,
+numeric slot boundaries, and LIVE kind-tracking holes in the WASM backend
+(`selfhost/wasm_backend.si`):
+- Added compile-time refusals (`wasm_backend refuse: <reason> (line N)`,
+  exit 3, no WAT emitted) when a `for`-loop target reuses an explicitly
+  annotated slot (module-level or function-local, including annotated
+  parameters) with a different element kind, and when a module-level
+  `ann_assign` re-annotates a module variable that already has a different
+  registered kind (preventing `g.ttypes`/`GTYPES` desync).
+- Re-typed unannotated `for` targets in every loop arm (`list[int]` and
+  int-keyed dicts previously kept stale container kinds, printing `[]`),
+  and wired possibly-zero-run `for`/`while` loops and open `match`
+  fall-throughs into LIVE tracking; fixed `emit_rest_variants` live-set
+  freezing and per-name kind tag indexing in `ktag_store`.
+- Stopped silently coercing `int`/`bool` into `list[float]` and
+  float-valued `dict` literals, stores, and appends (now traps loudly as
+  an unsupported heterogeneous container rather than printing `2.0`),
+  kept `int -> float` variable/parameter/return coercion by design, made
+  `same_slot` exact for `int`/`bool`/`float`, guarded `.append` on
+  non-list receivers and bool defaults on int-dict `.get`, mapped
+  `list[bool]` annotations to `lb` in `ann_type`, and fixed a `SIGSEGV`
+  in `walk_dirty` on declaration-only annotations inside functions.
+- Added gate example `wasm/examples/for_reuse_kinds.si` (synced into
+  `wasm/web/index.html` and `INTERP_LOUD` in `wasm/test_run.mjs`) plus
+  `REFUSE_PROBES` (10) and `LOUD_TRAP_PROBES` (13) in
+  `wasm/test_backend.mjs` (wasm layer 8/8 green).
+
 Fixed comprehension target scope leakage across both implementations
 (`silu/typed_codegen.py` + `reference/rust/src/bin/silu-conv.rs`),
 eliminated double evaluation of `Json` container literals and missing
