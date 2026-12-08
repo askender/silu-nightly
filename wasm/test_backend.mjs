@@ -7,7 +7,7 @@
 // via `silu build selfhost/wasm_backend.si`), wat2wasm on PATH.
 
 import { readFileSync, readdirSync, writeFileSync, existsSync } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { runWasm } from "./shim/host.mjs";
 
 // the native backend under test: WASM_BACKEND=<path> points the gate at
@@ -103,7 +103,52 @@ if (existsSync(webBackend)) {
     console.log(`FAIL web/backend.wasm artifact smoke: ${String(e.message).slice(0, 120)}`);
   }
 }
-console.log(`--- L2 backend gate: ${pass}/${files.length} match CPython ---`);
+// Must-trap probes (run on default gate invocations): CPython raises
+// (exit != 0) and wasm must trap too (exit != 0, matching stdout prefix)
+// instead of silently reading a zero global/local.
+const TRAP_PROBES = [
+  ["p750_late_global_int", "def f():\n    return z\nprint(f())\nz = 5\n"],
+  ["p760_late_global_expr", "def f():\n    return w + 1\nprint(f())\nw = 1\n"],
+  ["p761_late_global_list", "def f():\n    return len(xs)\nprint(f())\nxs = [1]\n"],
+  ["cond_global_fn_false", "def f():\n    return t\nc = 0\nif c:\n    t = 2\nprint(f())\n"],
+  ["local_shadow_not_global", "def f():\n    return z\ndef g():\n    z = 99\n    return z\nprint(g())\nprint(f())\nz = 5\n"],
+  ["self_assign_global", "z = z + 1\nprint(z)\n"],
+  ["self_assign_local", "def f():\n    z = z + 1\n    return z\nprint(f())\n"],
+  ["str_window_global_unbound", 's: str = s + "a"\nprint(s)\n'],
+  ["str_window_global_cond_false", 'c = 0\nif c:\n    s = "hi"\ns = s + "!"\nprint(s)\n'],
+  ["list_aug_global_unbound", "xs += [1]\nxs = [2]\nprint(xs)\n"],
+  ["list_aug_global_cond_false", "c = 0\nif c:\n    xs = [1]\nxs += [2]\nprint(xs)\n"],
+  ["list_aug_local_unbound", "def f():\n    xs += [1]\n    xs = [2]\n    return xs\nprint(f())\n"],
+  ["for_self_unbound", "for x in x:\n    print(x)\n"],
+];
+
+let trapPass = 0;
+const trapList = argv.length ? [] : TRAP_PROBES;
+for (const [name, src] of trapList) {
+  try {
+    const json = execFileSync(REPO + "silu_fe", { input: src, maxBuffer: 1 << 26 });
+    const wat = execFileSync(BACKEND, { input: json, maxBuffer: 1 << 26 });
+    const watPath = "/tmp/l2_prog.wat";
+    const wasmPath = "/tmp/l2_prog.wasm";
+    writeFileSync(watPath, wat);
+    execFileSync("wat2wasm", [watPath, "-o", wasmPath]);
+    const { done } = await runWasm({ wasmBytes: new Uint8Array(readFileSync(wasmPath)), stdin: new Uint8Array() });
+    const r = await done;
+    const out = dec.decode(r.stdout);
+    const cp = spawnSync("python3", ["-c", src], { maxBuffer: 1 << 26, timeout: 5000 });
+    const expected = cp.stdout.toString();
+    if (cp.status === 0) throw new Error("CPython unexpectedly exited 0");
+    if (r.exitCode === 0) throw new Error("expected trap, wasm exited 0 with " + JSON.stringify(out.slice(0, 60)));
+    if (out !== expected) throw new Error(`pre-trap stdout differs: wasm=${JSON.stringify(out.slice(0, 60))} cpython=${JSON.stringify(expected.slice(0, 60))}`);
+    trapPass++;
+    console.log(`TRAP ${name} (exit ${r.exitCode}, pre-trap=${JSON.stringify(out.slice(0, 40))})`);
+  } catch (e) {
+    failures.push("trap:" + name);
+    console.log(`FAIL trap:${name}: ${String(e.message).slice(0, 140)}`);
+  }
+}
+
+console.log(`--- L2 backend gate: ${pass}/${files.length} match CPython${trapList.length ? ` + ${trapPass}/${trapList.length} trap` : ""} ---`);
 if (failures.length) {
   console.log("failures:", failures.join(", "));
   process.exit(1);

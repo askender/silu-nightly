@@ -64,7 +64,10 @@
 # - a local read before anything bound it traps (UnboundLocalError) -
 #   also a name bound only where control may not have come (a loop body
 #   that ran zero times, one arm of an if, one match case): such a name
-#   has a "defined" flag that every binding raises and every read tests
+#   has a "defined" flag that every binding raises and every read tests.
+#   Module globals carry a companion wasm global ($def.<name>) so a
+#   function reading a module global before the module binds it traps
+#   (NameError) too
 # - a local that may hold two kinds once the arms of an if / match join
 #   is LIVE: every binding of it writes the kind it holds, and what
 #   follows is emitted once per combination of the live names' kinds,
@@ -696,8 +699,13 @@ def df_flag(nm: str) -> str:
 
 def df_set(g: Gen, nm: str) -> int:
     # right after a binding of nm: raise its flag, if it has one, and
-    # write the tag of the kind it holds (kinds across branches)
+    # write the tag of the kind it holds (kinds across branches). Module
+    # globals carry a companion wasm global $def.<name> so user
+    # functions can test whether the module has bound them yet.
     ktag_set(g, nm)
+    if is_module_global(g, nm[1:]) == 1:
+        g.emit("(global.set $def." + nm[1:] + " (i64.const 1))")
+        return 0
     fl: str = df_flag(nm)
     if fl != "":
         g.emit("(local.set " + fl + " (i64.const 1))")
@@ -706,11 +714,18 @@ def df_set(g: Gen, nm: str) -> int:
 
 def df_check(g: Gen, nm: str) -> int:
     # right before a read of nm: a name bound only where control may
-    # not have come raises when that place did not run
+    # not have come raises when that place did not run. Inside a user
+    # function (CTX[0] == 0), a module global may not have been bound
+    # yet when the function is called (p750, p760, p761), so every read
+    # tests $def.<name>.
     if live_is(nm) == 1:
         # the name may hold two kinds here and no copy per kind covers
         # this read
         g.emit("(unreachable)")
+    if is_module_global(g, nm[1:]) == 1:
+        if CTX[0] == 0 or df_flag(nm) != "":
+            g.emit("(if (i64.eqz (global.get $def." + nm[1:] + ")) (then unreachable))")
+        return 0
     fl: str = df_flag(nm)
     if fl != "":
         g.emit("(if (i64.eqz (local.get " + fl + ")) (then unreachable))")
@@ -1351,7 +1366,8 @@ def scan_defs(stmts: JValue, db: list[str], cb: list[str]) -> int:
 
 def df_build(sub: Gen, params: list[str], body: JValue) -> int:
     # the flag locals of one function body - or of the top level (no
-    # parameters): one per name bound only conditionally
+    # parameters): one per name bound only conditionally. Module globals
+    # use their companion wasm global $def.<name> instead of a local.
     df_reset()
     kn_reset()
     dbn: list[str] = []
@@ -1364,7 +1380,10 @@ def df_build(sub: Gen, params: list[str], body: JValue) -> int:
     i = 0
     while i < len(cbn):
         DF.append(cbn[i])
-        DF.append(sub.fresh())
+        if is_module_global(sub, cbn[i][1:]) == 1:
+            DF.append("$def." + cbn[i][1:])
+        else:
+            DF.append(sub.fresh())
         i += 1
     return 0
 
@@ -3490,7 +3509,6 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
             # an empty literal bound to a module global is never open:
             # its shape was settled in adopt_module_kinds
             open_del(OPEN, nm)
-            bound_add(nm)
             # module-level variable: mutate the wasm global
             gt: str = "$" + elem_str(stmt, 1)
             gi: int = 0
@@ -3505,11 +3523,17 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
                 # narrow window extends the global's own buffer; any
                 # other str bind takes an owned copy
                 if is_str_window(g, stmt):
+                    # the window reads the target without the name arm
+                    if nm not in BOUND:
+                        g.emit("(unreachable)")
+                        return 0
+                    df_check(g, nm)
                     g.emit("(global.set " + gt + " (call $str_extend (global.get " + gt + ") " + to_s(g, elem(elem(stmt, 2), 2)) + "))")
                 else:
                     g.emit("(global.set " + gt + " (call $s_copy " + to_s(g, elem(stmt, 2)) + "))")
             else:
                 g.emit("(global.set " + gt + " " + emit_expr(g, elem(stmt, 2)) + ")")
+            bound_add(nm)
             df_set(g, nm)
             return 0
         if vt == "f" or vt == "s" or vt == "b" or vt == "J" or vt == "i" or vt == "N" or is_list(vt) == 1 or is_dict(vt) == 1:
@@ -3518,7 +3542,6 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
             # "ds") never downgrades a declared richer shape
             if is_empty_literal(elem(stmt, 2)) == 0 or cur3 == "":
                 g.set_type(nm, vt)
-        bound_add(nm)
         # an EMPTY literal in a plain assign leaves the shape open until
         # the first store into it (adopt_shape). An annotation settles
         # it even when the annotated shape reads as the default family
@@ -3535,12 +3558,16 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
             # two names ever share a mutable buffer
             if is_str_window(g, stmt):
                 # the window reads the target without the name arm
+                if nm not in BOUND:
+                    g.emit("(unreachable)")
+                    return 0
                 df_check(g, nm)
                 g.emit("(local.set " + nm + " (call $str_extend (local.get " + nm + ") " + to_s(g, elem(elem(stmt, 2), 2)) + "))")
             else:
                 g.emit("(local.set " + nm + " (call $s_copy " + to_s(g, elem(stmt, 2)) + "))")
         else:
             g.emit("(local.set " + nm + " " + emit_expr(g, elem(stmt, 2)) + ")")
+        bound_add(nm)
         df_set(g, nm)
         # the question closes AFTER the right-hand side is emitted: in
         # xs = xs + ["a"] the `+` arm is what adopts the open list
@@ -3633,8 +3660,18 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
             lv: str = "(local.get " + tgt + ")"
             setk: str = "local.set"
             if CTX[0] == 1 and tgt not in g.names and elem_str(elem(stmt, 1), 1) in GNAMES:
+                if tgt not in BOUND:
+                    g.emit("(unreachable)")
+                    return 0
+                df_check(g, tgt)
                 lv = "(global.get " + tgt + ")"
                 setk = "global.set"
+            else:
+                if tgt in g.names and tgt not in BOUND:
+                    g.emit("(unreachable)")
+                    return 0
+                df_check(g, tgt)
+                loop_note_read(tgt)
             if op == "+=" and vk == tk:
                 g.emit("(" + setk + " " + tgt + " (call $li_concat " + lv + " " + emit_expr(g, elem(stmt, 3)) + "))")
             elif op == "*=" and (vk == "i" or vk == "b" or vk == ""):
@@ -4126,8 +4163,8 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
             ekk: str = iter_elem_type(elem(stmt, 2))
             if gtk != "" and gtk != ekk:
                 g.emit("(unreachable)")
-        bound_add(var)
         lst: str = emit_expr(g, elem(stmt, 2))
+        bound_add(var)
         if bt == "s":
             # for c in s: code point by code point, each an owned copy
             si: str = g.fresh()
@@ -4190,7 +4227,6 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
                 # owned copy: extending the loop var in the body must
                 # never touch the dict's stored key
                 g.emit("(" + setop + " " + var + " (call $s_copy (call $ds_key (local.get " + di + ") (local.get " + dii + "))))")
-                df_set(g, var)
             else:
                 # the loop variable is typed int: a key that was stored
                 # as a bool would be read as 1 / 0 (loud, never that)
@@ -6365,6 +6401,7 @@ def main() -> int:
         if GTYPES[gi] == "f":
             init = " (f64.const 0.0)"
         out = out + "(global $" + GNAMES[gi] + " (mut " + gty + ")" + init + ")\n"
+        out = out + "(global $def." + GNAMES[gi] + " (mut i64) (i64.const 0))\n"
         gi += 1
     while si < len(ar.segs):
         out = out + ar.segs[si] + "\n"

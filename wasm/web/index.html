@@ -92,6 +92,7 @@ const EXAMPLES = {
   "for_str.si": "wasm/examples/for_str.si",
   "globals.si": "wasm/examples/globals.si",
   "inferred_params.si": "wasm/examples/inferred_params.si",
+  "late_globals.si": "wasm/examples/late_globals.si",
   "lists.si": "wasm/examples/lists.si",
   "nested_fn.si": "wasm/examples/nested_fn.si",
   "none_values.si": "wasm/examples/none_values.si",
@@ -513,6 +514,49 @@ def echo(s):
 print(first(["a", "b"]), total([1, 2, 3]), longest(["a", "ccc", "bb"]))
 print(halves(3))
 print(twice(21), echo("ab"))`,
+  "late_globals.si": `# late-bound module globals: companion $def.<name> flags, parameter and
+# local shadowing before module binding, conditional global reads, str
+# narrow-window extend, and list augmented assignment.
+def read_z() -> int:
+    return z
+
+def shadow_param(z: int) -> int:
+    return z + 1
+
+def shadow_local() -> int:
+    z: int = 99
+    return z
+
+print(shadow_param(10))
+print(shadow_local())
+z: int = 5
+print(read_z(), shadow_param(20))
+
+def read_cond() -> int:
+    return cond_g
+
+c: int = 1
+if c:
+    cond_g = 42
+print(read_cond(), cond_g)
+
+if c:
+    msg = "hi"
+msg = msg + "!"
+print(msg)
+
+if c:
+    ys = [1, 2]
+ys += [3]
+ys *= 2
+print(ys)
+
+def guard_read(ready: int) -> int:
+    return ready and late_v
+
+print(guard_read(0))
+late_v: int = 7
+print(guard_read(1))`,
   "lists.si": `# list[int]: append, subscript, len, for-in iteration
 l: list[int] = []
 l.append(5)

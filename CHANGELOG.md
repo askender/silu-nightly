@@ -5,6 +5,19 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+The wasm backend (`selfhost/wasm_backend.si`) now tracks module global
+definedness across user functions using companion wasm globals
+`(global $def.<name> (mut i64) (i64.const 0))`, closing the 3 remaining
+late-bound module global silent-exit-0 cases from the second wasm audit
+(`p750`, `p760`, `p761`: `NO-RAISE` 10 -> 7 across all 1,498 probes, 0
+regressions; remaining 7 are only the 6 Silu record-class probes and
+2000-deep recursion). Also tightened three adjacent guard sites:
+`bound_add` moved after RHS/iterable emission (`z = z + 1`, `for x in
+x:` trap), and `BOUND` + `df_check` added before target reads in
+`is_str_window` (`s = s + e`) and list `aug_assign` (`xs += ys`,
+`xs *= n`). Added `wasm/examples/late_globals.si` and 13 `TRAP_PROBES`
+in `wasm/test_backend.mjs`; all `tools/wasm_gates.sh` steps green.
+
 The C backend (`selfhost/ir2c.si`) no longer discards operands when
 returning statically-known boolean constants, fixes `aug_assign`
 evaluation order on unbound locals, and supports `match_as` captures and

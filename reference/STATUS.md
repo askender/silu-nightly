@@ -17,10 +17,9 @@
 >   `method base type` 等 bail。
 > ② **ir2c 既有缺口**：`tuple_assign`/`multi_assign`/`list_comp` 仍响亮拒绝；
 >   ir2c 编不了自己的源码（响亮拒绝）。（`x is None` 与 match 守卫捕获已根治）
-> ③ **wasm**：函数读晚绑定模块变量未量（此前 wasm 第二次审计 3 条 CPython 抛错
->   而它退出 0）；局部量同时持有 float 与另一种值没有机器形状（WAT 类型不匹配，
+> ③ **wasm**：局部量同时持有 float 与另一种值没有机器形状（WAT 类型不匹配，
 >   响亮）；能力组 11（dict 相等、str/list/dict 方法族、推导式、f-string、
->   切片…）仍响亮。
+>   切片…）仍响亮。（晚绑定模块变量已经 `$def.<name>` 伴生全局根治）
 > ④ **.ll 平面**：list.index 未命中文案是固定串 `list.index(x): x not in
 >   list`，CPython 3.12 与 ir2c 点名值（`9 is not in list`）——电池 panicmsg
 >   3 条基线。
@@ -1748,6 +1747,19 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **wasm 后端晚绑定模块变量全局标志 `$def.<name>` + 3 处相关守卫
+  （2026-12-08，夜间第 3 轮续；优先级 B 根治）**：wasm 第二次审计仅余的 3 条
+  真实 `NO-RAISE`（`p750`/`p760`/`p761`：函数在模块赋值前读模块全局退出 0）
+  根因是 `DF` 标志仅为 `$silu_main` 局部。现为每个模块全局声明伴生 Wasm 全局
+  `(global $def.<name> (mut i64) (i64.const 0))`，`df_set`/`df_check` 对非
+  遮蔽模块全局读写 `$def.<name>`（`is_module_global` 排除形参与局部量）；
+  同步把 `bound_add` 移到右值/可迭代对象求值之后（`z = z + 1`、`for x in x:`
+  trap），并在 `is_str_window` 与列表 `aug_assign` 读目标前补 `BOUND` +
+  `df_check`。**证据**：`/tmp/wasm_audit2c/` 全量 1,498 探针 `NO-RAISE`
+  10 → **7**（`p750`/`p760`/`p761` 全转 `LOUD`，零回归，余 7 仅为 6 个记录类
+  与 2000 层递归）；新增 `wasm/examples/late_globals.si` 与 13 条
+  `TRAP_PROBES`，`tools/wasm_gates.sh`（54/54 wat2wasm、29+13 backend、
+  31/31 compile）+ `gates --no-pytest` + 486 pytest 全绿。
 - [x] **C 后端（ir2c）静态布尔保留操作数求值 + `aug_assign` 顺序 + `match_as`
   捕获与守卫（2026-12-08，夜间第 3 轮续；优先级 B 根治）**：
   ①五处静态确定布尔结果的发射臂（`none_compare`、`is`/`is not`、`equals_te`、

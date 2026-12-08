@@ -56,7 +56,8 @@ const INTERP_LOUD = new Set(["wasm/examples/floats.si", "wasm/examples/lists.si"
   "wasm/examples/empty_containers.si", "wasm/examples/inferred_params.si",
   "wasm/examples/truth_chains.si", "wasm/examples/str_slices.si",
   "wasm/examples/tuple_print.si", "wasm/examples/for_str.si",
-  "wasm/examples/dict_shapes.si", "wasm/examples/none_values.si"]);
+  "wasm/examples/dict_shapes.si", "wasm/examples/none_values.si",
+  "wasm/examples/late_globals.si"]);
 
 const argv = process.argv.slice(2);
 const files = argv.length
