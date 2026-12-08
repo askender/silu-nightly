@@ -354,6 +354,10 @@ ENTRY_BLOCK_SITES = {
         "_cursor_slot": 2,  # slot at the start of entry, seed at its end
         "_generate_dynamic_function_body": 2,  # parameter prologue
     },
+    "silu/silu_ir_to_llvm.py": {
+        "_entry_alloca": 1,
+        "_generate_function_body": 1,  # parameter prologue
+    },
     "silu/typed_expr.py": {},
     "silu/typed_call.py": {},
     "silu/typed_match.py": {},

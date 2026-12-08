@@ -8,8 +8,13 @@ the whole program body was silently skipped, producing an empty main.
 
 import ast
 import json
+import re
+import shutil
+import subprocess
+import sys
 
 import llvmlite.binding as llvm
+import pytest
 
 from silu.ir_generator import SiluIRGenerator
 from silu.silu_ir_to_llvm import SiluToLLVMConverter
@@ -24,6 +29,87 @@ def _ir_json_from_source(source: str) -> str:
 
 def _convert(source: str) -> str:
     return SiluToLLVMConverter().convert(_ir_json_from_source(source))
+
+
+def _verify_ir(llvm_ir: str) -> None:
+    """Parse and run LLVM's IR verifier on a module."""
+    try:
+        llvm.initialize()
+    except RuntimeError:
+        pass  # llvmlite >= 0.44 initializes automatically
+    llvm.parse_assembly(llvm_ir).verify()
+
+
+def _non_entry_allocas(llvm_ir: str, func_names) -> list[str]:
+    """Return `fn::block: line` for any alloca outside the entry block."""
+    out = []
+    for chunk in re.split(r"(?m)^(?=define )", llvm_ir):
+        if not chunk.startswith("define "):
+            continue
+        m = re.match(r'define .*?@"([^"]+)"', chunk)
+        if not m or m.group(1) not in func_names:
+            continue
+        fname = m.group(1)
+        body = chunk[chunk.index("{\n") + 2 : chunk.rindex("\n}")]
+        blocks = []
+        cur_lbl = None
+        cur_lines = []
+        for line in body.splitlines():
+            if line and not line.startswith(" ") and line.endswith(":"):
+                if cur_lbl is not None:
+                    blocks.append((cur_lbl, cur_lines))
+                cur_lbl = line[:-1]
+                cur_lines = []
+            else:
+                cur_lines.append(line)
+        if cur_lbl is not None:
+            blocks.append((cur_lbl, cur_lines))
+        for lbl, lines in blocks[1:]:
+            for ln in lines:
+                if "= alloca " in ln:
+                    out.append(f"{fname}::{lbl}: {ln.strip()}")
+    return out
+
+
+def _assert_matches_cpython(source: str, tmp_path, opt_levels=("O0", "O2")) -> str:
+    """Verify LLVM IR, compile with clang at each -O level, and match CPython."""
+    llvm_ir = _convert(source)
+    _verify_ir(llvm_ir)
+
+    clang = shutil.which("clang")
+    if clang is None:
+        pytest.skip("clang not available")
+
+    expected = subprocess.run(
+        [sys.executable, "-c", source],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    ).stdout
+
+    ll_path = tmp_path / "prog.ll"
+    ll_path.write_text(llvm_ir, encoding="utf-8")
+
+    for opt in opt_levels:
+        bin_path = tmp_path / f"prog_{opt}"
+        comp = subprocess.run(
+            [clang, f"-{opt}", str(ll_path), "-lm", "-o", str(bin_path)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert comp.returncode == 0, f"clang -{opt} failed:\n{comp.stderr}"
+        run = subprocess.run(
+            [str(bin_path)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert run.returncode == 0, f"-{opt} exited with {run.returncode}: {run.stderr}"
+        assert run.stdout == expected, f"-{opt} output mismatch"
+
+    return llvm_ir
 
 
 class TestSiluToLLVMConverter:
@@ -404,3 +490,84 @@ class TestSiluToLLVMConverter:
         )
 
         assert 'define {i32, i8*}* @"add"' in llvm_ir
+
+    def test_loop_allocas_hoisted_to_entry_and_run_cleanly(self, tmp_path):
+        """Loops with and/or, assign, tuple_assign, for/range, and for/list
+        must keep every alloca in entry and run cleanly at -O0 and -O2."""
+        source = (
+            "xs = [1, 2]\n"
+            "total = 0\n"
+            "for outer in range(300000):\n"
+            "    t = (outer and 1) or 2\n"
+            "    a, b = t, 1\n"
+            "    total = total + a + b\n"
+            "    if outer < 3:\n"
+            "        for j in range(2):\n"
+            "            total = total + j\n"
+            "        for elem in xs:\n"
+            "            total = total + elem\n"
+            "print(total)\n"
+        )
+        llvm_ir = _assert_matches_cpython(source, tmp_path)
+        assert _non_entry_allocas(llvm_ir, {"main"}) == []
+
+    def test_first_assign_in_if_else_branches_dominates_merge(self, tmp_path):
+        """Variables first assigned inside if/else branches must dominate
+        uses in sibling branches and after the merge at -O0 and -O2."""
+        source = (
+            "def pick(flag):\n"
+            "    if flag:\n"
+            "        res = 10\n"
+            "    else:\n"
+            "        res = 20\n"
+            "    return res\n"
+            "\n"
+            "c = 1\n"
+            "if c:\n"
+            "    x = 100\n"
+            "else:\n"
+            "    x = 200\n"
+            "if c == 0:\n"
+            "    y = 1\n"
+            "else:\n"
+            "    y = 2\n"
+            "print(x, y, pick(1), pick(0))\n"
+        )
+        llvm_ir = _assert_matches_cpython(source, tmp_path)
+        assert _non_entry_allocas(llvm_ir, {"main", "pick"}) == []
+
+    def test_function_local_shadows_main_variable(self, tmp_path):
+        """A function local sharing a name with a main variable must get its
+        own stack alloca rather than referencing main's SSA value."""
+        source = (
+            "acc = 0\n"
+            "i = 99\n"
+            "def f(n):\n"
+            "    acc = 0\n"
+            "    for i in range(n):\n"
+            "        acc = acc + i\n"
+            "    return acc\n"
+            "\n"
+            "print(f(5), acc, i)\n"
+        )
+        llvm_ir = _assert_matches_cpython(source, tmp_path)
+        assert _non_entry_allocas(llvm_ir, {"main", "f"}) == []
+
+    def test_if_expr_with_block_splitting_branches(self, tmp_path):
+        """if_expr PHI predecessors must track the final block of each branch
+        when a branch splits blocks (unary minus, and/or, nested if_expr)."""
+        source = (
+            "x = 5\n"
+            "a = -x if x else 2\n"
+            "b = 2 if x else -x\n"
+            "c = -x if x == 0 else -7\n"
+            "d = (x and 7) if x else (0 or 9)\n"
+            "e = (1 if x else 0) if (x if x else 0) else (-x if x else 3)\n"
+            "s = 0\n"
+            "for i in range(6):\n"
+            "    s = s + (-i if i % 2 else i)\n"
+            "print(a, b, c, d, e, s)\n"
+        )
+        llvm_ir = _assert_matches_cpython(source, tmp_path)
+        assert _non_entry_allocas(llvm_ir, {"main"}) == []
+

@@ -5,6 +5,23 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Hoisted all non-entry `alloca`s and fixed two invalid-IR bugs in the
+dynamic backend (`silu/silu_ir_to_llvm.py`), keeping typed-plane and
+self-hosted corpus `.ll` output 36/36 byte-identical:
+- Added `SiluToLLVMConverter._entry_alloca` and hoisted all 7 mid-block
+  `alloca` sites (`_convert_list_for_loop`, `assign`, `and`/`or`,
+  `for`/`range`, `tuple_assign`) to the entry block, eliminating `-O0`
+  in-loop stack overflow and `-O2` `if`/`else` first-assign dominance
+  errors.
+- Fixed `if_expr` PHI predecessors to record `current_builder.block`
+  after converting each branch (handling block-splitting expressions such
+  as unary minus and nested `and`/`or`/`if_expr`).
+- Fixed `_generate_function_body` to start with a fresh local
+  `self.variables = {}` rather than inheriting `main`'s stack `alloca`s.
+- Extended `ENTRY_BLOCK_SITES` in `tests/test_ir_invariants.py` to guard
+  `silu/silu_ir_to_llvm.py`, and added 4 end-to-end `-O0`/`-O2` CPython
+  regression tests in `tests/test_silu_ir_to_llvm.py`.
+
 Fixed 7 verified soundness and evaluation-order bugs across
 `silu/typed_expr.py`, `silu/typed_call.py`, and `silu/typed_codegen.py`
 while keeping all 36 corpus `.ll` files byte-identical:

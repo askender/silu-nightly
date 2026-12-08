@@ -530,6 +530,17 @@ class SiluToLLVMConverter(PyobjRuntimeMixin):
         """Extract an i1 condition from a PyObject (Python truthiness)."""
         return self._emit_truthiness(test_val)
 
+    def _entry_alloca(self, ty: Any, name: str):
+        """Allocate in the entry block so slots inside loops or branches
+        do not grow the stack per iteration or break SSA dominance."""
+        saved_block = self.current_builder.block
+        self.current_builder.position_at_start(
+            self.current_function.entry_basic_block
+        )
+        slot = self.current_builder.alloca(ty, None, name)
+        self.current_builder.position_at_end(saved_block)
+        return slot
+
     def _convert_list_for_loop(self, target_node, iter_node, body_stmts):
         """For loop over a list: for item in some_list."""
         i64 = ir.IntType(64)
@@ -545,7 +556,7 @@ class SiluToLLVMConverter(PyobjRuntimeMixin):
         end_block = self.current_function.append_basic_block("iter_end")
 
         # Raw i64 index counter
-        counter_ptr = builder.alloca(i64, None, 'iter_idx')
+        counter_ptr = self._entry_alloca(i64, 'iter_idx')
         builder.store(ir.const_(i64, 0), counter_ptr)
         list_len = builder.call(self.pyobj_iter_len, [list_obj])
         builder.branch(cond_block)
@@ -566,8 +577,8 @@ class SiluToLLVMConverter(PyobjRuntimeMixin):
         ):
             var_name = target_node[1]
             if var_name not in self.variables:
-                self.variables[var_name] = builder.alloca(
-                    ir.PointerType(self.pyobj.pyobj_type), None, var_name
+                self.variables[var_name] = self._entry_alloca(
+                    ir.PointerType(self.pyobj.pyobj_type), var_name
                 )
             item = builder.call(
                 self.pyobj_subscript,
@@ -669,8 +680,8 @@ class SiluToLLVMConverter(PyobjRuntimeMixin):
             if value and isinstance(target, str):
                 # Create alloca if variable doesn't exist
                 if target not in self.variables:
-                    self.variables[target] = self.current_builder.alloca(
-                        ir.PointerType(self.pyobj.pyobj_type), None, target
+                    self.variables[target] = self._entry_alloca(
+                        ir.PointerType(self.pyobj.pyobj_type), target
                     )
                 # Store the value
                 self.current_builder.store(value, self.variables[target])
@@ -752,8 +763,8 @@ class SiluToLLVMConverter(PyobjRuntimeMixin):
             operands = node[1:]
             is_and = op == "and"
             null_const = ir.const_(ir.PointerType(self.pyobj.pyobj_type), None)
-            result_ptr = builder.alloca(
-                ir.PointerType(self.pyobj.pyobj_type), None, 'sc_result'
+            result_ptr = self._entry_alloca(
+                ir.PointerType(self.pyobj.pyobj_type), 'sc_result'
             )
             end_block = self.current_function.append_basic_block("sc_end")
 
@@ -793,20 +804,22 @@ class SiluToLLVMConverter(PyobjRuntimeMixin):
 
                     self.current_builder.position_at_end(then_block)
                     then_val = self._convert_node(node[2], False)
-                    if not self.current_builder.block.is_terminated:
+                    then_end = self.current_builder.block
+                    if not then_end.is_terminated:
                         self.current_builder.branch(merge_block)
 
                     self.current_builder.position_at_end(else_block)
                     else_val = self._convert_node(node[3], False)
-                    if not self.current_builder.block.is_terminated:
+                    else_end = self.current_builder.block
+                    if not else_end.is_terminated:
                         self.current_builder.branch(merge_block)
 
                     self.current_builder.position_at_end(merge_block)
                     phi = self.current_builder.phi(
                         ir.PointerType(self.pyobj.pyobj_type)
                     )
-                    phi.add_incoming(then_val, then_block)
-                    phi.add_incoming(else_val, else_block)
+                    phi.add_incoming(then_val, then_end)
+                    phi.add_incoming(else_val, else_end)
                     return phi
             return None
 
@@ -1200,8 +1213,8 @@ class SiluToLLVMConverter(PyobjRuntimeMixin):
 
                 # Initialize loop variable to start value
                 self.current_builder.position_at_end(loop_init)
-                counter_ptr = self.current_builder.alloca(
-                    ir.PointerType(self.pyobj.pyobj_type), None, "counter"
+                counter_ptr = self._entry_alloca(
+                    ir.PointerType(self.pyobj.pyobj_type), "counter"
                 )
                 self.current_builder.store(start_val, counter_ptr)
                 self.current_builder.branch(loop_cond)
@@ -1249,8 +1262,8 @@ class SiluToLLVMConverter(PyobjRuntimeMixin):
                     var_name = target_node[1]
                     # Create alloca if variable doesn't exist
                     if var_name not in self.variables:
-                        self.variables[var_name] = self.current_builder.alloca(
-                            ir.PointerType(self.pyobj.pyobj_type), None, var_name
+                        self.variables[var_name] = self._entry_alloca(
+                            ir.PointerType(self.pyobj.pyobj_type), var_name
                         )
                     # Store current iteration value
                     current_iter_val = self.current_builder.load(counter_ptr)
@@ -1326,8 +1339,8 @@ class SiluToLLVMConverter(PyobjRuntimeMixin):
                         ):
                             # Create alloca if variable doesn't exist
                             if target not in self.variables:
-                                self.variables[target] = self.current_builder.alloca(
-                                    ir.PointerType(self.pyobj.pyobj_type), None, target
+                                self.variables[target] = self._entry_alloca(
+                                    ir.PointerType(self.pyobj.pyobj_type), target
                                 )
                             # Store the value
                             self.current_builder.store(
@@ -1493,11 +1506,14 @@ class SiluToLLVMConverter(PyobjRuntimeMixin):
         # Save current state
         old_function = self.current_function
         old_builder = self.current_builder
-        old_variables = self.variables.copy()
+        old_variables = self.variables
 
-        # Set up function context
+        # Set up function context with its own local variable table:
+        # SiluToLLVMConverter stores main's variables in stack allocas,
+        # which cannot be referenced from another function.
         self.current_function = func
         self.current_builder = ir.builder_(entry_block)
+        self.variables = {}
 
         # Set up parameters as variables
         for i, param_name in enumerate(param_names):
