@@ -1143,9 +1143,11 @@ class TestMultipleTargetAssignmentIRInterpreter:
         self.interpreter.execute_program(ir)
         list1 = self.interpreter._get_variable("list1")
         list2 = self.interpreter._get_variable("list2")
-        # Lists are separate objects, so modifying one doesn't affect the other
+        # Python chained assignment evaluates the RHS once, so both names
+        # alias the same list object
+        assert list1 is list2
         assert list1 == [999, 2, 3]
-        assert list2 == [1, 2, 3]
+        assert list2 == [999, 2, 3]
 
     def test_multiple_assignment_with_subscript(self):
         """Test multiple assignment combined with subscript assignment."""

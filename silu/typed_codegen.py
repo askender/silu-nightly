@@ -952,6 +952,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         # function-reference locals: var name -> mangled function name
         self._funcref_var: Dict[str, str] = {}
         self._enum_ctr_seq = 0
+        self._multi_rhs_seq = 0
         # enums (class Color(Enum): RED = 1): name -> {member: int}
         # members fold to i64 constants at compile time
         self._enums: Dict[str, Dict[str, int]] = {}
@@ -13801,12 +13802,241 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             return (I1, result)
 
         if op == "multi_assign" and len(node) >= 2:
-            # chained assignment (a = b = expr) flattens to plain
-            # sequential assigns; leaving it unhandled silently
-            # skipped every store - the slots kept uninitialized stack
-            # garbage, which is where the 'corruption' family lived
-            for sub_stmt in node[1]:
+            # Chained assignment (a = b = expr): CPython evaluates the
+            # shared RHS ONCE before any target expression (subscript
+            # index, attribute base), then assigns left-to-right.
+            sub_stmts = node[1]
+            rhs_node = None
+            for sub_stmt in sub_stmts:
+                if isinstance(sub_stmt, (list, tuple)) and len(sub_stmt) >= 3:
+                    sub_op = sub_stmt[0]
+                    if sub_op == "assign" or sub_op == "tuple_assign":
+                        rhs_node = sub_stmt[2]
+                        break
+                    if sub_op == "subscript_assign" and len(sub_stmt) >= 4:
+                        rhs_node = sub_stmt[3]
+                        break
+            # Pure compile-time funcref or None literal: no side effects
+            # or aliasing, and _conv_assign needs the literal shape
+            # directly (funcref registration, typed None null-slot check
+            # and "None cannot be used as str" compile-time refusal).
+            is_direct_rhs = (
+                rhs_node is None
+                or (
+                    isinstance(rhs_node, (list, tuple))
+                    and len(rhs_node) == 2
+                    and rhs_node[0] == "funcref"
+                )
+                or (
+                    isinstance(rhs_node, (list, tuple))
+                    and len(rhs_node) >= 2
+                    and rhs_node[0] == "const"
+                    and rhs_node[1] is None
+                )
+            )
+            if is_direct_rhs:
+                for sub_stmt in sub_stmts:
+                    self._convert_statement(sub_stmt)
+                return (OBJ, null_obj)
+
+            # Inspect target container kinds so typed list/dict chains
+            # share one raw container (and untyped chains box a raw
+            # return value once so all targets alias the same PyObject).
+            target_raw_kinds: List[str] = []
+            all_same_raw = True
+            has_assign_target = False
+            for sub_stmt in sub_stmts:
+                if not (
+                    isinstance(sub_stmt, (list, tuple)) and len(sub_stmt) >= 3
+                ):
+                    continue
+                sub_op = sub_stmt[0]
+                if sub_op == "assign" and isinstance(sub_stmt[1], str):
+                    has_assign_target = True
+                    tk = self.var_kinds.get(sub_stmt[1])
+                    if tk is None:
+                        tk = self._inferred_kinds.get(sub_stmt[1])
+                    if tk in RAWLIST_KINDS or tk in RAWDICT_KINDS:
+                        if tk not in target_raw_kinds:
+                            target_raw_kinds.append(tk)
+                    else:
+                        all_same_raw = False
+                elif sub_op in ("assign", "subscript_assign", "tuple_assign"):
+                    has_assign_target = True
+                    all_same_raw = False
+            common_raw_kind = (
+                target_raw_kinds[0]
+                if has_assign_target
+                and all_same_raw
+                and len(target_raw_kinds) == 1
+                else None
+            )
+            # Also handle mixed targets when one target is a raw
+            # container kind that _unbox cannot construct from OBJ
+            # (list[float], dict[...]): building that raw kind once lets
+            # the raw target store it directly and OBJ targets box it.
+            only_raw_kind = (
+                target_raw_kinds[0]
+                if len(target_raw_kinds) == 1
+                and target_raw_kinds[0] not in (RAWLIST_I, RAWLIST_S)
+                else None
+            )
+            build_raw_kind = common_raw_kind or only_raw_kind
+
+            self._multi_rhs_seq = self._multi_rhs_seq + 1
+            tmp_name = "multi_rhs " + str(self._multi_rhs_seq)
+            rhs_is_raw_lit = (
+                build_raw_kind is not None
+                and isinstance(rhs_node, (list, tuple))
+                and len(rhs_node) >= 1
+                and (
+                    (
+                        build_raw_kind in RAWLIST_KINDS
+                        and (
+                            rhs_node[0] == "list"
+                            or (
+                                rhs_node[0] == "*"
+                                and len(rhs_node) >= 3
+                                and isinstance(rhs_node[1], (list, tuple))
+                                and len(rhs_node[1]) >= 1
+                                and rhs_node[1][0] == "list"
+                            )
+                        )
+                    )
+                    or (
+                        build_raw_kind in RAWDICT_KINDS
+                        and rhs_node[0] == "dict"
+                    )
+                )
+            )
+            if rhs_is_raw_lit:
+                self._declare_var(tmp_name, build_raw_kind)
+                self._conv_assign(
+                    ["assign", tmp_name, rhs_node, None], "assign", null_obj
+                )
+            else:
+                rhs_inst_cls = self._class_of_node(rhs_node)
+                rhs_ctor_cls = self._constructor_call_class(rhs_node)
+                rhs_tv = self._convert_node(rhs_node)
+                rhs_kind = rhs_tv[0]
+                if rhs_kind is None:
+                    rhs_kind = OBJ
+                if rhs_tv[1] is None:
+                    self._declare_var(tmp_name, OBJ)
+                    self.current_builder.store(
+                        null_obj, self.variables[tmp_name]
+                    )
+                else:
+                    if rhs_kind == RAWCHAR_VIEW:
+                        rhs_tv = self._coerce(rhs_tv, RAWSTR)
+                        rhs_kind = RAWSTR
+                    if rhs_kind == RAWSTR:
+                        is_borrowed = (
+                            isinstance(rhs_node, (list, tuple))
+                            and len(rhs_node) >= 2
+                            and rhs_node[0] == "name"
+                        ) or rhs_tv[1].name in self._borrowed_str_results
+                        if is_borrowed:
+                            rhs_tv = self._coerce(rhs_tv, RAWSTR)
+                        elif rhs_tv[1].name in self._owned_str_fresh:
+                            self._owned_fresh_del(
+                                self._owned_str_fresh, rhs_tv[1].name
+                            )
+                        self._declare_var(tmp_name, RAWSTR)
+                        self._store_rawstr(tmp_name, rhs_tv[1])
+                    elif rhs_inst_cls is not None and rhs_kind == I64:
+                        # instance-list element (toks[0]) rides as i64
+                        # word; promote to INSTANCE so every target
+                        # aliases it with its class metadata intact
+                        inst_ptr = self.current_builder.inttoptr(
+                            rhs_tv[1], LLVM_KIND_TYPES[INSTANCE]
+                        )
+                        self._var_class[tmp_name] = rhs_inst_cls
+                        self._declare_var(tmp_name, INSTANCE)
+                        self.current_builder.store(
+                            inst_ptr, self.variables[tmp_name]
+                        )
+                    elif _is_inst(rhs_kind):
+                        cls = (
+                            rhs_ctor_cls
+                            or _kind_cls(rhs_kind)
+                            or rhs_inst_cls
+                        )
+                        if cls:
+                            self._var_class[tmp_name] = cls
+                        self._declare_var(tmp_name, INSTANCE)
+                        self.current_builder.store(
+                            rhs_tv[1], self.variables[tmp_name]
+                        )
+                    elif isinstance(rhs_kind, str) and rhs_kind.startswith(
+                        "func:"
+                    ):
+                        boxed_fn = self._box(rhs_tv)
+                        self._declare_var(tmp_name, OBJ)
+                        self.current_builder.store(
+                            boxed_fn, self.variables[tmp_name]
+                        )
+                    elif (
+                        (
+                            rhs_kind in RAWLIST_KINDS
+                            or rhs_kind in RAWDICT_KINDS
+                        )
+                        and rhs_kind != RAWDICT_SJ
+                        and rhs_kind not in target_raw_kinds
+                    ):
+                        # No target expects this raw container kind
+                        # (e.g. untyped `a = b = mk_list()`): box once
+                        # so all targets alias the same PyObject.
+                        boxed_c = self._box(rhs_tv)
+                        self._declare_var(tmp_name, OBJ)
+                        self.current_builder.store(
+                            boxed_c, self.variables[tmp_name]
+                        )
+                    else:
+                        self._declare_var(tmp_name, rhs_kind)
+                        self.current_builder.store(
+                            rhs_tv[1], self.variables[tmp_name]
+                        )
+
+            tmp_ref = ["name", tmp_name]
+            for sub_stmt in sub_stmts:
+                if isinstance(sub_stmt, (list, tuple)) and len(sub_stmt) >= 3:
+                    sub_op = sub_stmt[0]
+                    if sub_op == "assign":
+                        ann_slot = sub_stmt[3] if len(sub_stmt) > 3 else None
+                        self._convert_statement(
+                            ["assign", sub_stmt[1], tmp_ref, ann_slot]
+                        )
+                        continue
+                    if sub_op == "subscript_assign" and len(sub_stmt) >= 4:
+                        self._convert_statement(
+                            [
+                                "subscript_assign",
+                                sub_stmt[1],
+                                sub_stmt[2],
+                                tmp_ref,
+                            ]
+                        )
+                        continue
+                    if sub_op == "tuple_assign":
+                        self._convert_statement(
+                            ["tuple_assign", sub_stmt[1], tmp_ref]
+                        )
+                        continue
+                # preserve mark_bound (from _bind_checks) and any other
+                # auxiliary statements in place
                 self._convert_statement(sub_stmt)
+
+            if self.var_kinds.get(tmp_name) == RAWSTR:
+                # Release temporary string buffer after all targets have
+                # taken their own copies (prevents leaks inside loops)
+                # and null the slot so function-exit cleanup will not
+                # double-free.
+                tmp_ptr = self.current_builder.load(self.variables[tmp_name])
+                self.current_builder.call(self.rawstr_free, [tmp_ptr])
+                self.current_builder.store(
+                    self._raw_null, self.variables[tmp_name]
+                )
             return (OBJ, null_obj)
 
         if op == "c_extern" and len(node) >= 2:
@@ -13820,13 +14050,6 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         if op in ("import", "from_import", "pass", "line"):
             # import markers: expansion happened upstream; pass/line
             # carry no code. Explicit no-ops, NOT silent degradation
-            return (OBJ, null_obj)
-
-        if op in ("import", "from_import"):
-            # imports were expanded/inlined upstream (expand_imports_
-            # tree); the marker statement carries no code to generate.
-            # Explicit no-op, NOT silent degradation - the blanket
-            # unknown-op null is what hid the multi_assign family
             return (OBJ, null_obj)
 
         # unknown op: fail loudly. Silent null degradation was the

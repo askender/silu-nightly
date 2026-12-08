@@ -4,7 +4,7 @@
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
 > **换客户端第一站 = §四 顶部（2026-12-09，夜间第 4 轮交接快照）**：
-> 已全部推 `nightly main`（16 笔连续代码提交 `4af99fe..wave5-dyn-alloca`；`ir` 37/37×2、
+> 已全部推 `nightly main`（17 笔连续代码提交 `4af99fe..wave5-multi-assign`；`ir` 37/37×2、
 > `ll` 36/36×2、前缀快照 `const_prefix.ll` 506,376 B / `tagged_prefix.ll` 8,881 B、探针电池
 > 445×6=2,670 格零发现，37 `parity` / 7 `panicmsg` 基线）：
 > - 第 1–3 波（12 笔，`4af99fe..1d1f32f`）：定值分析与晚绑定检查（typed / Rust 神谕 /
@@ -12,24 +12,18 @@
 >   返回/装箱 ABI、`_bind_checks` 6 边界与 4 个语句遍历器、解释器 5 项 CPython 对齐、
 >   `typed_expr`/`typed_call`/`typed_match` 8 项、`unbox_*` 标签校验 + `pyobj_iter_keys`
 >   + NaN 真值 + `dict.items()` tag-9 元组、`typed_codegen` 5 项、`for`/推导式解包校验双实现。
-> - 第 4 波 & 第 5 波首笔已落地（4 笔，`bf9637f..HEAD`）：`test_repr_equivalence` 接入 `ensure_siluc()`
+> - 第 4–5 波已落地（5 笔，`bf9637f..HEAD`）：`test_repr_equivalence` 接入 `ensure_siluc()`
 >   并扩至 15 组（`bf9637f`）；`(-1.0) ** 0.5` 负底数守卫 + 类型化字典字面量/`setdefault`
->   键先于值双实现（`9ab7354`）；零语料差 7 项（常量/运行期左移溢出、类型化列表重复顺序与多类型、
->   动态属性与 `attribute_aug_assign` 接收者单次求值、字典切片键限定裸 `RAWSTR`、函数/构造器
->   kwargs 源序、`for` 目标碰撞统一装箱/报 `TypeError`）（`1bb92db`）；`silu/silu_ir_to_llvm.py`
->   7 处非入口 `alloca` 提升 + `if_expr` PHI 前驱 + 隔离 `main` 局部槽 + `ENTRY_BLOCK_SITES` 守卫（本提交）。
+>   键先于值双实现（`9ab7354`）；零语料差 7 项（`1bb92db`）；`silu/silu_ir_to_llvm.py`
+>   7 处非入口 `alloca` 提升 + `if_expr` PHI + 隔离 `main` 局部槽（`8b97865`）；
+>   `multi_assign` 单次求值/别名/右值先于目标 + 清理重复 `import` 死分支（本提交）。
 >
-> **活动工作树（compact 后先 `git worktree list` 与核对各树状态再逐个合入）**：
+> **活动工作树（compact 后先 `git worktree list` 与核对各树状态再合入）**：
 > 1. `/Users/askender/aix1/silu-wt/wave4-eval-order`（分支 `wave4-eval-order`，基于 `1d1f32f`）：
 >    双实现 `a in b` 求值顺序 + 跨类型 `in` + 计数惯用法守卫 + `obj()[idx()] = val()` 顺序
 >    （`silu/typed_codegen.py:10116-10164,14738-14872` + `silu-conv.rs:1708-1833,3732-3910,8726-8862`
 >    + `tests/test_wave4_eval_order.py`）。后台子代理推进中——compact 后先查工作树 `git status`/
 >    `git diff`，复核并 rebase 到最新 `main`、跑门禁后落地。
-> 2. `/Users/askender/aix1/silu-wt/wave5-multi-assign`（分支 `wave5-multi-assign`，基于 `bf9637f`）：
->    `multi_assign`（`a = b = f()` / `a = b = [1]` / `xs[idx()] = a = val()`）单次求值、别名与
->    右值先于目标顺序（`silu/typed_codegen.py:13680-13716` + `silu/ir_interpreter.py:647` +
->    `tests/test_multi_assign.py`，顺清重复 `if op in ("import", "from_import"):` 死代码）。
->    后台子代理推进中——compact 后同上检查、复核、rebase 并落地。
 >
 > **仍开着的线索（按价值排序，均已探针实证，排入第 5 波接续）**：
 > ① **Rust 神谕 3 处违反硬约束 3 的坏 IR**（待 `wave4-eval-order` 落地后开树，避免 `:3769` 冲突）：
@@ -1778,6 +1772,17 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **链式赋值（`multi_assign`）单次求值、容器/实例别名与右值先于目标顺序
+  （2026-12-09，夜间第 4 轮；优先级 A 根治，36/36 语料 `.ll` 逐字节不变）**：
+  ①`silu/typed_codegen.py` 重写 `multi_assign` 处理，先将共享右值单次求值到
+  入口块临时槽（`"multi_rhs N"`），再按从左到右赋给各目标并原位保留
+  `_bind_checks` 插入的 `mark_bound`；可变容器/记录实例（含 `list[Inst]`
+  `i64` 元素）正确别名，rawstr/字符池按值语义拷贝并在全部目标绑定后释放
+  临时槽且置空（循环零泄漏、真 ASan 零报告），纯 `funcref`/`None` 字面量直通，
+  顺手清理重复的 `if op in ("import", "from_import"):` 死代码；②同步修复
+  `silu/ir_interpreter.py::_execute_multi_assign` 并更新
+  `tests/test_ir_interpreter.py::test_multiple_assignment_with_list`；新增
+  69 项 `tests/test_multi_assign.py`（含真 ASan 与零循环内 `alloca` 校验）。
 - [x] **动态后端（`silu/silu_ir_to_llvm.py`）全量入口块 `alloca` 提升与两处
   坏 IR 根治（2026-12-09，夜间第 4 轮；优先级 A，36/36 语料 `.ll` 逐字节
   不变）**：①新增 `SiluToLLVMConverter._entry_alloca`，将全部 7 处循环内/

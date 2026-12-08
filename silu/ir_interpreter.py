@@ -645,10 +645,53 @@ class IRInterpreter:
         self._set_variable(var_name, result)
 
     def _execute_multi_assign(self, assignments: Tuple) -> None:
-        """Execute multiple assignment: a = b = c = value"""
-        # Execute each assignment in sequence
+        """Execute multiple assignment: a = b = c = value.
+
+        Evaluates the shared RHS once before any target expression
+        (subscript index, attribute base), then assigns left-to-right so
+        mutable containers alias and side effects run once (CPython
+        semantics).
+        """
+        if not assignments:
+            return
+        rhs_node = None
         for assignment in assignments:
-            self.execute(assignment)
+            if not isinstance(assignment, (tuple, list)) or len(assignment) < 3:
+                continue
+            op = assignment[0]
+            if op in ("assign", "tuple_assign"):
+                rhs_node = assignment[2]
+                break
+            if op in ("subscript_assign", "attribute_assign") and len(assignment) >= 4:
+                rhs_node = assignment[3]
+                break
+        if rhs_node is None:
+            for assignment in assignments:
+                self.execute(assignment)
+            return
+
+        value = self.execute(rhs_node)
+        const_val = ("const", value)
+        for assignment in assignments:
+            if not isinstance(assignment, (tuple, list)) or len(assignment) < 3:
+                self.execute(assignment)
+                continue
+            op = assignment[0]
+            if op == "assign":
+                ann = assignment[3] if len(assignment) > 3 else None
+                self._execute_assign(assignment[1], const_val, ann)
+            elif op == "subscript_assign" and len(assignment) >= 4:
+                self._execute_subscript_assign(
+                    assignment[1], assignment[2], const_val
+                )
+            elif op == "attribute_assign" and len(assignment) >= 4:
+                self._execute_attribute_assign(
+                    assignment[1], assignment[2], const_val
+                )
+            elif op == "tuple_assign":
+                self._execute_tuple_assign(assignment[1], const_val)
+            else:
+                self.execute(assignment)
 
     def _execute_call(self, func: Any, args: Tuple, kwargs: Tuple = ()) -> Any:
         """Execute function call."""

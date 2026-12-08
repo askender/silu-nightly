@@ -5,6 +5,26 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Fixed chained assignment (`multi_assign`) semantics in `silu/typed_codegen.py`
+and `silu/ir_interpreter.py` (keeping all 36 corpus `.ll` files
+byte-identical):
+- Evaluate the shared RHS once before any target expression (subscript
+  index, attribute receiver), then bind targets left-to-right while
+  preserving `_bind_checks`-inserted `mark_bound` entries in place.
+- Alias mutable containers (`list`, `dict`, typed raw containers) and
+  class instances (including `i64`-word instance-list elements) across
+  all targets, while preserving owned value semantics for `RAWSTR` and
+  char-pool views (`rawstr_free` + null-store on the temporary slot after
+  all targets bind, zero leaks in loops and zero double-frees under ASan).
+- Preserve direct pass-through for compile-time `funcref` and `None`
+  literals, box module-level `func:` values once, and remove the dead
+  duplicate `if op in ("import", "from_import"):` handler in
+  `silu/typed_codegen.py`.
+- Updated `IRInterpreter._execute_multi_assign` and
+  `tests/test_ir_interpreter.py::test_multiple_assignment_with_list` to
+  match CPython aliasing, and added 69 tests (including real ASan and
+  zero in-loop `alloca` checks) in `tests/test_multi_assign.py`.
+
 Hoisted all non-entry `alloca`s and fixed two invalid-IR bugs in the
 dynamic backend (`silu/silu_ir_to_llvm.py`), keeping typed-plane and
 self-hosted corpus `.ll` output 36/36 byte-identical:
