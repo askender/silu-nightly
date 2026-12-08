@@ -3,40 +3,71 @@
 > 交接快照：当前状态、未决事项、调查现场、关键教训。
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
-> **换客户端第一站 = §四 顶部十四条（2026-12-08，夜间第 3 轮）**：always-inline
-> 按函数大小设阈值 → 构建锁线程安全 → C 后端重写落地 → C 后端链式比较 →
-> 三前端一致 + 比较链惰性 → wasm 第二次审计修复 → typed 平面换种类再注解的
-> 段错误 → Rust 神谕动态列表实参的错字节 → typed 平面"可能未赋值"的读取
-> （UnboundLocalError / NameError）→ C 后端（ir2c）函数读晚绑定模块变量 →
-> `ir_to_source` 补齐活动 IR 标签 → C 后端静态布尔保留操作数 + `match_as`
-> 捕获/守卫 → wasm 伴生全局 `$def.<name>` → Rust 神谕返回类型/装箱对齐。
-> 全部已推 `nightly main`。
-> **仍开着的线索（按价值排序，都已有探针复现）**：
-> ① **优先级 A·typed 平面根因审计清单（2026-12-08 全部 CPython 实测复现）**：
->   余项（第四波收尾）：`a in b` 顺序 + 跨类型 `in` + 计数惯用法守卫 +
->   `subscript_assign` 顺序（`wave4-eval-order` 进行中）；以及第五波：
->   `multi_assign` 单次求值与别名、`SILU_CODEGEN=dynamic` 循环内 `alloca`、
->   Rust 神谕 3 处坏 IR、模块级推导式目标回收。
->   （第四波零语料差 7 项与 `(-1.0) ** 0.5` / `{k(): v()}` / `setdefault` 已根治）
-> ② **Rust 神谕**：定值检查只拒绝不镜像；转换器缺 chained_compare 降级（响亮
->   bail）；`method base type` 等 bail。（`rty == "none"` 非法 `ret i64` 与
->   返回/装箱 ABI 错位已根治）
-> ② **ir2c 既有缺口**：`tuple_assign`/`multi_assign`/`list_comp` 仍响亮拒绝；
->   ir2c 编不了自己的源码（响亮拒绝）。（`x is None` 与 match 守卫捕获已根治）
-> ③ **wasm**：局部量同时持有 float 与另一种值没有机器形状（WAT 类型不匹配，
->   响亮）；能力组 11（dict 相等、str/list/dict 方法族、推导式、f-string、
->   切片…）仍响亮。（晚绑定模块变量已经 `$def.<name>` 伴生全局根治）
-> ④ **.ll 平面**：list.index 未命中文案是固定串 `list.index(x): x not in
->   list`，CPython 3.12 与 ir2c 点名值（`9 is not in list`）——电池 panicmsg
->   3 条基线。
-> ⑤ **frontends2 宽松项**（三前端一致但与 CPython 不同）：只有嵌套 import
->   绑定的别名在模块级仍被改写；`from m import x` 顺带注册模块别名；嵌套
->   import 与同名模块级变量被拒（Python 能跑）；符号执行器对比较链的每个
->   操作数求值。
-> ⑥ **用户裁决**：None 作动态操作数的空指针入口检查；set 打印/迭代顺序；
->   版本重钉与 tag。
-> ⑦ **其它**：AST 解释器跑转换器对深嵌套递归超限；Silu 对 def/class 静态提升
->   ——先调用后定义能跑，CPython 抛 NameError（语言差异）。
+> **换客户端第一站 = §四 顶部（2026-12-09，夜间第 4 轮交接快照，HEAD=`1bb92db`）**：
+> 已全部推 `nightly main`（15 笔连续提交 `4af99fe..1bb92db`；`4af99fe..bf9637f` CI 全部
+> `completed success`，`9ab7354`/`1bb92db` CI 运行中；`ir` 37/37×2、`ll` 36/36×2、前缀快照
+> `const_prefix.ll` 506,376 B / `tagged_prefix.ll` 8,881 B、探针电池 445×6=2,670 格零发现，
+> 37 `parity` / 7 `panicmsg` 基线）：
+> - 第 1–3 波（12 笔，`4af99fe..1d1f32f`）：定值分析与晚绑定检查（typed / Rust 神谕 /
+>   ir2c / wasm）、`ir_to_source` 全 IR 标签、ir2c 静态布尔与 `match_as` 捕获/守卫、Rust
+>   返回/装箱 ABI、`_bind_checks` 6 边界与 4 个语句遍历器、解释器 5 项 CPython 对齐、
+>   `typed_expr`/`typed_call`/`typed_match` 8 项、`unbox_*` 标签校验 + `pyobj_iter_keys`
+>   + NaN 真值 + `dict.items()` tag-9 元组、`typed_codegen` 5 项、`for`/推导式解包校验双实现。
+> - 第 4 波已落地（3 笔，`bf9637f..1bb92db`）：`test_repr_equivalence` 接入 `ensure_siluc()`
+>   并扩至 15 组（`bf9637f`）；`(-1.0) ** 0.5` 负底数守卫 + 类型化字典字面量/`setdefault`
+>   键先于值双实现（`9ab7354`）；零语料差 7 项（常量/运行期左移溢出、类型化列表重复顺序与多类型、
+>   动态属性与 `attribute_aug_assign` 接收者单次求值、字典切片键限定裸 `RAWSTR`、函数/构造器
+>   kwargs 源序、`for` 目标碰撞统一装箱/报 `TypeError`）（`1bb92db`）。
+>
+> **活动工作树（compact 后先 `git worktree list` 与核对各树状态再逐个合入）**：
+> 1. `/Users/askender/aix1/silu-wt/wave5-dyn-alloca`（分支 `wave5-dyn-alloca`，基于 `1bb92db`）：
+>    `silu/silu_ir_to_llvm.py` 7 处非入口 `alloca` 提升 + `if_expr` PHI 前驱块 +
+>    `_generate_function_body` 重置 `self.variables = {}` + `test_ir_invariants.py::ENTRY_BLOCK_SITES`
+>    守卫 + `test_silu_ir_to_llvm.py` 4 项 `-O0`/`-O2` 实跑回归。代码已复核通过且
+>    `tools/gates.sh --no-pytest` + 受影响 pytest 正在跑（日志见会话后台任务；compact 后
+>    如未完成重跑门禁并 rebase 文本交接提交后即可 `--amend`、ff `main`、推 `nightly main`）。
+> 2. `/Users/askender/aix1/silu-wt/wave4-eval-order`（分支 `wave4-eval-order`，基于 `1d1f32f`）：
+>    双实现 `a in b` 求值顺序 + 跨类型 `in` + 计数惯用法守卫 + `obj()[idx()] = val()` 顺序
+>    （`silu/typed_codegen.py:10116-10164,14738-14872` + `silu-conv.rs:1708-1833,3732-3910,8726-8862`
+>    + `tests/test_wave4_eval_order.py`）。后台子代理推进中——compact 后先查工作树 `git status`/
+>    `git diff`，复核并 rebase 到最新 `main`、跑门禁后落地。
+> 3. `/Users/askender/aix1/silu-wt/wave5-multi-assign`（分支 `wave5-multi-assign`，基于 `bf9637f`）：
+>    `multi_assign`（`a = b = f()` / `a = b = [1]` / `xs[idx()] = a = val()`）单次求值、别名与
+>    右值先于目标顺序（`silu/typed_codegen.py:13680-13716` + `silu/ir_interpreter.py:647` +
+>    `tests/test_multi_assign.py`，顺清重复 `if op in ("import", "from_import"):` 死代码）。
+>    后台子代理推进中——compact 后同上检查、复核、rebase 并落地。
+>
+> **仍开着的线索（按价值排序，均已探针实证，排入第 5 波接续）**：
+> ① **Rust 神谕 3 处违反硬约束 3 的坏 IR**（待 `wave4-eval-order` 落地后开树，避免 `:3769` 冲突）：
+>   - B1（`silu-conv.rs:5459-5463`）：`for i in xs:` 复用已类型化局部 `i = 0` 发重名 `%"i" = alloca`
+>     → 复用 `:5482-5488` 类型化槽检查响亮 bail（或镜像 `siluc1` 降动态）。
+>   - B2（`silu-conv.rs:4789-4847`）：`case P(n=7):` 非捕获关键字/位置子模式发 `store ... @""`
+>     → 校验 `match_as` + `Null` + 非空名并响亮 bail（与 `siluc1` 一致）。
+>   - B3（`silu-conv.rs:11403-11410`, `:7394`, `:3769`）：`emit_slice_view` 硬编码 `@"{}"` 与
+>     `&global_slot`，函数内局部 `dict[str, int]` 用 `str` 形参切片作键时发未定义 `@"s"`
+>     → 传 `slot_i`/`slot_f` 区分局部/全局 str 槽镜像 `siluc1`。
+>   - 附注：`tools/probe_battery_baseline.json:2184` 的 `typed_list_index_miss_panics` 注记称 rs
+>     发 `substring not found` 已过时（实测 rs 已发 `list.index(x): x not in list`，仅剩 ir2c
+>     与 `.ll` 文案差异），顺带更新注记。
+> ② **typed 平面两项第 5 波结构根因**（待 `wave4-eval-order` 落地后开树，避免 `:14771`/`:14853` 冲突）：
+>   - **`_convert_node_to_kind` 全仓 14 处调用点 Json 字面量双求值**：所有调用点先
+>     `self._convert_node(node)` 再在 `kind == JSON` 对 `list`/`dict` 字面量丢弃重求值
+>     （`j: Json = [f()]`、`d: dict[str, Json] = {"a": [f()]}`、`xs: list[Json] = [[f()]]`、
+>     `json_tag([f()])` 等均双调）→ 抽 `_eval_to_kind(node, kind)` 单次求值根治（保持 `jsonparse_json.si` 36/36）。
+>   - **推导式目标作用域泄漏**：`_pop_comprehension_scope`（`typed_codegen.py:15028-15061`）
+>     仅恢复被遮蔽槽，未回收仅在推导式内出现的目标名（`[q for q in xs]; print(q)` 应报 `NameError`
+>     而非泄漏槽；`1bb92db` 已消除随后同名 `for` 的崩溃/段错误，剩余为纯粹的作用域泄漏清理）。
+> ③ **收尾与全量回归**：第 4–5 波全部落地后跑一轮全量 `tools/gates.sh`（含全量 pytest 与 wasm）
+>   并清理 `/tmp` 临时目录（`/tmp/ub`、`/tmp/silu_audit_*`、`/tmp/audit_*`、`/tmp/diag_*`、`/tmp/wave*`）。
+> ④ **其余低优/既定边界**：
+>   - **Rust 神谕**：定值检查只拒绝不镜像；缺 `chained_compare` / `method base type` 等响亮 bail。
+>   - **ir2c**：`tuple_assign`/`multi_assign`/`list_comp` 与自编源码仍响亮拒绝（已实证 `if_expr`/`and`/`or`
+>     内 `seq_stmt` 无泄漏，6 探针全 MATCH）。
+>   - **wasm**：局部量同时持有 float 与另一类型（WAT 类型不匹配，响亮）；能力组 11 仍响亮。
+>   - **.ll 平面**：`list.index` 未命中固定串 `list.index(x): x not in list`（电池 panicmsg 3 条基线）。
+>   - **frontends2 宽松项**：嵌套 import 别名/模块级同名冲突/符号执行器比较链求值。
+>   - **用户裁决**：None 作动态操作数空指针入口检查；set 打印/迭代序；版本重钉与 tag（未满足 `CronPauseSelf` 条件）。
+>   - **其它**：AST 解释器跑转换器深嵌套递归超限；Silu `def`/`class` 静态提升差异。
 >
 > **v1.25.0 已重钉（2026-11-26）**：语义轮——容器边迭代边改、
 > 推导式作用域、dss 借用语义、ll 门禁 verifier；同日续**内存安全轮**
