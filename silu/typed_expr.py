@@ -380,7 +380,16 @@ class TypedExprMixin:
         count = _extract_i64_const(r_val)
         if count is not None:
             if 0 <= count <= 63:
-                # the historical bare instruction
+                if op == "<<" and count > 0:
+                    shifted = builder.shl(l_val, r_val, "")
+                    fits = builder.icmp_signed(
+                        "==", builder.ashr(shifted, r_val, ""), l_val
+                    )
+                    self._panic_if(
+                        builder.not_(fits),
+                        "OverflowError: integer overflow in shl",
+                    )
+                    return (I64, shifted)
                 if op == "<<":
                     return (I64, builder.shl(l_val, r_val, ""))
                 return (I64, builder.ashr(l_val, r_val, ""))
@@ -413,15 +422,11 @@ class TypedExprMixin:
         )
         cnt = builder.select(big, zero, r_val)
         shifted = builder.shl(l_val, cnt, "")
-        # bits shifted out must all equal the sign bit; the one case
-        # that rule misjudges is 1 << 63 (exactly i64::MIN)
+        # bits shifted out must all equal the sign bit (includes
+        # (-1) << 63 == i64::MIN; 1 << 63 is +2^63 > i64::MAX and overflows)
         fits = builder.icmp_signed("==", builder.ashr(shifted, cnt, ""), l_val)
-        is_min = builder.and_(
-            builder.icmp_signed("==", cnt, ir.const_(i64, 63)),
-            builder.icmp_signed("==", l_val, ir.const_(i64, 1)),
-        )
         self._panic_if(
-            builder.not_(builder.or_(fits, is_min)),
+            builder.not_(fits),
             "OverflowError: integer overflow in shl",
         )
         return (I64, shifted)

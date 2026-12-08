@@ -5,6 +5,32 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Fixed 7 verified soundness and evaluation-order bugs across
+`silu/typed_expr.py`, `silu/typed_call.py`, and `silu/typed_codegen.py`
+while keeping all 36 corpus `.ll` files byte-identical:
+- `_typed_shift`: check `ashr(shl(l, r), r) == l` for constant `<<`
+  counts in `1..63` and remove the buggy `is_min` exception on runtime
+  `<<` so `1 << 63` raises `OverflowError` while `(-1) << 63` stays valid.
+- Typed list repetition `[f()] * count`: evaluate and coerce each element
+  once before `count`, supporting `list[int]` / `list[float]` / `list[str]`
+  / `list[Json]` / `list[Inst]` with single cleanup of owned `rawstr`
+  temporaries.
+- Dynamic attribute assignment `get_obj().x = get_val()`: evaluate RHS
+  before receiver; augmented attribute assignment `get_box().x += delta`
+  / `boxes[idx()].x += delta` / `b.x += call()`: evaluate receiver once
+  via `_emit_field_read_tv` / `_emit_field_write_tv`.
+- Typed dict slice-key view (`_rawstr_key_view_node`): gate the
+  `rawstr_slice_parts` fast path on a bare `RAWSTR` variable name so
+  compound bases (`d[mk(True)[0:2]]`) evaluate once without leaking temps.
+- Keyword argument evaluation order in static calls, dynamic calls, and
+  class constructors: evaluate positionals then keyword arguments in
+  call-site source order before coercing into parameter/field slots.
+- `for` loop target collisions: register `tuple_unpack` targets in
+  `_walk_assign_kinds`, box into existing `OBJ` slots across `range` /
+  `rawlist` / `rawstr` / `rawdict` / `_bind_loop_var`, and raise
+  compile-time `TypeError` for incompatible annotated typed slots.
+- Added 37 tests (including real ASan) in `tests/test_wave4_groupA.py`.
+
 Fixed `** 0.5` negative-base semantics and typed dict key-before-value
 evaluation order across `silu/typed_expr.py`, `silu/typed_call.py`,
 `silu/typed_codegen.py`, and `reference/rust/src/bin/silu-conv.rs`

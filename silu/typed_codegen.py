@@ -9975,11 +9975,17 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         allocation); a boxed str is viewed through its PyObject buffer
         (no conversion); a rawstr is borrowed; anything else coerces
         (pystr_to_rawstr) and is freed by the caller."""
-        # d[s[lo:hi]]: view into s, never materializing the slice
+        # d[s[lo:hi]]: view into a rawstr variable s, never materializing
+        # the slice (gated on a RAWSTR name so compound bases like
+        # d[mk(True)[0:2]] evaluate once and never leak call temps)
         if (
             isinstance(key_node, list)
             and len(key_node) >= 3
             and key_node[0] == "subscript"
+            and isinstance(key_node[1], list)
+            and len(key_node[1]) >= 2
+            and key_node[1][0] == "name"
+            and self.var_kinds.get(key_node[1][1]) == RAWSTR
             and isinstance(key_node[2], list)
             and len(key_node[2]) >= 4
             and key_node[2][0] == "slice"
@@ -10639,6 +10645,17 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     # None (dynamic iteration) must also register:
                     # the loop rebinds the target and blocks inference
                     self._add_kind_candidate(target_name, iter_kind, annotations, candidates)
+                elif (
+                    isinstance(stmt[1], (list, tuple))
+                    and len(stmt[1]) >= 2
+                    and stmt[1][0] == "tuple_unpack"
+                    and isinstance(stmt[1][1], (list, tuple))
+                ):
+                    for tname in stmt[1][1]:
+                        if isinstance(tname, str):
+                            self._add_kind_candidate(
+                                tname, None, annotations, candidates
+                            )
                 self._walk_assign_kinds(stmt[3], annotations, candidates, func_ret)
             elif op == "if" and len(stmt) >= 4:
                 self._walk_assign_kinds(stmt[2], annotations, candidates, func_ret)
@@ -11620,6 +11637,59 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 return
         raise AttributeError(f"'{cls}' object has no field '{attr}'")
 
+    def _emit_field_read_tv(
+        self, cls: str, inst_tv: Tuple[str, Any], attr: str
+    ) -> Tuple[str, Any]:
+        """Field read from an already-evaluated instance value (so
+        compound receivers like `get_box().x += 5` evaluate once)."""
+        fields = self._class_layouts[cls]["fields"]
+        for index, __ftup in enumerate(fields):
+            field_name, kind, _default, _fclass = __ftup
+            if field_name == attr:
+                if inst_tv[0] == OBJ:
+                    return self._emit_dyn_attr_read(inst_tv, attr)
+                inst_ptr = inst_tv[1]
+                if inst_tv[0] == I64:
+                    inst_ptr = self.current_builder.inttoptr(
+                        inst_ptr, LLVM_KIND_TYPES[INSTANCE]
+                    )
+                slot = self._field_slot(inst_ptr, index, kind)
+                value = self.current_builder.load(slot)
+                if kind == RAWSTR:
+                    value = self.current_builder.call(self.rawstr_copy, [value])
+                if kind is None:
+                    return (OBJ, value)
+                if kind == INSTANCE and _fclass:
+                    return (_inst_kind(_fclass), value)
+                return (kind, value)
+        raise AttributeError(f"'{cls}' object has no attribute '{attr}'")
+
+    def _emit_field_write_tv(
+        self, cls: str, inst_tv: Tuple[str, Any], attr: str,
+        value_tv: Tuple[str, Any],
+    ):
+        """Field write to an already-evaluated instance value."""
+        fields = self._class_layouts[cls]["fields"]
+        for index, __ftup in enumerate(fields):
+            field_name, kind, _default, _fclass = __ftup
+            if field_name == attr:
+                if inst_tv[0] == OBJ:
+                    self._emit_dyn_attr_write(inst_tv, attr, value_tv)
+                    return
+                inst_ptr = inst_tv[1]
+                if inst_tv[0] == I64:
+                    inst_ptr = self.current_builder.inttoptr(
+                        inst_ptr, LLVM_KIND_TYPES[INSTANCE]
+                    )
+                value_tv = self._coerce(value_tv, kind)
+                slot = self._field_slot(inst_ptr, index, kind)
+                if kind == RAWSTR:
+                    old = self.current_builder.load(slot)
+                    self.current_builder.call(self.rawstr_free, [old])
+                self.current_builder.store(value_tv[1], slot)
+                return
+        raise AttributeError(f"'{cls}' object has no field '{attr}'")
+
     def _node_contains_call(self, node: Any) -> bool:
         if not isinstance(node, (list, tuple)):
             return False
@@ -11693,6 +11763,44 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     f"'{kw_name}'"
                 )
             bound[kw_name] = kw_value_node
+
+        if kwargs_node:
+            field_idx_map: Dict[str, int] = {}
+            for index, __ftup in enumerate(fields):
+                field_name, _kind, default_node, _fc = __ftup
+                field_idx_map[field_name] = index
+                if field_name not in bound and default_node is None:
+                    raise TypeError(
+                        f"{class_name}() missing required argument: "
+                        f"'{field_name}'"
+                    )
+            eval_order = []
+            for index, arg_node in enumerate(args_node):
+                eval_order.append((index, arg_node))
+            for kw_name, kw_value_node in kwargs_node:
+                eval_order.append((field_idx_map[kw_name], kw_value_node))
+            for index, __ftup in enumerate(fields):
+                field_name, _kind, default_node, _fc = __ftup
+                if field_name not in bound:
+                    eval_order.append((index, default_node))
+            eval_vals = []
+            for _ in fields:
+                eval_vals.append(None)
+            for f_idx, v_node in eval_order:
+                _fn, f_kind, _fd, _ffc = fields[f_idx]
+                eval_vals[f_idx] = self._convert_field_value(
+                    f_kind, v_node, False
+                )
+            inst_ptr = self.current_builder.call(
+                self.malloc, [ir.const_(ir.IntType(64), 8 * len(fields))]
+            )
+            for index, __ftup in enumerate(fields):
+                _fn, kind, _fd, _fc = __ftup
+                self.current_builder.store(
+                    eval_vals[index][1],
+                    self._field_slot(inst_ptr, index, kind),
+                )
+            return (_inst_kind(class_name), inst_ptr)
 
         inst_ptr = self.current_builder.call(
             self.malloc, [ir.const_(ir.IntType(64), 8 * len(fields))]
@@ -12989,11 +13097,24 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             op_str = node[3]
             if isinstance(op_str, str) and op_str.endswith("="):
                 op_str = op_str[:-1]
-            if self._class_of_node(node[1]) is not None:
-                current = self._emit_field_read(node[1], node[2])
-                rhs = self._convert_node(node[4])
-                result = self._typed_binop(op_str, current, rhs)
-                self._emit_field_write(node[1], node[2], result)
+            cls = self._class_of_node(node[1])
+            if cls is not None:
+                is_bare_name = (
+                    isinstance(node[1], (list, tuple))
+                    and len(node[1]) >= 2
+                    and node[1][0] == "name"
+                )
+                if is_bare_name and not self._node_contains_call(node[4]):
+                    current = self._emit_field_read(node[1], node[2])
+                    rhs = self._convert_node(node[4])
+                    result = self._typed_binop(op_str, current, rhs)
+                    self._emit_field_write(node[1], node[2], result)
+                else:
+                    inst_tv = self._convert_node(node[1])
+                    current = self._emit_field_read_tv(cls, inst_tv, node[2])
+                    rhs = self._convert_node(node[4])
+                    result = self._typed_binop(op_str, current, rhs)
+                    self._emit_field_write_tv(cls, inst_tv, node[2], result)
             else:
                 recv_tv = self._convert_node(node[1])
                 if recv_tv[0] != OBJ:
@@ -13729,9 +13850,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         ):
             # obj.attr = value on a class instance
             if self._class_of_node(target[1]) is None:
+                value_tv = self._convert_node(value_node)
                 recv_tv = self._convert_node(target[1])
                 if recv_tv[0] == OBJ:
-                    value_tv = self._convert_node(value_node)
                     self._emit_dyn_attr_write(
                         recv_tv, target[2], value_tv
                     )
@@ -13958,23 +14079,87 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             and isinstance(value_node[1], list)
             and value_node[1][0] == "list"
         ):
-            # [init] * count into a rawlist variable: constant counts
-            # expand at compile time, runtime counts use a fill loop
+            # [init] * count into a rawlist variable: evaluate each
+            # element once BEFORE count (Python LHS-before-RHS order),
+            # then push into the new rawlist. Keep float bitcast inside
+            # fill_body so constant-element runtime loops stay
+            # byte-identical with the Rust oracle.
             elem_nodes = value_node[1][1] if len(value_node[1]) > 1 else []
+            elem_kind = RAWLIST_KINDS[annotation_kind]
+            elem_vals = []
+            str_temps = []
+            for en in elem_nodes:
+                if (
+                    elem_kind == JSON
+                    and isinstance(en, list)
+                    and len(en) >= 1
+                    and (
+                        en[0] in ("list", "dict")
+                        or (
+                            len(en) >= 2
+                            and en[0] == "const"
+                            and isinstance(en[1], str)
+                        )
+                    )
+                ):
+                    raw_ev = (OBJ, null_obj)
+                    elem = self._convert_node_to_kind(en, raw_ev, elem_kind)
+                else:
+                    raw_ev = self._convert_node(en)
+                    if elem_kind == JSON:
+                        elem = self._convert_node_to_kind(en, raw_ev, elem_kind)
+                    else:
+                        elem = self._coerce(raw_ev, elem_kind)
+                elem_vals.append(elem)
+                if annotation_kind == RAWLIST_S:
+                    if raw_ev[0] == RAWSTR:
+                        rnm = raw_ev[1].name
+                        if rnm in self._owned_str_fresh:
+                            self._owned_fresh_del(self._owned_str_fresh, rnm)
+                            self.current_builder.call(
+                                self.rawstr_free, [raw_ev[1]]
+                            )
+                    enm = elem[1].name
+                    if enm in self._owned_str_fresh:
+                        self._owned_fresh_del(self._owned_str_fresh, enm)
+                    str_temps.append(elem[1])
             count_tv = self._convert_node(value_node[2])
             count_const = _extract_i64_const(count_tv[1])
             if count_const is not None:
-                expanded: list = []
-                for _ in range(count_const):
-                    for en in elem_nodes:
-                        expanded.append(en)
-                raw = self._build_raw_list(expanded, annotation_kind)
+                elem_size = _rawlist_elem_size(annotation_kind)
+                list_ptr = self.current_builder.call(
+                    self.rawlist_new,
+                    [ir.const_(ir.IntType(64), elem_size)],
+                )
+                reps = count_const if count_const > 0 else 0
+                for _ in range(reps):
+                    for elem in elem_vals:
+                        if annotation_kind == RAWLIST_S:
+                            self.current_builder.call(
+                                self.rawlist_str_push, [list_ptr, elem[1]]
+                            )
+                        else:
+                            elem_bits = elem[1]
+                            if elem_kind == F64:
+                                elem_bits = self.current_builder.bitcast(
+                                    elem[1], ir.IntType(64)
+                                )
+                            elif elem_kind == JSON or _is_inst(elem[0]):
+                                elem_bits = self.current_builder.ptrtoint(
+                                    elem[1], ir.IntType(64)
+                                )
+                            self.current_builder.call(
+                                self.rawlist_push, [list_ptr, elem_bits]
+                            )
+                for st in str_temps:
+                    self.current_builder.call(self.rawstr_free, [st])
                 self._declare_var(target, annotation_kind)
-                self.current_builder.store(raw[1], self.variables[target])
-                return raw
+                self.current_builder.store(list_ptr, self.variables[target])
+                return (annotation_kind, list_ptr)
             # runtime count: create the list then push in a loop
             raw = self.current_builder.call(
-                self.rawlist_new, [ir.const_(ir.IntType(64), 8)]
+                self.rawlist_new,
+                [ir.const_(ir.IntType(64), _rawlist_elem_size(annotation_kind))],
             )
             count_i64 = self._coerce(count_tv, I64)[1]
             raw_ptr = self._entry_alloca(
@@ -13994,22 +14179,29 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             self.current_builder.cbranch(fill_more, fill_body, fill_end)
 
             self.current_builder.position_at_end(fill_body)
-            for element_node in elem_nodes:
-                elem = self._coerce(
-                    self._convert_node(element_node), RAWLIST_KINDS[annotation_kind]
-                )
-                elem_bits = elem[1]
-                if RAWLIST_KINDS[annotation_kind] == F64:
-                    elem_bits = self.current_builder.bitcast(
-                        elem[1], ir.IntType(64)
+            for elem in elem_vals:
+                if annotation_kind == RAWLIST_S:
+                    self.current_builder.call(
+                        self.rawlist_str_push,
+                        [self.current_builder.load(raw_ptr), elem[1]],
                     )
-                self.current_builder.call(
-                    self.rawlist_push,
-                    [
-                        self.current_builder.load(raw_ptr),
-                        elem_bits,
-                    ],
-                )
+                else:
+                    elem_bits = elem[1]
+                    if elem_kind == F64:
+                        elem_bits = self.current_builder.bitcast(
+                            elem[1], ir.IntType(64)
+                        )
+                    elif elem_kind == JSON or _is_inst(elem[0]):
+                        elem_bits = self.current_builder.ptrtoint(
+                            elem[1], ir.IntType(64)
+                        )
+                    self.current_builder.call(
+                        self.rawlist_push,
+                        [
+                            self.current_builder.load(raw_ptr),
+                            elem_bits,
+                        ],
+                    )
             self.current_builder.store(
                 self.current_builder.add(fill_i, ir.const_(ir.IntType(64), 1)),
                 fill_idx,
@@ -14017,6 +14209,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             self.current_builder.branch(fill_cond)
 
             self.current_builder.position_at_end(fill_end)
+            for st in str_temps:
+                self.current_builder.call(self.rawstr_free, [st])
             self._declare_var(target, annotation_kind)
             self.current_builder.store(raw, self.variables[target])
             return (annotation_kind, raw)
@@ -15255,6 +15449,12 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             and _all_str(target_node[1])
         ):
             idx_name, val_name = target_node[1]
+            existing_idx = self.var_kinds.get(idx_name)
+            if existing_idx is not None and existing_idx not in (OBJ, I64):
+                raise TypeError(
+                    f"for-loop target '{idx_name}' has type {existing_idx}; "
+                    f"cannot assign {I64}"
+                )
             counter_name = "__enum_ctr_" + str(self._enum_ctr_seq)
             self._enum_ctr_seq += 1
             seq_node = iter_node[2][0]
@@ -15321,14 +15521,17 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             and target_node[0] == "name"
         ):
             var_name = target_node[1]
-            if var_name in self.var_kinds and self.var_kinds[var_name] not in (
-                I64,
-                I1,
-            ):
+            existing = self.var_kinds.get(var_name)
+            if existing == OBJ:
                 # existing dynamic variable (e.g. i = "init" earlier):
                 # box the counter into its PyObject slot per iteration
                 boxed = self.current_builder.call(self.create_int, [counter])
                 self.current_builder.store(boxed, self.variables[var_name])
+            elif existing is not None and existing != I64:
+                raise TypeError(
+                    f"for-loop target '{var_name}' has type {existing}; "
+                    f"cannot assign {I64}"
+                )
             else:
                 self._declare_var(var_name, I64)
                 self.current_builder.store(counter, self.variables[var_name])
@@ -15512,36 +15715,76 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             element = self.current_builder.load(
                 self.current_builder.gep(items_i64, [index])
             )
+            existing = self.var_kinds.get(var_name)
             if list_tv[0] == RAWLIST_S:
-                copy = self.current_builder.call(
-                    self.rawstr_copy,
-                    [self.current_builder.inttoptr(element, ir.PointerType(ir.IntType(8)))],
-                )
-                self._declare_var(var_name, RAWSTR)
-                self._store_rawstr(var_name, copy)
+                if existing == OBJ:
+                    raw_elem = self.current_builder.inttoptr(
+                        element, ir.PointerType(ir.IntType(8))
+                    )
+                    boxed = self._box((RAWSTR, raw_elem))
+                    self.current_builder.store(boxed, self.variables[var_name])
+                elif existing is not None and existing != RAWSTR:
+                    raise TypeError(
+                        f"for-loop target '{var_name}' has type {existing}; "
+                        f"cannot assign {RAWSTR}"
+                    )
+                else:
+                    copy = self.current_builder.call(
+                        self.rawstr_copy,
+                        [
+                            self.current_builder.inttoptr(
+                                element, ir.PointerType(ir.IntType(8))
+                            )
+                        ],
+                    )
+                    self._declare_var(var_name, RAWSTR)
+                    self._store_rawstr(var_name, copy)
             elif elem_kind == INSTANCE:
                 # list[Instance]: the word is the pointer - inttoptr
                 elem_cls = self._list_elem_class.get(
                     self._current_for_iter_name or "", ""
                 ) or self._var_class.get(var_name)
-                if elem_cls:
-                    self._var_class[var_name] = elem_cls
-                self._declare_var(var_name, INSTANCE)
-                self.current_builder.store(
-                    self.current_builder.inttoptr(
-                        element, LLVM_KIND_TYPES[INSTANCE]
-                    ),
-                    self.variables[var_name],
+                inst_ptr = self.current_builder.inttoptr(
+                    element, LLVM_KIND_TYPES[INSTANCE]
                 )
+                if existing == OBJ:
+                    inst_k = _inst_kind(elem_cls) if elem_cls else INSTANCE
+                    boxed = self._box((inst_k, inst_ptr))
+                    self.current_builder.store(boxed, self.variables[var_name])
+                elif existing is not None and not _is_inst(existing):
+                    raise TypeError(
+                        f"for-loop target '{var_name}' has type {existing}; "
+                        f"cannot assign {INSTANCE}"
+                    )
+                else:
+                    if elem_cls:
+                        self._var_class[var_name] = elem_cls
+                    self._declare_var(var_name, INSTANCE)
+                    self.current_builder.store(
+                        inst_ptr, self.variables[var_name]
+                    )
             else:
+                if existing is not None and existing not in (OBJ, elem_kind):
+                    raise TypeError(
+                        f"for-loop target '{var_name}' has type {existing}; "
+                        f"cannot assign {elem_kind}"
+                    )
                 if elem_kind == F64:
-                    element = self.current_builder.bitcast(element, ir.DoubleType())
+                    element = self.current_builder.bitcast(
+                        element, ir.DoubleType()
+                    )
                 if elem_kind == JSON:
                     element = self.current_builder.inttoptr(
                         element, LLVM_KIND_TYPES[JSON]
                     )
-                self._declare_var(var_name, elem_kind)
-                self.current_builder.store(element, self.variables[var_name])
+                if existing == OBJ:
+                    boxed = self._box((elem_kind, element))
+                    self.current_builder.store(boxed, self.variables[var_name])
+                else:
+                    self._declare_var(var_name, elem_kind)
+                    self.current_builder.store(
+                        element, self.variables[var_name]
+                    )
         elif (
             isinstance(target_node, (list, tuple))
             and len(target_node) >= 2
@@ -15683,14 +15926,28 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             and target_node[0] == "name"
         ):
             var_name = target_node[1]
+            existing = self.var_kinds.get(var_name)
+            if existing is not None and existing not in (OBJ, RAWSTR):
+                raise TypeError(
+                    f"for-loop target '{var_name}' has type {existing}; "
+                    f"cannot assign {RAWSTR}"
+                )
             char_struct = self._alloc_one_cp_rawstr(data, offset, seq)
-            self._declare_var(var_name, RAWSTR)
-            self._store_rawstr(
-                var_name,
-                self.current_builder.bitcast(
+            if existing == OBJ:
+                char_ptr = self.current_builder.bitcast(
                     char_struct, ir.PointerType(ir.IntType(8))
-                ),
-            )
+                )
+                boxed = self._box((RAWSTR, char_ptr))
+                self.current_builder.call(self.rawstr_free, [char_ptr])
+                self.current_builder.store(boxed, self.variables[var_name])
+            else:
+                self._declare_var(var_name, RAWSTR)
+                self._store_rawstr(
+                    var_name,
+                    self.current_builder.bitcast(
+                        char_struct, ir.PointerType(ir.IntType(8))
+                    ),
+                )
         elif (
             isinstance(target_node, (list, tuple))
             and len(target_node) >= 2
@@ -15699,11 +15956,16 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             names = target_node[1]
             if len(names) == 1 and isinstance(names[0], str):
                 var_name = names[0]
+                existing = self.var_kinds.get(var_name)
+                if existing is not None and existing not in (OBJ, RAWSTR):
+                    raise TypeError(
+                        f"for-loop target '{var_name}' has type {existing}; "
+                        f"cannot assign {RAWSTR}"
+                    )
                 char_struct = self._alloc_one_cp_rawstr(data, offset, seq)
                 char_ptr = self.current_builder.bitcast(
                     char_struct, ir.PointerType(ir.IntType(8))
                 )
-                existing = self.var_kinds.get(var_name)
                 if existing == RAWSTR:
                     self._declare_var(var_name, RAWSTR)
                     self._store_rawstr(var_name, char_ptr)
@@ -16126,6 +16388,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         an existing slot or declaring a fresh one."""
         if name in self.var_kinds and self.var_kinds[name] != tv[0]:
             target_kind = self.var_kinds[name]
+            if tv[0] != OBJ and target_kind != OBJ:
+                raise TypeError(
+                    f"for-loop target '{name}' has type {target_kind}; "
+                    f"cannot assign {tv[0]}"
+                )
             coerced = self._coerce(tv, target_kind)
             if target_kind == RAWSTR:
                 if coerced[1].name in self._owned_str_fresh:
@@ -16181,11 +16448,16 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         for t_idx, t_name in enumerate(names):
             if not isinstance(t_name, str):
                 continue
+            existing = self.var_kinds.get(t_name)
+            if existing is not None and existing not in (OBJ, RAWSTR):
+                raise TypeError(
+                    f"for-loop target '{t_name}' has type {existing}; "
+                    f"cannot assign {RAWSTR}"
+                )
             ch_ptr = b.call(
                 self.rawstr_slice,
                 [raw_ptr, ir.const_(i64, t_idx), ir.const_(i64, t_idx + 1)],
             )
-            existing = self.var_kinds.get(t_name)
             if existing == RAWSTR:
                 self._declare_var(t_name, RAWSTR)
                 self._store_rawstr(t_name, ch_ptr)
@@ -16468,7 +16740,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             self._declare_var(name, RAWSTR)
             self._store_rawstr(name, copy)
             return
-        raise ValueError(
+        raise TypeError(
             f"loop variable '{name}' holds {target}; "
             f"the {what} of this dict is str"
         )

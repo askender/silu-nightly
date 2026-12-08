@@ -92,19 +92,20 @@ class TypedCallMixin:
         """Keyword arguments of a call to a function with a known
         definition are bound by name and the call goes on as positional.
 
-        Every call used to DROP its keyword arguments on the floor:
-        f(b=3, a=4) called f() with no arguments at all and printed 0.
-        Constructors and dict() bind their own keyword arguments (their
-        emitters read the list); anything else is an error. Argument
-        evaluation follows parameter order, not source order."""
+        Returns (slots, eval_order). When kwargs is empty (or handled by
+        dict()/print()/a class constructor), eval_order is None so
+        positional call sites stay untouched. Otherwise eval_order lists
+        (param_index, arg_node) in call-site source order (positionals
+        first, then keyword arguments as written) so side effects run
+        left-to-right."""
         if not kwargs:
-            return args_node
+            return (args_node, None)
         if (
             func_name == "dict"
             or func_name == "print"
             or func_name in self._class_layouts
         ):
-            return args_node
+            return (args_node, None)
         if func_name not in self.function_defs:
             raise NotImplementedError(
                 f"keyword arguments are not supported for '{func_name}'")
@@ -115,8 +116,10 @@ class TypedCallMixin:
                 f"({len(args_node)} given)")
         slots = list(args_node)
         filled = []
-        for _ in args_node:
+        eval_order = []
+        for idx, arg_node in enumerate(args_node):
             filled.append(True)
+            eval_order.append((idx, arg_node))
         for _ in range(len(params) - len(args_node)):
             slots.append(None)
             filled.append(False)
@@ -132,6 +135,7 @@ class TypedCallMixin:
                     f"'{kw_name}'")
             slots[index] = kw_node
             filled[index] = True
+            eval_order.append((index, kw_node))
         missing = []
         for index, ok in enumerate(filled):
             if not ok:
@@ -140,7 +144,7 @@ class TypedCallMixin:
             raise TypeError(
                 f"{func_name}() missing {len(missing)} required "
                 "argument(s): " + ", ".join(missing))
-        return slots
+        return (slots, eval_order)
 
     def _call_method(self, func_node, args_node):
         method_name = func_node[2]
@@ -673,7 +677,7 @@ class TypedCallMixin:
                 raise SyntaxError(f"keyword argument repeated: {kw_name}")
             seen.add(kw_name)
 
-        args_node = self._bind_keyword_args(
+        args_node, eval_order = self._bind_keyword_args(
             func_name, args_node, node[3] if len(node) > 3 else [])
         # ONE gate for every builtin call (see _BUILTIN_ARITY)
         _check_arity(_BUILTIN_ARITY, func_name, len(args_node))
@@ -1302,6 +1306,12 @@ class TypedCallMixin:
 
         if func_name in self.static_funcs:
             param_kinds, ret_kind, func = self.static_funcs[func_name]
+            eval_tvs = []
+            if eval_order is not None:
+                for _ in args_node:
+                    eval_tvs.append(None)
+                for p_idx, a_node in eval_order:
+                    eval_tvs[p_idx] = self._convert_node(a_node)
             raw_args = []
             for index, arg_node in enumerate(args_node):
                 kind = (
@@ -1309,7 +1319,11 @@ class TypedCallMixin:
                     if index < len(param_kinds)
                     else param_kinds[-1]
                 )
-                arg_tv = self._convert_node(arg_node)
+                arg_tv = (
+                    eval_tvs[index]
+                    if eval_order is not None
+                    else self._convert_node(arg_node)
+                )
                 if kind == RAWSTR and arg_tv[0] == RAWSTR:
                     # borrow, not copy (the callee only reads)
                     raw_args.append(arg_tv[1])
@@ -1339,10 +1353,20 @@ class TypedCallMixin:
                     else []
                 )
             )
+            eval_tvs = []
+            if eval_order is not None:
+                for _ in args_node:
+                    eval_tvs.append(None)
+                for p_idx, a_node in eval_order:
+                    eval_tvs[p_idx] = self._convert_node(a_node)
             boxed_args = []
             writebacks = []
             for arg_index, arg_node in enumerate(args_node):
-                arg_tv = self._convert_node(arg_node)
+                arg_tv = (
+                    eval_tvs[arg_index]
+                    if eval_order is not None
+                    else self._convert_node(arg_node)
+                )
                 expected = (
                     callee_kinds[arg_index]
                     if arg_index < len(callee_kinds)

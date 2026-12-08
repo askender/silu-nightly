@@ -13,11 +13,11 @@
 > 全部已推 `nightly main`。
 > **仍开着的线索（按价值排序，都已有探针复现）**：
 > ① **优先级 A·typed 平面根因审计清单（2026-12-08 全部 CPython 实测复现）**：
->   余项（第四波进行中）：常量左移溢出与剩余求值顺序项（`[f()] * count`、
->   `a in b`、`subscript_assign`、kwargs 顺序、`for` 复用到不同类型槽）；
->   以及第五波：`multi_assign` 单次求值与别名、`SILU_CODEGEN=dynamic` 循环内
->   `alloca`、Rust 神谕 3 处坏 IR、模块级推导式目标泄漏撞类型。
->   （`(-1.0) ** 0.5` 与 `{k(): v()}`/`setdefault` 键先于值双实现已根治）
+>   余项（第四波收尾）：`a in b` 顺序 + 跨类型 `in` + 计数惯用法守卫 +
+>   `subscript_assign` 顺序（`wave4-eval-order` 进行中）；以及第五波：
+>   `multi_assign` 单次求值与别名、`SILU_CODEGEN=dynamic` 循环内 `alloca`、
+>   Rust 神谕 3 处坏 IR、模块级推导式目标回收。
+>   （第四波零语料差 7 项与 `(-1.0) ** 0.5` / `{k(): v()}` / `setdefault` 已根治）
 > ② **Rust 神谕**：定值检查只拒绝不镜像；转换器缺 chained_compare 降级（响亮
 >   bail）；`method base type` 等 bail。（`rty == "none"` 非法 `ret i64` 与
 >   返回/装箱 ABI 错位已根治）
@@ -1753,6 +1753,20 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **转换器 7 处求值顺序/溢出/目标碰撞根治（2026-12-09，夜间第 4 轮；
+  优先级 A 根治，36/36 语料 `.ll` 逐字节不变）**：①`_typed_shift` 常量
+  `<<`（1..63）补 `ashr(shl(l, r), r) == l` 溢出检查并去掉运行期误放行
+  `1 << 63` 的 `is_min` 分支（保留 `(-1) << 63`）；②类型化列表重复
+  `[f()] * count` 改为先按源序单次求值全部元素再求 `count`，并补全
+  `list[str]`/`list[Json]`/`list[Inst]` 重复与 rawstr 临时释放；③动态属性
+  赋值改为先右值后接收者，`attribute_aug_assign` 对非裸名接收者或含调用右值
+  经 `_emit_field_read_tv`/`_emit_field_write_tv` 保证接收者只求值一次；
+  ④`_rawstr_key_view_node` 切片键快路限定为裸 `RAWSTR` 名字；⑤静态/动态
+  函数与类构造器 kwargs 按调用点源序求值；⑥`for` 循环目标碰撞统一按
+  `_walk_assign_kinds` 登记 `tuple_unpack`、已有 `OBJ` 槽装箱存储、不兼容
+  类型化槽编译期报 `TypeError`（同步消除模块级推导式后同名 `for` 的
+  `pybuild` 崩溃 / `siluc1` 段错误）。新增 37 项 `tests/test_wave4_groupA.py`
+  （含真 ASan 零报告），`ll conv vs rustconv`/`pyll` 保持 **36/36**。
 - [x] **`(-1.0) ** 0.5` 负底数守卫 + 类型化字典字面量/`setdefault` 键先于值
   求值顺序（2026-12-09，夜间第 4 轮；优先级 A 根治，双实现同提交）**：
   ①`silu/typed_expr.py`（`_typed_pow`）对 `** 0.5` 的 `llvm.sqrt.f64` 快路在
