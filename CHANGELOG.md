@@ -5,6 +5,25 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Fixed loop and comprehension semantics across `silu/typed_helpers.py`,
+`silu/typed_codegen.py`, and `reference/rust/src/bin/silu-conv.rs`:
+- Dict loop headers skip the dict fast path when the receiver is a user
+  class defining its own `keys`/`values`/`items` method, refuse keyword
+  arguments and wrong arity (`d.keys(123)`), refuse non-dict static
+  kinds at compile time, check `pyobj_require_tag` for dynamic
+  receivers (`[1, 2].keys()`), and avoid double-evaluating direct
+  `for k in mk():` rawdict iterables.
+- `for pair in d.items():` now builds a tag-9 2-tuple instead of
+  dropping the value; mismatched `tuple_unpack` targets on dict,
+  `range`, `rawlist`, and `rawstr` loops raise loudly inside the loop
+  body (keeping empty iterables as no-ops) instead of silently skipping
+  binding.
+- Generic `for` loops and comprehensions now emit `pyobj_len_raw(item)`
+  length checks (`ValueError: unpacking mismatch`) before tuple
+  unpacking, mirrored byte-for-byte in `reference/rust/src/bin/silu-conv.rs`
+  (`selfhost/comp_unpack.si` and all 36 corpus modules stay 36/36
+  identical). Added 110 tests in `tests/test_wave3_loops.py`.
+
 Fixed five verified soundness and crash bugs in `silu/typed_codegen.py`
 (with unknown-type refusal mirrored in `reference/rust/src/bin/silu-conv.rs`)
 while keeping all 36 corpus `.ll` files byte-identical:

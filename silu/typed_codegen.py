@@ -15185,7 +15185,15 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             and len(target) >= 2
             and target[0] == "tuple"
         ):
-            for t_idx, part in enumerate(target[1]):
+            targets = target[1]
+            actual_n = b.call(self.pyobj_len_raw, [item])
+            self._panic_if(
+                b.icmp_signed(
+                    "!=", actual_n, ir.const_(ir.IntType(64), len(targets))
+                ),
+                "ValueError: unpacking mismatch",
+            )
+            for t_idx, part in enumerate(targets):
                 if (
                     isinstance(part, (list, tuple))
                     and len(part) >= 2
@@ -15205,6 +15213,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     self._reject_typed_shadow(saved, part[1])
                     self._declare_var(part[1], OBJ)
                     b.store(field, self.variables[part[1]])
+                else:
+                    raise ValueError("unsupported comprehension target")
             return
         raise ValueError("unsupported comprehension target")
 
@@ -15303,7 +15313,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self.current_builder.position_at_end(loop_body)
 
         if (
-            isinstance(target_node, list)
+            isinstance(target_node, (list, tuple))
             and len(target_node) >= 2
             and target_node[0] == "name"
         ):
@@ -15319,11 +15329,24 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             else:
                 self._declare_var(var_name, I64)
                 self.current_builder.store(counter, self.variables[var_name])
+        elif (
+            isinstance(target_node, (list, tuple))
+            and len(target_node) >= 2
+            and target_node[0] == "tuple_unpack"
+        ):
+            msg = self._create_global_string_with_builder(
+                "TypeError: cannot unpack non-iterable",
+                self.current_builder,
+            )
+            self._emit_panic(self.current_builder, msg)
+        else:
+            raise ValueError("unsupported for-loop target")
 
-        for stmt in body_stmts:
-            self._convert_statement(stmt)
-            if self.current_builder.block.is_terminated:
-                break
+        if not self.current_builder.block.is_terminated:
+            for stmt in body_stmts:
+                self._convert_statement(stmt)
+                if self.current_builder.block.is_terminated:
+                    break
 
         if not self.current_builder.block.is_terminated:
             self.current_builder.branch(incr_block)
@@ -15463,7 +15486,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
 
         self.current_builder.position_at_end(body_block)
         if (
-            isinstance(target_node, list)
+            isinstance(target_node, (list, tuple))
             and len(target_node) >= 2
             and target_node[0] == "name"
         ):
@@ -15516,11 +15539,48 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     )
                 self._declare_var(var_name, elem_kind)
                 self.current_builder.store(element, self.variables[var_name])
+        elif (
+            isinstance(target_node, (list, tuple))
+            and len(target_node) >= 2
+            and target_node[0] == "tuple_unpack"
+        ):
+            if list_tv[0] == RAWLIST_S:
+                struct_ptr = self.current_builder.bitcast(
+                    list_ptr, ir.PointerType(self.raw_list_struct_type)
+                )
+                items = self.current_builder.load(
+                    self.current_builder.gep(
+                        struct_ptr,
+                        [
+                            ir.const_(ir.IntType(32), 0),
+                            ir.const_(ir.IntType(32), 2),
+                        ],
+                    )
+                )
+                items_i64 = self.current_builder.bitcast(
+                    items, ir.PointerType(ir.IntType(64))
+                )
+                element = self.current_builder.load(
+                    self.current_builder.gep(items_i64, [index])
+                )
+                raw_ptr = self.current_builder.inttoptr(
+                    element, ir.PointerType(ir.IntType(8))
+                )
+                self._unpack_rawstr_into_targets(raw_ptr, target_node[1])
+            else:
+                msg = self._create_global_string_with_builder(
+                    "TypeError: cannot unpack non-iterable",
+                    self.current_builder,
+                )
+                self._emit_panic(self.current_builder, msg)
+        else:
+            raise ValueError("unsupported for-loop target")
 
-        for stmt in body_stmts:
-            self._convert_statement(stmt)
-            if self.current_builder.block.is_terminated:
-                break
+        if not self.current_builder.block.is_terminated:
+            for stmt in body_stmts:
+                self._convert_statement(stmt)
+                if self.current_builder.block.is_terminated:
+                    break
 
         if not self.current_builder.block.is_terminated:
             self.current_builder.branch(incr_block)
@@ -15615,62 +15675,53 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self.current_builder.store(seq, seq_ptr)
 
         if (
-            isinstance(target_node, list)
+            isinstance(target_node, (list, tuple))
             and len(target_node) >= 2
             and target_node[0] == "name"
         ):
             var_name = target_node[1]
-            # fresh one-code-point rawstr: {seq, seq, data+off, 1}
-            char_struct = self.current_builder.bitcast(
-                self.current_builder.call(
-                    self.malloc, [ir.const_(i64, 32)]
-                ),
-                ir.PointerType(self.rawstr_struct_type),
-            )
-            char_buf = self.current_builder.call(self.malloc, [seq])
-            self.current_builder.call(
-                self.memcpy,
-                [
-                    char_buf,
-                    self.current_builder.gep(data, [offset]),
-                    seq,
-                    ir.const_(ir.IntType(1), 0),
-                ],
-            )
-            for field_index, field_value in (
-                (0, seq),
-                (1, seq),
-                (3, ir.const_(i64, 1)),
-            ):
-                self.current_builder.store(
-                    field_value,
-                    self.current_builder.gep(
-                        char_struct,
-                        [
-                            ir.const_(ir.IntType(32), 0),
-                            ir.const_(ir.IntType(32), field_index),
-                        ],
-                    ),
-                )
-            self.current_builder.store(
-                char_buf,
-                self.current_builder.gep(
-                    char_struct,
-                    [
-                        ir.const_(ir.IntType(32), 0),
-                        ir.const_(ir.IntType(32), 2),
-                    ],
-                ),
-            )
+            char_struct = self._alloc_one_cp_rawstr(data, offset, seq)
             self._declare_var(var_name, RAWSTR)
-            self._store_rawstr(var_name, self.current_builder.bitcast(
-                char_struct, ir.PointerType(ir.IntType(8))
-            ))
+            self._store_rawstr(
+                var_name,
+                self.current_builder.bitcast(
+                    char_struct, ir.PointerType(ir.IntType(8))
+                ),
+            )
+        elif (
+            isinstance(target_node, (list, tuple))
+            and len(target_node) >= 2
+            and target_node[0] == "tuple_unpack"
+        ):
+            names = target_node[1]
+            if len(names) == 1 and isinstance(names[0], str):
+                var_name = names[0]
+                char_struct = self._alloc_one_cp_rawstr(data, offset, seq)
+                char_ptr = self.current_builder.bitcast(
+                    char_struct, ir.PointerType(ir.IntType(8))
+                )
+                existing = self.var_kinds.get(var_name)
+                if existing == RAWSTR:
+                    self._declare_var(var_name, RAWSTR)
+                    self._store_rawstr(var_name, char_ptr)
+                else:
+                    boxed = self._box((RAWSTR, char_ptr))
+                    self.current_builder.call(self.rawstr_free, [char_ptr])
+                    self._bind_loop_var(var_name, (OBJ, boxed))
+            else:
+                msg = self._create_global_string_with_builder(
+                    "ValueError: unpacking mismatch",
+                    self.current_builder,
+                )
+                self._emit_panic(self.current_builder, msg)
+        else:
+            raise ValueError("unsupported for-loop target")
 
-        for stmt in body_stmts:
-            self._convert_statement(stmt)
-            if self.current_builder.block.is_terminated:
-                break
+        if not self.current_builder.block.is_terminated:
+            for stmt in body_stmts:
+                self._convert_statement(stmt)
+                if self.current_builder.block.is_terminated:
+                    break
 
         if not self.current_builder.block.is_terminated:
             self.current_builder.branch(incr_block)
@@ -15693,6 +15744,52 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         if snapshot:
             self.current_builder.call(self.rawstr_free, [str_ptr])
         return (OBJ, ir.const_(ir.PointerType(self.pyobj.pyobj_type), None))
+
+    def _alloc_one_cp_rawstr(self, data: Any, offset: Any, seq: Any) -> Any:
+        """Allocate a fresh one-code-point rawstr `{seq, seq, data+off, 1}`."""
+        i64 = ir.IntType(64)
+        char_struct = self.current_builder.bitcast(
+            self.current_builder.call(
+                self.malloc, [ir.const_(i64, 32)]
+            ),
+            ir.PointerType(self.rawstr_struct_type),
+        )
+        char_buf = self.current_builder.call(self.malloc, [seq])
+        self.current_builder.call(
+            self.memcpy,
+            [
+                char_buf,
+                self.current_builder.gep(data, [offset]),
+                seq,
+                ir.const_(ir.IntType(1), 0),
+            ],
+        )
+        for field_index, field_value in (
+            (0, seq),
+            (1, seq),
+            (3, ir.const_(i64, 1)),
+        ):
+            self.current_builder.store(
+                field_value,
+                self.current_builder.gep(
+                    char_struct,
+                    [
+                        ir.const_(ir.IntType(32), 0),
+                        ir.const_(ir.IntType(32), field_index),
+                    ],
+                ),
+            )
+        self.current_builder.store(
+            char_buf,
+            self.current_builder.gep(
+                char_struct,
+                [
+                    ir.const_(ir.IntType(32), 0),
+                    ir.const_(ir.IntType(32), 2),
+                ],
+            ),
+        )
+        return char_struct
 
     def _emit_loop_str_cleanups(self) -> None:
         """Free the snapshot copies of the active str loops, innermost
@@ -15881,16 +15978,28 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             and iter_node[1][0] == "attribute"
             and iter_node[1][2] in ("items", "keys", "values")
         ):
-            iter_attr = iter_node[1]
+            recv_node = iter_node[1][1]
+            mode = iter_node[1][2]
+            recv_cls = self._class_of_node(recv_node)
+            if not (
+                recv_cls is not None
+                and recv_cls in self._class_layouts
+                and mode in self._class_layouts[recv_cls]["methods"]
+            ):
+                iter_attr = iter_node[1]
         if iter_attr is not None:
+            mode = iter_attr[2]
+            if len(iter_node) > 3 and iter_node[3]:
+                raise TypeError(f"dict.{mode}() takes no keyword arguments")
+            _check_arity(_METHOD_ARITY, mode, len(iter_node[2]))
             return self._convert_dict_for_loop(
-                target_node, iter_attr[1], iter_attr[2], body_stmts
+                target_node, iter_attr[1], mode, body_stmts
             )
         iter_tv = self._convert_node(iter_node)
         if iter_tv[0] in RAWDICT_KINDS:
             # `for k in d` on a raw dict iterates the keys
-            return self._convert_dict_for_loop(
-                target_node, iter_node, "keys", body_stmts
+            return self._convert_rawdict_for_loop(
+                target_node, iter_tv, "keys", body_stmts
             )
         if iter_tv[0] in RAWLIST_KINDS:
             # remember the iterated name so instance-element lists can
@@ -15962,7 +16071,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
 
         self.current_builder.position_at_end(body_block)
         if (
-            isinstance(target_node, list)
+            isinstance(target_node, (list, tuple))
             and len(target_node) >= 2
             and target_node[0] == "name"
         ):
@@ -15971,40 +16080,26 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 self.list_get,
                 [list_obj, self.current_builder.call(self.create_int, [index])],
             )
-            if var_name in self.var_kinds and self.var_kinds[var_name] != OBJ:
-                existing = self.var_kinds[var_name]
-                coerced = self._coerce((OBJ, item), existing)
-                self.current_builder.store(coerced[1], self.variables[var_name])
-            else:
-                self._declare_var(var_name, OBJ)
-                self.current_builder.store(item, self.variables[var_name])
+            self._bind_loop_var(var_name, (OBJ, item))
         elif (
-            isinstance(target_node, list)
+            isinstance(target_node, (list, tuple))
             and len(target_node) >= 2
             and target_node[0] == "tuple_unpack"
         ):
-            # iterating pairs: bind each name from the boxed element
+            # iterating pairs/tuples: check exact length, then bind each name
             item = self.current_builder.call(
                 self.list_get,
                 [list_obj, self.current_builder.call(self.create_int, [index])],
             )
-            for t_idx, t_name in enumerate(target_node[1]):
-                if not isinstance(t_name, str):
-                    continue
-                idx_obj = self.current_builder.call(
-                    self.create_int,
-                    [ir.const_(ir.IntType(64), t_idx)],
-                )
-                part = self.current_builder.call(
-                    self.pyobj_subscript, [item, idx_obj]
-                )
-                self._declare_var(t_name, OBJ)
-                self.current_builder.store(part, self.variables[t_name])
+            self._unpack_boxed_into_targets(item, target_node[1])
+        else:
+            raise ValueError("unsupported for-loop target")
 
-        for stmt in body_stmts:
-            self._convert_statement(stmt)
-            if self.current_builder.block.is_terminated:
-                break
+        if not self.current_builder.block.is_terminated:
+            for stmt in body_stmts:
+                self._convert_statement(stmt)
+                if self.current_builder.block.is_terminated:
+                    break
 
         if not self.current_builder.block.is_terminated:
             self.current_builder.branch(incr_block)
@@ -16027,12 +16122,74 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         """Store an iterated value into its loop variable, coercing into
         an existing slot or declaring a fresh one."""
         if name in self.var_kinds and self.var_kinds[name] != tv[0]:
-            coerced = self._coerce(tv, self.var_kinds[name])
+            target_kind = self.var_kinds[name]
+            coerced = self._coerce(tv, target_kind)
+            if target_kind == RAWSTR:
+                if coerced[1].name in self._owned_str_fresh:
+                    self._owned_fresh_del(
+                        self._owned_str_fresh, coerced[1].name
+                    )
+                self._store_rawstr(name, coerced[1])
+                return
             self.current_builder.store(coerced[1], self.variables[name])
             return
         if name not in self.variables:
             self._declare_var(name, tv[0])
+        if tv[0] == RAWSTR:
+            if tv[1].name in self._owned_str_fresh:
+                self._owned_fresh_del(self._owned_str_fresh, tv[1].name)
+            self._store_rawstr(name, tv[1])
+            return
         self.current_builder.store(tv[1], self.variables[name])
+
+    def _unpack_boxed_into_targets(self, item: Any, names: list) -> None:
+        """Check `len(item) == len(names)` and bind each indexed element
+        into its target variable (raising ValueError on mismatch and
+        TypeError on non-sized values via pyobj_len_raw)."""
+        b = self.current_builder
+        actual_n = b.call(self.pyobj_len_raw, [item])
+        self._panic_if(
+            b.icmp_signed(
+                "!=", actual_n, ir.const_(ir.IntType(64), len(names))
+            ),
+            "ValueError: unpacking mismatch",
+        )
+        for t_idx, t_name in enumerate(names):
+            if not isinstance(t_name, str):
+                continue
+            idx_obj = b.call(
+                self.create_int,
+                [ir.const_(ir.IntType(64), t_idx)],
+            )
+            part = b.call(self.pyobj_subscript, [item, idx_obj])
+            self._bind_loop_var(t_name, (OBJ, part))
+
+    def _unpack_rawstr_into_targets(self, raw_ptr: Any, names: list) -> None:
+        """Check code-point length of a rawstr against `len(names)` and
+        bind each 1-code-point slice into its target variable."""
+        b = self.current_builder
+        i64 = ir.IntType(64)
+        s_struct = b.bitcast(raw_ptr, ir.PointerType(self.rawstr_struct_type))
+        cp_len = _rawstr_load_cp(b, s_struct)
+        self._panic_if(
+            b.icmp_signed("!=", cp_len, ir.const_(i64, len(names))),
+            "ValueError: unpacking mismatch",
+        )
+        for t_idx, t_name in enumerate(names):
+            if not isinstance(t_name, str):
+                continue
+            ch_ptr = b.call(
+                self.rawstr_slice,
+                [raw_ptr, ir.const_(i64, t_idx), ir.const_(i64, t_idx + 1)],
+            )
+            existing = self.var_kinds.get(t_name)
+            if existing == RAWSTR:
+                self._declare_var(t_name, RAWSTR)
+                self._store_rawstr(t_name, ch_ptr)
+            else:
+                boxed = self._box((RAWSTR, ch_ptr))
+                b.call(self.rawstr_free, [ch_ptr])
+                self._bind_loop_var(t_name, (OBJ, boxed))
 
     def _capture_dict_shape(self, src_obj: Any) -> Tuple[Any, Any, Any]:
         """Shape of a dynamic iterable for _watch_dict_shape. The key
@@ -16068,10 +16225,33 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self, target_node: Any, recv_node: Any, mode: str, body_stmts: list
     ) -> Tuple[str, Any]:
         recv_tv = self._convert_node(recv_node)
-        if recv_tv[0] in RAWDICT_KINDS:
+        kind = recv_tv[0]
+        if kind in RAWDICT_KINDS:
             return self._convert_rawdict_for_loop(
                 target_node, recv_tv, mode, body_stmts
             )
+        if kind in (I64, F64, I1):
+            cls = self._class_of_node(recv_node)
+            if kind == I64 and cls is not None:
+                raise AttributeError(f"'{cls}' object has no attribute '{mode}'")
+            raise AttributeError(
+                f"'{_SCALAR_NAMES[kind]}' object has no attribute '{mode}'"
+            )
+        if kind == RAWSTR or kind == RAWCHAR_VIEW:
+            raise AttributeError(f"'str' object has no attribute '{mode}'")
+        if kind == BUF:
+            raise AttributeError(f"'strbuf' object has no attribute '{mode}'")
+        if kind in RAWLIST_KINDS:
+            raise AttributeError(f"'list' object has no attribute '{mode}'")
+        if kind == JSON:
+            raise AttributeError(f"'Json' object has no attribute '{mode}'")
+        if _is_inst(kind):
+            cls = _kind_cls(kind) or self._class_of_node(recv_node) or "object"
+            raise AttributeError(f"'{cls}' object has no attribute '{mode}'")
+        if kind == OBJ and isinstance(recv_tv[1], ir.Constant):
+            raise AttributeError(f"'NoneType' object has no attribute '{mode}'")
+        if kind is not None and kind.startswith("func:"):
+            raise AttributeError(f"'function' object has no attribute '{mode}'")
         return self._convert_boxed_dict_for_loop(
             target_node, recv_tv, mode, body_stmts
         )
@@ -16088,10 +16268,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
     def _run_dict_loop_body(self, body_stmts, incr_block, end_block):
         self.loop_break_blocks.append(end_block)
         self.loop_continue_blocks.append(incr_block)
-        for stmt in body_stmts:
-            self._convert_statement(stmt)
-            if self.current_builder.block.is_terminated:
-                break
+        if not self.current_builder.block.is_terminated:
+            for stmt in body_stmts:
+                self._convert_statement(stmt)
+                if self.current_builder.block.is_terminated:
+                    break
         if not self.current_builder.block.is_terminated:
             self.current_builder.branch(incr_block)
         self.loop_break_blocks.pop()
@@ -16137,7 +16318,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             if str_keys
             else b.icmp_signed("!=", filled0, count0)
         )
-        k_name, v_name = _dict_loop_names(target_node, mode)
+        t_shape, t_first, t_second = _dict_loop_names(target_node, mode)
 
         cond_block, check_block, body_block, incr_block, end_block = (
             self._dict_loop_blocks()
@@ -16179,19 +16360,82 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             b.cbranch(b.icmp_signed("==", found_at, index), body_block, incr_block)
 
         b.position_at_end(body_block)
-        if k_name is not None:
-            if str_keys:
-                # stored key is the rawstr pointer itself (i8*)
-                self._bind_strdict_loop_slot(
-                    k_name,
-                    b.inttoptr(key_bits, ir.PointerType(ir.IntType(8))),
-                    "key",
+        if t_shape == "kv":
+            if t_first is not None:
+                if str_keys:
+                    # stored key is the rawstr pointer itself (i8*)
+                    self._bind_strdict_loop_slot(
+                        t_first,
+                        b.inttoptr(key_bits, ir.PointerType(ir.IntType(8))),
+                        "key",
+                    )
+                else:
+                    self._bind_loop_var(t_first, (I64, key_bits))
+            if t_second is not None:
+                val_bits = b.load(b.gep(vals0, [index]))
+                self._bind_rawdict_loop_value(
+                    t_second, RAWDICT_KINDS[kind], val_bits
                 )
+        elif t_shape == "pair":
+            value_kind = RAWDICT_KINDS[kind]
+            if value_kind == JSON:
+                raise NotImplementedError(
+                    "cannot box a json value into an items() pair"
+                )
+            if str_keys:
+                key_box = self._box((
+                    RAWSTR,
+                    b.inttoptr(key_bits, ir.PointerType(ir.IntType(8))),
+                ))
             else:
-                self._bind_loop_var(k_name, (I64, key_bits))
-        if v_name is not None:
+                key_box = self._box((I64, key_bits))
             val_bits = b.load(b.gep(vals0, [index]))
-            self._bind_rawdict_loop_value(v_name, RAWDICT_KINDS[kind], val_bits)
+            if value_kind == F64:
+                val_box = self._box(
+                    (F64, b.bitcast(val_bits, ir.DoubleType()))
+                )
+            elif value_kind == RAWSTR:
+                val_box = self._box((
+                    RAWSTR,
+                    b.inttoptr(val_bits, ir.PointerType(ir.IntType(8))),
+                ))
+            else:
+                val_box = self._box((I64, val_bits))
+            pair_obj = b.call(self.create_tuple, [])
+            b.call(self.list_append, [pair_obj, key_box])
+            b.call(self.list_append, [pair_obj, val_box])
+            self._bind_loop_var(t_first, (OBJ, pair_obj))
+        elif t_shape == "unpack_mismatch":
+            msg = self._create_global_string_with_builder(
+                "ValueError: unpacking mismatch", b
+            )
+            self._emit_panic(b, msg)
+        else:
+            # t_shape == "unpack" (keys/values with a tuple target)
+            if mode == "keys":
+                if str_keys:
+                    self._unpack_rawstr_into_targets(
+                        b.inttoptr(key_bits, ir.PointerType(ir.IntType(8))),
+                        t_first,
+                    )
+                else:
+                    msg = self._create_global_string_with_builder(
+                        "TypeError: cannot unpack non-iterable", b
+                    )
+                    self._emit_panic(b, msg)
+            else:
+                value_kind = RAWDICT_KINDS[kind]
+                if value_kind == RAWSTR:
+                    val_bits = b.load(b.gep(vals0, [index]))
+                    self._unpack_rawstr_into_targets(
+                        b.inttoptr(val_bits, ir.PointerType(ir.IntType(8))),
+                        t_first,
+                    )
+                else:
+                    msg = self._create_global_string_with_builder(
+                        "TypeError: cannot unpack non-iterable", b
+                    )
+                    self._emit_panic(b, msg)
         self._run_dict_loop_body(body_stmts, incr_block, end_block)
 
         b.position_at_end(incr_block)
@@ -16265,6 +16509,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             ir.PointerType(self.pyobj.pyobj_type), None
         )
         obj = self._box(recv_tv)
+        self._require_tag(b, obj, 1 << 5, mode)
         data = b.load(b.gep(obj, [zero32, one32]))
         struct_ptr = b.bitcast(
             data, ir.PointerType(self.dict_struct_type)
@@ -16276,7 +16521,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         entries0 = b.load(
             b.gep(struct_ptr, [zero32, ir.const_(ir.IntType(32), 4)])
         )
-        k_name, v_name = _dict_loop_names(target_node, mode)
+        t_shape, t_first, t_second = _dict_loop_names(target_node, mode)
 
         cond_block, check_block, body_block, incr_block, end_block = (
             self._dict_loop_blocks()
@@ -16319,11 +16564,30 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         )
 
         b.position_at_end(body_block)
-        if k_name is not None:
-            self._bind_loop_var(k_name, (OBJ, key_obj))
-        if v_name is not None:
+        if t_shape == "kv":
+            if t_first is not None:
+                self._bind_loop_var(t_first, (OBJ, key_obj))
+            if t_second is not None:
+                val_obj = b.load(b.gep(entry_ptr, [zero32, one32]))
+                self._bind_loop_var(t_second, (OBJ, val_obj))
+        elif t_shape == "pair":
             val_obj = b.load(b.gep(entry_ptr, [zero32, one32]))
-            self._bind_loop_var(v_name, (OBJ, val_obj))
+            pair_obj = b.call(self.create_tuple, [])
+            b.call(self.list_append, [pair_obj, key_obj])
+            b.call(self.list_append, [pair_obj, val_obj])
+            self._bind_loop_var(t_first, (OBJ, pair_obj))
+        elif t_shape == "unpack_mismatch":
+            msg = self._create_global_string_with_builder(
+                "ValueError: unpacking mismatch", b
+            )
+            self._emit_panic(b, msg)
+        else:
+            # t_shape == "unpack" (keys/values with a tuple target)
+            if mode == "keys":
+                self._unpack_boxed_into_targets(key_obj, t_first)
+            else:
+                val_obj = b.load(b.gep(entry_ptr, [zero32, one32]))
+                self._unpack_boxed_into_targets(val_obj, t_first)
         self._run_dict_loop_body(body_stmts, incr_block, end_block)
 
         b.position_at_end(incr_block)

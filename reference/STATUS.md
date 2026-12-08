@@ -13,10 +13,10 @@
 > 全部已推 `nightly main`。
 > **仍开着的线索（按价值排序，都已有探针复现）**：
 > ① **优先级 A·typed 平面根因审计清单（2026-12-08 全部 CPython 实测复现）**：
->   余项：`for pair in d.items():` 与解包校验（`wave3-loops` 运行中），以及
->   第四波双实现语料项 `(-1.0) ** 0.5`（`nbody`/`spectral`）、常量左移溢出与
->   剩余求值顺序项。（`_to_i1_cond` 容器/实例与 NaN、多类型 `isinstance`、
->   `s -= "b"`/`s *= n`、`if_expr`、boxed `int(INT64_MAX)` 已根治）
+>   余项（第四波待推进）：双实现语料项 `(-1.0) ** 0.5`（`nbody`/`spectral`）、
+>   常量左移溢出与剩余求值顺序项（`[f()] * count`、`a in b`、`subscript_assign`、
+>   `{k(): v()}`、`setdefault`、kwargs 顺序、`for` 复用到不同类型槽）。
+>   （第一至三波全部高危静默错答、崩溃与解包校验已根治并加不变量守卫）
 > ② **Rust 神谕**：定值检查只拒绝不镜像；转换器缺 chained_compare 降级（响亮
 >   bail）；`method base type` 等 bail。（`rty == "none"` 非法 `ret i64` 与
 >   返回/装箱 ABI 错位已根治）
@@ -1752,6 +1752,18 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **字典循环守卫、`for pair in d.items():` 二元组与 `for`/推导式元组解包
+  长度校验（2026-12-08，夜间第 3 轮续；优先级 A 根治，双实现同提交）**：
+  ①字典循环头对定义了自有 `keys`/`values`/`items` 方法的用户类绕过字典快路
+  （修 `c.keys()` 段错误）、拒 kwargs 与多参（`d.keys(123)`）、编译期拒非字典
+  静态种类、动态接收者入口补 `pyobj_require_tag`、直接 `for k in mk():` 裸字典
+  不再二次求值；②`for pair in d.items():` 构造 tag-9 二元组（不再丢值），
+  字典/`range`/`rawlist`/`rawstr` 错位元组解包在循环体内响亮 panic（空迭代保持
+  no-op）；③通用 `for` 与推导式元组解包在下标前补 `pyobj_len_raw != len(targets)`
+  → `"ValueError: unpacking mismatch"`，并同步镜像到 Rust 神谕
+  （`conv_dyn_for`/`eval_list_comp`），`selfhost/comp_unpack.si` 与全部 36 语料
+  保持 **36/36 逐字节一致**。新增 110 项 `tests/test_wave3_loops.py`（含真 ASan
+  零报告），探针电池 445×6 零发现。
 - [x] **转换器 5 处高危静默错答与崩溃根治（2026-12-08，夜间第 3 轮续；优先级 A
   根治，36/36 语料 `.ll` 逐字节不变）**：①`_convert_obj_number` 对 boxed `int()`
   按 `tag == 1` 分支（消除 `int(id_dyn(INT64_MAX))` 误报 OverflowError）；

@@ -5462,6 +5462,14 @@ fn conv_dyn_for(b: &mut FnB, st: &Val, loops: &mut Vec<String>) {
         }
     }
     if is_unpack {
+        let actual_n = b.nx();
+        b.line(format!(
+            "  %\"{}\" = call i64 @\"pyobj_len_raw\"({{i32, i8*}}* %\"{}\")",
+            actual_n, val));
+        let ne = b.nx();
+        b.line(format!(
+            "  %\"{}\" = icmp ne i64 %\"{}\", {}", ne, actual_n, targets.len()));
+        b.overflow_check(&format!("%\"{}\"", ne), "ValueError: unpacking mismatch");
         for (t_idx, tname) in targets.iter().enumerate() {
             let idx_obj = b.nx();
             b.line(format!(
@@ -5471,6 +5479,13 @@ fn conv_dyn_for(b: &mut FnB, st: &Val, loops: &mut Vec<String>) {
                 "  %\"{}\" = call {{i32, i8*}}* @\"pyobj_subscript\"({{i32, i8*}}* %\"{}\", {{i32, i8*}}* %\"{}\")",
                 part, val, idx_obj));
             if !is_py(tname) {
+                if is_local_i(tname) || is_local_s(tname) || is_local_f(tname)
+                    || is_local_b(tname) || fn_ty_of(tname).is_some()
+                    || global_ty_of(tname).is_some()
+                    || is_declared(tname)
+                {
+                    bail(&format!("for unpack target {} is typed", tname));
+                }
                 reg_py(tname);
             }
             b.silent();
@@ -9190,7 +9205,7 @@ fn eval_list_comp(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                 el, keys, key));
             format!("%\"{}\"", el)
         };
-        if targets.len() == 1 {
+        if target.head() == "name" {
             let tname = &targets[0];
             if !is_py(tname) {
                 reg_py(tname);
@@ -9199,6 +9214,14 @@ fn eval_list_comp(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
             b.line(format!(
                 "  store {{i32, i8*}}* {}, {{i32, i8*}}** {}", elem, py_slot(tname)));
         } else {
+            let actual_n = b.nx();
+            b.line(format!(
+                "  %\"{}\" = call i64 @\"pyobj_len_raw\"({{i32, i8*}}* {})",
+                actual_n, elem));
+            let ne = b.nx();
+            b.line(format!(
+                "  %\"{}\" = icmp ne i64 %\"{}\", {}", ne, actual_n, targets.len()));
+            b.overflow_check(&format!("%\"{}\"", ne), "ValueError: unpacking mismatch");
             for (t_idx, tname) in targets.iter().enumerate() {
                 let idx_obj = b.nx();
                 b.line(format!(

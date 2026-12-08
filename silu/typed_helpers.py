@@ -101,21 +101,25 @@ __all__ = [
 
 
 
-def _dict_loop_names(target_node: Any, mode: str) -> Tuple[Any, Any]:
-    """(key_name, value_name) for the loop target; None where the
-    mode does not bind that side."""
+def _dict_loop_names(target_node: Any, mode: str) -> Tuple[Any, Any, Any]:
+    """Classify a dict for-loop target for `mode` ('keys'/'values'/'items'):
+    - ("kv", key_name_or_None, val_name_or_None) for single-name keys/values
+      or 2-name items unpacking;
+    - ("pair", pair_name, None) for `for pair in d.items():`;
+    - ("unpack_mismatch", None, None) for `items()` with tuple len != 2;
+    - ("unpack", target_names, None) for `keys()`/`values()` with a tuple
+      target."""
     if (
         isinstance(target_node, (list, tuple))
         and len(target_node) >= 2
         and target_node[0] == "tuple_unpack"
-        and len(target_node[1]) == 2
     ):
-        k_name, v_name = target_node[1]
-        if mode == "keys":
-            return k_name, None
-        if mode == "values":
-            return None, v_name
-        return k_name, v_name
+        names = target_node[1]
+        if mode == "items":
+            if len(names) == 2:
+                return "kv", names[0], names[1]
+            return "unpack_mismatch", None, None
+        return "unpack", names, None
     if (
         isinstance(target_node, (list, tuple))
         and len(target_node) >= 2
@@ -125,10 +129,12 @@ def _dict_loop_names(target_node: Any, mode: str) -> Tuple[Any, Any]:
     elif isinstance(target_node, str):
         name = target_node
     else:
-        return None, None
+        raise ValueError("unsupported for-loop target")
+    if mode == "items":
+        return "pair", name, None
     if mode == "values":
-        return None, name
-    return name, None
+        return "kv", None, name
+    return "kv", name, None
 
 
 def _target_mentions(target: Any, name: str) -> bool:
