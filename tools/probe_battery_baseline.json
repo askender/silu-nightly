@@ -908,10 +908,6 @@
       "verdict": "REJECT",
       "why": "loud: M4 error line 3 : expected ']', got 'for'"
     },
-    "list/concat_repeat_extend/rust": {
-      "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: expr_i64 type"
-    },
     "list/matrix_typed_int_float_str/ir2c": {
       "verdict": "REJECT",
       "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported slice on list:int"
@@ -2053,12 +2049,6 @@
     "call/dynamic_none_receiver/parity": {
       "why": "same shape as call/str_method_on_dynamic_list/parity (str.upper on a None box through a parameter)"
     },
-    "call/join_non_str_items/parity": {
-      "why": "same shape as call/valid_forms_near_the_boundary/parity; both stop with TypeError: must be str, not int"
-    },
-    "call/join_none_item/parity": {
-      "why": "same shape as call/valid_forms_near_the_boundary/parity; both stop with TypeError: must be str, not NoneType"
-    },
     "call/str_method_on_dynamic_dict/parity": {
       "why": "same shape as call/str_method_on_dynamic_list/parity (str.lower on a dict box)"
     },
@@ -2182,7 +2172,7 @@
       "why": "a ** b overflowing: the C backend says 'integer exponentiation overflow', the .ll planes 'integer overflow in mul'"
     },
     "pin/panic/typed_list_index_miss_panics/panicmsg": {
-      "why": "WRONG on rs: the list.index miss panics 'substring not found' (str family, see the parity entry); the C backend names the value as CPython 3.12 does ('9 is not in list'), the .ll planes 'list.index(x): x not in list' (a fixed text)"
+      "why": "the C backend names the value as CPython 3.12 does ('9 is not in list'), while the .ll planes (pybuild, siluc, siluc1, and silu-conv) emit the fixed text 'list.index(x): x not in list'"
     }
   },
   "note": "Known, accepted non-MATCH cells of tools/probe_battery.py, one entry per (probe/plane) with the reason it is accepted. Two sections hold the checks that compare the planes of one probe with each other: `parity` the probes whose .ll the two converters (siluc1, silu-conv) emit differently, `panicmsg` the probes whose run-time failure the compiled planes describe differently. A gate run is clean when every cell is MATCH, is allowed by its probe's kind, or is listed here with the same verdict, and every parity or panicmsg divergence is listed with its reason - the lists may only shrink. Edit with --update-baseline, then annotate every entry that lost its reason."

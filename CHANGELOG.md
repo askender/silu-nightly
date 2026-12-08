@@ -5,6 +5,49 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Fixed comprehension target scope leakage across both implementations
+(`silu/typed_codegen.py` + `reference/rust/src/bin/silu-conv.rs`),
+eliminated double evaluation of `Json` container literals and missing
+lazy tagged-runtime initialization, and hardened the Rust oracle across
+B1–B10 + a 1,663-program combinatorial matrix (keeping all 36 corpus
+`.ll` files byte-identical across Python, self-hosted `siluc1`, and Rust
+`silu-conv` while shrinking `tools/probe_battery_baseline.json` by 3
+entries and cutting parity divergences from 37 to 35):
+- **Dual-impl comprehension target scoping** (`silu/typed_codegen.py`,
+  `reference/rust/src/bin/silu-conv.rs`): retire comprehension-only
+  target names on exit so post-comprehension reads fail at compile time
+  with `NameError` / `unknown name` (module/function scope, nested/tuple
+  targets, `dict_comp`/`set_comp`), while later real bindings reuse the
+  existing slot without duplicate symbols (and retired module targets
+  receiving their first scalar annotation box cleanly into the slot).
+- **Single evaluation for `Json` container literals & lazy tagged
+  runtime** (`silu/typed_codegen.py`, `silu/typed_call.py`): add
+  `_eval_to_kind` / `_build_json_container` / `_is_container_literal`
+  across all 12 eager `_convert_node_to_kind` sites (8 `json_*` builtins
+  plus container construction loops) plus direct `Json` assignment and
+  statically typed `list[Json]`/`dict[str, Json]` subscript stores; call
+  `_ensure_tagged_runtime()` on first `JSON` coercion or container build
+  so `json_*` builtins work without a `Json` annotation.
+- **Rust oracle IR validity & semantic hardening (B1–B10 + matrix
+  sweep)** (`reference/rust/src/bin/silu-conv.rs`): mirror `siluc1`
+  byte-for-byte on function-local dynamic `for`-target scalar promotion +
+  `pyobj` aug-assign (`list/concat_repeat_extend/rust` REJECT -> MATCH),
+  scoped `emit_slice_view` / local `dict[int, int]` stores, single-eval
+  `str.join` (closing 2 `join` parity divergences), scoped `enumerate`
+  counters + `list[str]` elements, same-kind re-annotations, container
+  alias boxing, `dict[str, float]`/`dict[str, int]` coercions, and valid
+  function-local class-pattern captures; bail loudly (exit 3) on invalid
+  class patterns/guards, bare slice keys on dicts, non-`Json`/mismatched
+  typed-dict stores, kind-changing re-annotations, typed loop-target
+  collisions, statically-known non-int keys on dynamic sequences, and
+  matrix-discovered crash shapes (matrix: `INVALID 44 -> 0`, `CRASH 16 -> 0`).
+- Added 130 tests (with real ASan) in `tests/test_wave5_comp_scope.py`
+  and 92 tests (including zero-exclusion `llvmlite.binding` IR
+  verification over all 445 probe-battery programs) in
+  `tests/test_rust_oracle_ir_validity.py`. Removed 3 stale entries and
+  updated the `typed_list_index_miss_panics` note in
+  `tools/probe_battery_baseline.json`.
+
 Hardened typed-slot bindings, runtime list/instance unboxers, and
 module-level re-annotations in `silu/typed_codegen.py` and
 `silu/typed_call.py` (regenerating `reference/rust/const_prefix.ll` to

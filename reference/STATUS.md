@@ -4,27 +4,23 @@
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
 > **换客户端第一站 = §四 顶部（2026-12-09，夜间第 5 轮推进中）**：
-> 已全部推 `nightly main`（19 笔连续代码提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> 已全部推 `nightly main`（20 笔连续代码提交 `4af99fe..HEAD`；`ir` 37/37×2、
 > `ll` 36/36×2、前缀快照 `const_prefix.ll` 509,519 B / `tagged_prefix.ll` 8,881 B、探针电池
-> 445×6=2,670 格零发现，37 `parity` / 7 `panicmsg` 基线）：
+> 445×6=2,670 格零发现，35 `parity` / 7 `panicmsg` 基线）：
 > - 第 1–4 波（18 笔，`4af99fe..7aab417`）已全部推 `nightly main` 且 CI 绿。
-> - 第 5 波已落地（本提交）：`wave5-typed-slots`（类型化容器/实例槽绑定、`pylist_to_rawlist*`/
->   `pyobj_unwrap_instance` 标签校验、模块级跨种类再注解编译期 `TypeError`、`const_prefix.ll`
->   重生成至 509,519 B，36 语料用户函数 0 字节变化，新增 184 项测试）。
+> - 第 5 波已落地（2 笔，`483100a..HEAD`）：①`wave5-typed-slots`（`483100a`：类型化容器/实例槽
+>   与列表/实例解箱器标签校验、模块级跨种类再注解、`const_prefix.ll` 509,519 B）；
+>   ②`wave5-comp-scope` + `wave5-rust-oracle` 双实现同提交（本提交：双侧推导式目标退役、Json
+>   容器字面量 `_eval_to_kind` 单次求值 + 惰性 tagged 运行时、Rust 神谕 B1–B10 与 1,663 矩阵
+>   `INVALID 44→0`/`CRASH 16→0`、基线减 3 条 `parity 37→35`、新增 130+92 项测试）。
 >
-> **夜间第 5 轮其余在途工作树（4 棵运行中 + `wave5-comp-scope` 已复核待与 Rust 同提交）**：
-> 1. `/Users/askender/aix1/silu-wt/wave5-rust-oracle`（仅 `silu-conv.rs` + 新
->    `tests/test_rust_oracle_ir_validity.py` + 基线陈旧注记/条目）：Rust 神谕 B1–B10 坏 IR /
->    静默错答族 + "`silu-conv` 接受 ⇒ `.ll` 必过 verifier"门禁。
-> 2. `/Users/askender/aix1/silu-wt/wave5-comp-scope`（已复核全绿，130 新测试 + 1,087 通过）：
->    推导式独有目标退役 + Json 容器字面量 `_eval_to_kind` 单次求值 + 惰性 tagged 运行时。
->    **与 1 同一提交落地**（推导式作用域双实现；rebase 到 `wave5-typed-slots` 时保留退役槽的标量注解装箱）。
-> 3. `/Users/askender/aix1/silu-wt/wave5-ir2c-kinds`（仅 `selfhost/ir2c.si` + 新测试）：
+> **夜间第 5 轮其余在途工作树（3 棵运行中）**：
+> 1. `/Users/askender/aix1/silu-wt/wave5-ir2c-kinds`（仅 `selfhost/ir2c.si` + 新测试）：
 >    ir2c 静默种类强转 + `obj` 下标索引校验 + 形参持 `None` 成员检测崩。
-> 4. `/Users/askender/aix1/silu-wt/wave5-none-literal`（`typed_codegen.py`/`typed_expr.py`/
+> 2. `/Users/askender/aix1/silu-wt/wave5-none-literal`（`typed_codegen.py`/`typed_expr.py`/
 >    `pyobj_runtime.py` + 新测试）：`None` 字面量操作数编译期拒绝（按约定删 `add_none`/`iterate_none`
->    strict xfail 钉）+ 动态 list/tuple/str 非整数键编译期与运行期标签校验。
-> 5. `/Users/askender/aix1/silu-wt/wave5-wasm-kinds`（仅 `selfhost/wasm_backend.si` + wasm 示例）：
+>    strict xfail 钉）+ 动态 list/tuple/str 非整数键编译期与运行期标签校验（合入时重生成前缀快照）。
+> 3. `/Users/askender/aix1/silu-wt/wave5-wasm-kinds`（仅 `selfhost/wasm_backend.si` + wasm 示例）：
 >    wasm 注解列表槽 `for` 复用打旧列表 + 浮点列表吞 int（唯一跑 `tools/wasm_gates.sh` 的树）。
 >
 > **主会话审计结论（2026-12-09，脚本在 `/tmp/main_sweep/`：`sweep.py` 目标名碰撞 1,170 程序、
@@ -1766,6 +1762,27 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **双实现推导式作用域收口 + Json 字面量单次求值/惰性 tagged 运行时 +
+  Rust 神谕 B1–B10 IR 合法性加固（2026-12-09，夜间第 5 轮双实现同提交，
+  36/36 语料 `.ll` 三转换器逐字节一致，探针电池基线 -3 条、`parity 37→35`）**：
+  ①**双侧推导式目标退役**（`typed_codegen.py` + `silu-conv.rs`）：退出推导式后
+  退役仅属推导式的目标名，后续读报 `NameError`/`unknown name`，后续真实绑定
+  复用原槽不生重名全局（退役模块槽首次标量注解经 `_conv_assign` 装箱）；
+  ②**Json 容器字面量单次求值 + 惰性 tagged 运行时**（`typed_codegen.py` +
+  `typed_call.py`）：新增 `_eval_to_kind`/`_build_json_container` 替换 12 处
+  双求值点，`_coerce(..., JSON)` 与 `_build_json_container` 入口补
+  `_ensure_tagged_runtime()` 消除 `AttributeError`；
+  ③**Rust 神谕 B1–B10 与 1,663 程序组合矩阵**（`silu-conv.rs`，矩阵
+  `INVALID 44→0`、`CRASH 16→0`、`ok 374→415`）：逐字节镜像动态 `for` 标量升箱
+  与 `pyobj` 增强赋值（`list/concat_repeat_extend/rust` 升 `MATCH`）、局部
+  `emit_slice_view`/局部 `dict[int,int]`、单次求值 `str.join`（消两条 `join`
+  parity 分歧）、按作用域 `enumerate`、同种类再注解、容器别名装箱及合法类模式
+  局部捕获；对非法类模式/守卫、裸切片键、异类字典/Json 存值、变种类再注解、
+  类型化循环目标碰撞、动态序列静态非 int 键与矩阵崩溃形状一律响亮 exit 3。
+  新增 `tests/test_wave5_comp_scope.py`（130 项含真 ASan）与
+  `tests/test_rust_oracle_ir_validity.py`（92 项含全电池 445 探针零豁免
+  `llvmlite.binding` verify 守卫）；`probe_battery_baseline.json` 删 3 条陈旧
+  基线并更新 `typed_list_index_miss_panics` 注记。
 - [x] **类型化槽位绑定、容器/实例解箱与模块级跨种类再注解加固（2026-12-09，
   夜间第 5 轮 `wave5-typed-slots`；优先级 A 根治，36 语料用户函数 0 字节变化，
   `const_prefix.ll` `506,376 -> 509,519 B`）**：①`pylist_to_rawlist` /

@@ -376,6 +376,89 @@ fn dct_slot(n: &str) -> String {
     } else { format!("@\"{}\"", n) }
 }
 
+/// The typed container KIND of an expression: a list or dict NAME, or a
+/// list / dict field of a typed instance. None for everything else (a
+/// str, an instance, Json, a call).
+enum ContKind { List(String), Dict(String, String) }
+
+fn container_kind(rhs: &Val) -> Option<ContKind> {
+    if rhs.head() == "name" {
+        let bn = rhs.get(1).str_of();
+        let local = has_fn_slot(&bn);
+        if FN_L.with(|t| t.borrow().iter().any(|(k, _)| k == &bn))
+            || (!local && LST_SLOTS.with(|t| t.borrow().iter().any(|f| f == &bn))) {
+            return Some(ContKind::List(lst_elem_ty(&bn)));
+        }
+        if FN_D.with(|t| t.borrow().iter().any(|k| k == &bn))
+            || (!local && DCT_SLOTS.with(|t| t.borrow().iter().any(|f| f == &bn))) {
+            return Some(ContKind::Dict(dct_key_ty(&bn), dct_val_ty(&bn)));
+        }
+        return None;
+    }
+    if rhs.head() == "attribute" && rhs.get(1).head() == "name" {
+        let cls = fn_ty_of(&rhs.get(1).get(1).str_of())?;
+        let fld = rhs.get(2).str_of();
+        let fty = class_fields(&cls)?
+            .into_iter().find(|(f, _)| f == &fld).map(|(_, t)| t)?;
+        if let Some(el) = fty.strip_prefix("list:") {
+            return Some(ContKind::List(
+                if el == "Json" { "json".to_string() } else { el.to_string() }));
+        }
+        if let Some(kv) = fty.strip_prefix("dict:") {
+            let mut parts = kv.splitn(2, ':');
+            return Some(ContKind::Dict(parts.next().unwrap_or("").to_string(),
+                                       parts.next().unwrap_or("").to_string()));
+        }
+    }
+    None
+}
+
+/// A typed container VALUE bound to a plain name boxes into a pyobj, the
+/// Python plane's `_box`: a list through rawlist_to_pylist_f64 /
+/// rawlist_to_pylist (each takes the raw length first), a dict through
+/// rawdict_to_pydict_{ii,if,si,sf,ss}. `rhs` is the expression, `r` its
+/// evaluated i8* reference. A list[str] is not boxed (the caller binds
+/// it as a raw list[str] alias - the Python plane keeps RAWLIST_S raw);
+/// a family with no boundary converter (dict[int, str], a Json-valued
+/// dict, a list of instances) is refused, as the Python plane refuses
+/// it (`cannot box a rawdict_sj ...`).
+fn box_container_expr(b: &mut FnB, rhs: &Val, r: &str) -> Option<String> {
+    // the length is numbered first, then the conversion (the py twin
+    // numbers the converter's arguments in order)
+    match container_kind(rhs)? {
+        ContKind::List(a) => {
+            let conv = match a.as_str() {
+                "float" => "rawlist_to_pylist_f64",
+                "int" => "rawlist_to_pylist",
+                _ => bail(&format!(
+                    "cannot box a list[{}] into a dynamic value", a)),
+            };
+            let ln = b.nx();
+            b.line(format!(
+                "  %\"{}\" = call i64 @\"rawlist_len\"(i8* {})", ln, r));
+            let c = b.nx();
+            b.line(format!(
+                "  %\"{}\" = call {{i32, i8*}}* @\"{}\"(i8* {}, i64 %\"{}\")",
+                c, conv, r, ln));
+            Some(format!("%\"{}\"", c))
+        }
+        ContKind::Dict(kt, vty) => {
+            let tag = match (kt.as_str(), vty.as_str()) {
+                ("int", "int") => "ii", ("int", "float") => "if",
+                ("str", "int") => "si", ("str", "float") => "sf",
+                ("str", "str") => "ss",
+                _ => bail(&format!(
+                    "cannot box a dict[{}, {}] into a dynamic value", kt, vty)),
+            };
+            let c = b.nx();
+            b.line(format!(
+                "  %\"{}\" = call {{i32, i8*}}* @\"rawdict_to_pydict_{}\"(i8* {})",
+                c, tag, r));
+            Some(format!("%\"{}\"", c))
+        }
+    }
+}
+
 // name resolution: function locals shadow module globals
 fn is_local_f(n: &str) -> bool {
     FN_F.with(|f| f.borrow().iter().any(|x| x == n))
@@ -1171,16 +1254,21 @@ fn conv_aug_assign(b: &mut FnB, st: &Val,
         let base = st.get(1).get(1);
         if base.head() != "name" { bail("aug subscript base"); }
         let n = base.get(1).str_of();
-        if PY_SLOTS.with(|t| t.borrow().iter().any(|f| f == &n)) {
+        if is_py(&n) {
+            check_comp_dead(&n);
             // a boxed container (the py twin's generic arm): obj, key,
             // the current value, the rhs, the op, the set. The typed
             // arms below read a raw {len, cap, items} header - through
             // a {tag, data} box that is a wild pointer (SIGSEGV on
             // `xs = [10, 20]; xs[k()] += v()`)
+            let key_node = st.get(1).get(2);
+            let seq_recv = is_py_seq(&n);
+            if seq_recv { check_seq_key_ast(&key_node, "sequence"); }
             let fs = F_SLOTS.with(|f| f.borrow().clone());
             let ov = eval_expr(b, &base, slot_ref, slot_ref, &fs);
             let obj = to_pyobj(b, ov);
-            let kv = eval_expr(b, &st.get(1).get(2), slot_ref, slot_ref, &fs);
+            let kv = eval_expr(b, &key_node, slot_ref, slot_ref, &fs);
+            if seq_recv { check_seq_key_typed(&kv, "sequence"); }
             let key = to_pyobj(b, kv);
             let cur = b.nx();
             b.line(format!(
@@ -1358,6 +1446,14 @@ fn conv_aug_assign(b: &mut FnB, st: &Val,
             return;
         }
         let elem = lst_elem_ty(&n);
+        if elem == "str" {
+            // an element of a list[str] is a rawstr pointer in i64 bits:
+            // the int arithmetic below added to the POINTER (`xs[1] += 1`
+            // stored pointer+1 and the next print ran off the string - a
+            // SEGV, where CPython raises TypeError). No list[str] aug is
+            // lowered here
+            bail("augmented assignment to an element of a list[str]");
+        }
         let fs = F_SLOTS.with(|f| f.borrow().clone());
         let l = b.nx();
         b.line(format!("  %\"{}\" = load i8*, i8** {}", l, lst_slot(&n)));
@@ -1411,7 +1507,12 @@ fn conv_aug_assign(b: &mut FnB, st: &Val,
 
     let slot = st.get(1).get(1).str_of();
     let fs = F_SLOTS.with(|f| f.borrow().clone());
-    if is_local_f(&slot) || fs.iter().any(|f| f == &slot) {
+    // a name with a slot in this function is answered by that slot only:
+    // no module registry may stand in for it (a pyobj local named like a
+    // module float took the float path below and stored into the module
+    // global: `6 1.5` came out as `5 2.5`)
+    let has_local_slot = IN_FN.with(|v| *v.borrow()) && is_fn_local(&slot);
+    if is_local_f(&slot) || (!has_local_slot && fs.iter().any(|f| f == &slot)) {
         // float aug: rhs, load target, unchecked fop, store
         let rhs_v = eval_mod(b, &rhs_e, &fs);
         let r = to_f64(b, rhs_v);
@@ -1430,12 +1531,54 @@ fn conv_aug_assign(b: &mut FnB, st: &Val,
         b.line(format!("  store double %\"{}\", double* {}", res, tgt));
         return;
     }
+    if is_py(&slot) {
+        check_comp_dead(&slot);
+        // pyobj aug (the py twin's generic arm): the target is read
+        // first, then the right-hand side, pyobj_add / _sub / _mul, the
+        // store. A pyobj name used to fall through to the int arm, which
+        // read and wrote a MODULE int global of that name - a function's
+        // parameter or local named a global that does not exist (use of
+        // undefined value '@x')
+        // Mirror silu/typed_codegen.py::_conv_aug_assign: evaluate rhs
+        // first, load the target slot, then box rhs if needed (so `[2, 3]`
+        // builds before the load, while scalar `1` boxes after the load).
+        let tgt = py_slot(&slot);
+        let rv = eval_expr(b, &rhs_e, slot_ref, slot_ref, &fs);
+        let l = b.nx();
+        b.line(format!(
+            "  %\"{}\" = load {{i32, i8*}}*, {{i32, i8*}}** {}", l, tgt));
+        let r = to_pyobj(b, rv);
+        let opfn = match op.as_str() {
+            "+=" => "pyobj_add", "-=" => "pyobj_sub",
+            "*=" => "pyobj_mul", _ => bail("aug pyobj op"),
+        };
+        let res = b.nx();
+        b.line(format!(
+            "  %\"{}\" = call {{i32, i8*}}* @\"{}\"({{i32, i8*}}* %\"{}\", {{i32, i8*}}* {})",
+            res, opfn, l, r));
+        b.silent();
+        b.line(format!(
+            "  store {{i32, i8*}}* %\"{}\", {{i32, i8*}}** {}", res, tgt));
+        return;
+    }
     let rhs = b.expr_i64_raw(&rhs_e, slot_ref);
     let which = match op.as_str() {
         "+=" => "+", "-=" => "-", _ => bail("aug op"),
     };
+    // the int slot: a function's int local, else a declared module int
+    // global. A name holding any other slot (a str / bool / list / dict
+    // / instance / buffer local, a module global of another kind) cannot
+    // take an i64 load and store - refused, not emitted
     let target = if is_local_i(&slot) { format!("%\"{}\"", slot) }
-                 else { slot_ref(&slot) };
+                 else {
+                     if has_local_slot {
+                         bail(&format!("augmented assignment to '{}' which holds a slot of another kind", slot));
+                     }
+                     match declared_global_ty(&slot).as_deref() {
+                         Some("i64") => slot_ref(&slot),
+                         _ => bail(&format!("augmented assignment to '{}': no int slot", slot)),
+                     }
+                 };
     let l = b.nx_raw();
     b.line_raw(format!("  %\"{}\" = load i64, i64* {}", l, target));
     let res = b.checked_raw(&format!("%\"{}\"", l), &rhs, which);
@@ -1609,11 +1752,202 @@ fn is_fn_local(name: &str) -> bool {
         || has_fn_slot(name)
 }
 
+// Comprehension target scope tracking (B4): a comprehension target that was
+// not live in the enclosing scope gets an IR slot for the loop, but is out of
+// scope once the comprehension ends. Any read outside an active comprehension
+// bails with `unknown name: <name>` unless a subsequent real assignment binds
+// the name (reviving the slot without emitting a duplicate IR symbol).
+thread_local! {
+    static MOD_COMP_DEAD: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static FN_COMP_DEAD: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static COMP_ACTIVE: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+fn is_comp_dead(name: &str) -> bool {
+    if COMP_ACTIVE.with(|a| a.borrow().iter().any(|x| x == name)) {
+        return false;
+    }
+    if IN_FN.with(|v| *v.borrow()) {
+        if FN_COMP_DEAD.with(|d| d.borrow().iter().any(|x| x == name)) {
+            return true;
+        }
+        if is_fn_local(name) {
+            return false;
+        }
+    }
+    MOD_COMP_DEAD.with(|d| d.borrow().iter().any(|x| x == name))
+}
+
+fn check_comp_dead(name: &str) {
+    if is_comp_dead(name) {
+        bail(&format!("unknown name: {}", name));
+    }
+}
+
+fn revive_comp_dead(name: &str) {
+    if IN_FN.with(|v| *v.borrow()) {
+        FN_COMP_DEAD.with(|d| d.borrow_mut().retain(|x| x != name));
+    } else {
+        MOD_COMP_DEAD.with(|d| d.borrow_mut().retain(|x| x != name));
+    }
+}
+
+// B10: conservative tracking of the statically-known runtime tag family of
+// dynamic (pyobj) variables, so subscripting a dynamic list / tuple / str
+// with a statically-known non-int / non-bool key (str, None, float, container)
+// fails loudly at compile time while dynamic dicts and merely-dynamic keys
+// (`def f(xs, k): return xs[k]`) keep working untouched.
+thread_local! {
+    static MOD_PY_KIND: RefCell<Vec<(String, &'static str)>> = const { RefCell::new(Vec::new()) };
+    static MOD_PY_MIXED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static FN_PY_KIND: RefCell<Vec<(String, &'static str)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn py_kind_of(name: &str) -> Option<&'static str> {
+    if IN_FN.with(|v| *v.borrow()) {
+        if let Some(k) = FN_PY_KIND.with(|m| m.borrow().iter()
+                .find(|(n, _)| n == name).map(|(_, k)| *k)) {
+            return Some(k);
+        }
+        if is_fn_local(name) {
+            return None;
+        }
+    }
+    MOD_PY_KIND.with(|m| m.borrow().iter()
+        .find(|(n, _)| n == name).map(|(_, k)| *k))
+}
+
+fn is_py_seq(name: &str) -> bool {
+    py_kind_of(name) == Some("seq")
+}
+
+fn set_py_kind(name: &str, kind: Option<&'static str>) {
+    if IN_FN.with(|v| *v.borrow()) {
+        FN_PY_KIND.with(|m| {
+            let mut v = m.borrow_mut();
+            v.retain(|(n, _)| n != name);
+            if let Some(k) = kind {
+                v.push((name.to_string(), k));
+            }
+        });
+    } else {
+        MOD_PY_KIND.with(|m| {
+            let mut v = m.borrow_mut();
+            let prev = v.iter().find(|(n, _)| n == name).map(|(_, k)| *k);
+            if prev.is_some() && prev != kind {
+                MOD_PY_MIXED.with(|mx| {
+                    let mut mv = mx.borrow_mut();
+                    if !mv.iter().any(|x| x == name) { mv.push(name.to_string()); }
+                });
+            }
+            v.retain(|(n, _)| n != name);
+            if let Some(k) = kind {
+                v.push((name.to_string(), k));
+            }
+        });
+    }
+}
+
+fn clear_py_kinds_for(stmts: &[Val]) {
+    let mut names = Vec::new();
+    for st in stmts { locals_of(st, &mut names); }
+    for n in names { set_py_kind(&n, None); }
+}
+
+fn infer_py_kind(rhs: &Val) -> Option<&'static str> {
+    match rhs.head() {
+        "list" | "tuple" | "list_comp" => Some("seq"),
+        "dict" => Some("dict"),
+        "set" => Some("set"),
+        "fstring" => Some("seq"),
+        "const" => match rhs.get(1) {
+            Val::Null => Some("none"),
+            Val::Str(_) => Some("seq"),
+            Val::Float(_) => Some("float"),
+            Val::Int(_) | Val::Bool(_) => Some("int"),
+            _ => None,
+        },
+        "name" => {
+            let src = rhs.get(1).str_of();
+            if let Some(ck) = container_kind(rhs) {
+                return match ck {
+                    ContKind::List(_) => Some("seq"),
+                    ContKind::Dict(_, _) => Some("dict"),
+                };
+            }
+            if is_local_s(&src) || (!has_fn_slot(&src)
+                && STR_SLOTS.with(|s| s.borrow().iter().any(|x| x == &src))) {
+                return Some("seq");
+            }
+            if is_py(&src) { return py_kind_of(&src); }
+            None
+        }
+        "call" => {
+            if rhs.get(1).head() == "name" {
+                let fn_ = rhs.get(1).get(1).str_of();
+                if matches!(fn_.as_str(), "list" | "tuple") { return Some("seq"); }
+                if fn_ == "dict" { return Some("dict"); }
+                if fn_ == "set" { return Some("set"); }
+            }
+            if is_str_expr(rhs) { return Some("seq"); }
+            None
+        }
+        "+" if is_str_expr(rhs) => Some("seq"),
+        _ => None,
+    }
+}
+
+fn check_seq_key_ast(key_node: &Val, what: &str) {
+    if key_node.head() == "slice" { return; }
+    match key_node.head() {
+        "const" => match key_node.get(1) {
+            Val::Str(_) => bail(&format!("{} indices must be integers, not str", what)),
+            Val::Float(_) => bail(&format!("{} indices must be integers, not float", what)),
+            Val::Null => bail(&format!("{} indices must be integers, not NoneType", what)),
+            _ => {}
+        },
+        "list" | "tuple" | "dict" | "set" | "list_comp" => {
+            bail(&format!("{} indices must be integers, not {}", what, key_node.head()));
+        }
+        "fstring" => {
+            bail(&format!("{} indices must be integers, not str", what));
+        }
+        "name" => {
+            let kn = key_node.get(1).str_of();
+            if is_py(&kn) {
+                if let Some(k @ ("seq" | "dict" | "set" | "none" | "float")) = py_kind_of(&kn) {
+                    bail(&format!("{} indices must be integers, not {}", what, k));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn check_seq_key_typed(kv: &Typed, what: &str) {
+    match kv {
+        Typed::Str(_) | Typed::PStr(_) => {
+            bail(&format!("{} indices must be integers, not str", what));
+        }
+        Typed::F64(_) => {
+            bail(&format!("{} indices must be integers, not float", what));
+        }
+        Typed::Inst(r) => {
+            if r == "null" {
+                bail(&format!("{} indices must be integers, not NoneType", what));
+            }
+            bail(&format!("{} indices must be integers, not container", what));
+        }
+        Typed::I64(_) | Typed::Bool(_) | Typed::Pyo(_) => {}
+    }
+}
+
 /// A function reads a name it assigns before any slot for it exists:
 /// the read precedes the first assignment (CPython: UnboundLocalError).
 /// Such a read used to fall through to a module global of the same name
 /// and answer with its value.
 fn check_unassigned_read(name: &str) {
+    check_comp_dead(name);
     if IN_FN.with(|v| *v.borrow())
         && FN_ASSIGNED.with(|f| f.borrow().iter().any(|x| x == name))
         && !is_fn_local(name) {
@@ -2268,18 +2602,109 @@ fn ann_needs_second_slot(name: &str, ann: &Val) -> bool {
             || FN_D.with(|f| f.borrow().iter().any(|k| k == name))))
 }
 
+fn ann_slot_kind(ann: &Val) -> Option<String> {
+    if ann.head() == "subscript" {
+        let base = ann.get(1).get(1).str_of();
+        if base == "list" {
+            let elem0 = ann.get(2).get(1).str_of();
+            let elem = if elem0 == "Json" { "json".to_string() } else { elem0 };
+            return Some(format!("list:{}", elem));
+        }
+        if base == "dict" {
+            let tp = ann.get(2);
+            let tv = tp.items().get(1).cloned().unwrap_or(Val::Null);
+            let kty = tv_valtype(&tv);
+            let vty = match &tv {
+                Val::List(vs) if vs.len() == 2 => vs[1].get(1).str_of(),
+                _ => String::new(),
+            };
+            return Some(format!("dict:{}:{}", kty, vty));
+        }
+        return None;
+    }
+    if ann.head() == "name" {
+        let t = ann.get(1).str_of();
+        if is_obj_annotation(&t) { return Some("pyobj".into()); }
+        if matches!(t.as_str(), "int" | "float" | "bool" | "str" | "strbuf" | "Json") {
+            return Some(t);
+        }
+        if is_enum(&t) { return Some("int".into()); }
+        if is_class(&t) { return Some(format!("class:{}", t)); }
+        return Some(format!("unknown:{}", t));
+    }
+    None
+}
+
+fn existing_mod_slot_kind(name: &str) -> Option<String> {
+    let gty = declared_global_ty(name)?;
+    if STR_SLOTS.with(|s| s.borrow().iter().any(|k| k == name)) { return Some("str".into()); }
+    if F_SLOTS.with(|s| s.borrow().iter().any(|k| k == name)) { return Some("float".into()); }
+    if PY_SLOTS.with(|s| s.borrow().iter().any(|k| k == name)) { return Some("pyobj".into()); }
+    if JSON_SLOTS.with(|s| s.borrow().iter().any(|k| k == name)) { return Some("Json".into()); }
+    if LST_SLOTS.with(|s| s.borrow().iter().any(|k| k == name)) {
+        return Some(format!("list:{}", lst_elem_ty(name)));
+    }
+    if DCT_SLOTS.with(|s| s.borrow().iter().any(|k| k == name)) {
+        return Some(format!("dict:{}:{}", dct_key_ty(name), dct_val_ty(name)));
+    }
+    if let Some(cls) = global_ty_of(name) {
+        return Some(format!("class:{}", cls));
+    }
+    if gty == "i64" { return Some("int".into()); }
+    if gty == "i1" { return Some("bool".into()); }
+    Some(format!("global:{}", gty))
+}
+
+fn existing_fn_slot_kind(name: &str) -> Option<String> {
+    if is_local_i(name) { return Some("int".into()); }
+    if is_local_f(name) { return Some("float".into()); }
+    if is_local_s(name) { return Some("str".into()); }
+    if is_local_b(name) { return Some("bool".into()); }
+    if is_local_buf(name) { return Some("strbuf".into()); }
+    if FN_JSON.with(|f| f.borrow().iter().any(|k| k == name)) { return Some("Json".into()); }
+    if let Some(el) = FN_L.with(|f| f.borrow().iter()
+            .find(|(k, _)| k == name).map(|(_, t)| t.clone())) {
+        return Some(format!("list:{}", el));
+    }
+    if FN_D.with(|f| f.borrow().iter().any(|k| k == name)) {
+        return Some(format!("dict:{}:{}", dct_key_ty(name), dct_val_ty(name)));
+    }
+    if let Some(cls) = fn_ty_of(name) {
+        return Some(format!("class:{}", cls));
+    }
+    if FN_PY.with(|f| f.borrow().iter().any(|k| k == name)) {
+        return Some("pyobj".into());
+    }
+    None
+}
+
 fn conv_ann_assign(b: &mut FnB, st: &Val) {
     let name = st.get(1).str_of();
     let init = st.get(2);
-    if IN_FN.with(|v| *v.borrow())
-        && (is_local_i(&name) || is_local_f(&name) || is_local_s(&name)
-            || is_local_b(&name) || fn_ty_of(&name).is_some()) {
-        let reassignment = Val::List(vec![
-            Val::Str("assign".into()), Val::Str(name), init]);
-        conv_assign(b, &reassignment);
-        return;
+    let in_fn = IN_FN.with(|v| *v.borrow());
+    let mut reusing_fn = false;
+    if in_fn {
+        if let Some(existing) = existing_fn_slot_kind(&name) {
+            let req = ann_slot_kind(&st.get(3));
+            if req.as_deref() != Some(existing.as_str()) {
+                if ann_needs_second_slot(&name, &st.get(3)) {
+                    bail("annotating a pyobj parameter or local, or a list or dict local as a scalar: a second slot this emitter has no name for");
+                }
+                bail(&format!(
+                    "re-annotating local '{}' from {} to {}",
+                    name, existing, req.unwrap_or_else(|| "?".into())));
+            }
+            if is_local_i(&name) || is_local_f(&name) || is_local_s(&name)
+                || is_local_b(&name) || fn_ty_of(&name).is_some() {
+                let reassignment = Val::List(vec![
+                    Val::Str("assign".into()), Val::Str(name), init]);
+                conv_assign(b, &reassignment);
+                return;
+            }
+            reusing_fn = true;
+        }
     }
-    if IN_FN.with(|v| *v.borrow()) && ann_needs_second_slot(&name, &st.get(3)) {
+    if in_fn && !reusing_fn && ann_needs_second_slot(&name, &st.get(3)) {
         // the name is a pyobj parameter or local, or a list / dict local
         // annotated as a scalar: from here on it is a slot of the new
         // kind - a second slot under a new name, the old value converted
@@ -2289,15 +2714,17 @@ fn conv_ann_assign(b: &mut FnB, st: &Val) {
         // rawstr_concat) - C clang rejects the module. Refused by name
         bail("annotating a pyobj parameter or local, or a list or dict local as a scalar: a second slot this emitter has no name for");
     }
-    if IN_FN.with(|v| *v.borrow()) && st.get(3).head() == "subscript"
+    if in_fn && st.get(3).head() == "subscript"
         && st.get(3).get(1).get(1).str_of() == "list" {
         // function-local list: alloca + rawlist_new + store
         let elem0 = st.get(3).get(2).get(1).str_of();
         let elem = if elem0 == "Json" { "json".to_string() } else { elem0 };
         if !is_class(&elem) && elem != "int" && elem != "str"
             && elem != "float" && elem != "json" { bail("local list elem"); }
-        FN_ALLOCAS.with(|f| f.borrow_mut().push((name.clone(), "list".into())));
-        FN_L.with(|l| l.borrow_mut().push((name.clone(), elem.clone())));
+        if !reusing_fn {
+            FN_ALLOCAS.with(|f| f.borrow_mut().push((name.clone(), "list".into())));
+            FN_L.with(|l| l.borrow_mut().push((name.clone(), elem.clone())));
+        }
         let c = if init.head() == "list" {
             if init.get(1).items().is_empty() {
                 let c = b.nx();
@@ -2336,13 +2763,15 @@ fn conv_ann_assign(b: &mut FnB, st: &Val) {
         let tp = st.get(3).get(2);
         let tv = tp.items().get(1).cloned().unwrap_or(Val::Null);
         let vty = tv_valtype(&tv);
-        FN_ALLOCAS.with(|f| f.borrow_mut().push((name.clone(), "list".into())));
-        DCT_SLOTS.with(|t| t.borrow_mut().push(name.clone()));
-        DCT_KEYS.with(|m| m.borrow_mut().push((name.clone(), vty)));
-        let va = match &tv { Val::List(vs) if vs.len() == 2 =>
-            vs[1].get(1).str_of(), _ => String::new() };
-        DCT_VALS.with(|m| m.borrow_mut().push((name.clone(), va)));
-        FN_D.with(|f| f.borrow_mut().push(name.clone()));
+        if !reusing_fn {
+            FN_ALLOCAS.with(|f| f.borrow_mut().push((name.clone(), "list".into())));
+            DCT_SLOTS.with(|t| t.borrow_mut().push(name.clone()));
+            DCT_KEYS.with(|m| m.borrow_mut().push((name.clone(), vty)));
+            let va = match &tv { Val::List(vs) if vs.len() == 2 =>
+                vs[1].get(1).str_of(), _ => String::new() };
+            DCT_VALS.with(|m| m.borrow_mut().push((name.clone(), va)));
+            FN_D.with(|f| f.borrow_mut().push(name.clone()));
+        }
         let fs = F_SLOTS.with(|f| f.borrow().clone());
         let dv = eval_mod(b, &init, &fs);
         let r = match dv {
@@ -2364,12 +2793,14 @@ fn conv_ann_assign(b: &mut FnB, st: &Val) {
         let tp = st.get(3).get(2);
         let tv = tp.items().get(1).cloned().unwrap_or(Val::Null);
         let vty = tv_valtype(&tv);
-        DCT_SLOTS.with(|t| t.borrow_mut().push(name.clone()));
-        DCT_KEYS.with(|m| m.borrow_mut().push((name.clone(), vty)));
-        let va = match &tv { Val::List(vs) if vs.len() == 2 =>
-            vs[1].get(1).str_of(), _ => String::new() };
-        DCT_VALS.with(|m| m.borrow_mut().push((name.clone(), va)));
-        FN_D.with(|f| f.borrow_mut().push(name.clone()));
+        if !reusing_fn {
+            DCT_SLOTS.with(|t| t.borrow_mut().push(name.clone()));
+            DCT_KEYS.with(|m| m.borrow_mut().push((name.clone(), vty)));
+            let va = match &tv { Val::List(vs) if vs.len() == 2 =>
+                vs[1].get(1).str_of(), _ => String::new() };
+            DCT_VALS.with(|m| m.borrow_mut().push((name.clone(), va)));
+            FN_D.with(|f| f.borrow_mut().push(name.clone()));
+        }
         let c = b.nx();
         b.line(format!("  %\"{}\" = call i8* @\"rawdict_new\"()", c));
         let fs = F_SLOTS.with(|f| f.borrow().clone());
@@ -2380,7 +2811,9 @@ fn conv_ann_assign(b: &mut FnB, st: &Val) {
                 dct_key_ty(&name) == "str", &dct_val_ty(&name),
                 true, &n_at, &n_at, &fs);
         }
-        FN_ALLOCAS.with(|f| f.borrow_mut().push((name.clone(), "list".into())));
+        if !reusing_fn {
+            FN_ALLOCAS.with(|f| f.borrow_mut().push((name.clone(), "list".into())));
+        }
         b.silent();
         b.line(format!("  store i8* %\"{}\", i8** %\"{}\"", c, name));
         return;
@@ -2394,11 +2827,15 @@ fn conv_ann_assign(b: &mut FnB, st: &Val) {
             // alloca RECORD registers after the RHS eval (the u10
             // convention: view-producing inits allocate their views
             // first, then the target slot - x2 prologue)
-            FN_SBUF.with(|y| y.borrow_mut().push(name.clone()));
+            if !reusing_fn {
+                FN_SBUF.with(|y| y.borrow_mut().push(name.clone()));
+            }
             let fs2 = F_SLOTS.with(|f| f.borrow().clone());
             let v = eval_mod(b, &init, &fs2);
             let r = to_raw(b, v);
-            FN_ALLOCAS.with(|f| f.borrow_mut().push((name.clone(), "buf".into())));
+            if !reusing_fn {
+                FN_ALLOCAS.with(|f| f.borrow_mut().push((name.clone(), "buf".into())));
+            }
             // every buf declaration closes with ONE silent before
             // the store (probe make .7 and user_main .5)
             b.silent();
@@ -2448,12 +2885,22 @@ fn conv_ann_assign(b: &mut FnB, st: &Val) {
             return;
         }
         if is_obj_annotation(&t) {
-            FN_ALLOCAS.with(|f| f.borrow_mut().push((name.clone(), "pyobj".into())));
-            FN_PY.with(|f| f.borrow_mut().push(name.clone()));
-            PY_SLOTS.with(|s| s.borrow_mut().push(name.clone()));
+            if !reusing_fn {
+                FN_ALLOCAS.with(|f| f.borrow_mut().push((name.clone(), "pyobj".into())));
+                FN_PY.with(|f| f.borrow_mut().push(name.clone()));
+                PY_SLOTS.with(|s| s.borrow_mut().push(name.clone()));
+            }
+            let k = infer_py_kind(&init).or_else(|| match t.as_str() {
+                "list" | "tuple" => Some("seq"),
+                "dict" => Some("dict"),
+                "set" => Some("set"),
+                _ => None,
+            });
             let fs = F_SLOTS.with(|f| f.borrow().clone());
             let v = eval_mod(b, &init, &fs);
             let r = to_pyobj(b, v);
+            revive_comp_dead(&name);
+            set_py_kind(&name, k);
             b.silent();
             b.line(format!(
                 "  store {{i32, i8*}}* {}, {{i32, i8*}}** %\"{}\"", r, name));
@@ -2528,6 +2975,21 @@ fn conv_ann_assign(b: &mut FnB, st: &Val) {
         }
         return;
     }
+    // Module-level re-annotation: if the global already exists, the new
+    // annotation must match its existing slot kind (otherwise bail loudly
+    // instead of emitting a duplicate global or storing the wrong type).
+    // When the kind matches, reuse the existing global declaration.
+    let reusing = if let Some(existing) = existing_mod_slot_kind(&name) {
+        let req = ann_slot_kind(&st.get(3));
+        if req.as_deref() != Some(existing.as_str()) {
+            bail(&format!(
+                "re-annotating module global '{}' from {} to {}",
+                name, existing, req.unwrap_or_else(|| "?".into())));
+        }
+        true
+    } else {
+        false
+    };
     if st.get(3).head() == "subscript"
         && st.get(3).get(1).get(1).str_of() == "dict" {
         let tp = st.get(3).get(2);
@@ -2543,9 +3005,11 @@ fn conv_ann_assign(b: &mut FnB, st: &Val) {
         if init.head() == "call" && val_ann == "Json" {
             // dict[str,Json] = json_dict(x): unwrap the tagged dict pointer
             // into the raw dict global (jsonparse_json main o)
-            DCT_SLOTS.with(|t| t.borrow_mut().push(name.clone()));
-            DCT_KEYS.with(|m| m.borrow_mut().push((name.clone(), vty)));
-            DCT_VALS.with(|m| m.borrow_mut().push((name.clone(), val_ann.clone())));
+            if !reusing {
+                DCT_SLOTS.with(|t| t.borrow_mut().push(name.clone()));
+                DCT_KEYS.with(|m| m.borrow_mut().push((name.clone(), vty)));
+                DCT_VALS.with(|m| m.borrow_mut().push((name.clone(), val_ann.clone())));
+            }
             let fs = F_SLOTS.with(|f| f.borrow().clone());
             let v = eval_mod(b, &init, &fs);
             let r = match v {
@@ -2554,18 +3018,20 @@ fn conv_ann_assign(b: &mut FnB, st: &Val) {
             };
             b.silent();
             b.line(format!("  store i8* {}, i8** @\"{}\"", r, name));
-            tail_push(format!("@\"{}\" = global i8* null", name));
+            if !reusing { tail_push(format!("@\"{}\" = global i8* null", name)); }
             return;
         }
         if init.head() != "dict" {
             bail("dict init");
         }
-        DCT_SLOTS.with(|t| t.borrow_mut().push(name.clone()));
-        DCT_KEYS.with(|m| m.borrow_mut().push(
-            (name.clone(), tv_valtype(&tv))));
-        let va2 = match &tv { Val::List(vs) if vs.len() == 2 =>
-            vs[1].get(1).str_of(), _ => String::new() };
-        DCT_VALS.with(|m| m.borrow_mut().push((name.clone(), va2)));
+        if !reusing {
+            DCT_SLOTS.with(|t| t.borrow_mut().push(name.clone()));
+            DCT_KEYS.with(|m| m.borrow_mut().push(
+                (name.clone(), tv_valtype(&tv))));
+            let va2 = match &tv { Val::List(vs) if vs.len() == 2 =>
+                vs[1].get(1).str_of(), _ => String::new() };
+            DCT_VALS.with(|m| m.borrow_mut().push((name.clone(), va2)));
+        }
         let c = b.nx();
         b.line(format!("  %\"{}\" = call i8* @\"rawdict_new\"()", c));
         // non-empty literals: per-entry value-convert -> key -> view ->
@@ -2581,7 +3047,7 @@ fn conv_ann_assign(b: &mut FnB, st: &Val) {
         }
         b.silent();
         b.line(format!("  store i8* %\"{}\", i8** @\"{}\"", c, name));
-        tail_push(format!("@\"{}\" = global i8* null", name));
+        if !reusing { tail_push(format!("@\"{}\" = global i8* null", name)); }
     } else if st.get(3).head() == "subscript"
         && st.get(3).get(1).get(1).str_of() == "list" {
         let elem0 = st.get(3).get(2).get(1).str_of();
@@ -2590,8 +3056,10 @@ fn conv_ann_assign(b: &mut FnB, st: &Val) {
             && !is_class(&elem) && !is_enum(&elem) {
             bail("list elem type");
         }
-        LST_SLOTS.with(|t| t.borrow_mut().push(name.clone()));
-        LST_ELEM.with(|m| m.borrow_mut().push((name.clone(), elem.clone())));
+        if !reusing {
+            LST_SLOTS.with(|t| t.borrow_mut().push(name.clone()));
+            LST_ELEM.with(|m| m.borrow_mut().push((name.clone(), elem.clone())));
+        }
         if init.head() == "list" {
             // [] literal, [v] * n fill loop, or non-empty literal
             let elems = init.items().get(1).cloned().unwrap_or(Val::Null);
@@ -2671,14 +3139,16 @@ fn conv_ann_assign(b: &mut FnB, st: &Val) {
                 b.silent();
                 b.line(format!("  store i8* {}, i8** @\"{}\"", r, name));
             }
-        tail_push(format!("@\"{}\" = global i8* null", name));
+        if !reusing { tail_push(format!("@\"{}\" = global i8* null", name)); }
     } else {
         let anno = st.get(3).get(1).str_of();
         if anno == "Json" {
             // Json module binding: i8* global holding the tagged block
             // pointer (jsonparse_json main data evidence)
-            JSON_SLOTS.with(|sl| sl.borrow_mut().push(name.clone()));
-            tail_push(format!("@\"{}\" = global i8* null", name));
+            if !reusing {
+                JSON_SLOTS.with(|sl| sl.borrow_mut().push(name.clone()));
+                tail_push(format!("@\"{}\" = global i8* null", name));
+            }
             let fs = F_SLOTS.with(|f| f.borrow().clone());
             let v = eval_mod(b, &init, &fs);
             let r = match v {
@@ -2690,7 +3160,7 @@ fn conv_ann_assign(b: &mut FnB, st: &Val) {
             return;
         }
         if anno == "str" {
-            STR_SLOTS.with(|sl| sl.borrow_mut().push(name.clone()));
+            if !reusing { STR_SLOTS.with(|sl| sl.borrow_mut().push(name.clone())); }
             // the literal test must include the head: a NAME node is
             // ["name", "v"], whose second item is a Val::Str too. It
             // fell through to the literal arm, and `s: str = v` stored
@@ -2708,7 +3178,7 @@ fn conv_ann_assign(b: &mut FnB, st: &Val) {
                 SLICE_NO_COPY.with(|c| *c.borrow_mut() = true);
                 let fsx = F_SLOTS.with(|f| f.borrow().clone());
                 let v = eval_mod(b, &init, &fsx);
-                tail_push(format!("@\"{}\" = global i8* null", name));
+                if !reusing { tail_push(format!("@\"{}\" = global i8* null", name)); }
                 let r = to_raw_alias(b, v, init.head() == "name" || borrows_dict_entry(&init));
                 let oldr = b.nx();
                 b.line(format!(
@@ -2743,17 +3213,19 @@ fn conv_ann_assign(b: &mut FnB, st: &Val) {
             b.line(format!("  call void @\"rawstr_free\"(i8* %\"{}\")", old));
             b.silent();
             b.line(format!("  store i8* %\"{}\", i8** @\"{}\"", pr, name));
-            tail_push(format!("@\"{}\" = global i8* null", name));
+            if !reusing { tail_push(format!("@\"{}\" = global i8* null", name)); }
         } else if anno == "float" {
-            F_SLOTS.with(|f| f.borrow_mut().push(name.clone()));
+            if !reusing { F_SLOTS.with(|f| f.borrow_mut().push(name.clone())); }
             // the global ALWAYS declares 0x0 and the value stores in
             // main (SOLAR_MASS convention; the const-folded decl was
             // accepted-but-divergent bytes - v7 probe)
             let fs = F_SLOTS.with(|f| f.borrow().clone());
             let v = eval_mod(b, &init, &fs);
             let r = to_f64(b, v);
-            tail_push(format!("@\"{}\" = global double {}",
-                              name, double_bits(0.0)));
+            if !reusing {
+                tail_push(format!("@\"{}\" = global double {}",
+                                  name, double_bits(0.0)));
+            }
             b.silent();
             b.line(format!("  store double {}, double* @\"{}\"",
                            r, name));
@@ -2767,9 +3239,11 @@ fn conv_ann_assign(b: &mut FnB, st: &Val) {
                 Typed::Inst(r) => r.clone(),
                 _ => bail("instance init"),
             };
-            GLOBAL_TY.with(|t| t.borrow_mut()
-                .push((name.clone(), anno.clone())));
-            tail_push(format!("@\"{}\" = global i8* null", name));
+            if !reusing {
+                GLOBAL_TY.with(|t| t.borrow_mut()
+                    .push((name.clone(), anno.clone())));
+                tail_push(format!("@\"{}\" = global i8* null", name));
+            }
             b.silent();
             b.line(format!("  store i8* {}, i8** @\"{}\"", ptr, name));
         } else if is_obj_annotation(&anno) {
@@ -2777,30 +3251,38 @@ fn conv_ann_assign(b: &mut FnB, st: &Val) {
             // the init converts through the dynamic layer - a const str
             // is create_str (no pystr_to_rawstr), an int create_int
             // (w1/w2 probes); the global decl lands in the tail
-            PY_SLOTS.with(|t| t.borrow_mut().push(name.clone()));
+            let k = infer_py_kind(&init).or_else(|| match anno.as_str() {
+                "list" | "tuple" => Some("seq"),
+                "dict" => Some("dict"),
+                "set" => Some("set"),
+                _ => None,
+            });
+            if !reusing { PY_SLOTS.with(|t| t.borrow_mut().push(name.clone())); }
             let fs = F_SLOTS.with(|f| f.borrow().clone());
             let v = eval_mod(b, &init, &fs);
             let r = to_pyobj(b, v);
+            revive_comp_dead(&name);
+            set_py_kind(&name, k);
             b.silent();
             b.line(format!(
                 "  store {{i32, i8*}}* {}, {{i32, i8*}}** @\"{}\"", r, name));
-            tail_push(format!("@\"{}\" = global {{i32, i8*}}* null", name));
+            if !reusing {
+                tail_push(format!("@\"{}\" = global {{i32, i8*}}* null", name));
+            }
         } else {
             // int binding: rhs eval first, then slot + global + store
             // (spectral: rhs-created strings number before the slot)
             if init.head() == "const" && matches!(init.get(1), Val::Int(_)) {
-                tail_push(format!("@\"{}\" = global i64 0", name));
+                if !reusing { tail_push(format!("@\"{}\" = global i64 0", name)); }
                 b.silent();
                 b.line(format!("  store i64 {}, i64* @\"{}\"",
                                init.get(1).int_of(), name));
-            } else if init.head() == "name" {
+            } else if init.head() == "name"
+                && declared_global_ty(&init.get(1).str_of()).as_deref() == Some("i64") {
                 let src = init.get(1).str_of();
-                if !is_declared(&src) {
-                    bail(&format!("unknown name: {}", src));
-                }
                 let l = b.nx();
                 b.line(format!("  %\"{}\" = load i64, i64* @\"{}\"", l, src));
-                tail_push(format!("@\"{}\" = global i64 0", name));
+                if !reusing { tail_push(format!("@\"{}\" = global i64 0", name)); }
                 b.silent();
                 b.line(format!("  store i64 %\"{}\", i64* @\"{}\"", l, name));
             } else {
@@ -2819,7 +3301,7 @@ fn conv_ann_assign(b: &mut FnB, st: &Val) {
                     }
                     _ => bail("ann_assign type"),
                 };
-                tail_push(format!("@\"{}\" = global i64 0", name));
+                if !reusing { tail_push(format!("@\"{}\" = global i64 0", name)); }
                 b.silent();
                 b.line(format!("  store i64 {}, i64* @\"{}\"", r, name));
             }
@@ -2996,6 +3478,8 @@ fn conv_assign(b: &mut FnB, st: &Val) {
         let fs = F_SLOTS.with(|f| f.borrow().clone());
         let v = eval_mod(b, &rhs, &fs);
         let r = to_pyobj(b, v);
+        revive_comp_dead(&name);
+        set_py_kind(&name, infer_py_kind(&rhs));
         b.silent();
         b.line(format!(
             "  store {{i32, i8*}}* {}, {{i32, i8*}}** {}", r, py_slot(&name)));
@@ -3177,6 +3661,28 @@ fn conv_assign(b: &mut FnB, st: &Val) {
         SLICE_NO_COPY.with(|c| *c.borrow_mut() = slice_init);
         let v = eval_mod(b, &rhs, &fs);
         SLICE_NO_COPY.with(|c| *c.borrow_mut() = false);
+        // a typed list or dict value binds a pyobj name (the Python
+        // plane's _box): `y = xs`, `y = d`, `y = h.words`. It used to fall
+        // into the str-valued declaration below - the container pointer
+        // was read as a string (len() answered 0 or the pointer's bytes,
+        // a function-local name aborted in rawstr_free)
+        let v = match &v {
+            Typed::Inst(r) => {
+                let list_str = matches!(container_kind(&rhs),
+                    Some(ContKind::List(a)) if a == "str");
+                if list_str { v } else {
+                    match box_container_expr(b, &rhs, r) {
+                        Some(obj) => Typed::Pyo(obj),
+                        None => v,
+                    }
+                }
+            }
+            Typed::Pyo(r) if rhs.head() == "call"
+                && rhs.get(1).head() == "attribute"
+                && rhs.get(1).get(2).str_of() == "join"
+                && expr_class(&rhs.get(1).get(1)).is_none() => Typed::PStr(r.clone()),
+            _ => v,
+        };
         match v {
             Typed::Str(_) | Typed::PStr(_) => {
                 if rhs.head() == "attribute" {
@@ -3239,6 +3745,11 @@ fn conv_assign(b: &mut FnB, st: &Val) {
             Typed::F64(_) => {
                 // float rhs auto-declares a float slot (mandelbrot/nbody)
                 let r = to_f64(b, v);
+                if IN_FN.with(|v| *v.borrow()) && is_dyn_for_target(&name) {
+                    // also a dynamic-loop target: a pyobj from here on
+                    decl_dyn_target_from_scalar(b, &name, &r, true);
+                    return;
+                }
                 if IN_FN.with(|v| *v.borrow()) {
                     FN_ALLOCAS.with(|f| f.borrow_mut()
                         .push((name.clone(), "float".into())));
@@ -3256,6 +3767,7 @@ fn conv_assign(b: &mut FnB, st: &Val) {
                 }
             }
             Typed::Pyo(r) => {
+                let k = infer_py_kind(&rhs);
                 if IN_FN.with(|v| *v.borrow()) {
                     FN_ALLOCAS.with(|f| f.borrow_mut()
                         .push((name.clone(), "pyobj".into())));
@@ -3274,6 +3786,7 @@ fn conv_assign(b: &mut FnB, st: &Val) {
                         "  store {{i32, i8*}}* {}, {{i32, i8*}}** @\"{}\"",
                         r, name));
                 }
+                set_py_kind(&name, k);
             }
             Typed::Inst(r) => {
                 if r == "null" {
@@ -3293,6 +3806,7 @@ fn conv_assign(b: &mut FnB, st: &Val) {
                         b.line(format!(
                             "  store {{i32, i8*}}* null, {{i32, i8*}}** @\"{}\"", name));
                     }
+                    set_py_kind(&name, Some("none"));
                     return;
                 }
                 if let Some(cls) = expr_class(&rhs) {
@@ -3338,6 +3852,30 @@ fn conv_assign(b: &mut FnB, st: &Val) {
                         b.line(format!(
                             "  store i8* {}, i8** @\"{}\"", r, name));
                     }
+                    return;
+                }
+                if matches!(container_kind(&rhs),
+                            Some(ContKind::List(a)) if a == "str") {
+                    // `y = words`: another list[str] name over the SAME
+                    // raw list (the Python plane keeps RAWLIST_S raw; the
+                    // other container kinds box). The str-valued
+                    // declaration below used to take it - the list header
+                    // was read as a string (len() answered 0)
+                    if IN_FN.with(|v| *v.borrow()) {
+                        FN_ALLOCAS.with(|f| f.borrow_mut()
+                            .push((name.clone(), "list".into())));
+                        FN_L.with(|l| l.borrow_mut()
+                            .push((name.clone(), "str".into())));
+                    } else {
+                        tail_push(format!("@\"{}\" = global i8* null", name));
+                        LST_SLOTS.with(|t| t.borrow_mut().push(name.clone()));
+                        LST_ELEM.with(|e| e.borrow_mut()
+                            .push((name.clone(), "str".into())));
+                    }
+                    let slot = if IN_FN.with(|v| *v.borrow()) {
+                        format!("%\"{}\"", name) } else { format!("@\"{}\"", name) };
+                    b.silent();
+                    b.line(format!("  store i8* {}, i8** {}", r, slot));
                     return;
                 }
                 // str-valued auto-decl (parse_string result): i8* slot;
@@ -3387,6 +3925,12 @@ fn conv_assign(b: &mut FnB, st: &Val) {
                         b.line(format!(
                             "  store {{i32, i8*}}* {}, {{i32, i8*}}** @\"{}\"", obj, name));
                     }
+                    return;
+                }
+                if IN_FN.with(|v| *v.borrow()) && is_dyn_for_target(&name) {
+                    // also a dynamic-loop target elsewhere in the
+                    // function: a pyobj from here on
+                    decl_dyn_target_from_scalar(b, &name, &r, false);
                     return;
                 }
                 if IN_FN.with(|v| *v.borrow()) {
@@ -3577,6 +4121,8 @@ fn conv_assign(b: &mut FnB, st: &Val) {
             // boxes via to_pyobj (const str -> create_str identity, an
             // int -> create_int - w2's re-assignment)
             let r = to_pyobj(b, v);
+            revive_comp_dead(&name);
+            set_py_kind(&name, infer_py_kind(&rhs));
             b.silent();
             b.line(format!(
                 "  store {{i32, i8*}}* {}, {{i32, i8*}}** {}",
@@ -3714,11 +4260,14 @@ fn conv_subscript_assign(b: &mut FnB, st: &Val) {
             return;
         }
         // the value first (evaluated), then the dict, then the value's
-        // bits in the slot's kind, then the key
+        // bits in the slot's kind, then the key. The dict's slot is the
+        // local/global one (dct_slot): the module form was hardcoded, so
+        // a function-local `d: dict[int, int]` was loaded from a global
+        // that does not exist (use of undefined value '@d')
         let fs = F_SLOTS.with(|f| f.borrow().clone());
         let vv = eval_expr(b, &st.get(3), &global_slot, &global_slot, &fs);
         let l = b.nx();
-        b.line(format!("  %\"{}\" = load i8*, i8** @\"{}\"", l, obj));
+        b.line(format!("  %\"{}\" = load i8*, i8** {}", l, dct_slot(&obj)));
         let v = if dct_val_ty(&obj) == "float" {
             // float values bitcast into the slot's i64 bits (v4); an
             // int or a bool converts first (py _coerce to F64)
@@ -3747,15 +4296,20 @@ fn conv_subscript_assign(b: &mut FnB, st: &Val) {
             "  call void @\"rawdict_set\"(i8* %\"{}\", i64 {}, i64 {})",
             l, k, v));
     } else if is_py(&obj) {
+        check_comp_dead(&obj);
         // dynamic store: pyobj_subscript_set(obj, pykey, pyval) -
         // the value first, then the container, then the key
+        let key_node = st.get(2);
+        let seq_recv = is_py_seq(&obj);
+        if seq_recv { check_seq_key_ast(&key_node, "sequence"); }
         let fs = F_SLOTS.with(|f| f.borrow().clone());
         let vv = eval_mod(b, &st.get(3), &fs);
         let dl = b.nx();
         b.line(format!(
             "  %\"{}\" = load {{i32, i8*}}*, {{i32, i8*}}** {}",
             dl, py_slot(&obj)));
-        let kv = eval_mod(b, &st.get(2), &fs);
+        let kv = eval_mod(b, &key_node, &fs);
+        if seq_recv { check_seq_key_typed(&kv, "sequence"); }
         let ps = match kv {
             Typed::Str(r) | Typed::Inst(r) => {
                 let ps = b.nx();
@@ -4434,6 +4988,14 @@ fn is_counting_idiom(st: &Val, obj: &str) -> bool {
 // Json value is the tagged block's pointer (jsonparse_json
 // parse_object o[key]=parse_value evidence). Other typed producers
 // are not str values (loud, where the pointer rode the slot)
+fn is_json_subscript(e: &Val) -> bool {
+    if e.head() != "subscript" || e.get(1).head() != "name" { return false; }
+    let bn = e.get(1).get(1).str_of();
+    (LST_SLOTS.with(|t| t.borrow().iter().any(|f| f == &bn)) && lst_elem_ty(&bn) == "json")
+        || FN_L.with(|t| t.borrow().iter().any(|(k, el)| k == &bn && el == "json"))
+        || (DCT_SLOTS.with(|t| t.borrow().iter().any(|f| f == &bn)) && dct_val_is_json(&bn))
+}
+
 fn dict_store_value_bits(b: &mut FnB, node: &Val, vv: Typed, vty: &str) -> String {
     let raw_copy = |b: &mut FnB, r: &str| {
         let cp = b.nx();
@@ -4444,46 +5006,76 @@ fn dict_store_value_bits(b: &mut FnB, node: &Val, vv: Typed, vty: &str) -> Strin
             "  %\"{}\" = ptrtoint i8* %\"{}\" to i64", pt, cp));
         format!("%\"{}\"", pt)
     };
-    match &vv {
-        Typed::Inst(r) | Typed::Str(r) => {
-            let is_str_call = node.head() == "call"
-                && node.get(1).head() == "name"
-                && FN_SIGS.with(|m| m.borrow().iter()
-                    .find(|(k, _, _rty)| k == &node.get(1).get(1).str_of())
-                    .map(|(_, _, rty)| rty == "str").unwrap_or(false));
-            if vty == "str" && (matches!(vv, Typed::Str(_)) || is_str_call) {
-                return raw_copy(b, &r);
+    match vty {
+        "str" => match &vv {
+            Typed::Str(r) => raw_copy(b, r),
+            Typed::Inst(r) => {
+                let is_str_call = node.head() == "call"
+                    && node.get(1).head() == "name"
+                    && FN_SIGS.with(|m| m.borrow().iter()
+                        .find(|(k, _, _rty)| k == &node.get(1).get(1).str_of())
+                        .map(|(_, _, rty)| rty == "str").unwrap_or(false));
+                if !is_str_call { bail("dict str value"); }
+                raw_copy(b, r)
             }
-            if vty != "Json" {
-                bail("dict str value");
+            Typed::PStr(_) | Typed::Pyo(_) => {
+                let raw = to_raw(b, vv);
+                let pt = b.nx();
+                b.line(format!(
+                    "  %\"{}\" = ptrtoint i8* {} to i64", pt, raw));
+                format!("%\"{}\"", pt)
             }
-            let pt = b.nx();
-            b.line(format!(
-                "  %\"{}\" = ptrtoint i8* {} to i64", pt, r));
-            format!("%\"{}\"", pt)
-        }
-        Typed::PStr(_) | Typed::Pyo(_) => {
-            // a pystr-domain value: to_raw first, then the
-            // pointer rides the slot's i64 bits
-            let raw = to_raw(b, vv);
-            let pt = b.nx();
-            b.line(format!(
-                "  %\"{}\" = ptrtoint i8* {} to i64", pt, raw));
-            format!("%\"{}\"", pt)
-        }
-        Typed::I64(r) => r.clone(),
-        Typed::Bool(r) => {
-            let z = b.nx();
-            b.line(format!(
-                "  %\"{}\" = zext i1 {} to i64", z, r));
-            format!("%\"{}\"", z)
-        }
-        Typed::F64(r) => {
+            _ => bail("cannot coerce value to str for dict[str, str]"),
+        },
+        "Json" => match &vv {
+            Typed::Inst(r) if is_json_expr(node) => {
+                let pt = b.nx();
+                b.line(format!(
+                    "  %\"{}\" = ptrtoint i8* {} to i64", pt, r));
+                format!("%\"{}\"", pt)
+            }
+            _ => bail("dict[str, Json] value must be Json"),
+        },
+        "float" => {
+            let fref = match vv {
+                Typed::F64(r) => r,
+                Typed::I64(r) => to_f64_ref(b, &r),
+                Typed::Bool(r) => {
+                    let z = b.nx();
+                    b.line(format!("  %\"{}\" = zext i1 {} to i64", z, r));
+                    to_f64_ref(b, &format!("%\"{}\"", z))
+                }
+                Typed::Pyo(p) | Typed::PStr(p) => {
+                    let u = b.nx();
+                    b.line(format!(
+                        "  %\"{}\" = call double @\"unbox_float\"({{i32, i8*}}* {})",
+                        u, p));
+                    format!("%\"{}\"", u)
+                }
+                _ => bail("dict float value"),
+            };
             let bt = b.nx();
             b.line(format!(
-                "  %\"{}\" = bitcast double {} to i64", bt, r));
+                "  %\"{}\" = bitcast double {} to i64", bt, fref));
             format!("%\"{}\"", bt)
         }
+        "int" | "" => match vv {
+            Typed::I64(r) => r,
+            Typed::Bool(r) => {
+                let z = b.nx();
+                b.line(format!("  %\"{}\" = zext i1 {} to i64", z, r));
+                format!("%\"{}\"", z)
+            }
+            Typed::Pyo(p) | Typed::PStr(p) => {
+                let u = b.nx();
+                b.line(format!(
+                    "  %\"{}\" = call i64 @\"unbox_int\"({{i32, i8*}}* {})",
+                    u, p));
+                format!("%\"{}\"", u)
+            }
+            _ => bail("dict int value"),
+        },
+        other => bail(&format!("dict value type '{}'", other)),
     }
 }
 
@@ -4819,6 +5411,7 @@ fn conv_block(b: &mut FnB, stmts: &[Val], loops: &mut Vec<String>) -> bool {
                 }
                 } else {
                     // dynamic append: list_append(pyobj, pyobj)
+                    check_comp_dead(&obj);
                     b.line(format!(
                         "  %\"{}\" = load {{i32, i8*}}*, {{i32, i8*}}** {}",
                         l, py_slot(&obj)));
@@ -4854,6 +5447,7 @@ fn conv_block(b: &mut FnB, stmts: &[Val], loops: &mut Vec<String>) -> bool {
             }
             "while" => {
                 let body = st.get(2).items();
+                clear_py_kinds_for(&body);
                 let cond_lbl = b.uniq_label("while_cond");
                 let cond_b = b.add_block(&cond_lbl);
                 let body_lbl = b.uniq_label("while_body");
@@ -4910,10 +5504,12 @@ fn conv_block(b: &mut FnB, stmts: &[Val], loops: &mut Vec<String>) -> bool {
                 let local_target = IN_FN.with(|v| *v.borrow());
                 if local_target {
                     if elem == "str" && !is_local_s(&target) {
+                        guard_for_target(&target, "str", "for target");
                         FN_ALLOCAS.with(|f| f.borrow_mut()
                             .push((target.clone(), "str".into())));
                         FN_S.with(|f| f.borrow_mut().push(target.clone()));
                     } else if elem != "str" && !is_local_i(&target) {
+                        guard_for_target(&target, "int", "for target");
                         FN_ALLOCAS.with(|f| f.borrow_mut()
                             .push((target.clone(), "int".into())));
                         FN_I.with(|f| f.borrow_mut().push(target.clone()));
@@ -5024,12 +5620,22 @@ fn conv_block(b: &mut FnB, stmts: &[Val], loops: &mut Vec<String>) -> bool {
                 b.line(format!(
                     "  br i1 {}, label %\"{}\", label %\"{}\"", ic, t_lbl, e_lbl));
                 b.pos(t_b);
+                let saved_pk = if IN_FN.with(|v| *v.borrow()) {
+                    FN_PY_KIND.with(|m| m.borrow().clone())
+                } else {
+                    MOD_PY_KIND.with(|m| m.borrow().clone())
+                };
                 LOOP_DEPTH.with(|d| *d.borrow_mut() += 1);
                 let t_term = conv_block(b, &then_body, loops);
                 LOOP_DEPTH.with(|d| *d.borrow_mut() -= 1);
                 if !t_term {
                     b.silent();
                     b.line(format!("  br label %\"{}\"", m_lbl));
+                }
+                if IN_FN.with(|v| *v.borrow()) {
+                    FN_PY_KIND.with(|m| *m.borrow_mut() = saved_pk.clone());
+                } else {
+                    MOD_PY_KIND.with(|m| *m.borrow_mut() = saved_pk.clone());
                 }
                 b.pos(e_b);
                 LOOP_DEPTH.with(|d| *d.borrow_mut() += 1);
@@ -5039,6 +5645,13 @@ fn conv_block(b: &mut FnB, stmts: &[Val], loops: &mut Vec<String>) -> bool {
                     b.silent();
                     b.line(format!("  br label %\"{}\"", m_lbl));
                 }
+                if IN_FN.with(|v| *v.borrow()) {
+                    FN_PY_KIND.with(|m| *m.borrow_mut() = saved_pk);
+                } else {
+                    MOD_PY_KIND.with(|m| *m.borrow_mut() = saved_pk);
+                }
+                clear_py_kinds_for(&then_body);
+                clear_py_kinds_for(&orelse);
                 b.pos(m_b);
             }
             "return" if IN_FN.with(|v| *v.borrow()) => {
@@ -5332,13 +5945,68 @@ fn conv_block(b: &mut FnB, stmts: &[Val], loops: &mut Vec<String>) -> bool {
                         let nb = b.add_block(&next_lbl);
                         let _ = nb;
                     }
+                    if !matches!(c.get(2), Val::Null) {
+                        bail("match guard");
+                    }
                     if pat.head() == "match_class" {
-                        // dynamic class: pyobj_instance_cid == CID
+                        // dynamic class: validate pattern before emitting
+                        // (mirroring silu/typed_match.py::_match_class_head)
                         let pr = pyo_ref.clone().unwrap_or_else(|| {
-                            eprintln!("mc fail, scrut head={}",
-                                st.get(1).head());
                             bail("match_class scrutinee") });
-                        let cn = pat.get(1).get(1).str_of();
+                        let cls_node = pat.get(1);
+                        if cls_node.head() != "name" {
+                            bail("class patterns need a known class name");
+                        }
+                        let cn = cls_node.get(1).str_of();
+                        let fields = class_fields(&cn)
+                            .unwrap_or_else(|| bail(&format!(
+                                "class patterns need a known class name, got {}", cn)));
+                        let cid_val = class_cid(&cn);
+                        if cid_val == 0 {
+                            bail(&format!("unknown class in pattern: {}", cn));
+                        }
+                        let check_cap = |sub: &Val| -> Option<String> {
+                            if sub.head() == "match_as" && matches!(sub.get(1), Val::Null) {
+                                if let Val::Str(nm) = sub.get(2) {
+                                    if !nm.is_empty() { return Some(nm); }
+                                }
+                            }
+                            None
+                        };
+                        let mut bindings: Vec<(String, usize, String)> = Vec::new();
+                        for (pos_i, sub) in pat.get(2).items().iter().enumerate() {
+                            let bname = check_cap(sub).unwrap_or_else(|| bail(
+                                "class patterns support simple captures (case C(x) / C(k=x))"));
+                            if pos_i >= fields.len() {
+                                bail(&format!(
+                                    "class pattern for '{}' binds more captures than the class has fields",
+                                    cn));
+                            }
+                            if bindings.iter().any(|(n, _, _)| n == &bname) {
+                                bail(&format!(
+                                    "duplicate capture name '{}' in class pattern", bname));
+                            }
+                            bindings.push((bname, pos_i, fields[pos_i].1.clone()));
+                        }
+                        let cap_fields = pat.get(3).items();
+                        let cap_binds = pat.get(4).items();
+                        if cap_fields.len() != cap_binds.len() {
+                            bail("class pattern keyword mismatch");
+                        }
+                        for (attr_v, sub) in cap_fields.iter().zip(cap_binds.iter()) {
+                            let fname = attr_v.str_of();
+                            let fi = fields.iter().position(|(f, _)| f == &fname)
+                                .unwrap_or_else(|| bail(&format!(
+                                    "class pattern for '{}' references unknown field '{}'",
+                                    cn, fname)));
+                            let bname = check_cap(sub).unwrap_or_else(|| bail(
+                                "class patterns support simple captures (case C(x) / C(k=x))"));
+                            if bindings.iter().any(|(n, _, _)| n == &bname) {
+                                bail(&format!(
+                                    "duplicate capture name '{}' in class pattern", bname));
+                            }
+                            bindings.push((bname, fi, fields[fi].1.clone()));
+                        }
                         let cid = b.nx();
                         b.line(format!(
                             "  %\"{}\" = call i64 @\"pyobj_instance_cid\"({{i32, i8*}}* {})",
@@ -5346,14 +6014,12 @@ fn conv_block(b: &mut FnB, stmts: &[Val], loops: &mut Vec<String>) -> bool {
                         let eq = b.nx();
                         b.line(format!(
                             "  %\"{}\" = icmp eq i64 %\"{}\", {}",
-                            eq, cid, class_cid(&cn)));
+                            eq, cid, cid_val));
                         b.silent();
                         b.line(format!(
                             "  br i1 %\"{}\", label %\"{}\", label %\"{}\"",
                             eq, body_lbl, next_lbl));
                         // captures in the body block: instance_ptr + field
-                        let cap_fields = pat.get(3).items();
-                        let cap_binds = pat.get(4).items();
                         let bi = b.blocks.iter()
                             .position(|(l, _)| l == &body_lbl)
                             .unwrap_or_else(|| bail("case body missing"));
@@ -5362,21 +6028,45 @@ fn conv_block(b: &mut FnB, stmts: &[Val], loops: &mut Vec<String>) -> bool {
                         b.line(format!(
                             "  %\"{}\" = call i8* @\"pyobj_instance_ptr\"({{i32, i8*}}* {})",
                             ptr, pr));
-                        let fields = class_fields(&cn)
-                            .unwrap_or_else(|| bail("class fields"));
-                        for (fi, bind) in cap_binds.iter().enumerate() {
-                            let bname = bind.get(2).str_of();
-                            let fname = cap_fields.get(fi)
-                                .map(|v| v.str_of()).unwrap_or_default();
-                            let (off, fty) = fields.iter()
-                                .position(|(f, _)| f == &fname)
-                                .map(|i| ((i * 8) as i64, fields[i].1.clone()))
-                                .unwrap_or_else(|| bail("capture field"));
+                        let in_fn = IN_FN.with(|v| *v.borrow());
+                        for (bname, fi, fty) in bindings {
+                            let target_kind = match fty.as_str() {
+                                "str" => "str",
+                                "list" | "dict" => "pyobj",
+                                "int" => "int",
+                                "float" => "float",
+                                _ if is_enum(&fty) => "int",
+                                _ => bail(&format!(
+                                    "class pattern capture of field type '{}'", fty)),
+                            };
+                            let reusing = if in_fn {
+                                if let Some(prev) = existing_fn_slot_kind(&bname) {
+                                    if prev != target_kind {
+                                        bail(&format!(
+                                            "class pattern capture '{}' ({}) conflicts with existing local slot ({})",
+                                            bname, target_kind, prev));
+                                    }
+                                    true
+                                } else { false }
+                            } else if let Some(prev) = existing_mod_slot_kind(&bname) {
+                                if prev != target_kind {
+                                    bail(&format!(
+                                        "class pattern capture '{}' ({}) conflicts with existing global slot ({})",
+                                        bname, target_kind, prev));
+                                }
+                                true
+                            } else { false };
+                            let off = (fi * 8) as i64;
                             let gp = b.nx();
                             b.line(format!(
                                 "  %\"{}\" = getelementptr i8, i8* %\"{}\", i64 {}",
                                 gp, ptr, off));
-                            match fty.as_str() {
+                            let slot_ref_str = if in_fn {
+                                format!("%\"{}\"", bname)
+                            } else {
+                                format!("@\"{}\"", bname)
+                            };
+                            match target_kind {
                                 "str" => {
                                     let bc = b.nx();
                                     b.line(format!(
@@ -5384,32 +6074,73 @@ fn conv_block(b: &mut FnB, stmts: &[Val], loops: &mut Vec<String>) -> bool {
                                     let ld = b.nx();
                                     b.line(format!(
                                         "  %\"{}\" = load i8*, i8** %\"{}\"", ld, bc));
-                                    // capture -> raw str global, COPY first
-                                    // (case JStr(v=w) evidence)
+                                    // capture -> raw str, COPY first
                                     let cp = b.nx();
                                     b.line(format!(
                                         "  %\"{}\" = call i8* @\"rawstr_copy\"(i8* %\"{}\")",
                                         cp, ld));
-                                    tail_push(format!(
-                                        "@\"{}\" = global i8* null", bname));
-                                    STR_SLOTS.with(|t| t.borrow_mut().push(bname.clone()));
+                                    if !reusing {
+                                        if in_fn {
+                                            FN_ALLOCAS.with(|f| f.borrow_mut()
+                                                .push((bname.clone(), "str".into())));
+                                            FN_S.with(|t| t.borrow_mut().push(bname.clone()));
+                                            b.silent(); // entry null-store slot
+                                        } else {
+                                            tail_push(format!(
+                                                "@\"{}\" = global i8* null", bname));
+                                            STR_SLOTS.with(|t| t.borrow_mut().push(bname.clone()));
+                                        }
+                                    }
                                     b.silent();
                                     b.line(format!(
-                                        "  store i8* %\"{}\", i8** @\"{}\"", cp, bname));
+                                        "  store i8* %\"{}\", i8** {}", cp, slot_ref_str));
                                 }
-                                "list" | "dict" => {
+                                "pyobj" => {
                                     let bc = b.nx();
                                     b.line(format!(
                                         "  %\"{}\" = bitcast i8* %\"{}\" to {{i32, i8*}}**", bc, gp));
                                     let ld = b.nx();
                                     b.line(format!(
                                         "  %\"{}\" = load {{i32, i8*}}*, {{i32, i8*}}** %\"{}\"", ld, bc));
-                                    tail_push(format!(
-                                        "@\"{}\" = global {{i32, i8*}}* null", bname));
-                                    PY_SLOTS.with(|t| t.borrow_mut().push(bname.clone()));
+                                    if !reusing {
+                                        if in_fn {
+                                            FN_ALLOCAS.with(|f| f.borrow_mut()
+                                                .push((bname.clone(), "pyobj".into())));
+                                            FN_PY.with(|t| t.borrow_mut().push(bname.clone()));
+                                            PY_SLOTS.with(|t| t.borrow_mut().push(bname.clone()));
+                                        } else {
+                                            tail_push(format!(
+                                                "@\"{}\" = global {{i32, i8*}}* null", bname));
+                                            PY_SLOTS.with(|t| t.borrow_mut().push(bname.clone()));
+                                        }
+                                    }
+                                    revive_comp_dead(&bname);
+                                    set_py_kind(&bname, if fty == "list" { Some("seq") } else { Some("dict") });
                                     b.silent();
                                     b.line(format!(
-                                        "  store {{i32, i8*}}* %\"{}\", {{i32, i8*}}** @\"{}\"", ld, bname));
+                                        "  store {{i32, i8*}}* %\"{}\", {{i32, i8*}}** {}", ld, slot_ref_str));
+                                }
+                                "float" => {
+                                    let bc = b.nx();
+                                    b.line(format!(
+                                        "  %\"{}\" = bitcast i8* %\"{}\" to double*", bc, gp));
+                                    let ld = b.nx();
+                                    b.line(format!(
+                                        "  %\"{}\" = load double, double* %\"{}\"", ld, bc));
+                                    if !reusing {
+                                        if in_fn {
+                                            FN_ALLOCAS.with(|f| f.borrow_mut()
+                                                .push((bname.clone(), "float".into())));
+                                            FN_F.with(|t| t.borrow_mut().push(bname.clone()));
+                                        } else {
+                                            tail_push(format!(
+                                                "@\"{}\" = global double {}", bname, double_bits(0.0)));
+                                            F_SLOTS.with(|t| t.borrow_mut().push(bname.clone()));
+                                        }
+                                    }
+                                    b.silent();
+                                    b.line(format!(
+                                        "  store double %\"{}\", double* {}", ld, slot_ref_str));
                                 }
                                 _ => {
                                     let bc = b.nx();
@@ -5418,11 +6149,19 @@ fn conv_block(b: &mut FnB, stmts: &[Val], loops: &mut Vec<String>) -> bool {
                                     let ld = b.nx();
                                     b.line(format!(
                                         "  %\"{}\" = load i64, i64* %\"{}\"", ld, bc));
-                                    tail_push(format!(
-                                        "@\"{}\" = global i64 0", bname));
+                                    if !reusing {
+                                        if in_fn {
+                                            FN_ALLOCAS.with(|f| f.borrow_mut()
+                                                .push((bname.clone(), "int".into())));
+                                            FN_I.with(|t| t.borrow_mut().push(bname.clone()));
+                                        } else {
+                                            tail_push(format!(
+                                                "@\"{}\" = global i64 0", bname));
+                                        }
+                                    }
                                     b.silent();
                                     b.line(format!(
-                                        "  store i64 %\"{}\", i64* @\"{}\"", ld, bname));
+                                        "  store i64 %\"{}\", i64* {}", ld, slot_ref_str));
                                 }
                             }
                         }
@@ -5436,9 +6175,6 @@ fn conv_block(b: &mut FnB, stmts: &[Val], loops: &mut Vec<String>) -> bool {
                             .unwrap_or_else(|| bail("case next missing"));
                         b.pos(ni);
                         continue;
-                    }
-                    if !matches!(c.get(2), Val::Null) {
-                        bail("match guard");
                     }
                     if pat.head() == "match_value" {
                         let mv = pat.get(1);
@@ -5671,6 +6407,7 @@ fn conv_str_for(b: &mut FnB, st: &Val, loops: &mut Vec<String>) {
         bail("module-level str for target");
     }
     if !is_local_s(&target) {
+        guard_for_target(&target, "str", "for target");
         FN_ALLOCAS.with(|f| f.borrow_mut().push((target.clone(), "str".into())));
         FN_S.with(|f| f.borrow_mut().push(target.clone()));
         b.silent();
@@ -5754,6 +6491,7 @@ fn conv_range_for(b: &mut FnB, st: &Val, loops: &mut Vec<String>) {
         "  br i1 %\"{}\", label %\"{}\", label %\"{}\"", more, body_lbl, end_lbl));
     b.pos(body_b);
     if !is_local_i(&target) {
+        guard_for_target(&target, "int", "for target");
         FN_ALLOCAS.with(|f| f.borrow_mut().push((target.clone(), "int".into())));
         FN_I.with(|f| f.borrow_mut().push(target.clone()));
     }
@@ -5798,13 +6536,15 @@ fn conv_rawlist_enum_for(b: &mut FnB, st: &Val, loops: &mut Vec<String>) {
         *c += 1;
         format!("__enum_ctr_{}", n)
     });
-    FN_ALLOCAS.with(|f| f.borrow_mut().push((ctr.clone(), "pyobj".into())));
-    FN_PY.with(|f| f.borrow_mut().push(ctr.clone()));
-    PY_SLOTS.with(|f| f.borrow_mut().push(ctr.clone()));
+    // the counter's slot belongs to the scope: a function-local alloca,
+    // or - at module level - a module global (reg_py decides). Registered
+    // as a function alloca in both scopes before, so a module-level
+    // `for i, w in enumerate(words)` named a value never defined
+    reg_py(&ctr);
     let z = b.nx();
     b.line(format!("  %\"{}\" = call {{i32, i8*}}* @\"create_int\"(i64 0)", z));
     b.silent();
-    b.line(format!("  store {{i32, i8*}}* %\"{}\", {{i32, i8*}}** %\"{}\"", z, ctr));
+    b.line(format!("  store {{i32, i8*}}* %\"{}\", {{i32, i8*}}** {}", z, py_slot(&ctr)));
     let fs = F_SLOTS.with(|f| f.borrow().clone());
     let iv = eval_mod(b, &seq, &fs);
     let list = match iv {
@@ -5851,43 +6591,54 @@ fn conv_rawlist_enum_for(b: &mut FnB, st: &Val, loops: &mut Vec<String>) {
         ep, bc2, idx));
     let el = b.nx();
     b.line(format!("  %\"{}\" = load i64, i64* %\"{}\"", el, ep));
-    let elem = lst_elem_ty(&seq.get(1).str_of());
-    if elem == "str" {
-        let pt = b.nx();
-        b.line(format!("  %\"{}\" = inttoptr i64 %\"{}\" to i8*", pt, el));
-        let cp = b.nx();
-        b.line(format!("  %\"{}\" = call i8* @\"rawstr_copy\"(i8* %\"{}\")", cp, pt));
-        if !is_local_s(&val_name) {
-            FN_ALLOCAS.with(|f| f.borrow_mut().push((val_name.clone(), "str".into())));
-            FN_S.with(|f| f.borrow_mut().push(val_name.clone()));
-            // _declare_var null-stores the fresh RAWSTR loop target
-            b.silent();
-        }
-        let old = b.nx();
-        b.line(format!("  %\"{}\" = load i8*, i8** %\"{}\"", old, val_name));
+    // every element is a str: conv_dyn_for picks this loop when (and
+    // only when) raw_str_list_expr says so. The kind used to be read off
+    // the NAME of the list, which is empty for `enumerate(f())` or
+    // `enumerate(h.words)`: those loops stored the str pointer as an int
+    // (`for i, w in enumerate(f()): print(i, w)` printed the address)
+    let pt = b.nx();
+    b.line(format!("  %\"{}\" = inttoptr i64 %\"{}\" to i8*", pt, el));
+    let cp = b.nx();
+    b.line(format!("  %\"{}\" = call i8* @\"rawstr_copy\"(i8* %\"{}\")", cp, pt));
+    // the target's slot: the function's local (a fresh one is
+    // null-initialized, which takes the silent slot of the store), or -
+    // at module level - a module str global, declared here unless the
+    // module already has one of that name (reused, no slot)
+    let vslot = if is_local_s(&val_name) {
+        format!("%\"{}\"", val_name)
+    } else if IN_FN.with(|v| *v.borrow()) {
+        guard_for_target(&val_name, "str", "for target");
+        FN_ALLOCAS.with(|f| f.borrow_mut().push((val_name.clone(), "str".into())));
+        FN_S.with(|f| f.borrow_mut().push(val_name.clone()));
+        // _declare_var null-stores the fresh RAWSTR loop target
         b.silent();
-        b.line(format!("  call void @\"rawstr_free\"(i8* %\"{}\")", old));
-        b.silent();
-        b.line(format!("  store i8* %\"{}\", i8** %\"{}\"", cp, val_name));
+        format!("%\"{}\"", val_name)
     } else {
-        if !is_local_i(&val_name) {
-            FN_ALLOCAS.with(|f| f.borrow_mut().push((val_name.clone(), "int".into())));
-            FN_I.with(|f| f.borrow_mut().push(val_name.clone()));
+        if !STR_SLOTS.with(|s| s.borrow().iter().any(|x| x == &val_name)) {
+            guard_for_target(&val_name, "str", "for target");
+            tail_push(format!("@\"{}\" = global i8* null", val_name));
+            STR_SLOTS.with(|s| s.borrow_mut().push(val_name.clone()));
         }
-        b.silent();
-        b.line(format!("  store i64 %\"{}\", i64* %\"{}\"", el, val_name));
-    }
-    if !is_py(&idx_name) {
-        FN_ALLOCAS.with(|f| f.borrow_mut().push((idx_name.clone(), "pyobj".into())));
-        FN_PY.with(|f| f.borrow_mut().push(idx_name.clone()));
-        PY_SLOTS.with(|f| f.borrow_mut().push(idx_name.clone()));
-    }
-    let ci = b.nx();
-    b.line(format!("  %\"{}\" = load {{i32, i8*}}*, {{i32, i8*}}** %\"{}\"", ci, ctr));
+        format!("@\"{}\"", val_name)
+    };
+    let old = b.nx();
+    b.line(format!("  %\"{}\" = load i8*, i8** {}", old, vslot));
     b.silent();
-    b.line(format!("  store {{i32, i8*}}* %\"{}\", {{i32, i8*}}** %\"{}\"", ci, idx_name));
+    b.line(format!("  call void @\"rawstr_free\"(i8* %\"{}\")", old));
+    b.silent();
+    b.line(format!("  store i8* %\"{}\", i8** {}", cp, vslot));
+    if !is_py(&idx_name) {
+        guard_for_target(&idx_name, "pyobj", "for target");
+        reg_py(&idx_name);
+    }
+    revive_comp_dead(&idx_name);
+    set_py_kind(&idx_name, Some("int"));
+    let ci = b.nx();
+    b.line(format!("  %\"{}\" = load {{i32, i8*}}*, {{i32, i8*}}** {}", ci, py_slot(&ctr)));
+    b.silent();
+    b.line(format!("  store {{i32, i8*}}* %\"{}\", {{i32, i8*}}** {}", ci, py_slot(&idx_name)));
     let cv = b.nx();
-    b.line(format!("  %\"{}\" = load {{i32, i8*}}*, {{i32, i8*}}** %\"{}\"", cv, ctr));
+    b.line(format!("  %\"{}\" = load {{i32, i8*}}*, {{i32, i8*}}** {}", cv, py_slot(&ctr)));
     let one = b.nx();
     b.line(format!("  %\"{}\" = call {{i32, i8*}}* @\"create_int\"(i64 1)", one));
     let next = b.nx();
@@ -5895,7 +6646,7 @@ fn conv_rawlist_enum_for(b: &mut FnB, st: &Val, loops: &mut Vec<String>) {
         "  %\"{}\" = call {{i32, i8*}}* @\"pyobj_add\"({{i32, i8*}}* %\"{}\", {{i32, i8*}}* %\"{}\")",
         next, cv, one));
     b.silent();
-    b.line(format!("  store {{i32, i8*}}* %\"{}\", {{i32, i8*}}** %\"{}\"", next, ctr));
+    b.line(format!("  store {{i32, i8*}}* %\"{}\", {{i32, i8*}}** {}", next, py_slot(&ctr)));
     loops.push(end_lbl.clone());
     CONTINUE_TO.with(|c| c.borrow_mut().push(incr_lbl.clone()));
     LOOP_DEPTH.with(|d| *d.borrow_mut() += 1);
@@ -5921,6 +6672,131 @@ fn conv_rawlist_enum_for(b: &mut FnB, st: &Val, loops: &mut Vec<String>) {
     b.silent();
     b.line(format!("  br label %\"{}\"", cond_lbl));
     b.pos(end_b);
+}
+
+// ------------------------------------------------------------ loop targets
+thread_local! {
+    // names the function being converted binds as the targets of loops
+    // over a dynamic iterable (the loops conv_dyn_for lowers). convert_func
+    // sets it per function; the module level leaves it empty
+    static DYN_FOR_TARGETS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+fn is_dyn_for_target(name: &str) -> bool {
+    DYN_FOR_TARGETS.with(|t| t.borrow().iter().any(|n| n == name))
+}
+
+/// Whether `iter` is, for certain, an iterable conv_block routes to
+/// conv_dyn_for - a loop whose target is a pyobj: a list / tuple / dict
+/// literal, `enumerate(<name>)`, or a name which is an unannotated
+/// parameter the function never rebinds, or a module-level pyobj global
+/// the function does not bind. A str name never is. Everything else
+/// (`range`, a call, a typed list, any other expression) is left
+/// undecided: a wrong "dynamic" would make a name a pyobj whose loop
+/// then wants a typed slot (refused by guard_for_target, but a program
+/// that compiled before would stop compiling), so only the certain cases
+/// answer true. A missed case costs a refusal at the loop, never bytes.
+fn dyn_iterable(iter: &Val, locals: &[String], pyobj_params: &[String]) -> bool {
+    if iter.head() == "call" && iter.get(1).head() == "name" {
+        let args = iter.get(2).items();
+        if iter.get(1).get(1).str_of() == "enumerate" && args.len() == 1
+            && args[0].head() == "name" {
+            return dyn_iterable(&args[0], locals, pyobj_params);
+        }
+        return false;
+    }
+    if iter.head() == "name" {
+        let n = iter.get(1).str_of();
+        if STR_SLOTS.with(|s| s.borrow().iter().any(|x| x == &n)) { return false; }
+        if pyobj_params.contains(&n) { return true; }
+        if locals.contains(&n) { return false; }
+        return PY_SLOTS.with(|t| t.borrow().iter().any(|x| x == &n));
+    }
+    matches!(iter.head(), "list" | "tuple" | "dict")
+}
+
+fn collect_dyn_for(stmts: &[Val], locals: &[String], pyobj_params: &[String],
+                   out: &mut Vec<String>) {
+    for st in stmts {
+        if !matches!(st, Val::List(_)) { continue; }
+        match st.head() {
+            "for" => {
+                if dyn_iterable(&st.get(2), locals, pyobj_params) {
+                    bound_names(&st.get(1), out);
+                }
+                collect_dyn_for(&st.get(3).items(), locals, pyobj_params, out);
+                collect_dyn_for(&st.get(4).items(), locals, pyobj_params, out);
+            }
+            "if" => {
+                collect_dyn_for(&st.get(2).items(), locals, pyobj_params, out);
+                collect_dyn_for(&st.get(3).items(), locals, pyobj_params, out);
+            }
+            "while" => collect_dyn_for(&st.get(2).items(), locals, pyobj_params, out),
+            "match" => {
+                for case in st.get(2).items() {
+                    collect_dyn_for(&case.get(3).items(), locals, pyobj_params, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether `name` already holds a slot of another kind than `kind`
+/// ("pyobj", "int" or "str"): a parameter or local of the function being
+/// converted, or - outside a function - a declared module global. A name
+/// with no slot yet, or one of the same kind, answers false.
+fn target_slot_taken(name: &str, kind: &str) -> bool {
+    let same = match kind {
+        "int" => is_local_i(name),
+        "str" => is_local_s(name),
+        _ => is_py(name),
+    };
+    if same { return false; }
+    if IN_FN.with(|v| *v.borrow()) {
+        // a pyobj local has no slot of its own next to a module-level
+        // instance global of the same name (the old unpack guard's rule)
+        is_fn_local(name) || (kind == "pyobj" && global_ty_of(name).is_some())
+    } else {
+        is_declared(name)
+    }
+}
+
+/// A loop is about to bind `name` as a slot of kind `kind` ("pyobj",
+/// "int" or "str"). A name that already holds a slot of another kind
+/// cannot take it: this emitter names a function's slots and a module's
+/// globals by the source name, so the loop used to declare a SECOND
+/// `"i"` next to the int one (`multiple definition of local value named
+/// 'i'`, `redefinition of global '@i'` - clang rejects the module), or
+/// store a pyobj through a typed slot. A name with no slot yet, or one
+/// of the same kind (an int counter reused by another range loop), is
+/// left to the caller. `what` names the construct in the refusal.
+fn guard_for_target(name: &str, kind: &str, what: &str) {
+    if target_slot_taken(name, kind) {
+        bail(&format!("{} {} already holds a slot of another kind (a loop target cannot change the kind of a name)", what, name));
+    }
+}
+
+/// The first binding of a name that is a dynamic-loop target elsewhere in
+/// the function: a pyobj local from the start, the scalar boxed. The
+/// Python plane's `_walk_assign_kinds` sees the loop's rebinding as a
+/// kind conflict and keeps such a name a pyobj for the whole function;
+/// this emitter types a local at its first binding, in statement order,
+/// so the int slot came first and the loop declared a second `"i"`.
+/// `r` is the evaluated i64 / double.
+fn decl_dyn_target_from_scalar(b: &mut FnB, name: &str, r: &str, is_float: bool) {
+    let z = b.nx();
+    if is_float {
+        b.line(format!(
+            "  %\"{}\" = call {{i32, i8*}}* @\"create_float\"(double {})", z, r));
+    } else {
+        b.line(format!(
+            "  %\"{}\" = call {{i32, i8*}}* @\"create_int\"(i64 {})", z, r));
+    }
+    reg_py(name);
+    b.silent();
+    b.line(format!(
+        "  store {{i32, i8*}}* %\"{}\", {{i32, i8*}}** %\"{}\"", z, name));
 }
 
 // dynamic object iteration: iter_keys + indexed list_get + explicit incr
@@ -5957,15 +6833,18 @@ fn conv_dyn_for(b: &mut FnB, st: &Val, loops: &mut Vec<String>) {
             n
         });
         let name = format!("__enum_ctr_{}", n);
-        FN_ALLOCAS.with(|f| f.borrow_mut().push((name.clone(), "pyobj".into())));
-        FN_PY.with(|f| f.borrow_mut().push(name.clone()));
-        PY_SLOTS.with(|f| f.borrow_mut().push(name.clone()));
+        // the counter's slot belongs to the scope: a function-local
+        // alloca, or - at module level - a module global (reg_py decides).
+        // It used to be registered as a function alloca in both scopes, so
+        // a module-level enumerate loop referenced a value never defined
+        // (`use of undefined value '%__enum_ctr_0'`)
+        reg_py(&name);
         let z = b.nx();
         b.line(format!(
             "  %\"{}\" = call {{i32, i8*}}* @\"create_int\"(i64 0)", z));
         b.silent();
         b.line(format!(
-            "  store {{i32, i8*}}* %\"{}\", {{i32, i8*}}** %\"{}\"", z, name));
+            "  store {{i32, i8*}}* %\"{}\", {{i32, i8*}}** {}", z, py_slot(&name)));
         Some(name)
     } else { None };
     let fs = F_SLOTS.with(|f| f.borrow().clone());
@@ -6036,7 +6915,12 @@ fn conv_dyn_for(b: &mut FnB, st: &Val, loops: &mut Vec<String>) {
         val, keys, key));
     for name in targets.iter().rev() {
         if !is_py(name) && !is_unpack {
+            guard_for_target(name, "pyobj", "for target");
             reg_py(name);
+        }
+        if !is_unpack {
+            revive_comp_dead(name);
+            set_py_kind(name, None);
         }
     }
     if is_unpack {
@@ -6057,15 +6941,20 @@ fn conv_dyn_for(b: &mut FnB, st: &Val, loops: &mut Vec<String>) {
                 "  %\"{}\" = call {{i32, i8*}}* @\"pyobj_subscript\"({{i32, i8*}}* %\"{}\", {{i32, i8*}}* %\"{}\")",
                 part, val, idx_obj));
             if !is_py(tname) {
-                if is_local_i(tname) || is_local_s(tname) || is_local_f(tname)
-                    || is_local_b(tname) || fn_ty_of(tname).is_some()
-                    || global_ty_of(tname).is_some()
-                    || is_declared(tname)
-                {
+                // the name takes a pyobj slot. Refused as before for a
+                // declared module global or a module-level instance of
+                // that name, and now for ANY other slot of the function
+                // too (int/str/float/bool, and the list / dict / Json /
+                // buffer / typed-parameter slots the old test missed:
+                // those got a second `"x"` alloca)
+                if is_declared(tname) || global_ty_of(tname).is_some()
+                    || target_slot_taken(tname, "pyobj") {
                     bail(&format!("for unpack target {} is typed", tname));
                 }
                 reg_py(tname);
             }
+            revive_comp_dead(tname);
+            set_py_kind(tname, None);
             b.silent();
             b.line(format!(
                 "  store {{i32, i8*}}* %\"{}\", {{i32, i8*}}** {}", part, py_slot(tname)));
@@ -6079,13 +6968,13 @@ fn conv_dyn_for(b: &mut FnB, st: &Val, loops: &mut Vec<String>) {
     if let Some(counter) = ctr {
         let cl = b.nx();
         b.line(format!(
-            "  %\"{}\" = load {{i32, i8*}}*, {{i32, i8*}}** %\"{}\"", cl, counter));
+            "  %\"{}\" = load {{i32, i8*}}*, {{i32, i8*}}** {}", cl, py_slot(&counter)));
         b.silent();
         b.line(format!(
             "  store {{i32, i8*}}* %\"{}\", {{i32, i8*}}** {}", cl, py_slot(&targets[0])));
         let cv = b.nx();
         b.line(format!(
-            "  %\"{}\" = load {{i32, i8*}}*, {{i32, i8*}}** %\"{}\"", cv, counter));
+            "  %\"{}\" = load {{i32, i8*}}*, {{i32, i8*}}** {}", cv, py_slot(&counter)));
         let one = b.nx();
         b.line(format!(
             "  %\"{}\" = call {{i32, i8*}}* @\"create_int\"(i64 1)", one));
@@ -6095,7 +6984,7 @@ fn conv_dyn_for(b: &mut FnB, st: &Val, loops: &mut Vec<String>) {
             next, cv, one));
         b.silent();
         b.line(format!(
-            "  store {{i32, i8*}}* %\"{}\", {{i32, i8*}}** %\"{}\"", next, counter));
+            "  store {{i32, i8*}}* %\"{}\", {{i32, i8*}}** {}", next, py_slot(&counter)));
     }
     loops.push(end_lbl.clone());
     CONTINUE_TO.with(|c| c.borrow_mut().push(incr_lbl.clone()));
@@ -6422,6 +7311,17 @@ fn convert_func(fd: &Val) -> String {
     }
     let rty = resolve_fn_rty(&name, &body, &params, &annos, &ret_anno, &atys);
 
+    // the names this function binds as targets of loops over a dynamic
+    // iterable: a pyobj from their first binding (decl_dyn_target_from_scalar)
+    let pyobj_params: Vec<String> = params.iter().zip(atys.iter())
+        .filter(|(_, t)| *t == "pyobj")
+        .map(|(p, _)| p.str_of()).collect();
+    let mut fn_locals: Vec<String> = params.iter().map(|p| p.str_of()).collect();
+    for st in &body { locals_of(st, &mut fn_locals); }
+    let mut dyn_targets: Vec<String> = Vec::new();
+    collect_dyn_for(&body, &fn_locals, &pyobj_params, &mut dyn_targets);
+    DYN_FOR_TARGETS.with(|t| *t.borrow_mut() = dyn_targets);
+
     // whatever this function registers under a module global's name
     // stays inside it (restored at its end)
     let saved_names = module_names();
@@ -6429,6 +7329,21 @@ fn convert_func(fd: &Val) -> String {
     FN_F.with(|f| *f.borrow_mut() = Vec::new());
     FN_L.with(|f| *f.borrow_mut() = Vec::new());
     FN_PY.with(|f| *f.borrow_mut() = Vec::new());
+    FN_COMP_DEAD.with(|f| *f.borrow_mut() = Vec::new());
+    FN_PY_KIND.with(|f| *f.borrow_mut() = Vec::new());
+    for (p, a) in params.iter().zip(annos.iter()) {
+        if a.head() == "name" {
+            let k = match a.get(1).str_of().as_str() {
+                "list" | "tuple" => Some("seq"),
+                "dict" => Some("dict"),
+                "set" => Some("set"),
+                _ => None,
+            };
+            if let Some(kind) = k {
+                FN_PY_KIND.with(|m| m.borrow_mut().push((p.str_of(), kind)));
+            }
+        }
+    }
     FN_D.with(|f| *f.borrow_mut() = Vec::new());
     FN_TY.with(|y| *y.borrow_mut() = Vec::new());
     FN_S.with(|y| *y.borrow_mut() = Vec::new());
@@ -6732,6 +7647,9 @@ fn convert_func(fd: &Val) -> String {
         }
     }
     IN_FN.with(|v| *v.borrow_mut() = false);
+    DYN_FOR_TARGETS.with(|t| *t.borrow_mut() = Vec::new());
+    FN_COMP_DEAD.with(|f| *f.borrow_mut() = Vec::new());
+    FN_PY_KIND.with(|f| *f.borrow_mut() = Vec::new());
     restore_module_names(saved_names);
 
     // allocas: LOCALS reversed first, then PARAMS reversed (spectral)
@@ -6861,6 +7779,7 @@ fn is_str_expr(e: &Val) -> bool {
 // typed list is its slot's pointer
 fn list_arg(b: &mut FnB, nm: &str, ty: &str) -> String {
     if is_py(nm) {
+        check_comp_dead(nm);
         let l = b.nx();
         b.line(format!("  %\"{}\" = load {{i32, i8*}}*, {{i32, i8*}}** {}",
             l, py_slot(nm)));
@@ -6999,7 +7918,11 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
             let av = eval_expr(b, &jargs[0], slot_i, slot_f, fslots);
             let jv = match av {
                 Typed::Inst(r) | Typed::Str(r) => r,
-                Typed::I64(r) => r,
+                Typed::I64(r) if is_json_subscript(&jargs[0]) => {
+                    let pt = b.nx();
+                    b.line(format!("  %\"{}\" = inttoptr i64 {} to i8*", pt, r));
+                    format!("%\"{}\"", pt)
+                }
                 _ => bail("json arg"),
             };
             match fname.as_str() {
@@ -7852,6 +8775,7 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                 "  %\"{}\" = call {{i32, i8*}}* @\"rawstr_to_pystr\"(i8* %\"{}\")",
                 ps, l));
             let idx = e.get(2);
+            check_seq_key_ast(&idx, "strbuf");
             let iv = if idx.head() == "const"
                 && matches!(idx.get(1), Val::Int(_)) {
                 let c = b.nx();
@@ -7861,6 +8785,7 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                 format!("%\"{}\"", c)
             } else {
                 let v = eval_expr(b, &idx, slot_i, slot_f, fslots);
+                check_seq_key_typed(&v, "strbuf");
                 to_pyobj(b, v)
             };
             let r = b.nx();
@@ -7998,9 +8923,13 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                         }
                         return Typed::I64(r);
                     }
+                    // a bare slice key (`d[0:2]`) has no str base at all.
+                    // The dict's own name used to stand in for it: the
+                    // dict pointer was read as a string header (a SEGV
+                    // at run time; CPython raises TypeError)
                     let kr = if let Some((bname, sl)) = as_slice_sub(&e.get(2)) {
-                        let bn = if bname.is_empty() { n.clone() } else { bname };
-                        emit_slice_view(b, &bn, &sl)
+                        if bname.is_empty() { bail("slice key on a dict"); }
+                        emit_slice_view(b, &bname, &sl)
                     } else {
                         let kv = eval_expr(b, &e.get(2), slot_i, slot_f, fslots);
                         to_raw(b, kv)
@@ -8115,15 +9044,19 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                     sl, l, sr, er));
                 return Typed::Str(format!("%\"{}\"", sl));
             } else if is_py(&n) {
+                check_comp_dead(&n);
+                let key_node = e.get(2);
+                let seq_recv = is_py_seq(&n);
+                if seq_recv { check_seq_key_ast(&key_node, "sequence"); }
                 // dynamic subscript: create_int / create_str key +
                 // pyobj_subscript -> pyobj
                 let l = b.nx();
                 b.line(format!(
                     "  %\"{}\" = load {{i32, i8*}}*, {{i32, i8*}}** {}",
                     l, py_slot(&n)));
-                if e.get(2).head() == "const"
-                    && matches!(e.get(2).get(1), Val::Str(_)) {
-                    let text = e.get(2).get(1).str_of();
+                if key_node.head() == "const"
+                    && matches!(key_node.get(1), Val::Str(_)) {
+                    let text = key_node.get(1).str_of();
                     let blen = text.len();
                     let gname = add_str(&text);
                     let g = b.nx();
@@ -8140,7 +9073,8 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                         c2, l, cs));
                     return Typed::Pyo(format!("%\"{}\"", c2));
                 }
-                let kv = eval_expr(b, &e.get(2), slot_i, slot_f, fslots);
+                let kv = eval_expr(b, &key_node, slot_i, slot_f, fslots);
+                if seq_recv { check_seq_key_typed(&kv, "sequence"); }
                 let ci = to_pyobj(b, kv);
                 let c2 = b.nx();
                 b.line(format!(
@@ -8399,40 +9333,47 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                     let sv_keep = sv.clone();
                     let sep = to_raw(b, sv);
                     let pv = eval_expr(b, &args[0], slot_i, slot_f, fslots);
-                    if let Typed::Pyo(_) = &pv {
-                        // boxed parts: the Python twin's two-stage
-                        // dispatch probed the raw join (the arg
-                        // evaluation above), then the generic fallback
-                        // boxes the receiver and RE-EVALUATES the arg
-                        // into str_join_boxed - mirror both evaluations
-                        // (join_concat probe evidence)
-                        let sv_box = to_pyobj(b, sv_keep);
-                        let pv2 = eval_expr(b, &args[0], slot_i, slot_f, fslots);
-                        let parts2 = to_pyobj(b, pv2);
-                        let c = b.nx();
-                        b.line(format!(
-                            "  %\"{}\" = call {{i32, i8*}}* @\"str_join_boxed\"({{i32, i8*}}* {}, {{i32, i8*}}* {})",
-                            c, sv_box, parts2));
-                        let pr = b.nx();
-                        b.line(format!(
-                            "  %\"{}\" = call i8* @\"pystr_to_rawstr\"({{i32, i8*}}* %\"{}\")",
-                            pr, c));
-                        return Typed::Str(format!("%\"{}\"", pr));
+                    if matches!(pv, Typed::Str(_)) {
+                        bail("str.join() of a str is not supported (join a list of str)");
                     }
-                    let parts = match pv {
-                        Typed::Inst(r) | Typed::Str(r) => r,
-                        other => bail(&format!("join list in {}: {:?}",
-                            CUR_FN.with(|f| f.borrow().clone()), other)),
+                    let is_split_call = args[0].head() == "call"
+                        && args[0].get(1).head() == "attribute"
+                        && args[0].get(1).get(2).str_of() == "split"
+                        && expr_class(&args[0].get(1).get(1)).is_none();
+                    if let Typed::Inst(r) = &pv {
+                        if raw_str_list_expr(&args[0]) || is_split_call {
+                            let c = b.nx();
+                            b.line(format!(
+                                "  %\"{}\" = call i8* @\"rawlist_str_join\"(i8* {}, i8* {})",
+                                c, r, sep));
+                            if owned {
+                                b.silent();
+                                b.line(format!("  call void @\"rawstr_free\"(i8* {})", sep));
+                            }
+                            return Typed::Str(format!("%\"{}\"", c));
+                        }
+                    }
+                    // Boxed fallback (single evaluation of args[0], matching
+                    // silu/typed_call.py): free the raw sep temp if owned,
+                    // box a raw sep, box parts, call str_join_boxed -> Pyo.
+                    let sv_box = if owned {
+                        b.silent();
+                        b.line(format!("  call void @\"rawstr_free\"(i8* {})", sep));
+                        to_pyobj(b, sv_keep)
+                    } else {
+                        to_pyobj(b, Typed::Str(sep))
+                    };
+                    let boxed_parts = match pv {
+                        Typed::Inst(r) => box_container_expr(b, &args[0], &r)
+                            .unwrap_or_else(|| bail(&format!(
+                                "join list in {}", CUR_FN.with(|f| f.borrow().clone())))),
+                        other => to_pyobj(b, other),
                     };
                     let c = b.nx();
                     b.line(format!(
-                        "  %\"{}\" = call i8* @\"rawlist_str_join\"(i8* {}, i8* {})",
-                        c, parts, sep));
-                    if owned {
-                        b.silent();
-                        b.line(format!("  call void @\"rawstr_free\"(i8* {})", sep));
-                    }
-                    return Typed::Str(format!("%\"{}\"", c));
+                        "  %\"{}\" = call {{i32, i8*}}* @\"str_join_boxed\"({{i32, i8*}}* {}, {{i32, i8*}}* {})",
+                        c, sv_box, boxed_parts));
+                    return Typed::Pyo(format!("%\"{}\"", c));
                 }
                 // str strip/split/replace: the Python twin's raw
                 // method family (the strv probe). Const args pass their
@@ -8870,6 +9811,14 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                         let l = b.nx();
                         b.line(format!("  %\"{}\" = load i8*, i8** {}",
                             l, lst_slot(&bn)));
+                        // only the argument-less forms are lowered.
+                        // `pop(i)` popped the LAST element regardless of
+                        // `i` (the argument was never looked at:
+                        // [10, 20, 30].pop(1) answered 30, and pop('ab')
+                        // did not fail)
+                        if mname == "pop" && !e.get(2).items().is_empty() {
+                            bail("list.pop(index) on a typed list: only pop() without an argument is lowered here");
+                        }
                         if mname == "clear" {
                             b.silent();
                             b.line(format!(
@@ -9540,22 +10489,28 @@ fn eval_list_comp(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
     // mirror of _push_comprehension_scope: a target shadowing a dynamic
     // slot keeps the enclosing value (loaded here, stored back below)
     let mut scope: Vec<(String, String)> = Vec::new();
+    let mut fresh_targets: Vec<String> = Vec::new();
+    let mut active_pushed: usize = 0;
     for gen in e.get(2).items() {
         for tname in comp_targets(&gen.get(0)) {
+            let was_live = is_py(&tname) && !is_comp_dead(&tname);
+            if !was_live && !fresh_targets.contains(&tname) {
+                fresh_targets.push(tname.clone());
+            }
             if scope.iter().any(|(n, _)| n == &tname) { continue; }
-            if is_py(&tname) {
+            if was_live {
                 let sv = b.nx();
                 b.line(format!(
                     "  %\"{}\" = load {{i32, i8*}}*, {{i32, i8*}}** {}", sv, py_slot(&tname)));
                 scope.push((tname, sv));
-            } else if is_local_i(&tname) || is_local_s(&tname) || is_local_f(&tname)
-                || is_local_b(&tname) || fn_ty_of(&tname).is_some()
-                || global_ty_of(&tname).is_some()
-                || is_declared(&tname) {
+            } else if !is_py(&tname) && (is_declared(&tname) || global_ty_of(&tname).is_some()
+                || target_slot_taken(&tname, "pyobj")) {
                 // a module-level typed name too, inside a function: the
                 // target used to be bound straight into the module slot
                 // (`x = 5` and `[x for x in xs]` in a function answered
-                // with the last element for x afterwards)
+                // with the last element for x afterwards). Any other
+                // slot of the function counts as well - a list / dict /
+                // Json / buffer local used to get a second `"x"` alloca
                 bail(&format!("comprehension target {} shadows a typed variable", tname));
             }
         }
@@ -9677,6 +10632,10 @@ fn eval_list_comp(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                 el, keys, key));
             format!("%\"{}\"", el)
         };
+        for tname in &targets {
+            COMP_ACTIVE.with(|a| a.borrow_mut().push(tname.clone()));
+            active_pushed += 1;
+        }
         if target.head() == "name" {
             let tname = &targets[0];
             if !is_py(tname) {
@@ -9771,6 +10730,25 @@ fn eval_list_comp(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
         b.silent();
         b.line(format!(
             "  store {{i32, i8*}}* %\"{}\", {{i32, i8*}}** {}", sv, py_slot(tname)));
+    }
+    COMP_ACTIVE.with(|a| {
+        let mut v = a.borrow_mut();
+        let keep = v.len().saturating_sub(active_pushed);
+        v.truncate(keep);
+    });
+    let in_fn = IN_FN.with(|v| *v.borrow());
+    for tname in fresh_targets {
+        if in_fn {
+            FN_COMP_DEAD.with(|d| {
+                let mut v = d.borrow_mut();
+                if !v.contains(&tname) { v.push(tname); }
+            });
+        } else {
+            MOD_COMP_DEAD.with(|d| {
+                let mut v = d.borrow_mut();
+                if !v.contains(&tname) { v.push(tname); }
+            });
+        }
     }
     Typed::Pyo(format!("%\"{}\"", out))
 }
@@ -11562,14 +12540,23 @@ fn dict_value_bits(b: &mut FnB, node: &Val, val_ty: &str, msg: &str,
             _ => bail(msg),
         }
     } else if val_ty == "float" {
+        let fref = match &dv {
+            Typed::F64(r) => r.clone(),
+            Typed::I64(r) => to_f64_ref(b, r),
+            _ => bail(msg),
+        };
+        let bt = b.nx();
+        b.line(format!(
+            "  %\"{}\" = bitcast double {} to i64", bt, fref));
+        format!(", i64 %\"{}\"", bt)
+    } else if val_ty == "Json" {
         match &dv {
-            Typed::F64(r) => {
-                let bt = b.nx();
+            Typed::Inst(r) if is_json_expr(node) => {
+                let pt = b.nx();
                 b.line(format!(
-                    "  %\"{}\" = bitcast double {} to i64", bt, r));
-                format!(", i64 %\"{}\"", bt)
+                    "  %\"{}\" = ptrtoint i8* {} to i64", pt, r));
+                format!(", i64 %\"{}\"", pt)
             }
-            Typed::I64(r) => format!(", i64 {}", r),
             _ => bail(msg),
         }
     } else {
@@ -11704,15 +12691,24 @@ fn emit_dict_literal_entry(b: &mut FnB, pair: &Val, c: &str, key_str: bool,
             "  %\"{}\" = ptrtoint i8* {} to i64", pi, ptr));
         format!("%\"{}\"", pi)
     } else if val_ty == "float" {
-        match &vt {
-            Typed::F64(r) => {
-                let bt = b.nx();
-                b.line(format!(
-                    "  %\"{}\" = bitcast double {} to i64", bt, r));
-                format!("%\"{}\"", bt)
-            }
-            Typed::I64(r) => r.clone(),
+        let fref = match &vt {
+            Typed::F64(r) => r.clone(),
+            Typed::I64(r) => to_f64_ref(b, r),
             _ => bail("dict literal value"),
+        };
+        let bt = b.nx();
+        b.line(format!(
+            "  %\"{}\" = bitcast double {} to i64", bt, fref));
+        format!("%\"{}\"", bt)
+    } else if val_ty == "Json" {
+        match &vt {
+            Typed::Inst(r) if is_json_expr(&vnode) => {
+                let pt = b.nx();
+                b.line(format!(
+                    "  %\"{}\" = ptrtoint i8* {} to i64", pt, r));
+                format!("%\"{}\"", pt)
+            }
+            _ => bail("dict[str, Json] literal value must be Json"),
         }
     } else {
         match &vt {
@@ -11890,10 +12886,27 @@ fn as_slice_sub(v: &Val) -> Option<(String, Val)> {
     } else { None }
 }
 
+// the slot of a str NAME the way a name read resolves it: a
+// function-local str (a parameter or a local) is %"s", a module-level
+// str global is @"s". Refused when the name holds no str slot at all.
+// (Several emitters hardcoded the module form; inside a function that
+// named a global which does not exist - `use of undefined value '@s'`.)
+fn str_name_slot(base: &str) -> String {
+    if base.is_empty() { bail("slice key without a str base"); }
+    if is_local_s(base) { return format!("%\"{}\"", base); }
+    if !has_fn_slot(base)
+        && STR_SLOTS.with(|s| s.borrow().iter().any(|f| f == base)) {
+        return format!("@\"{}\"", base);
+    }
+    bail(&format!("slice base '{}' is not a str slot in {}",
+        base, CUR_FN.with(|f| f.borrow().clone())));
+}
+
 fn emit_slice_view(b: &mut FnB, base: &str, sl: &Val) -> String {
     let fs = F_SLOTS.with(|f| f.borrow().clone());
+    let slot = str_name_slot(base);
     let l = b.nx();
-    b.line(format!("  %\"{}\" = load i8*, i8** @\"{}\"", l, base));
+    b.line(format!("  %\"{}\" = load i8*, i8** {}", l, slot));
     let sv = eval_expr(b, &sl.get(1), &global_slot, &global_slot, &fs);
     let Typed::I64(sref) = sv else { bail("slice start") };
     let ev = eval_expr(b, &sl.get(2), &global_slot, &global_slot, &fs);
@@ -11941,7 +12954,11 @@ fn eval_mod(b: &mut FnB, e: &Val, fslots: &[String]) -> Typed {
             let av = eval_mod(b, &jargs[0], fslots);
             let jv = match av {
                 Typed::Inst(r) | Typed::Str(r) => r,
-                Typed::I64(r) => r, // already a slot pointer (it=items[i])
+                Typed::I64(r) if is_json_subscript(&jargs[0]) => {
+                    let pt = b.nx();
+                    b.line(format!("  %\"{}\" = inttoptr i64 {} to i8*", pt, r));
+                    format!("%\"{}\"", pt)
+                }
                 _ => bail("json arg"),
             };
             match fname.as_str() {
@@ -12393,6 +13410,7 @@ fn eval_mod(b: &mut FnB, e: &Val, fslots: &[String]) -> Typed {
         }
         let n = ia[0].get(1).str_of();
         if is_py(&n) {
+            check_comp_dead(&n);
             let l = b.nx();
             b.line(format!(
                 "  %\"{}\" = load {{i32, i8*}}*, {{i32, i8*}}** {}",
@@ -12525,6 +13543,14 @@ fn eval_mod(b: &mut FnB, e: &Val, fslots: &[String]) -> Typed {
         // null; the g7c probe). The key view materializes BEFORE the
         // branch so both arms share it
         if args.len() == 1 {
+            // a str-key lookup: on a dict with int keys rawdict_str_has
+            // read the int key array as string pointers (a SEGV on
+            // `d.get('ab')`, where CPython answers None)
+            if dct_key_ty(&d) != "str" {
+                bail(&format!(
+                    "dict.get(key) without a default on a dict with {} keys",
+                    dct_key_ty(&d)));
+            }
             let karg = if args[0].head() == "const"
                 && matches!(args[0].get(1), Val::Str(_)) {
                 emit_const_key_view(b, &args[0].get(1).str_of())
@@ -12937,6 +13963,10 @@ fn main() {
         // the first user function (jsonparse evidence)
         out.push('\n');
     }
+    MOD_PY_MIXED.with(|mx| {
+        let mixed = mx.borrow();
+        MOD_PY_KIND.with(|mk| mk.borrow_mut().retain(|(n, _)| !mixed.contains(n)));
+    });
     for fd in &func_defs {
         // the tagged runtime's tail ends without a blank: the first
         // user fn's preceding blank is ours (the jsonparse probe)

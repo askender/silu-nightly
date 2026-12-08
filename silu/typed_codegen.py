@@ -865,6 +865,19 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         # local throughout it, so a read before the first assignment
         # has no storage to read (Python's UnboundLocalError)
         self._scope_rebound: set = set()
+        # comprehension targets that had no slot before their
+        # comprehension (_push_comprehension_scope / _pop_comprehension_scope):
+        # name -> the slot the comprehension created. Python scopes a
+        # comprehension's targets to the comprehension, so while a name
+        # is in here it has a kind but no storage - a read of it is the
+        # compile-time NameError of any never-defined name, and a later
+        # real binding of the same name declares it again and takes the
+        # slot back (no second @"q"). Function bodies work on their own
+        # copy, like variables / var_kinds
+        self._comp_retired: Dict[str, Any] = {}
+        # the names retired at module level, as the functions converted
+        # afterwards see them (they inherit the kind, not the slot)
+        self._module_comp_retired: Dict[str, Any] = {}
         # str names whose slot holds a BORROWED buffer (function
         # parameters): reads are free, but in-place append is
         # forbidden - `s += x` rebinds via concat instead, exactly the
@@ -8704,6 +8717,12 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             # construction: wrap the value in a tagged block. The str
             # path takes its own copy (payload owns; the source slot
             # keeps its buffer) - same discipline as pyobj boxing.
+            # The tagged runtime is emitted on first use: annotations
+            # trigger it too, but a `json_*` builtin with no Json
+            # annotation in the module used to reach tagged_new_scalar
+            # with nothing emitted - an internal AttributeError where
+            # the interpreter answers
+            self._ensure_tagged_runtime()
             if kind == I64:
                 return (
                     JSON,
@@ -9443,6 +9462,15 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             if cls:
                 kind = _inst_kind(cls)
         current_kind = self.var_kinds.get(name)
+        was_retired = name in self._comp_retired
+        if was_retired:
+            # a comprehension created this name's slot for a target of
+            # its own and retired the name again. To declare it is a real
+            # binding: the name takes the slot back and goes on as any
+            # existing variable - same representation or another, module
+            # scope or a function - so every later binding of the name
+            # emits what it always did (no second @"q" / %"q")
+            self._reuse_retired_slot(name)
         if name in self.variables:
             # inside a function, declaring a name that is a module-level
             # global must always shadow it with a fresh alloca - Python
@@ -9467,6 +9495,12 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             elif _is_inst(current_kind) and _is_inst(kind):
                 # the same representation, a pointer: only the class
                 # hint is refined, in the slot the name already has
+                return
+            elif was_retired and current_kind == OBJ and kind in (I64, F64, I1):
+                # a comprehension-only target retired at module scope was
+                # never a user module variable; its first real scalar
+                # annotation (`ys = [q for q in xs]; q: int = 3`) reuses
+                # the existing OBJ global and _conv_assign boxes into it
                 return
             else:
                 # module scope has exactly one slot per name. This used
@@ -9538,6 +9572,26 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             self.current_builder.position_at_end(saved_block)
         self.var_kinds[name] = kind
 
+    def _reuse_retired_slot(self, name: str) -> None:
+        """A real binding of a name a comprehension retired: the slot
+        the comprehension created is the name's again. The callers make
+        sure the name IS retired (_declare_var, _reuse_retired_targets)"""
+        self.variables[name] = self._comp_retired.pop(name)
+        if self.current_function is not None and self.current_function.name == "main":
+            self._module_comp_retired.pop(name, None)
+
+    def _reuse_retired_targets(self, target: Any) -> None:
+        """A `for` statement binds its target names for real: a name a
+        comprehension retired gets its slot back before the loop
+        converters run. They bind an existing dynamic variable by
+        storing into its slot directly (no _declare_var on the way),
+        and the name kept that dynamic kind"""
+        names: List[str] = []
+        _bound_names(target, names)
+        for name in names:
+            if name in self._comp_retired:
+                self._reuse_retired_slot(name)
+
     def _check_receiver_methods(self, node: Any) -> None:
         """Existence check for method calls nested inside an attribute
         chain (x.m(...).f): the outer attribute intercepts the call
@@ -9578,8 +9632,25 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             " here) - pass it in, or use another name"
         )
 
+    def _is_comp_retired(self, name: str) -> bool:
+        """A comprehension retired this name in the scope being
+        converted, or at module level and this function does not rebind
+        it. (A function that rebinds the name gives it a local of its
+        own: _forget_module_bindings popped the inherited kind, so
+        _scope_rebound - not this - answers for the name there.)"""
+        if name in self._comp_retired:
+            return True
+        return (
+            name in self._module_comp_retired
+            and name not in self._scope_rebound
+        )
+
     def _load_var(self, name: str) -> Tuple[str, Any]:
-        if name in self.var_kinds:
+        # a comprehension-only target after its comprehension is as
+        # unknown as a name that was never defined: the path below is
+        # the one such a name takes (its kind only stays for the
+        # writers, see _declare_var)
+        if name in self.var_kinds and not self._is_comp_retired(name):
             if name not in self.variables:
                 raise NameError(self._unbound_local_message(name))
             return (
@@ -12348,19 +12419,37 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 return kind
         raise AttributeError(f"'{cls}' object has no field '{attr}'")
 
-    def _convert_node_to_kind(
-        self, node: Any, value: Tuple[str, Any], kind: str
-    ) -> Tuple[str, Any]:
-        """Re-coerce an ALREADY-EVALUATED value to a target kind; a
-        str constant targetting Json builds the tagged block over a
-        copy of the constant (constants re-evaluate harmlessly, calls
-        do not - value must be the single evaluation)."""
-        if (
-            kind == JSON
-            and isinstance(node, list)
+    def _is_container_literal(self, node: Any) -> bool:
+        """A list or dict literal node ([...] / {...}): the one node
+        kind whose parts are built, not just read."""
+        return (
+            isinstance(node, list)
             and len(node) >= 1
-            and node[0] == "list"
-        ):
+            and (node[0] == "list" or node[0] == "dict")
+        )
+
+    def _eval_to_kind(self, node: Any, kind: str) -> Tuple[str, Any]:
+        """`node` evaluated EXACTLY ONCE, as a value of `kind` - the
+        form every "evaluate, then re-coerce to `kind`" site must use.
+
+        A list / dict literal with a Json target is built raw from its
+        parts straight away. Evaluating it as a dynamic value first and
+        re-coercing afterwards (what `_convert_node_to_kind(node,
+        self._convert_node(node), JSON)` used to do) ran every part
+        expression a second time: `xs: list[Json] = [[f()]]` printed
+        `called` twice, `[[[h()]]]` three times, where CPython and the
+        interpreter print it once. Any other node is evaluated once and
+        re-coerced, as before."""
+        if kind == JSON and self._is_container_literal(node):
+            return self._build_json_container(node)
+        return self._convert_node_to_kind(node, self._convert_node(node), kind)
+
+    def _build_json_container(self, node: Any) -> Tuple[str, Any]:
+        """A list / dict literal as a tagged Json block, built from its
+        parts directly (each part once, keys before values): the raw
+        container first, then the block that owns it."""
+        self._ensure_tagged_runtime()
+        if node[0] == "list":
             inner = self._build_raw_list(node[1], RAWLIST_JSON)
             return (
                 JSON,
@@ -12372,37 +12461,47 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     ],
                 ),
             )
-        if (
-            kind == JSON
-            and isinstance(node, list)
-            and len(node) >= 1
-            and node[0] == "dict"
-        ):
-            raw_ptr = self.current_builder.call(self.rawdict_new, [])
-            for pair_node in node[1]:
-                key_tv = self._convert_node(pair_node[0])
-                val_tv = self._convert_node_to_kind(
-                    pair_node[1],
-                    self._convert_node(pair_node[1]),
-                    JSON,
-                )
-                self._rawdict_key_call_tv(
-                    RAWDICT_SJ, raw_ptr, key_tv,
-                    self.rawdict_set, self.rawdict_str_set,
-                    (self.current_builder.ptrtoint(
-                        val_tv[1], ir.IntType(64)
-                    ),),
-                )
-            return (
-                JSON,
-                self.current_builder.call(
-                    self.tagged_new_ptr,
-                    [
-                        ir.const_(ir.IntType(32), JSON_TAG_DICT),
-                        raw_ptr,
-                    ],
-                ),
+        raw_ptr = self.current_builder.call(self.rawdict_new, [])
+        for pair_node in node[1]:
+            key_tv = self._convert_node(pair_node[0])
+            val_tv = self._eval_to_kind(pair_node[1], JSON)
+            self._rawdict_key_call_tv(
+                RAWDICT_SJ, raw_ptr, key_tv,
+                self.rawdict_set, self.rawdict_str_set,
+                (self.current_builder.ptrtoint(
+                    val_tv[1], ir.IntType(64)
+                ),),
             )
+        return (
+            JSON,
+            self.current_builder.call(
+                self.tagged_new_ptr,
+                [
+                    ir.const_(ir.IntType(32), JSON_TAG_DICT),
+                    raw_ptr,
+                ],
+            ),
+        )
+
+    def _convert_node_to_kind(
+        self, node: Any, value: Tuple[str, Any], kind: str
+    ) -> Tuple[str, Any]:
+        """Re-coerce an ALREADY-EVALUATED value to a target kind; a
+        str constant targetting Json builds the tagged block over a
+        copy of the constant (constants re-evaluate harmlessly, calls
+        do not - value must be the single evaluation).
+
+        A container literal must come through _eval_to_kind, which
+        builds it from its parts once: re-walking it here would
+        evaluate every part a second time."""
+        if kind == JSON and self._is_container_literal(node):
+            # the one way here: a store into a container whose element
+            # kind only its evaluation told (`c.xs[0] = [...]`, a field)
+            raise NotImplementedError(
+                "storing a list or dict literal here would evaluate its"
+                " parts twice: the container's element kind is known only"
+                " after the container itself is evaluated - bind the"
+                " literal to a variable first")
         if (
             kind == JSON
             and isinstance(node, list)
@@ -13175,11 +13274,15 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         old_inferred = self._inferred_kinds
         old_var_class = self._var_class
         old_funcref_var = self._funcref_var
+        old_comp_retired = self._comp_retired
 
         self.current_function = func
         self.current_builder = ir.builder_(entry_block)
         self.current_ret_kind = ret_kind
         self._funcref_var = {}
+        # the fresh targets this body's comprehensions retire are its own
+        # (the module's are in _module_comp_retired, by name)
+        self._comp_retired = {}
         # llvmlite names restart per function: stale tracking entries
         # from a previous function would alias same-named SSA values in
         # this one and free live buffers (wat2wasm's float files hit
@@ -13323,6 +13426,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self._inferred_kinds = old_inferred
         self._var_class = old_var_class
         self._funcref_var = old_funcref_var
+        self._comp_retired = old_comp_retired
         self.cursor_kinds = old_cursor_kinds
         self._cursor_slots = old_cursor_slots
         self._scope_depth = self._scope_depth - 1
@@ -13342,11 +13446,13 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         old_inferred = self._inferred_kinds
         old_var_class = self._var_class
         old_funcref_var = self._funcref_var
+        old_comp_retired = self._comp_retired
 
         self.current_function = func
         self.current_builder = ir.builder_(entry_block)
         self.current_ret_kind = None
         self._funcref_var = {}
+        self._comp_retired = {}
         self._owned_str_fresh.clear()
         self._owned_view_parent.clear()
         old_cursor_kinds = self.cursor_kinds
@@ -13453,6 +13559,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self._inferred_kinds = old_inferred
         self._var_class = old_var_class
         self._funcref_var = old_funcref_var
+        self._comp_retired = old_comp_retired
         self.cursor_kinds = old_cursor_kinds
         self._cursor_slots = old_cursor_slots
         self._scope_depth = self._scope_depth - 1
@@ -14852,16 +14959,16 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             for en in elem_nodes:
                 if (
                     elem_kind == JSON
+                    and self._is_container_literal(en)
+                ):
+                    raw_ev = (OBJ, null_obj)
+                    elem = self._eval_to_kind(en, elem_kind)
+                elif (
+                    elem_kind == JSON
                     and isinstance(en, list)
-                    and len(en) >= 1
-                    and (
-                        en[0] in ("list", "dict")
-                        or (
-                            len(en) >= 2
-                            and en[0] == "const"
-                            and isinstance(en[1], str)
-                        )
-                    )
+                    and len(en) >= 2
+                    and en[0] == "const"
+                    and isinstance(en[1], str)
                 ):
                     raw_ev = (OBJ, null_obj)
                     elem = self._convert_node_to_kind(en, raw_ev, elem_kind)
@@ -14995,11 +15102,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             value_kind = RAWDICT_KINDS[annotation_kind]
             for pair_node in value_node[1]:
                 key_tv = self._convert_node(pair_node[0])
-                val_tv = self._convert_node_to_kind(
-                    pair_node[1],
-                    self._convert_node(pair_node[1]),
-                    value_kind,
-                )
+                val_tv = self._eval_to_kind(pair_node[1], value_kind)
                 val_bits = val_tv[1]
                 if value_kind == F64:
                     val_bits = self.current_builder.bitcast(
@@ -15068,6 +15171,18 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             # target's raw container slot is refused before it is
             # converted (a dict literal, a tuple, a str into list[int])
             self._refuse_known_kind(value_node, annotation_kind)
+        if (
+            isinstance(target, str)
+            and annotation_kind == JSON
+            and self._is_container_literal(value_node)
+        ):
+            # `v: Json = [1, 2]`: built raw from its parts, once - the
+            # dynamic value the general path below evaluates first would
+            # have every part run a second time in the re-coercion
+            coerced = self._build_json_container(value_node)
+            self._declare_var(target, JSON)
+            self.current_builder.store(coerced[1], self.variables[target])
+            return coerced
         value = self._convert_node(value_node)
         if isinstance(target, str) and value[1] is not None:
             self._refuse_int_word(value_node, value, annotation_kind)
@@ -15146,6 +15261,21 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 # the slot's previous buffer as we overwrite it
                 self._store_rawstr(target, coerced[1])
             else:
+                if (
+                    annotation_kind != OBJ
+                    and annotation_kind in (I64, F64, I1)
+                    and self.var_kinds.get(target) == OBJ
+                ):
+                    # `q: int = 3` on a DYNAMIC module variable (the
+                    # global `@"q"` exists as a box slot: a module
+                    # global cannot open a second slot under its name,
+                    # _declare_var kept this one). The annotation still
+                    # checks the value (coerced above) and the result is
+                    # stored boxed, as every other value of the slot.
+                    # The raw scalar store it replaced was invalid IR on
+                    # the Python plane and a far-away crash on the
+                    # self-hosted one
+                    coerced = (OBJ, self._box(coerced))
                 self.current_builder.store(coerced[1], self.variables[target])
             return coerced
         return (OBJ, null_obj)
@@ -15880,7 +16010,22 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             # str value is copied into its slot kind right here, while
             # the buffer it was read from is surely still valid: the
             # container or the key may run code that reassigns it.
-            val_tv = self._convert_node(node[3])
+            #
+            # A list / dict literal stored into a container KNOWN
+            # statically to hold Json values is built raw right here -
+            # once, and still first (evaluated as a dynamic value and
+            # re-coerced below, every part of it ran twice). A container
+            # whose kind only its evaluation tells stays on the general
+            # path, where the re-coercion refuses the literal instead of
+            # evaluating it a second time.
+            val_built = (
+                self._is_container_literal(node[3])
+                and self._static_kind_of(node[1]) in (RAWLIST_JSON, RAWDICT_SJ)
+            )
+            if val_built:
+                val_tv = self._build_json_container(node[3])
+            else:
+                val_tv = self._convert_node(node[3])
             obj_tv = self._convert_node(node[1])
             if obj_tv[0] == RAWLIST_S:
                 # copy-on-write into the slot (old element freed)
@@ -15893,9 +16038,12 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 return (OBJ, null_obj)
             if obj_tv[0] in RAWLIST_KINDS:
                 elem_kind = RAWLIST_KINDS[obj_tv[0]]
-                value = self._convert_node_to_kind(
-                    node[3], val_tv, elem_kind
-                )
+                if val_built and obj_tv[0] == RAWLIST_JSON:
+                    value = val_tv
+                else:
+                    value = self._convert_node_to_kind(
+                        node[3], val_tv, elem_kind
+                    )
                 index = self._coerce(self._convert_node(node[2]), I64)[1]
                 items_i64, index_eff = self._inline_list_slot(
                     obj_tv[1], index, "set",
@@ -15917,10 +16065,12 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 return (OBJ, null_obj)
             if obj_tv[0] in RAWDICT_KINDS:
                 value_kind = RAWDICT_KINDS[obj_tv[0]]
-
-                value = self._convert_node_to_kind(
-                    node[3], val_tv, value_kind
-                )
+                if val_built and obj_tv[0] == RAWDICT_SJ:
+                    value = val_tv
+                else:
+                    value = self._convert_node_to_kind(
+                        node[3], val_tv, value_kind
+                    )
                 val_bits = value[1]
                 if value_kind == F64:
                     val_bits = self.current_builder.bitcast(
@@ -16088,33 +16238,45 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         (the old converter clobbered it: after `x = 5; y = [x for x in
         xs]` x was the last element).
 
-        Returns (name, kind, saved value) per shadowed slot: a dynamic
-        slot takes the boxed element as is, a typed one (str, int,
-        float) takes it unboxed into its own kind.
+        Returns [saved, fresh]. `saved` is (name, kind, saved value) per
+        shadowed slot: a dynamic slot takes the boxed element as is, a
+        typed one (str, int, float) takes it unboxed into its own kind.
+
+        `fresh` names the targets that had NO slot before: the
+        comprehension creates it (it declares them dynamic), and
+        _pop_comprehension_scope retires each of them again - in Python
+        the binding ends with the comprehension. (A name an earlier
+        comprehension retired is in this list too, so it is retired
+        again afterwards.)
 
         A str slot's value is saved as a COPY: binding an element drops
         the slot's previous buffer, which would be the saved one."""
         b = self.current_builder
         saved = []
+        fresh = []
         for name in _comp_target_names(generators):
-            if name in self.variables:
-                kind = self.var_kinds[name]
-                held = b.load(self.variables[name])
-                if kind == RAWSTR:
-                    held = self._copy_rawstr_or_null(held)
-                    # the copy is the slot's to free from here on, even
-                    # when the slot only borrowed its buffer before
-                    self._owned_strs.add(name)
-                saved.append((name, kind, held))
-        return saved
+            if name not in self.variables:
+                fresh.append(name)
+                continue
+            kind = self.var_kinds[name]
+            held = b.load(self.variables[name])
+            if kind == RAWSTR:
+                held = self._copy_rawstr_or_null(held)
+                # the copy is the slot's to free from here on, even
+                # when the slot only borrowed its buffer before
+                self._owned_strs.add(name)
+            saved.append((name, kind, held))
+        return [saved, fresh]
 
-    def _pop_comprehension_scope(self, saved: list) -> None:
+    def _pop_comprehension_scope(self, scope: list) -> None:
         """Close the scope _push_comprehension_scope opened: every
         shadowed name gets its earlier value back. A str slot owns its
         buffer, so the element bound last dies here - unless nothing was
-        bound and the slot still holds the saved copy itself."""
+        bound and the slot still holds the saved copy itself. Every
+        fresh target is retired: the comprehension's binding of it is
+        over."""
         b = self.current_builder
-        for name, kind, old in saved:
+        for name, kind, old in scope[0]:
             if kind == RAWSTR:
                 func = self.current_function
                 held = b.load(self.variables[name])
@@ -16126,6 +16288,29 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 b.branch(keep)
                 b.position_at_end(keep)
             b.store(old, self.variables[name])
+        for name in scope[1]:
+            self._retire_comprehension_target(name)
+
+    def _retire_comprehension_target(self, name: str) -> None:
+        """The comprehension created this name's slot and the name had
+        none before: the slot leaves the name's reach - a read of the
+        name afterwards takes the path of a name that was never defined
+        (_load_var). It used to stay in self.variables and answered the
+        last element (`ys = [q for q in xs]; print(q)` printed 3 where
+        CPython raises NameError).
+
+        The KIND stays: a later real binding of the same name resolves
+        to the same dynamic representation and takes the slot back
+        (_declare_var / _reuse_retired_slot), so no second @"q" opens
+        and the program's bytes are those of a name that was never
+        retired. The slot holds a boxed element, never an owned buffer,
+        so nothing is left to free."""
+        slot = self.variables.pop(name, None)
+        if slot is None:
+            return
+        self._comp_retired[name] = slot
+        if self.current_function is not None and self.current_function.name == "main":
+            self._module_comp_retired[name] = True
 
     def _copy_rawstr_or_null(self, ptr: Any) -> Any:
         """rawstr_copy of a str slot's content, or null when the slot is
@@ -16225,7 +16410,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         return (I1 if all_i1 else OBJ, result)
 
     def _bind_comprehension_target(
-        self, target: Any, item: Any, saved: list, elem_kind: str
+        self, target: Any, item: Any, scope: list, elem_kind: str
     ) -> None:
         """Bind one comprehension element to the generator's target, as
         dynamic slots (or unboxed into a typed slot it shadows, when the
@@ -16235,8 +16420,13 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
 
         A tuple target used to be skipped silently: the names kept
         whatever they held before, so `[n for n, s in rows]` after a
-        `for n, s in rows` loop answered [2, 2] instead of [1, 2]."""
+        `for n, s in rows` loop answered [2, 2] instead of [1, 2].
+
+        `scope` is what _push_comprehension_scope returned: the slots
+        this comprehension shadows ([0], the ones a typed element may be
+        unboxed into) and its fresh targets ([1])."""
         b = self.current_builder
+        saved = scope[0]
         is_name = (
             isinstance(target, (list, tuple))
             and len(target) >= 2
@@ -16403,6 +16593,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
 
     def _convert_for(self, node: list) -> Tuple[str, Any]:
         target_node, iter_node, body_stmts = node[1], node[2], node[3]
+        self._reuse_retired_targets(target_node)
 
         # `for i, x in enumerate(seq)` desugars to a plain `for x in seq`
         # with a hidden counter: counter=0; loop { i = counter; body;
@@ -17184,11 +17375,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             [ir.const_(ir.IntType(64), elem_size)],
         )
         for element_node in element_nodes:
-            elem = self._convert_node_to_kind(
-                element_node,
-                self._convert_node(element_node),
-                elem_kind,
-            )
+            # once: a nested literal (a list of Json lists) is built raw
+            # here directly - evaluated as a dynamic value first, every
+            # one of its parts ran again at each nesting level
+            elem = self._eval_to_kind(element_node, elem_kind)
             elem_bits = elem[1]
             if elem_kind == F64:
                 elem_bits = self.current_builder.bitcast(elem[1], ir.IntType(64))
