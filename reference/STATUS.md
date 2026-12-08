@@ -19,28 +19,55 @@
 >   `multi_assign` 单次求值/别名/右值先于目标 + 清理重复 `import` 死分支（`10d8200`）；
 >   双实现 `a in b` 顺序 + 跨类型 `in` + 计数惯用法纯操作数守卫 + `obj[idx] = val` 顺序（本提交）。
 >
-> **仍开着的线索（按价值排序，均已探针实证，第 5 波可直接并行开两棵互不冲突工作树）**：
-> ① **Rust 神谕 3 处违反硬约束 3 的坏 IR**（仅改 `reference/rust/src/bin/silu-conv.rs` + `tools/probe_battery_baseline.json`）：
->   - B1（`silu-conv.rs:5459-5463`）：`for i in xs:` 复用已类型化局部 `i = 0` 发重名 `%"i" = alloca`
->     → 复用 `:5482-5488` 类型化槽检查响亮 bail（或镜像 `siluc1` 降动态）。
->   - B2（`silu-conv.rs:4789-4847`）：`case P(n=7):` 非捕获关键字/位置子模式发 `store ... @""`
->     → 校验 `match_as` + `Null` + 非空名并响亮 bail（与 `siluc1` 一致）。
->   - B3（`silu-conv.rs:11403-11410`, `:7394`, `:3769`）：`emit_slice_view` 硬编码 `@"{}"` 与
->     `&global_slot`，函数内局部 `dict[str, int]` 用 `str` 形参切片作键时发未定义 `@"s"`
->     → 传 `slot_i`/`slot_f` 区分局部/全局 str 槽镜像 `siluc1`。
->   - 附注：`tools/probe_battery_baseline.json:2184` 的 `typed_list_index_miss_panics` 注记称 rs
->     发 `substring not found` 已过时（实测 rs 已发 `list.index(x): x not in list`，仅剩 ir2c
->     与 `.ll` 文案差异），顺带更新注记。
-> ② **typed 平面两项第 5 波结构根因**（仅改 `silu/typed_codegen.py` + `silu/typed_call.py`）：
->   - **`_convert_node_to_kind` 全仓 14 处调用点 Json 字面量双求值**：所有调用点先
->     `self._convert_node(node)` 再在 `kind == JSON` 对 `list`/`dict` 字面量丢弃重求值
->     （`j: Json = [f()]`、`d: dict[str, Json] = {"a": [f()]}`、`xs: list[Json] = [[f()]]`、
->     `json_tag([f()])` 等均双调）→ 抽 `_eval_to_kind(node, kind)` 单次求值根治（保持 `jsonparse_json.si` 36/36）。
->   - **推导式目标作用域泄漏**：`_pop_comprehension_scope`（`typed_codegen.py:15028-15061`）
->     仅恢复被遮蔽槽，未回收仅在推导式内出现的目标名（`[q for q in xs]; print(q)` 应报 `NameError`
->     而非泄漏槽；`1bb92db` 已消除随后同名 `for` 的崩溃/段错误，剩余为纯粹的作用域泄漏清理）。
-> ③ **收尾与全量回归**：第 4–5 波全部落地后跑一轮全量 `tools/gates.sh`（含全量 pytest 与 wasm）
->   并清理 `/tmp` 临时目录（`/tmp/ub`、`/tmp/silu_audit_*`、`/tmp/audit_*`、`/tmp/diag_*`、`/tmp/wave*`）。
+> **夜间第 5 轮进行中（2026-12-09，HEAD=`7aab417` 之后；5 棵并行工作树均基于 `7aab417`，
+> 落地前各自 rebase；compact/换客户端后先 `git worktree list` 再逐棵复核合入）**：
+> 1. `/Users/askender/aix1/silu-wt/wave5-rust-oracle`（仅 `silu-conv.rs` + 新
+>    `tests/test_rust_oracle_ir_validity.py` + 基线陈旧注记/条目）：Rust 神谕"退出码 0 但
+>    非法 IR / 静默错答"族——B1/B9 `for`/`enumerate`/元组解包目标复用类型化槽（函数级重名
+>    `alloca`、模块级坏 IR）、B2 类模式（非捕获子模式 `case P(n=7)` 发 `@""`、位置子模式被
+>    忽略、守卫丢失）、B3 `emit_slice_view` 硬编码全局、B4 **推导式目标泄漏**（Rust 同样
+>    打印 `3`）、B5 `dict[str, Json]` 下标赋值运行期错报、B6 模块级换种类再注解、
+>    B7 `','.join(...)` 实参双求值、B8 `enumerate(调用)` 计数器未定义；新门禁"`silu-conv`
+>    接受 ⇒ `.ll` 必过 llvmlite verifier"（子代理自建 1,663 程序矩阵：修前 44 非法 IR + 16 崩溃）。
+> 2. `/Users/askender/aix1/silu-wt/wave5-comp-scope`（仅 `typed_codegen.py`/`typed_call.py` +
+>    新 `tests/test_wave5_comp_scope.py`）：推导式独有目标名作用域回收（`pybuild`/`siluc1`
+>    打印 `3`，CPython/解释器 `NameError`）、Json 目标容器字面量双求值
+>    （`xs: list[Json] = [[f()]]` 实测 `called` 两次）、`json_tag([f()])` 的 `tagged_new_scalar`
+>    `AttributeError` 改干净拒绝。**与 1 同一提交落地**（推导式作用域是双实现）。
+> 3. `/Users/askender/aix1/silu-wt/wave5-typed-slots`（`typed_codegen.py` 的 `_coerce`/循环目标
+>    绑定/模块级 `ann_assign`/运行时解箱器 + 可能重生成前缀快照 + 新
+>    `tests/test_wave5_typed_slots.py`）：**显式注解的类型化容器槽被另一种类的值绑定**——
+>    `q: list[int] = [1]; for q in [1, 2]: pass; print(q)` 在 `pybuild`/`siluc1` **SIGSEGV**
+>    （`enumerate`/元组解包目标/函数内/`for q in mk()` 同）；`for q in [(1, "a")]` 答 `[1, 1]`
+>    （应 `(1, 'a')`）；`q = (1, 2)` 答 `[1, 2]`；`q = {'a': 1}` SIGSEGV；模块级换种类再注解
+>    `a = 1; a: str = "x"`（`pybuild` llvmlite 内部错误、`siluc1` SIGSEGV、
+>    `a = 1; a: list[int] = [1, 2]` 打印指针）。根因：`_coerce` 容器臂与 `pylist_to_rawlist*`
+>    不校验 PyObject 标签 + 模块级 `_declare_var` 种类不符静默返回。
+> 4. `/Users/askender/aix1/silu-wt/wave5-ir2c-kinds`（仅 `selfhost/ir2c.si` + 新
+>    `tests/test_wave5_ir2c_kinds.py`）：ir2c 静默种类强转——`xf = [0.0, 0.0]; xf[0] = 2` 答
+>    `[2.0, 0.0]`（应 `[2, 0.0]`）、未注解形参收到 `bool` 打印 `1`、
+>    `q: list[int] = [1]; q = (1, 2)` 答 `[1, 2]`、形参持有 `None` 作成员检测项 SIGSEGV。
+> 5. `/Users/askender/aix1/silu-wt/wave5-none-literal`（`typed_codegen.py`/`typed_expr.py` + 新
+>    `tests/test_wave5_none_literal.py`）：**`None` 字面量作动态操作数**（`1 in None`、
+>    `for x in None`、`None[0]`、`None + 1`、`-None` 等在 `pybuild`/`siluc1` SIGSEGV/SIGTRAP；
+>    `None < 1` 静默答 `False`）改为与 `len(None)` 同款的编译期响亮拒绝（CPython 文案）；
+>    **动态 None（形参/变量持有）的运行期空指针入口检查仍是用户裁决项**，
+>    `tests/test_asan_open_reports.py` 的 3 条 strict xfail 不动。
+>
+> **主会话审计结论（2026-12-09，脚本在 `/tmp/main_sweep/`：`sweep.py` 目标名碰撞 1,170 程序、
+> `order_sweep.py` 求值顺序约 150 形状×5 平面、`probe2-5.py` 定点复现）**：`siluc1` 对电池
+> 276 个被接受探针的输出 0 非法 IR；17 个可编译 `selfhost/*.si` 经 `siluc1` 0 非入口
+>    `alloca`（`LOOP_SLOT_NAMES` 与语料级 `alloca` 门禁均为活的覆盖检查，无死代码）；电池基线
+>    ir2c 114 格全为响亮拒绝（0 CRASH/BADCODE）；求值顺序扫描在 typed 平面除已文档化的
+>    `print` 逐参数输出与 panic 文案格式外无新分歧（第 4 波根因闭合）。
+> **教训**：①自写探针的 CPython 参照遇记录类必须用显式 `__init__` 或解释器
+>    （`c = C(1, "a")` 让 CPython 立刻 `TypeError`，整批参照作废）；②手工探针脚本不会按
+>    mtime 重建 `silu-conv`——`git merge --ff-only` 之后主树二进制是旧的，先 `cargo build`
+>    再测 Rust 平面。
+>
+> **待观察（不改，属语言既定语义但文档未写明）**：注解 `float` 槽存入 int 会被转成 float
+> （`q: float = 1.5; q = 9` 四个编译平面均打印 `9.0`，解释器 `9`）——与
+> `docs/class_design.md` 的字段强转规则一致，`docs/python_differences.md` 未列。
 > ④ **其余低优/既定边界**：
 >   - **Rust 神谕**：定值检查只拒绝不镜像；缺 `chained_compare` / `method base type` 等响亮 bail。
 >   - **ir2c**：`tuple_assign`/`multi_assign`/`list_comp` 与自编源码仍响亮拒绝（已实证 `if_expr`/`and`/`or`
