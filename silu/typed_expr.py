@@ -18,6 +18,7 @@ from silu.ir_iface import ir
 from silu.typed_helpers import (
     F64, I1, I64, OBJ, RAWSTR, RAWCHAR_VIEW,
     RAWDICT_KINDS, RAWLIST_KINDS,
+    _SCALAR_NAMES,
     _extract_i64_const,
 )
 
@@ -108,6 +109,13 @@ class TypedExprMixin:
             return (OBJ, result)
 
         if left[0] == F64 or right[0] == F64:
+            if op in ("|", "&", "^", "<<", ">>"):
+                l_name = _SCALAR_NAMES.get(left[0], left[0])
+                r_name = _SCALAR_NAMES.get(right[0], right[0])
+                raise TypeError(
+                    f"unsupported operand type(s) for {op}: "
+                    f"'{l_name}' and '{r_name}'"
+                )
             __ptup = self._promote_pair(left, right, F64)
             l_kind, l_val = __ptup[0]
             r_kind, r_val = __ptup[1]
@@ -501,6 +509,45 @@ class TypedExprMixin:
             flipped,
         )
 
+    def _is_pure_index_expr(self, node) -> bool:
+        """True when an index expression can be re-evaluated without
+        repeating any side effect. Used when _rawstr_at_eq_fusion runs
+        after operands have already been evaluated (so s[idx()] == 'a',
+        'a' == s[idx()], s[idx()] < 'z', and chained comparisons reuse
+        the already-evaluated stack view instead of calling idx() twice)."""
+        if not isinstance(node, (list, tuple)) or not node:
+            return False
+        tag = node[0]
+        if tag == "const" or tag == "name":
+            return True
+        if tag in ("-", "+", "~") and len(node) == 2:
+            return self._is_pure_index_expr(node[1])
+        if tag in ("+", "-", "*", "//", "%", "|", "&", "^", "<<", ">>") and len(node) == 3:
+            return (
+                self._is_pure_index_expr(node[1])
+                and self._is_pure_index_expr(node[2])
+            )
+        if tag == "subscript" and len(node) >= 3:
+            return (
+                isinstance(node[1], (list, tuple))
+                and len(node[1]) >= 2
+                and node[1][0] == "name"
+                and self._is_pure_index_expr(node[2])
+            )
+        if tag == "call" and len(node) >= 3:
+            callee = node[1]
+            args = node[2]
+            if (
+                isinstance(callee, (list, tuple))
+                and len(callee) >= 2
+                and callee[0] == "name"
+                and callee[1] == "len"
+                and isinstance(args, (list, tuple))
+                and len(args) == 1
+            ):
+                return self._is_pure_index_expr(args[0])
+        return False
+
     def _rawstr_at_eq_fusion(
         self, op, left, right, left_node, right_node
     ):
@@ -548,6 +595,8 @@ class TypedExprMixin:
             sub_node, _const_node = right_node, left_node
             text, flip = left_node[1], True
         else:
+            return None
+        if left is not None and not self._is_pure_index_expr(sub_node[2]):
             return None
 
         base_tv = self._convert_node(sub_node[1])

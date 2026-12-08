@@ -13,12 +13,13 @@
 > 全部已推 `nightly main`。
 > **仍开着的线索（按价值排序，都已有探针复现）**：
 > ① **优先级 A·typed 平面根因审计清单（2026-12-08 全部 CPython 实测复现）**：
->   静默错答/崩溃高危项（`_to_i1_cond` 容器/实例 SIGSEGV + `NaN` 假值、
->   `isinstance(x, (T1, T2))` 多类型元组恒 False、`int`/`float` 对容器兜底 0、
->   `s -= "b"` 误追加、`1.0 | 2` 强转 int、`s[idx()] == "a"` 二次求值、跨种类
->   `RAWLIST` 传参、boxed `int(INT64_MAX)` 误溢、`_emit_unbox` 缺 PyObject 标签
->   检查、`pyobj_iter_keys` 静默返回 `[]`、`for pair in d.items():` 丢值与未检查
->   元组解包）。（`_bind_checks` 6 处边界 + 4 处语句遍历器漂移已根治并加 AST 守卫）
+>   余项（Wave 3 并行推进中）：`_to_i1_cond` 容器/实例 SIGSEGV + `NaN` 假值、
+>   `isinstance(x, (T1, T2))` 多类型元组恒 False、`s -= "b"` 误追加、`if_expr`
+>   强制浮提升、boxed `int(INT64_MAX)` 误溢、`_emit_unbox` 缺 PyObject 标签检查、
+>   `pyobj_iter_keys` 静默返回 `[]`、`for pair in d.items():` 丢值与未检查元组解包、
+>   以及双实现语料项 `(-1.0) ** 0.5`（`nbody`/`spectral`）。（`_bind_checks` 6 处
+>   边界、4 处语句遍历器漂移与 `typed_expr`/`typed_call`/`typed_match` 8 类高危项
+>   已根治）
 > ② **Rust 神谕**：定值检查只拒绝不镜像；转换器缺 chained_compare 降级（响亮
 >   bail）；`method base type` 等 bail。（`rty == "none"` 非法 `ret i64` 与
 >   返回/装箱 ABI 错位已根治）
@@ -1754,6 +1755,20 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **`typed_expr` / `typed_call` / `typed_match` 8 类静默错答与崩溃根治
+  （2026-12-08，夜间第 3 轮续；优先级 A 根治，36/36 语料 `.ll` 逐字节不变）**：
+  ①`_rawstr_at_eq_fusion` 经 `_is_pure_index_expr` 守卫不纯下标（`s[idx()] == "a"`
+  与比较链只求值 `idx()` 一次）；②浮点位/移位运算（`1.0 | 2`、`1.0 << 2`）编译期
+  `TypeError`；③`int()`/`float()` 对容器与实例编译期 `TypeError`（原静默返回
+  `0`/`0.0`）；④`list[float]`/`list[Json].pop()` 补 `bitcast`/`inttoptr`；
+  ⑤动态 `__getitem__` 撤掉错误的 `dict_get_or` 映射，改为带标签守卫的
+  `pyobj_subscript`（缺键抛 `KeyError`）；⑥动态 ABI `RAWLIST_*` 形参严格校验
+  `arg_tv[0] == expected`（消除位模式误读与段错误）；⑦`bool`/`all`/`sorted`/
+  `zip` 无自举 shim 时清晰报 `NotImplementedError`，并消除复合实例接收者
+  （`make().get()`）与 `",".join(mk())` 二次求值；⑧`match_singleton` `True`/
+  `False` 改按布尔身份比较（不再匹配 `1`/`0`）。新增 110 项
+  `tests/test_typed_soundness.py`（1,460 passed）；`ll conv vs rustconv`/`pyll`
+  保持 **36/36**，探针电池 0 findings。
 - [x] **参考解释器（`silu interpret`）5 处 CPython 偏差根治（2026-12-08，夜间第
   3 轮续；优先级 A 参考平面一致）**：①`SiluInterpreter.visit_Assert` 仅在条件为
   假时求值断言消息（保持 `BaseASTProcessor` 完整发射 IR）；②推导式元组解包

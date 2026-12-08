@@ -153,9 +153,30 @@ class TypedCallMixin:
             # an instance-list element rides as an i64 word but
             # still has a resolvable class - the method-call
             # emitter coerces self to the callee's ABI (and checks the
-            # callee's own parameter count)
-            return self._emit_method_call(
-                func_node[1], method_name, args_node
+            # callee's own parameter count). A bare name keeps
+            # _emit_method_call for corpus byte parity with the Rust
+            # oracle; any compound receiver (make().get(), xs[i].get())
+            # reuses raw_obj_tv so side effects execute once.
+            if (
+                isinstance(func_node[1], (list, tuple))
+                and len(func_node[1]) >= 2
+                and func_node[1][0] == "name"
+            ):
+                return self._emit_method_call(
+                    func_node[1], method_name, args_node
+                )
+            cls = _kind_cls(raw_kind) or self._class_of_node(func_node[1])
+            if cls is None:
+                raise AttributeError(
+                    f"method '{method_name}' on non-instance receiver"
+                )
+            mangled = self._class_layouts[cls]["methods"].get(method_name)
+            if mangled is None:
+                raise AttributeError(
+                    f"'{cls}' object has no attribute '{method_name}'"
+                )
+            return self._emit_class_method(
+                cls, mangled, method_name, raw_obj_tv, args_node
             )
         if not self._dyn_member_classes(method_name, True):
             # ONE gate for every builtin method call: the argument count
@@ -256,10 +277,20 @@ class TypedCallMixin:
                             self.rawlist_str_pop, [list_ptr]
                         ),
                     )
-                return (
-                    elem_kind,
-                    self.current_builder.call(self.rawlist_pop, [list_ptr]),
-                )
+                bits = self.current_builder.call(self.rawlist_pop, [list_ptr])
+                if elem_kind == F64:
+                    return (
+                        F64,
+                        self.current_builder.bitcast(bits, ir.DoubleType()),
+                    )
+                if elem_kind == JSON:
+                    return (
+                        JSON,
+                        self.current_builder.inttoptr(
+                            bits, ir.PointerType(ir.IntType(8))
+                        ),
+                    )
+                return (elem_kind, bits)
             if method_name == "clear" and not args_node:
                 if raw_kind == RAWLIST_S:
                     self.current_builder.call(
@@ -412,6 +443,35 @@ class TypedCallMixin:
             and func_node[1][0] == "const"
             and isinstance(func_node[1][1], str)
         ):
+            if raw_kind != BUF and method_name == "join" and len(args_node) == 1:
+                # Evaluate the iterable once: previously _rawstr_method_call
+                # evaluated args_node[0], returned None for a dynamic list,
+                # and _box_method_args evaluated args_node[0] a second time.
+                s_ptr, s_temp = self._rawstr_operand(raw_obj_tv)
+                parts_tv = self._convert_node(args_node[0])
+                if parts_tv[0] == RAWSTR:
+                    raise NotImplementedError(
+                        "str.join() of a str is not supported (join a list "
+                        "of str)")
+                if parts_tv[0] == RAWLIST_S:
+                    joined = self.current_builder.call(
+                        self.rawlist_str_join, [parts_tv[1], s_ptr]
+                    )
+                    if s_ptr.name in self._owned_str_fresh:
+                        self._owned_fresh_del(self._owned_str_fresh, s_ptr.name)
+                        self.current_builder.call(self.rawstr_free, [s_ptr])
+                    return self._rawstr_finish(s_temp, (RAWSTR, joined))
+                if raw_obj_tv[0] == OBJ:
+                    self._rawstr_finish(s_temp, None)
+                    obj = raw_obj_tv[1]
+                else:
+                    obj = self._box((RAWSTR, s_ptr))
+                    self._rawstr_finish(s_temp, None)
+                boxed_parts = self._box(parts_tv)
+                if obj is not None and boxed_parts is not None:
+                    return (OBJ, self._call_method_shim(
+                        self.str_join_boxed, obj, [boxed_parts], "join"
+                    ))
             handled = self._rawstr_method_call(
                 raw_obj_tv, method_name, args_node
             )
@@ -456,6 +516,30 @@ class TypedCallMixin:
         if isinstance(obj, ir.Constant):
             raise AttributeError(
                 f"'NoneType' object has no attribute '{method_name}'")
+        user_method = self._dyn_member_classes(method_name, True)
+        if (
+            method_name == "__getitem__"
+            and obj is not None
+            and not user_method
+        ):
+            # Guard receiver against None / non-subscriptable boxes
+            # (pyobj_subscript assumes a non-null box), then dispatch
+            # through pyobj_subscript so missing dict keys raise KeyError
+            # instead of returning None via dict_get_or.
+            self._require_tag(
+                self.current_builder,
+                obj,
+                (1 << 2) | (1 << 4) | (1 << 5) | (1 << 9),
+                "__getitem__",
+            )
+            arg_vals = self._box_method_args(args_node, 1)
+            if all(arg_vals):
+                return (
+                    OBJ,
+                    self.current_builder.call(
+                        self.pyobj_subscript, [obj, arg_vals[0]]
+                    ),
+                )
         # built once, then cached: this 28-entry dict was rebuilt on
         # EVERY method call - one fresh pyobj dict (with its rehash
         # chain) per call was the converter's single largest
@@ -496,13 +580,11 @@ class TypedCallMixin:
                 "rfind": (self.str_rfind, 1),
                 "get": (self.dict_get_or, 2),
                 "pop": (self.pyobj_pop_dispatch, 2),
-                "__getitem__": (self.dict_get_or, 2),
                 "__setitem__": (self.dict_set, 2),
                 "__delitem__": (self.dict_pop, 2),
             }
         method_map = self._method_map_cache
         entry = method_map.get(method_name)
-        user_method = self._dyn_member_classes(method_name, True)
         if obj is not None and entry and not user_method:
             func, arg_count = entry
             if method_name == 'pop':
@@ -978,7 +1060,16 @@ class TypedCallMixin:
             if arg_tv[0] in (RAWSTR, RAWCHAR_VIEW):
                 raw_ptr, temp = self._rawstr_operand(arg_tv)
                 return (F64, self._rawstr_float_value(raw_ptr, temp))
-            return (F64, ir.const_(ir.DoubleType(), 0.0))
+            if arg_tv[0] in RAWLIST_KINDS:
+                tname = "list"
+            elif arg_tv[0] in RAWDICT_KINDS:
+                tname = "dict"
+            else:
+                tname = _kind_cls(arg_tv[0]) or arg_tv[0]
+            raise TypeError(
+                "float() argument must be a string or a real number, "
+                f"not '{tname}'"
+            )
 
         if func_name == "int" and len(args_node) == 1:
             # int(x): floats truncate like Python's int(); the
@@ -999,7 +1090,16 @@ class TypedCallMixin:
                 raw_ptr, temp = self._rawstr_operand(arg_tv)
                 return (I64, self._rawstr_int_value(
                     raw_ptr, temp, ir.const_(ir.IntType(64), 10)))
-            return (I64, ir.const_(ir.IntType(64), 0))
+            if arg_tv[0] in RAWLIST_KINDS:
+                tname = "list"
+            elif arg_tv[0] in RAWDICT_KINDS:
+                tname = "dict"
+            else:
+                tname = _kind_cls(arg_tv[0]) or arg_tv[0]
+            raise TypeError(
+                "int() argument must be a string, a bytes-like object "
+                f"or a real number, not '{tname}'"
+            )
 
         if func_name == "int" and len(args_node) == 2:
             # int(text, base): the same grammar, radix included
@@ -1142,10 +1242,6 @@ class TypedCallMixin:
             jv = self._convert_node_to_kind(args_node[0], self._convert_node(args_node[0]), JSON)[1]
             ptr = self.current_builder.call(self.json_unwrap_dict, [jv])
             return (RAWDICT_SJ, ptr)
-        if func_name == "bool" and len(args_node) == 1:
-            return self._convert_node(
-                ["call", ["name", "_builtin_bool"], [args_node[0]], []]
-            )
         if func_name == "repr" and len(args_node) == 1:
             # repr(x) as a VALUE: the quoted string CPython hands back
             # (repr("a") was an identity pass-through, so the quotes
@@ -1156,21 +1252,14 @@ class TypedCallMixin:
             ))
         # set(...) falls through to the general constructor branch
         # (tag-8 box, construction dedup, real copy)
-        if func_name == "all" and len(args_node) == 1:
-            # iterate boxed elements, AND their truthiness
-            return self._convert_node(
-                ["call", ["name", "_builtin_all"],
-                 [args_node[0]], []]
-            )
-        if func_name == "sorted" and len(args_node) == 1:
-            return self._convert_node(
-                ["call", ["name", "_builtin_sorted"],
-                 [args_node[0]], []]
-            )
-        if func_name == "zip" and len(args_node) == 2:
-            return self._convert_node(
-                ["call", ["name", "_builtin_zip"],
-                 [args_node[0], args_node[1]], []]
+        if func_name in ("bool", "all", "sorted", "zip"):
+            shim = "_builtin_" + func_name
+            if shim in self.functions or shim in self.static_funcs:
+                return self._convert_node(
+                    ["call", ["name", shim], list(args_node), []]
+                )
+            raise NotImplementedError(
+                f"builtin '{func_name}' is not supported in compiled code"
             )
         if func_name == "sum":
             if args_node:
@@ -1262,8 +1351,12 @@ class TypedCallMixin:
                 if expected == OBJ:
                     boxed_args.append(self._box(arg_tv))
                 elif expected in RAWLIST_KINDS:
-                    if arg_tv[0] in RAWLIST_KINDS:
+                    if arg_tv[0] == expected:
                         boxed_args.append(arg_tv[1])
+                    elif arg_tv[0] in RAWLIST_KINDS:
+                        raise TypeError(
+                            f"expected {expected}, got {arg_tv[0]}"
+                        )
                     else:
                         # the unbox picks its converter by kind: through
                         # the int one a str list handed the callee each

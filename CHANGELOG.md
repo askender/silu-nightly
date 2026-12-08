@@ -5,6 +5,29 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Fixed eight verified soundness, double-evaluation, and invalid-IR bugs
+in `silu/typed_expr.py`, `silu/typed_call.py`, and `silu/typed_match.py`
+while keeping all 36 corpus `.ll` files byte-identical:
+- `_rawstr_at_eq_fusion`: skip re-evaluation on impure index expressions
+  (`_is_pure_index_expr`) so `s[idx()] == "a"` and chained comparisons
+  evaluate `idx()` once.
+- `_typed_binop`: reject float bitwise/shift operators (`|`, `&`, `^`,
+  `<<`, `>>`) with compile-time `TypeError` instead of coercing to int.
+- `int()` / `float()`: raise compile-time `TypeError` on typed
+  containers and instances instead of silently returning `0` / `0.0`.
+- `list[float].pop()` / `list[Json].pop()`: emit `bitcast` / `inttoptr`
+  on `rawlist_pop`'s `i64` result.
+- Dynamic `__getitem__`: replace wrong `dict_get_or` mapping (returning
+  `None` on missing keys) with tag-checked `pyobj_subscript`.
+- Dynamic-ABI `RAWLIST_*` parameters: require `arg_tv[0] == expected`
+  (eliminating bit-punning and SIGSEGV across `list[T]` kinds).
+- `bool`/`all`/`sorted`/`zip`: raise clean `NotImplementedError` unless
+  a selfhost `_builtin_*` shim exists; evaluate compound instance
+  receivers (`make().get()`) and `",".join(mk())` arguments once.
+- `match_singleton` `True`/`False`: compare by boolean identity instead
+  of numeric equality (`case True:` no longer matches `1`).
+- Added 110 regression tests in `tests/test_typed_soundness.py`.
+
 Fixed five verified discrepancies between the reference interpreter
 (`silu interpret`) and CPython: lazy `assert` message evaluation
 (`SiluInterpreter.visit_Assert`), exact-length comprehension tuple

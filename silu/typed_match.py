@@ -42,13 +42,14 @@ class TypedMatchMixin:
                 )
             return cond, None
         if kind_tag == "match_singleton":
-            # True / False (None stays interpreter-only)
+            # True / False (None stays interpreter-only); PEP 634 matches
+            # singletons by identity (`is`), not equality (`1 is True` is False)
             value = pattern[1]
             if not isinstance(value, bool):
                 raise NotImplementedError(
                     "compiled match does not support None patterns"
                 )
-            return self._match_value_condition(["const", int(value)], subject_kind, subject_tv), None
+            return self._is_bool_singleton(subject_tv, value), None
         if kind_tag == "match_as":
             nested, capture = pattern[1], pattern[2]
             if nested is not None:
@@ -312,6 +313,22 @@ class TypedMatchMixin:
             self.current_builder.branch(end_block)
         self.current_builder.position_at_end(end_block)
 
+    def _obj_match_pattern_ok(self, pattern) -> bool:
+        """Patterns supported on a dynamic (OBJ) subject without class
+        narrowing: capture/wildcard, True/False singleton, and or-patterns
+        composed of them."""
+        if not isinstance(pattern, (list, tuple)) or not pattern:
+            return False
+        tag = pattern[0]
+        if tag in ("match_as", "match_singleton"):
+            return True
+        if tag == "match_or" and len(pattern) >= 2:
+            for alt in pattern[1]:
+                if not self._obj_match_pattern_ok(alt):
+                    return False
+            return True
+        return False
+
     def _convert_match(self, node: list):
         """match statement over a statically-typed scalar/str subject.
 
@@ -380,11 +397,7 @@ class TypedMatchMixin:
                 self.current_builder.position_at_end(next_block)
                 continue
 
-            if subject_kind == OBJ and (
-                not isinstance(pattern, (list, tuple))
-                or not pattern
-                or pattern[0] not in ("match_as",)
-            ):
+            if subject_kind == OBJ and not self._obj_match_pattern_ok(pattern):
                 raise NotImplementedError(
                     "a dynamic (untyped) match subject supports class "
                     "patterns and captures/wildcards only - annotate "
