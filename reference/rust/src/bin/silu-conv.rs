@@ -9299,7 +9299,12 @@ fn eval_isinstance(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
     let names: Vec<String> = if type_node.head() == "name" {
         vec![type_node.get(1).str_of()]
     } else if type_node.head() == "tuple" {
-        type_node.get(1).items().iter().map(|v| v.get(1).str_of()).collect()
+        let mut out = Vec::new();
+        for v in type_node.get(1).items() {
+            if v.head() != "name" { bail("isinstance type tuple element"); }
+            out.push(v.get(1).str_of());
+        }
+        out
     } else { bail("isinstance type") };
     let mut tags = std::collections::BTreeSet::new();
     let mut classes = Vec::new();
@@ -9309,6 +9314,7 @@ fn eval_isinstance(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
             "bool" => &[3], "list" => &[4], "tuple" => &[9], "dict" => &[5],
             "set" => &[8], _ => &[],
         };
+        if ts.is_empty() && !is_class(&n) { bail("isinstance unknown type"); }
         for t in ts { tags.insert(*t); }
         if is_class(&n) { classes.push(n); }
     }

@@ -1310,4 +1310,19 @@ def test_pyobj_iter_keys_panics_on_non_iterable():
     )
 
 
+FLOAT_TRUTHY_SHAPE = """\
+def is_truthy(x: float) -> int:
+    if x:
+        return 1
+    return 0
 
+print(is_truthy(float("nan")))
+"""
+
+
+def test_typed_float_truthiness_uses_unordered_not_equal():
+    """Typed F64 truthiness in _to_i1_cond must emit `fcmp une` (not
+    `fcmp one`), so `float("nan")` is truthy like CPython."""
+    body = _function_body(_user_ll(FLOAT_TRUTHY_SHAPE), "is_truthy")
+    assert "fcmp une double" in body, body
+    assert "fcmp one double" not in body, body

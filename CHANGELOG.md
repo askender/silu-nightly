@@ -5,6 +5,28 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Fixed five verified soundness and crash bugs in `silu/typed_codegen.py`
+(with unknown-type refusal mirrored in `reference/rust/src/bin/silu-conv.rs`)
+while keeping all 36 corpus `.ll` files byte-identical:
+- `_convert_obj_number`: branch on `tag == 1` (`num_float` vs `num_int`)
+  for `int(obj)`, eliminating spurious `OverflowError` on `INT64_MAX` /
+  `INT64_MIN`.
+- `_to_i1_cond`: use `fcmp une` for typed `F64` truthiness (`float("nan")`
+  is truthy), handle `BUF`, `RAWCHAR_VIEW`, `func:`, null-checked
+  `RAWLIST_KINDS` / `RAWDICT_KINDS`, and `_is_inst != null` (eliminating
+  `if xs:` / `if d:` / `if p:` crashes on `siluc`).
+- `_emit_isinstance`: fix multi-type tuple static checks (`in tags`
+  instead of `==`/`<=`) and refuse non-name / unknown type names in
+  tuples (mirrored in `silu-conv.rs`).
+- `if_expr`: use `OBJ` when branch kinds differ instead of coercing
+  mixed arms with `F64` to `F64`.
+- `_conv_aug_assign` on `RAWSTR`: gate `stream_literal` and append to
+  `bin_op == "+"`, support owned `s *= n` via `_store_rawstr`, and raise
+  `TypeError` on unsupported operators (`s -= "b"`).
+- `tests/test_ir_invariants.py` adds `fcmp une` typed float truthiness
+  invariant; `tests/test_wave3_typed.py` adds 52 tests (including real
+  ASan on `s *= n`).
+
 The runtime prefix now validates `PyObject` tags and fails loudly instead
 of reinterpreting memory: `unbox_int` / `unbox_float` / `unbox_bool`
 (rewritten as flat `_emit_unbox_*` runtime emitters in

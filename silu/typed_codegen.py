@@ -8956,19 +8956,35 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         )
         b.cbranch(is_numeric, num_blk, str_blk)
 
-        b.position_at_end(num_blk)
+        number = None
+        num_pred = None
+        flt_val = None
+        flt_pred = None
+        int_val = None
+        int_pred = None
         if to_float:
+            b.position_at_end(num_blk)
             number = self._load_number_as_f64(b, boxed)
+            num_pred = b.block
+            b.branch(merge)
         else:
-            as_float = self._load_number_as_f64(b, boxed)
-            as_int = self._load_number_as_i64(b, boxed)
-            number = b.select(
-                b.icmp_signed("==", tag, ir.const_(i32, 1)),
-                self._float_to_int_checked(as_float),
-                as_int,
+            num_flt = func.append_basic_block("num_float")
+            num_int = func.append_basic_block("num_int")
+            b.position_at_end(num_blk)
+            is_float = b.icmp_signed("==", tag, ir.const_(i32, 1))
+            b.cbranch(is_float, num_flt, num_int)
+
+            b.position_at_end(num_flt)
+            flt_val = self._float_to_int_checked(
+                self._load_number_as_f64(b, boxed)
             )
-        num_pred = b.block
-        b.branch(merge)
+            flt_pred = b.block
+            b.branch(merge)
+
+            b.position_at_end(num_int)
+            int_val = self._load_number_as_i64(b, boxed)
+            int_pred = b.block
+            b.branch(merge)
 
         b.position_at_end(str_blk)
         raw_ptr, temp = self._rawstr_operand(arg_tv)
@@ -8982,7 +8998,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
 
         b.position_at_end(merge)
         phi = b.phi(ir.DoubleType() if to_float else i64)
-        phi.add_incoming(number, num_pred)
+        if to_float:
+            phi.add_incoming(number, num_pred)
+        else:
+            phi.add_incoming(flt_val, flt_pred)
+            phi.add_incoming(int_val, int_pred)
         phi.add_incoming(parsed, str_pred)
         return (F64 if to_float else I64, phi)
 
@@ -8996,11 +9016,12 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 "!=", value, ir.const_(ir.IntType(64), 0)
             )
         if kind == F64:
-            return self.current_builder.fcmp_ordered(
+            # unordered != so NaN is truthy, matching CPython
+            return self.current_builder.fcmp_unordered(
                 "!=", value, ir.const_(ir.DoubleType(), 0.0)
             )
-        if kind == RAWSTR:
-            # Python truthiness: the empty string is false
+        if kind == RAWSTR or kind == BUF:
+            # Python truthiness: the empty string / buffer is false
             struct_ptr = self.current_builder.bitcast(
                 value, ir.PointerType(self.rawstr_struct_type)
             )
@@ -9013,6 +9034,60 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             return self.current_builder.icmp_signed(
                 "!=", length, ir.const_(ir.IntType(64), 0)
             )
+        if kind == RAWCHAR_VIEW:
+            return ir.const_(ir.IntType(1), 1)
+        if kind in RAWLIST_KINDS:
+            builder = self.current_builder
+            null_i8p = ir.const_(ir.PointerType(ir.IntType(8)), None)
+            is_null = builder.icmp_signed("==", value, null_i8p)
+            check_block = builder.block
+            len_block = self.current_function.append_basic_block("truthy_len")
+            merge_block = self.current_function.append_basic_block("truthy_merge")
+            builder.cbranch(is_null, merge_block, len_block)
+            builder.position_at_end(len_block)
+            n = builder.call(self.rawlist_len, [value])
+            non_empty = builder.icmp_signed(
+                "!=", n, ir.const_(ir.IntType(64), 0)
+            )
+            builder.branch(merge_block)
+            builder.position_at_end(merge_block)
+            phi = builder.phi(ir.IntType(1))
+            phi.add_incoming(ir.const_(ir.IntType(1), 0), check_block)
+            phi.add_incoming(non_empty, len_block)
+            return phi
+        if kind in RAWDICT_KINDS:
+            builder = self.current_builder
+            null_i8p = ir.const_(ir.PointerType(ir.IntType(8)), None)
+            is_null = builder.icmp_signed("==", value, null_i8p)
+            check_block = builder.block
+            len_block = self.current_function.append_basic_block("truthy_len")
+            merge_block = self.current_function.append_basic_block("truthy_merge")
+            builder.cbranch(is_null, merge_block, len_block)
+            builder.position_at_end(len_block)
+            struct_ptr = builder.bitcast(
+                value, ir.PointerType(self.raw_dict_struct_type)
+            )
+            count = builder.load(
+                builder.gep(
+                    struct_ptr,
+                    [ir.const_(ir.IntType(32), 0), ir.const_(ir.IntType(32), 0)],
+                )
+            )
+            non_empty = builder.icmp_signed(
+                "!=", count, ir.const_(ir.IntType(64), 0)
+            )
+            builder.branch(merge_block)
+            builder.position_at_end(merge_block)
+            phi = builder.phi(ir.IntType(1))
+            phi.add_incoming(ir.const_(ir.IntType(1), 0), check_block)
+            phi.add_incoming(non_empty, len_block)
+            return phi
+        if _is_inst(kind):
+            return self.current_builder.icmp_signed(
+                "!=", value, ir.const_(ir.PointerType(ir.IntType(8)), None)
+            )
+        if isinstance(kind, str) and kind.startswith("func:"):
+            return ir.const_(ir.IntType(1), 1)
         return self._emit_truthiness(value)
 
     def _is_bool_singleton(self, tv: Tuple[str, Any], want: bool) -> Any:
@@ -9079,11 +9154,24 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     isinstance(element, (list, tuple))
                     and len(element) >= 2
                     and element[0] == "name"
+                    and isinstance(element[1], str)
                 ):
                     names.append(element[1])
+                else:
+                    raise NotImplementedError(
+                        "isinstance type tuple elements must be type names"
+                    )
         tags: set = set()
         class_names = []
         for name in names:
+            if (
+                name not in self._ISINSTANCE_TAGS
+                and name not in self._class_layouts
+            ):
+                raise NotImplementedError(
+                    "isinstance type must be builtin or class names, got "
+                    + str(name)
+                )
             tags.update(self._ISINSTANCE_TAGS.get(name, ()))
             if name in self._class_layouts:
                 class_names.append(name)
@@ -9094,17 +9182,18 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
 
         kind = self._convert_node(value_node)
         static_yes = {
-            I64: tags <= {0, 3} and 0 in tags,
-            I1: 3 in tags or (0 in tags and tags <= {0, 3}),
-            F64: tags == {1},
-            RAWSTR: tags == {2},
+            I64: 0 in tags,
+            I1: 3 in tags or 0 in tags,
+            F64: 1 in tags,
+            RAWSTR: 2 in tags,
+            RAWCHAR_VIEW: 2 in tags,
         }.get(kind[0])
         if static_yes is not None:
             return ir.const_(ir.IntType(1), int(static_yes))
         if kind[0] in RAWLIST_KINDS:
-            return ir.const_(ir.IntType(1), int(tags == {4}))
+            return ir.const_(ir.IntType(1), int(4 in tags))
         if kind[0] in RAWDICT_KINDS:
-            return ir.const_(ir.IntType(1), int(tags == {5}))
+            return ir.const_(ir.IntType(1), int(5 in tags))
         if _is_inst(kind[0]):
             # a typed instance has exactly one class, known here. This
             # used to fall through to the tag loop, which compared the
@@ -13143,11 +13232,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             if then_terminated and else_terminated:
                 # both arms diverge - the merge is dead code
                 return (OBJ, null_obj)
-            common = (
-                then_val[0]
-                if then_val[0] == else_val[0]
-                else (F64 if F64 in (then_val[0], else_val[0]) else OBJ)
-            )
+            common = then_val[0] if then_val[0] == else_val[0] else OBJ
             phi_type = (
                 LLVM_KIND_TYPES[_kind_llvm_key(common)]
                 if common != OBJ
@@ -14132,6 +14217,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             self._check_name_read(target_node)
         stream_literal = (
             plain_target
+            and bin_op == "+"
             and self.var_kinds.get(target_node[1]) == RAWSTR
             and not (
                 target_node[1] in self._borrowed_strs
@@ -14291,43 +14377,61 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         if target_name not in self.var_kinds and target_name not in self.variables:
             raise NameError("name '" + target_name + "' is not defined")
         if self.var_kinds.get(target_name) == RAWSTR:
-            # a BORROWED slot (parameter) must not grow in place -
-            # that would append into the CALLER's buffer; rebind
-            # via fresh concat (Python semantics), which also
-            # makes the slot owned from here on
-            if (
-                target_name in self._borrowed_strs
-                and target_name not in self._owned_strs
-            ):
+            if bin_op == "+":
+                # a BORROWED slot (parameter) must not grow in place -
+                # that would append into the CALLER's buffer; rebind
+                # via fresh concat (Python semantics), which also
+                # makes the slot owned from here on
+                if (
+                    target_name in self._borrowed_strs
+                    and target_name not in self._owned_strs
+                ):
+                    current = self._load_var(target_name)
+                    result = self._typed_binop("+", current, right_tv)
+                    self._store_rawstr(target_name, result[1])
+                    return result
+                # s += rhs grows the owned buffer in place; a rhs naming
+                # s itself must take the fresh-concat path (append's
+                # realloc would move the buffer under its own source)
+                if isinstance(node[3], list) and node[3][:2] == ["name", target_name]:
+                    current = self._load_var(target_name)
+                    result = self._typed_binop("+", current, right_tv)
+                    # concat output is a fresh temporary: own it directly
+                    # (a coerce here would copy it and leak the original)
+                    self._store_rawstr(target_name, result[1])
+                    return result
+                if right_tv is None:
+                    # the literal streams straight from its global
+                    data_ptr, byte_len, temp = self._rawstr_append_operand(rhs_node)
+                else:
+                    data_ptr, byte_len, temp = self._rawstr_append_operand_tv(right_tv)
+                slot_value = self._load_var(target_name)[1]
+                # as above: keep the buffer the append returns, not the one
+                # passed in (a pooled single character is never written)
+                grown = self.current_builder.call(
+                    self.rawstr_append, [slot_value, data_ptr, byte_len]
+                )
+                self.current_builder.store(grown, self.variables[target_name])
+                if temp is not None:
+                    self.current_builder.call(self.rawstr_free, [temp])
+                return (RAWSTR, grown)
+            if bin_op == "*":
                 current = self._load_var(target_name)
-                result = self._typed_binop("+", current, right_tv)
-                self._store_rawstr(target_name, result[1])
-                return result
-            # s += rhs grows the owned buffer in place; a rhs naming
-            # s itself must take the fresh-concat path (append's
-            # realloc would move the buffer under its own source)
-            if isinstance(node[3], list) and node[3][:2] == ["name", target_name]:
-                current = self._load_var(target_name)
-                result = self._typed_binop("+", current, right_tv)
-                # concat output is a fresh temporary: own it directly
-                # (a coerce here would copy it and leak the original)
-                self._store_rawstr(target_name, result[1])
-                return result
-            if right_tv is None:
-                # the literal streams straight from its global
-                data_ptr, byte_len, temp = self._rawstr_append_operand(rhs_node)
-            else:
-                data_ptr, byte_len, temp = self._rawstr_append_operand_tv(right_tv)
-            slot_value = self._load_var(target_name)[1]
-            # as above: keep the buffer the append returns, not the one
-            # passed in (a pooled single character is never written)
-            grown = self.current_builder.call(
-                self.rawstr_append, [slot_value, data_ptr, byte_len]
+                result = self._typed_binop("*", current, right_tv)
+                coerced = (
+                    result
+                    if result[0] == RAWSTR
+                    else self._coerce(result, RAWSTR)
+                )
+                if coerced[1].name in self._owned_str_fresh:
+                    self._owned_fresh_del(
+                        self._owned_str_fresh, coerced[1].name
+                    )
+                self._store_rawstr(target_name, coerced[1])
+                return coerced
+            raise TypeError(
+                "unsupported operand type(s) for " + bin_op + "=: 'str'"
             )
-            self.current_builder.store(grown, self.variables[target_name])
-            if temp is not None:
-                self.current_builder.call(self.rawstr_free, [temp])
-            return (RAWSTR, grown)
         current = self._load_var(target_name)
         result = self._typed_binop(bin_op, current, right_tv)
         coerced = self._coerce(result, self.var_kinds[target_name])
