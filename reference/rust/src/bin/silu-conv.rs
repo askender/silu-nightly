@@ -7060,11 +7060,40 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
             let l = to_f64(b, lt);
             match &e.get(2).items()[1] {
                 Val::Float(v) if *v == 0.5 => {
-                    let c = b.nx();
+                    let is_neg = b.nx();
+                    b.line(format!(
+                        "  %\"{}\" = fcmp olt double {}, {}",
+                        is_neg, l, double_bits(0.0)));
+                    let pos_lbl = b.uniq_label("sqrt_pos");
+                    let neg_lbl = b.uniq_label("sqrt_neg");
+                    let end_lbl = b.uniq_label("sqrt_end");
+                    b.silent();
+                    b.line(format!(
+                        "  br i1 %\"{}\", label %\"{}\", label %\"{}\"",
+                        is_neg, neg_lbl, pos_lbl));
+                    let pb = b.add_block(&pos_lbl);
+                    b.pos(pb);
+                    let pres = b.nx();
                     b.line(format!(
                         "  %\"{}\" = call double @\"llvm.sqrt.f64\"(double {})",
-                        c, l));
-                    Typed::F64(format!("%\"{}\"", c))
+                        pres, l));
+                    b.silent();
+                    b.line(format!("  br label %\"{}\"", end_lbl));
+                    let nb = b.add_block(&neg_lbl);
+                    b.pos(nb);
+                    let nres = b.nx();
+                    b.line(format!(
+                        "  %\"{}\" = call double @\"float_pow_checked\"(double {}, double {})",
+                        nres, l, double_bits(0.5)));
+                    b.silent();
+                    b.line(format!("  br label %\"{}\"", end_lbl));
+                    let eb = b.add_block(&end_lbl);
+                    b.pos(eb);
+                    let phi = b.nx();
+                    b.line(format!(
+                        "  %\"{}\" = phi  double [%\"{}\", %\"{}\"], [%\"{}\", %\"{}\"]",
+                        phi, pres, pos_lbl, nres, neg_lbl));
+                    Typed::F64(format!("%\"{}\"", phi))
                 }
                 _ => bail("pow exponent"),
             }
@@ -8331,29 +8360,18 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                             (false, "get", 2) => "rawdict_get_or",
                             _ => bail("dict method arity"),
                         };
-                        // py evaluation order (u1/u2/u3/u10 probes):
-                        // receiver -> [pop/get: key convert -> default
-                        // convert+coerce | setdefault: default tuple
-                        // builds FIRST, then the key] -> key view -> call.
+                        // py evaluation order: receiver -> key convert ->
+                        // default convert+coerce -> key view -> call.
                         // The checked view materializes after the default
                         // so slot numbers match the Python twin
-                        let kv;
-                        let tail;
-                        if mname == "setdefault" {
-                            tail = dict_value_bits(b, &args[1], &val_ty,
-                                "dict method value", false, slot_i, slot_f, fslots);
-                            kv = dict_key_convert(b, &args[0], key_str,
-                                false, slot_i, slot_f, fslots);
+                        let kv = dict_key_convert(b, &args[0], key_str,
+                            false, slot_i, slot_f, fslots);
+                        let tail = if args.len() == 2 {
+                            dict_value_bits(b, &args[1], &val_ty,
+                                "dict method value", false, slot_i, slot_f, fslots)
                         } else {
-                            kv = dict_key_convert(b, &args[0], key_str,
-                                false, slot_i, slot_f, fslots);
-                            tail = if args.len() == 2 {
-                                dict_value_bits(b, &args[1], &val_ty,
-                                    "dict method value", false, slot_i, slot_f, fslots)
-                            } else {
-                                String::new()
-                            };
-                        }
+                            String::new()
+                        };
                         let karg = dict_key_view(b, &kv, key_str);
                         let c = b.nx();
                         if key_str {
@@ -11131,10 +11149,28 @@ fn dict_key_convert(b: &mut FnB, node: &Val, key_str: bool,
             "  %\"{}\" = call {{i32, i8*}}* @\"create_str\"(i8* %\"{}\", i32 {})",
             cs, g, blen));
         Typed::PStr(format!("%\"{}\"", cs))
-    } else if use_mod {
-        eval_mod(b, node, fslots)
     } else {
-        eval_expr(b, node, slot_i, slot_f, fslots)
+        let kv = if use_mod {
+            eval_mod(b, node, fslots)
+        } else {
+            eval_expr(b, node, slot_i, slot_f, fslots)
+        };
+        if key_str {
+            if let Typed::Inst(ref r) = kv {
+                let is_str_call = node.head() == "call"
+                    && node.get(1).head() == "name"
+                    && FN_SIGS.with(|m| m.borrow().iter()
+                        .find(|(k, _, _rty)| {
+                            k == &node.get(1).get(1).str_of()
+                        })
+                        .map(|(_, _, rty)| rty == "str")
+                        .unwrap_or(false));
+                if is_str_call {
+                    return Typed::Str(r.clone());
+                }
+            }
+        }
+        kv
     }
 }
 
@@ -11158,7 +11194,7 @@ fn dict_key_view(b: &mut FnB, kv: &Typed, key_str: bool) -> String {
     }
 }
 
-// one dict-literal entry: py order is VALUE convert -> key convert ->
+// one dict-literal entry: py order is key convert -> VALUE convert ->
 // view -> set (const int values emit nothing, so t9 looks key-only).
 // str values ptrtoint to i64 slot bits for the set (the plain-store
 // convention - llvmlite's verifier rejects the raw pointer arg):
@@ -11169,6 +11205,8 @@ fn emit_dict_literal_entry(b: &mut FnB, pair: &Val, c: &str, key_str: bool,
                            slot_i: &dyn Fn(&str) -> String,
                            slot_f: &dyn Fn(&str) -> String,
                            fslots: &[String]) {
+    let kv = dict_key_convert(b, &pair.get(0), key_str, use_mod,
+        slot_i, slot_f, fslots);
     let vnode = pair.get(1);
     let vt = if use_mod {
         eval_mod(b, &vnode, fslots)
@@ -11228,8 +11266,6 @@ fn emit_dict_literal_entry(b: &mut FnB, pair: &Val, c: &str, key_str: bool,
             _ => bail("dict literal value"),
         }
     };
-    let kv = dict_key_convert(b, &pair.get(0), key_str, use_mod,
-        slot_i, slot_f, fslots);
     let karg = dict_key_view(b, &kv, key_str);
     b.silent();
     if key_str {

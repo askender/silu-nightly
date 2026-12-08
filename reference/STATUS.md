@@ -13,10 +13,11 @@
 > 全部已推 `nightly main`。
 > **仍开着的线索（按价值排序，都已有探针复现）**：
 > ① **优先级 A·typed 平面根因审计清单（2026-12-08 全部 CPython 实测复现）**：
->   余项（第四波待推进）：双实现语料项 `(-1.0) ** 0.5`（`nbody`/`spectral`）、
->   常量左移溢出与剩余求值顺序项（`[f()] * count`、`a in b`、`subscript_assign`、
->   `{k(): v()}`、`setdefault`、kwargs 顺序、`for` 复用到不同类型槽）。
->   （第一至三波全部高危静默错答、崩溃与解包校验已根治并加不变量守卫）
+>   余项（第四波进行中）：常量左移溢出与剩余求值顺序项（`[f()] * count`、
+>   `a in b`、`subscript_assign`、kwargs 顺序、`for` 复用到不同类型槽）；
+>   以及第五波：`multi_assign` 单次求值与别名、`SILU_CODEGEN=dynamic` 循环内
+>   `alloca`、Rust 神谕 3 处坏 IR、模块级推导式目标泄漏撞类型。
+>   （`(-1.0) ** 0.5` 与 `{k(): v()}`/`setdefault` 键先于值双实现已根治）
 > ② **Rust 神谕**：定值检查只拒绝不镜像；转换器缺 chained_compare 降级（响亮
 >   bail）；`method base type` 等 bail。（`rty == "none"` 非法 `ret i64` 与
 >   返回/装箱 ABI 错位已根治）
@@ -1752,6 +1753,17 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **`(-1.0) ** 0.5` 负底数守卫 + 类型化字典字面量/`setdefault` 键先于值
+  求值顺序（2026-12-09，夜间第 4 轮；优先级 A 根治，双实现同提交）**：
+  ①`silu/typed_expr.py`（`_typed_pow`）对 `** 0.5` 的 `llvm.sqrt.f64` 快路在
+  `checks` 开启时加 `fcmp olt double lf, 0.0` 分支，负底数改走
+  `float_pow_checked`（有限负数报 `ValueError`，`(-inf) ** 0.5` 返回 `+inf`，
+  `SILU_CHECKS=0` 保持直发 `llvm.sqrt.f64`），`reference/rust/src/bin/silu-conv.rs`
+  逐字节镜像（`nbody.si`/`spectral.si` 三转换器逐字节一致）；②`typed_call.py`
+  （`setdefault`）与 `typed_codegen.py`（3 处类型化字典字面量循环）及
+  `silu-conv.rs` 统一为键先于值求值（`dict_ops.si`/`dict_local.si`/
+  `dict_str.si` 及全部 36 语料保持 **36/36 逐字节一致**）。新增 43 项
+  `tests/test_wave4_dual_small.py`（含真 ASan 验证）。
 - [x] **表示独立性门禁加固（2026-12-09，夜间第 4 轮；优先级 C）**：
   `tests/test_repr_equivalence.py` 的 `_run_siluc1` 改由
   `tools/selfhost_build.py::ensure_siluc()` 保障 `siluc1` 新鲜度（清掉

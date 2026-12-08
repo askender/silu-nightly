@@ -5,6 +5,25 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Fixed `** 0.5` negative-base semantics and typed dict key-before-value
+evaluation order across `silu/typed_expr.py`, `silu/typed_call.py`,
+`silu/typed_codegen.py`, and `reference/rust/src/bin/silu-conv.rs`
+(keeping all 36 corpus `.ll` files byte-identical across Python,
+self-hosted, and Rust):
+- `_typed_pow` (`** 0.5` fast path) now guards `llvm.sqrt.f64` with
+  `fcmp olt double lf, 0.0` when `checks` is enabled, routing negative
+  bases to `float_pow_checked` so finite negative bases raise
+  `ValueError` while `(-inf) ** 0.5` returns `+inf` like CPython (and
+  `SILU_CHECKS=0` retains direct `llvm.sqrt.f64`). Mirrored byte-for-byte
+  in `silu-conv.rs` (`benchmarks/nbody.si` and `benchmarks/spectral.si`
+  remain identical across all three converters).
+- Typed dict literals (`{k(): v()}` in assignments, class fields, and
+  `dict[str, Json]`) and `d.setdefault(k(), v())` now evaluate the key
+  expression before the value expression, matching CPython and mirrored
+  in `silu-conv.rs` (`benchmarks/dict_ops.si`, `dict_local.si`, and
+  `dict_str.si` remain identical). Added 43 tests (including real ASan)
+  in `tests/test_wave4_dual_small.py`.
+
 Hardened representation-independence testing in `tests/test_repr_equivalence.py`:
 - `_run_siluc1()` now calls `tools.selfhost_build.ensure_siluc()` before
   running so the self-hosted compiler binary is never stale or silently

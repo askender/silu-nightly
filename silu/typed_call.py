@@ -417,9 +417,9 @@ class TypedCallMixin:
                     )
                     return (OBJ, result)
             if method_name == "setdefault" and len(args_node) == 2:
-                bits = self._rawdict_key_call(
-                    raw_kind, raw_obj_tv[1],
-                    args_node[0],
+                key_tv = self._convert_node(args_node[0])
+                bits = self._rawdict_key_call_tv(
+                    raw_kind, raw_obj_tv[1], key_tv,
                     self.rawdict_setdefault, self.rawdict_str_setdefault,
                     (self._dict_value_bits(args_node[1], value_kind),),
                 )

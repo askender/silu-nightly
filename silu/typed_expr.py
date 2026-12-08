@@ -269,7 +269,27 @@ class TypedExprMixin:
             right[1].constant
         ) == 0.5
         if is_half:
-            return (F64, self.current_builder.call(self.sqrt_f64, [lf[1]]))
+            if not self.checks:
+                return (F64, self.current_builder.call(self.sqrt_f64, [lf[1]]))
+            f64 = ir.DoubleType()
+            builder = self.current_builder
+            func = builder.function
+            is_neg = builder.fcmp_ordered("<", lf[1], ir.const_(f64, 0.0))
+            pos_blk = func.append_basic_block("sqrt_pos")
+            neg_blk = func.append_basic_block("sqrt_neg")
+            end_blk = func.append_basic_block("sqrt_end")
+            builder.cbranch(is_neg, neg_blk, pos_blk)
+            builder.position_at_end(pos_blk)
+            pos_res = builder.call(self.sqrt_f64, [lf[1]])
+            builder.branch(end_blk)
+            builder.position_at_end(neg_blk)
+            neg_res = builder.call(self.float_pow_checked, [lf[1], rf[1]])
+            builder.branch(end_blk)
+            builder.position_at_end(end_blk)
+            res = builder.phi(f64)
+            res.add_incoming(pos_res, pos_blk)
+            res.add_incoming(neg_res, neg_blk)
+            return (F64, res)
         # general pow: Python overflow / zero-negative / fractional-neg checks
         pow_fn = self.float_pow_checked if self.checks else self.pow_f64
         return (F64, self.current_builder.call(pow_fn, [lf[1], rf[1]]))

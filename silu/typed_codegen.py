@@ -11750,13 +11750,14 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         ):
             raw_ptr = self.current_builder.call(self.rawdict_new, [])
             for pair_node in node[1]:
+                key_tv = self._convert_node(pair_node[0])
                 val_tv = self._convert_node_to_kind(
                     pair_node[1],
                     self._convert_node(pair_node[1]),
                     JSON,
                 )
-                self._rawdict_key_call(
-                    RAWDICT_SJ, raw_ptr, pair_node[0],
+                self._rawdict_key_call_tv(
+                    RAWDICT_SJ, raw_ptr, key_tv,
                     self.rawdict_set, self.rawdict_str_set,
                     (self.current_builder.ptrtoint(
                         val_tv[1], ir.IntType(64)
@@ -11821,6 +11822,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             raw_ptr = self.current_builder.call(self.rawdict_new, [])
             value_kind = RAWDICT_KINDS[kind]
             for pair_node in value_node[1]:
+                key_tv = self._convert_node(pair_node[0])
                 val_tv = self._coerce(
                     self._convert_node(pair_node[1]), value_kind
                 )
@@ -11835,9 +11837,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     val_bits = self.current_builder.ptrtoint(
                         val_tv[1], ir.IntType(64)
                     )
-                self._rawdict_key_call(
+                self._rawdict_key_call_tv(
                     kind, raw_ptr,
-                    pair_node[0],
+                    key_tv,
                     self.rawdict_set, self.rawdict_str_set,
                     (val_bits,),
                 )
@@ -14037,6 +14039,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             raw_ptr = self.current_builder.call(self.rawdict_new, [])
             value_kind = RAWDICT_KINDS[annotation_kind]
             for pair_node in value_node[1]:
+                key_tv = self._convert_node(pair_node[0])
                 val_tv = self._convert_node_to_kind(
                     pair_node[1],
                     self._convert_node(pair_node[1]),
@@ -14053,9 +14056,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     val_bits = self.current_builder.ptrtoint(
                         val_tv[1], ir.IntType(64)
                     )
-                self._rawdict_key_call(
+                self._rawdict_key_call_tv(
                     annotation_kind, raw_ptr,
-                    pair_node[0],
+                    key_tv,
                     self.rawdict_set, self.rawdict_str_set,
                     (val_bits,),
                 )
