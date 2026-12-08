@@ -5,6 +5,20 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+The runtime prefix now validates `PyObject` tags and fails loudly instead
+of reinterpreting memory: `unbox_int` / `unbox_float` / `unbox_bool`
+(rewritten as flat `_emit_unbox_*` runtime emitters in
+`silu/typed_codegen.py`) check the `tag` field before loading payload
+data (`int` accepts tags 0/3, `float` accepts 1/0/3, `bool` accepts only
+3; anything else panics `TypeError`), `pyobj_iter_keys` panics
+`TypeError: object is not iterable` on non-iterables instead of
+returning an empty list, `pyobj_truthy` uses `fcmp une` so boxed `NaN`
+is truthy, and `dict_items_rt` builds tag-9 tuples so `list(d.items())`
+matches CPython. `reference/rust/const_prefix.ll` regenerated
+(506,376 B). `tests/test_ir_invariants.py` adds 3 runtime IR invariants
+and `tests/test_wave3_runtime.py` adds 36 CPython-compared regression
+tests.
+
 Fixed eight verified soundness, double-evaluation, and invalid-IR bugs
 in `silu/typed_expr.py`, `silu/typed_call.py`, and `silu/typed_match.py`
 while keeping all 36 corpus `.ll` files byte-identical:

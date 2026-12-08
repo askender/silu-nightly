@@ -15,11 +15,10 @@
 > ① **优先级 A·typed 平面根因审计清单（2026-12-08 全部 CPython 实测复现）**：
 >   余项（Wave 3 并行推进中）：`_to_i1_cond` 容器/实例 SIGSEGV + `NaN` 假值、
 >   `isinstance(x, (T1, T2))` 多类型元组恒 False、`s -= "b"` 误追加、`if_expr`
->   强制浮提升、boxed `int(INT64_MAX)` 误溢、`_emit_unbox` 缺 PyObject 标签检查、
->   `pyobj_iter_keys` 静默返回 `[]`、`for pair in d.items():` 丢值与未检查元组解包、
->   以及双实现语料项 `(-1.0) ** 0.5`（`nbody`/`spectral`）。（`_bind_checks` 6 处
->   边界、4 处语句遍历器漂移与 `typed_expr`/`typed_call`/`typed_match` 8 类高危项
->   已根治）
+>   强制浮提升、boxed `int(INT64_MAX)` 误溢、`for pair in d.items():` 丢值与未检查
+>   元组解包、以及双实现语料项 `(-1.0) ** 0.5`（`nbody`/`spectral`）。
+>   （`_emit_unbox` PyObject 标签检查、`pyobj_iter_keys` 非可迭代 panic、boxed
+>   `NaN` 真值、`list(d.items())` 元组已随运行时前缀提交根治）
 > ② **Rust 神谕**：定值检查只拒绝不镜像；转换器缺 chained_compare 降级（响亮
 >   bail）；`method base type` 等 bail。（`rty == "none"` 非法 `ret i64` 与
 >   返回/装箱 ABI 错位已根治）
@@ -1755,6 +1754,18 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **运行时前缀：`unbox_*` 校验 PyObject 标签 + `pyobj_iter_keys` 非可迭代
+  panic + boxed `NaN` 真值 + `list(d.items())` 元组（2026-12-08，夜间第 3 轮续；
+  优先级 A 根治，`const_prefix.ll` 505,580 → 506,376 B）**：`unbox_int`/
+  `unbox_float`/`unbox_bool`（重写为无闭包的 `_emit_unbox_*`）在解引用载荷前先校验
+  `tag`（`int` 收 0/3，`float` 收 1/0/3，`bool` 只收 3，其余 `TypeError`）——
+  原先对任意非空盒子直接读前 8 字节（`ys[pick("ab")]` 答 300、`x: int =
+  pick(1.5)` 打印 IEEE 位模式）；`pyobj_iter_keys` 对非可迭代对象 panic
+  `TypeError: object is not iterable`（保留 `iterate_none` 严格 xfail 边界）；
+  `pyobj_truthy` 改 `fcmp une`；`dict_items_rt` 改发 tag-9 元组。
+  `tests/test_ir_invariants.py` +3 条运行时 IR 不变量；
+  `tests/test_wave3_runtime.py` 36 项；`gates --no-pytest` + 486 passed /
+  3 xfailed。
 - [x] **`typed_expr` / `typed_call` / `typed_match` 8 类静默错答与崩溃根治
   （2026-12-08，夜间第 3 轮续；优先级 A 根治，36/36 语料 `.ll` 逐字节不变）**：
   ①`_rawstr_at_eq_fusion` 经 `_is_pure_index_expr` 守卫不纯下标（`s[idx()] == "a"`

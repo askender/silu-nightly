@@ -1267,3 +1267,47 @@ def test_direct_load_var_callers_guard_reads_with_check_name_read():
     )
 
 
+def test_pyobj_truthy_uses_unordered_float_ne_for_nan():
+    """pyobj_truthy must use `fcmp une` (unordered != 0.0) so NaN is truthy."""
+    body = _function_body(_runtime_ll_python(), "pyobj_truthy")
+    assert body, "pyobj_truthy not found in runtime IR"
+    assert not re.search(r"fcmp\s+one\s+double\s+[^,]+,\s*(?:0\.0|0x0)\b", body), (
+        "pyobj_truthy uses fcmp one double ..., 0.0 (makes NaN falsy)"
+    )
+    assert re.search(r"fcmp\s+une\s+double\s+[^,]+,\s*(?:0\.0|0x0)\b", body), (
+        "pyobj_truthy missing fcmp une double ..., 0.0"
+    )
+
+
+@pytest.mark.parametrize("fn_name", ["unbox_int", "unbox_float", "unbox_bool"])
+def test_unbox_helpers_check_tag_before_loading_payload(fn_name):
+    """unbox_int/float/bool must load and check PyObject tag (field 0)
+    before dereferencing the payload pointer (field 1)."""
+    body = _function_body(_runtime_ll_python(), fn_name)
+    assert body, f"{fn_name} not found in runtime IR"
+    m_tag_gep = re.search(r"getelementptr\s+.*,\s*i32\s+0,\s*i32\s+0\b", body)
+    m_tag_load = re.search(r"load\s+i32,\s*i32\*", body)
+    m_tag_cmp = re.search(r"icmp\s+eq\s+i32\b", body)
+    m_data_gep = re.search(r"getelementptr\s+.*,\s*i32\s+0,\s*i32\s+1\b", body)
+    assert m_tag_gep and m_tag_load and m_tag_cmp, (
+        f"{fn_name} missing tag check (GEP field 0 + load i32 + icmp eq i32)"
+    )
+    assert m_data_gep, f"{fn_name} missing payload GEP (field 1)"
+    assert m_tag_gep.start() < m_tag_load.start() < m_tag_cmp.start() < m_data_gep.start(), (
+        f"{fn_name} must check tag before loading payload field 1"
+    )
+
+
+def test_pyobj_iter_keys_panics_on_non_iterable():
+    """pyobj_iter_keys must panic with TypeError on non-iterable tags
+    instead of silently returning an empty list."""
+    ll = _runtime_ll_python()
+    body = _function_body(ll, "pyobj_iter_keys")
+    assert body, "pyobj_iter_keys not found in runtime IR"
+    assert "silu_panic" in body, "pyobj_iter_keys must call silu_panic on unknown tags"
+    assert "TypeError: object is not iterable" in ll, (
+        "runtime IR missing 'TypeError: object is not iterable' message"
+    )
+
+
+

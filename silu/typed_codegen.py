@@ -7867,17 +7867,18 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         return func
 
 
-    def _emit_unbox(self, name, out_type, message, convert_payload):
+    def _emit_unbox_int(self):
         i32 = ir.IntType(32)
         i64 = ir.IntType(64)
         pyobj_ptr = ir.PointerType(self.pyobj.pyobj_type)
         zero32 = ir.const_(i32, 0)
         one32 = ir.const_(i32, 1)
         func = ir.func_(
-            self.module, ir.FunctionType(out_type, [pyobj_ptr], False), name
+            self.module, ir.FunctionType(i64, [pyobj_ptr], False), "unbox_int"
         )
         entry = func.append_basic_block("entry")
         ok_block = func.append_basic_block("unbox_ok")
+        load_block = func.append_basic_block("unbox_load")
         bad_block = func.append_basic_block("unbox_bad")
         builder = ir.builder_(entry)
         (obj_arg,) = func.args
@@ -7886,13 +7887,107 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
 
         builder.position_at_end(ok_block)
         tag = builder.load(builder.gep(obj_arg, [zero32, zero32]))
-        # int and bool payloads both feed i64 conversion
+        is_int = builder.icmp_signed("==", tag, zero32)
+        is_bool = builder.icmp_signed("==", tag, ir.const_(i32, 3))
+        builder.cbranch(builder.or_(is_int, is_bool), load_block, bad_block)
+
+        builder.position_at_end(load_block)
         data = builder.load(builder.gep(obj_arg, [zero32, one32]))
         as_i64 = builder.load(builder.bitcast(data, ir.PointerType(i64)))
-        builder.ret(convert_payload(builder, tag, as_i64, data))
+        builder.ret(as_i64)
 
         builder.position_at_end(bad_block)
-        msg = self._create_global_string_with_builder(message, builder)
+        msg = self._create_global_string_with_builder(
+            "TypeError: expected an int value", builder
+        )
+        self._emit_panic(builder, msg)
+        return func
+
+    def _emit_unbox_float(self):
+        i32 = ir.IntType(32)
+        i64 = ir.IntType(64)
+        f64 = ir.DoubleType()
+        pyobj_ptr = ir.PointerType(self.pyobj.pyobj_type)
+        zero32 = ir.const_(i32, 0)
+        one32 = ir.const_(i32, 1)
+        func = ir.func_(
+            self.module, ir.FunctionType(f64, [pyobj_ptr], False), "unbox_float"
+        )
+        entry = func.append_basic_block("entry")
+        ok_block = func.append_basic_block("unbox_ok")
+        f64_block = func.append_basic_block("unbox_f64")
+        int_chk = func.append_basic_block("unbox_int_chk")
+        from_int = func.append_basic_block("unbox_from_int")
+        bad_block = func.append_basic_block("unbox_bad")
+        builder = ir.builder_(entry)
+        (obj_arg,) = func.args
+        is_null = builder.icmp_signed("==", obj_arg, ir.const_(pyobj_ptr, None))
+        builder.cbranch(is_null, bad_block, ok_block)
+
+        builder.position_at_end(ok_block)
+        tag = builder.load(builder.gep(obj_arg, [zero32, zero32]))
+        builder.cbranch(
+            builder.icmp_signed("==", tag, one32), f64_block, int_chk
+        )
+
+        builder.position_at_end(f64_block)
+        f_data = builder.load(builder.gep(obj_arg, [zero32, one32]))
+        builder.ret(builder.load(builder.bitcast(f_data, ir.PointerType(f64))))
+
+        builder.position_at_end(int_chk)
+        is_int = builder.icmp_signed("==", tag, zero32)
+        is_bool = builder.icmp_signed("==", tag, ir.const_(i32, 3))
+        builder.cbranch(builder.or_(is_int, is_bool), from_int, bad_block)
+
+        builder.position_at_end(from_int)
+        i_data = builder.load(builder.gep(obj_arg, [zero32, one32]))
+        as_i64 = builder.load(builder.bitcast(i_data, ir.PointerType(i64)))
+        builder.ret(builder.sitofp(as_i64, f64))
+
+        builder.position_at_end(bad_block)
+        msg = self._create_global_string_with_builder(
+            "TypeError: expected a float value", builder
+        )
+        self._emit_panic(builder, msg)
+        return func
+
+    def _emit_unbox_bool(self):
+        i32 = ir.IntType(32)
+        i64 = ir.IntType(64)
+        pyobj_ptr = ir.PointerType(self.pyobj.pyobj_type)
+        zero32 = ir.const_(i32, 0)
+        one32 = ir.const_(i32, 1)
+        func = ir.func_(
+            self.module,
+            ir.FunctionType(ir.IntType(1), [pyobj_ptr], False),
+            "unbox_bool",
+        )
+        entry = func.append_basic_block("entry")
+        ok_block = func.append_basic_block("unbox_ok")
+        load_block = func.append_basic_block("unbox_load")
+        bad_block = func.append_basic_block("unbox_bad")
+        builder = ir.builder_(entry)
+        (obj_arg,) = func.args
+        is_null = builder.icmp_signed("==", obj_arg, ir.const_(pyobj_ptr, None))
+        builder.cbranch(is_null, bad_block, ok_block)
+
+        builder.position_at_end(ok_block)
+        tag = builder.load(builder.gep(obj_arg, [zero32, zero32]))
+        builder.cbranch(
+            builder.icmp_signed("==", tag, ir.const_(i32, 3)),
+            load_block,
+            bad_block,
+        )
+
+        builder.position_at_end(load_block)
+        data = builder.load(builder.gep(obj_arg, [zero32, one32]))
+        as_i64 = builder.load(builder.bitcast(data, ir.PointerType(i64)))
+        builder.ret(builder.icmp_signed("!=", as_i64, ir.const_(i64, 0)))
+
+        builder.position_at_end(bad_block)
+        msg = self._create_global_string_with_builder(
+            "TypeError: expected a bool value", builder
+        )
         self._emit_panic(builder, msg)
         return func
 
@@ -8136,39 +8231,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
 
     def _create_unbox_runtime(self):
         """unbox helpers for the typed -> dynamic -> typed boundary."""
-        i64 = ir.IntType(64)
-
-        # types ride on self: the flattened .si's nested functions have
-        # Rust no-capture semantics, so the lambdas must not reference
-        # the ir module
-        self._f64_ty = ir.DoubleType()
-        self._f64_ptr_ty = ir.PointerType(ir.DoubleType())
-        self._tag_is_float = ir.const_(ir.IntType(32), 1)
-        self._i64_zero = ir.const_(ir.IntType(64), 0)
-        self.unbox_int = self._emit_unbox(
-            "unbox_int",
-            i64,
-            "TypeError: expected an int value",
-            lambda b, tag, as_i64, data: as_i64,
-        )
-        self.unbox_float = self._emit_unbox(
-            "unbox_float",
-            self._f64_ty,
-            "TypeError: expected a float value",
-            lambda b, tag, as_i64, data: b.select(
-                b.icmp_signed("==", tag, self._tag_is_float),
-                b.load(b.bitcast(data, self._f64_ptr_ty)),
-                b.sitofp(as_i64, self._f64_ty),
-            ),
-        )
-        self.unbox_bool = self._emit_unbox(
-            "unbox_bool",
-            ir.IntType(1),
-            "TypeError: expected a bool value",
-            lambda b, tag, as_i64, data: b.icmp_signed(
-                "!=", as_i64, self._i64_zero
-            ),
-        )
+        self.unbox_int = self._emit_unbox_int()
+        self.unbox_float = self._emit_unbox_float()
+        self.unbox_bool = self._emit_unbox_bool()
 
     # ================== value plumbing ==================
 

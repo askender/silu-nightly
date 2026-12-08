@@ -1168,7 +1168,12 @@ class PyobjRuntimeMixin:
             empty_blk,
         )
         b.position_at_end(empty_blk)
-        b.ret(b.call(self.create_list, []))
+        self._emit_panic(
+            b,
+            self._create_global_string_with_builder(
+                "TypeError: object is not iterable", b
+            ),
+        )
 
         b.position_at_end(str_blk)
         str_len, str_chars = self._pyobj_string_parts(
@@ -2877,7 +2882,7 @@ class PyobjRuntimeMixin:
         builder.position_at_end(float_case)
         f64_val = self._load_number_as_f64(builder, obj_arg)
         builder.ret(
-            builder.fcmp_ordered("!=", f64_val, ir.const_(ir.DoubleType(), 0.0))
+            builder.fcmp_unordered("!=", f64_val, ir.const_(ir.DoubleType(), 0.0))
         )
 
         builder.position_at_end(str_case)
@@ -3644,7 +3649,7 @@ class PyobjRuntimeMixin:
         b.cbranch(is_live, live_blk, step_blk)
         b.position_at_end(live_blk)
         if mode == 0:
-            pair = b.call(self.create_list, [])
+            pair = b.call(self.create_tuple, [])
             b.call(self.list_append, [pair, key])
             b.call(self.list_append, [pair, val])
             b.call(self.list_append, [out, pair])
@@ -3664,6 +3669,13 @@ class PyobjRuntimeMixin:
         with a null key) plus a power-of-two open-addressed index table
         whose slots hold entry_index + 1, 0 = empty, -1 = deleted.
         """
+        pyobj_ptr = ir.PointerType(self.pyobj.pyobj_type)
+        # Forward-declared here so dict_items_rt can build tuple pairs.
+        self.create_tuple = ir.func_(
+            self.module,
+            ir.FunctionType(pyobj_ptr, [], False),
+            'create_tuple',
+        )
         self._emit_dict_core()
         self._emit_dict_ops()
         self._emit_contains_and_set()
@@ -4347,10 +4359,7 @@ class PyobjRuntimeMixin:
         # the inner parens. Every list-struct consumer (iter/len/in/slice/
         # free) accepts 4/8/9 alike; ==/</<=... require EQUAL tags, so
         # (1, 2) == [1, 2] is False exactly as in CPython.
-        self.create_tuple = ir.func_(
-            self.module,
-            ir.FunctionType(pyobj_ptr, [], False), 'create_tuple'
-        )
+        # Body of create_tuple (forward-declared in _create_dict_runtime).
         ct_b = ir.builder_(self.create_tuple.append_basic_block("entry"))
         ct_box_raw = ct_b.call(self.malloc, [ir.const_(i64, 16)])
         ct_box = ct_b.bitcast(ct_box_raw, pyobj_ptr)
