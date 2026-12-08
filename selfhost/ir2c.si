@@ -394,7 +394,7 @@ def anno_type(anno: JValue) -> str:
 
 
 def cty(ty: str) -> str:
-    if ty == "int" or ty == "bool":
+    if ty == "int" or ty == "bool" or ty == "any" or ty == "?":
         return "int64_t"
     if ty == "float":
         return "double"
@@ -402,7 +402,7 @@ def cty(ty: str) -> str:
         return "Str*"
     if ty == "none":
         return "void"
-    if ty == "obj":
+    if ty == "obj" or ty == "tuple":
         return "PObj*"
     if ty == "list" or ty.startswith("list:"):
         return "List*"
@@ -411,6 +411,10 @@ def cty(ty: str) -> str:
     if ty == "dict" or ty.startswith("dict:"):
         return "Dict*"
     return ty + "*"
+
+
+def is_obj_ty(ty: str) -> bool:
+    return ty == "obj" or ty == "tuple"
 
 
 def is_list_ty(ty: str) -> bool:
@@ -823,7 +827,7 @@ MOD_LATE: list[str] = []
 MOD_ROOT: list[JValue] = []
 # the dynamic-value (PObj) family of the runtime: a program whose code
 # mentions none of these gets the family stripped from its prelude
-OBJ_FNS: list[str] = ["PObj", "pmake(", "pint(", "pfloat(", "pbool(", "pstr(", "plist(", "ptuple(", "pnil(", "pget(", "p_slice(", "p_iadd(", "p_add(", "p_mul(", "p_cmp(", "p_index(", "plen(", "p_is(", "p_truthy(", "pstr_of(", "prepr_str(", "p_eq(", "p_eq_str(", "p_in_list(", "pset(", "pappend(", "p_pop(", "plist_strs(", "plist_ints(", "plist_floats(", "obj_to_", "obj_as_", "p_sub(", "p_tdiv(", "p_fdiv(", "p_mod(", "p_neg(", "ipow_dyn(", "p_type_name(", "pinst(", "p_is_inst(", "obj_as_inst("]
+OBJ_FNS: list[str] = ["PObj", "pmake(", "pint(", "pfloat(", "pbool(", "pstr(", "plist(", "ptuple(", "pnil(", "pget(", "p_slice(", "p_iadd(", "p_add(", "p_mul(", "p_cmp(", "p_index(", "plen(", "p_is(", "p_truthy(", "pstr_of(", "prepr_str(", "p_eq(", "p_eq_str(", "p_in_list(", "pset(", "pappend(", "p_insert(", "p_extend(", "p_pop(", "plist_strs(", "plist_ints(", "plist_bools(", "plist_floats(", "obj_to_", "obj_as_", "p_sub(", "p_tdiv(", "p_fdiv(", "p_mod(", "p_neg(", "p_pos(", "ipow_dyn(", "p_type_name(", "pinst(", "p_is_inst(", "obj_as_inst("]
 
 
 def aug_binop(op: str) -> str:
@@ -966,6 +970,9 @@ class Gen:
     # annotation); the text produced is thrown away
     probing: bool
     ret_types: list[str]
+    # build the next dict literal with boxed values (promoted from a
+    # typed dict that later received a value of another kind)
+    force_dict_val_obj: bool
 
     def emit(self, line: str) -> int:
         pad: str = "    "
@@ -1042,7 +1049,7 @@ class Gen:
     def cond_text(self, a: TE) -> str:
         # Python truthiness: empty containers are false even though the
         # C pointer is non-null
-        if a.ty == "obj":
+        if is_obj_ty(a.ty):
             return "p_truthy(" + a.text + ")"
         if a.none_src != "":
             # a pointer slot that may hold None: None is false
@@ -1057,7 +1064,7 @@ class Gen:
 
     def box_te(self, a: TE) -> str:
         # wrap a typed expression text into a PObj* constructor
-        if a.ty == "obj":
+        if is_obj_ty(a.ty):
             return a.text
         if a.ty == "any":
             return "0"
@@ -1072,8 +1079,10 @@ class Gen:
         if a.ty == "list:str" or a.ty == "list":
             # static str lists carry raw Str* elements; box each one
             return "plist_strs(" + a.text + ")"
-        if a.ty == "list:int" or a.ty == "list:bool":
+        if a.ty == "list:int":
             return "plist_ints(" + a.text + ")"
+        if a.ty == "list:bool":
+            return "plist_bools(" + a.text + ")"
         if a.ty == "list:float":
             return "plist_floats(" + a.text + ")"
         if a.ty.startswith("list:") and find_class(a.ty[5:]) is None:
@@ -1455,7 +1464,7 @@ class Gen:
             return "str_of(\"None\")"
         if a.ty == "any":
             return "str_of(\"\")"
-        if a.ty == "obj":
+        if is_obj_ty(a.ty):
             if top:
                 return "(pstr_of(" + a.text + ")->s)"
             return "prepr_str(" + a.text + ")"
@@ -1479,8 +1488,10 @@ class Gen:
             return "pfloat(bits_f(" + raw + "))"
         if vt == "str":
             return "pstr((Str*)(" + raw + "))"
-        if vt == "list:int" or vt == "list:bool":
+        if vt == "list:int":
             return "plist_ints((List*)(" + raw + "))"
+        if vt == "list:bool":
+            return "plist_bools((List*)(" + raw + "))"
         if vt == "list:float":
             return "plist_floats((List*)(" + raw + "))"
         if vt == "list" or vt == "list:str":
@@ -1492,6 +1503,8 @@ class Gen:
         i: int = 0
         while i < len(self.names):
             if self.names[i] == name:
+                if self.probing and self.types[i] == "?":
+                    return "any"
                 return self.types[i]
             i += 1
         i = 0
@@ -1500,6 +1513,51 @@ class Gen:
                 return self.g_types[i]
             i += 1
         return "int"
+
+    def param_index(self, name: str) -> int:
+        i: int = 0
+        while i < self.param_count and i < len(self.names):
+            if self.names[i] == name:
+                return i
+            i += 1
+        return -1
+
+    def slot_owner(self, name: str) -> str:
+        if self.var_declared(name):
+            return self.cur_fn
+        return "<module>"
+
+    def try_promote_list(self, node: JValue) -> bool:
+        if not self.probing:
+            return False
+        if node is None or node.kind != JKind.ARR or len(node.arr) < 2 or tag(node) != "name":
+            return False
+        nm: str = node.arr[1].s
+        owner: str = self.slot_owner(nm)
+        if is_slot_ann(owner, nm):
+            return False
+        if owner == self.cur_fn and self.is_param(nm):
+            pi: int = self.param_index(nm)
+            if pi >= 0 and is_unann_param(self.cur_fn, pi):
+                force_param_obj(self.cur_fn, pi)
+                return True
+            return False
+        force_slot_obj(owner, nm)
+        return True
+
+    def try_promote_dict(self, node: JValue) -> bool:
+        if not self.probing:
+            return False
+        if node is None or node.kind != JKind.ARR or len(node.arr) < 2 or tag(node) != "name":
+            return False
+        nm: str = node.arr[1].s
+        owner: str = self.slot_owner(nm)
+        if is_slot_ann(owner, nm):
+            return False
+        if owner == self.cur_fn and self.is_param(nm):
+            return False
+        force_dict_obj(owner, nm)
+        return True
 
     def var_declared(self, name: str) -> bool:
         i: int = 0
@@ -1625,6 +1683,8 @@ class Gen:
     def expr(self, node: JValue) -> TE:
         inplace_tgt: str = self.str_inplace_ok
         self.str_inplace_ok = ""
+        force_dvo: bool = self.force_dict_val_obj
+        self.force_dict_val_obj = False
         t: str = tag(node)
         if t == "const":
             cv: JValue = elem(node, 1)
@@ -1662,13 +1722,16 @@ class Gen:
             if not self.var_declared_any(nm):
                 raise ValueError("ir2c: name '" + nm + "' is not defined")
             vt0: str = self.var_type(nm)
-            if self.probing and vt0 != "obj" and slot_forced(self.cur_fn, nm):
+            owner0: str = self.slot_owner(nm)
+            if self.probing and vt0 != "obj" and slot_forced(owner0, nm):
                 # discovery: this variable receives values of more than
                 # one kind, and in this pass its slot still has the kind
                 # of its first assignment. The next round converts
                 # everything with the dynamic slot; from here on its
                 # kind is simply unknown (`x = 1; x = "s"; x + "!"` used
                 # to fail the discovery as `+ on int and str`)
+                return te("0", "any")
+            if self.probing and is_dict_ty(vt0) and dict_val_ty(vt0) != "obj" and dict_forced(owner0, nm):
                 return te("0", "any")
             base: str = "v_" + nm
             if self.name_in(self.unsafe, nm) and not self.name_in(self.assigned, nm):
@@ -1727,12 +1790,13 @@ class Gen:
                 # discovery: an operand whose kind is not known yet
                 return te("0", "any")
             if a0.ty == "obj":
-                return te("p_neg(" + a0.text + ")", "obj") if t == "-" else a0
+                return te("p_neg(" + a0.text + ")", "obj") if t == "-" else te("p_pos(" + a0.text + ")", "obj")
             if not is_num_ty(a0.ty):
                 raise ValueError("ir2c: unsupported unary " + t + " on " + a0.ty)
+            rty_u: str = "int" if a0.ty == "bool" else a0.ty
             if t == "-":
-                return te("(-" + a0.text + ")", a0.ty)
-            return te("(" + a0.text + ")", a0.ty)
+                return te("(-" + a0.text + ")", rty_u)
+            return te("(" + a0.text + ")", rty_u)
         if t == "+" or t == "-" or t == "*" or t == "%" or t == "//" or t == "/" or t == "**":
             return self.gen_binop(node, inplace_tgt)
         if t == "<" or t == "<=" or t == ">" or t == ">=":
@@ -1745,7 +1809,7 @@ class Gen:
             if is_none_const(lhs_n) or is_none_const(rhs_n):
                 return self.none_compare(t, lhs_n, rhs_n)
             return self.equals_te(t, self.expr(lhs_n), self.expr(rhs_n))
-        return self.value_expr(node, t)
+        return self.value_expr(node, t, force_dvo)
 
     def none_compare(self, t: str, lhs_n: JValue, rhs_n: JValue) -> TE:
         # x == None / x != None: only a slot that may hold None can
@@ -1763,7 +1827,7 @@ class Gen:
             return te("(" + o.none_src + " " + t + " 0)", "bool")
         if o.ty == "none":
             return self.eval_const_bool("1" if t == "==" else "0", o, None)
-        if o.ty == "obj":
+        if is_obj_ty(o.ty):
             return self.negate_te(te("p_is(" + o.text + ", 0)", "bool"), t)
         if is_ptr_ty(o.ty):
             # a field, an element, a dict value: None is its null pointer
@@ -1789,6 +1853,15 @@ class Gen:
         # was a null dereference, signal 11)
         return "({ " + ctyv(vt) + " _n = " + base + "; if (!_n) { fprintf(stderr, \"TypeError: a None value where a " + vt + " was needed (variable '" + nm + "')\\n\"); exit(1); } _n; })"
 
+    def seq_idx_te(self, idx: TE) -> TE:
+        if idx.ty == "any":
+            return te("0", "int")
+        if idx.ty == "int" or idx.ty == "bool":
+            return idx
+        if idx.ty == "obj":
+            return te("obj_as_idx(" + idx.text + ")", "int")
+        raise ValueError("ir2c: sequence indices must be int, got " + idx.ty)
+
     def subscript_of(self, base: TE, key: JValue) -> TE:
         if base.ty == "any":
             return te("0", "any")
@@ -1800,25 +1873,38 @@ class Gen:
         has_lo: str = "0"
         lo_s: str = "0"
         if key.arr[1].kind != JKind.NIL:
-            has_lo = "1"
-            lo_s = self.expr(key.arr[1]).text
+            lo_e: TE = self.expr(key.arr[1])
+            if lo_e.ty == "none" and not self.does_work(lo_e.text):
+                pass
+            else:
+                has_lo = "1"
+                lo_s = self.seq_idx_te(lo_e).text
         has_hi: str = "0"
         hi_s: str = "0"
         if key.arr[2].kind != JKind.NIL:
-            has_hi = "1"
-            hi_s = self.expr(key.arr[2]).text
-        has_st: bool = len(key.arr) > 3 and key.arr[3].kind != JKind.NIL
+            hi_e: TE = self.expr(key.arr[2])
+            if hi_e.ty == "none" and not self.does_work(hi_e.text):
+                pass
+            else:
+                has_hi = "1"
+                hi_s = self.seq_idx_te(hi_e).text
+        has_st: bool = False
         st_s: str = "1"
-        if has_st:
-            st_s = self.expr(key.arr[3]).text
+        if len(key.arr) > 3 and key.arr[3].kind != JKind.NIL:
+            st_e: TE = self.expr(key.arr[3])
+            if st_e.ty == "none" and not self.does_work(st_e.text):
+                pass
+            else:
+                has_st = True
+                st_s = self.seq_idx_te(st_e).text
         if base.ty == "str":
             if not has_st:
                 if has_hi == "0":
                     hi_s = "(" + base.text + ")->cp"
                 return te_own("str_slice(" + base.text + ", " + lo_s + ", " + hi_s + ")")
             return te_own("str_slice_step(" + base.text + ", " + lo_s + ", " + has_lo + ", " + hi_s + ", " + has_hi + ", " + st_s + ")")
-        if base.ty == "obj":
-            return te("p_slice(" + base.text + ", " + lo_s + ", " + has_lo + ", " + hi_s + ", " + has_hi + ", " + st_s + ")", "obj")
+        if is_obj_ty(base.ty):
+            return te("p_slice(" + base.text + ", " + lo_s + ", " + has_lo + ", " + hi_s + ", " + has_hi + ", " + st_s + ")", base.ty)
         raise ValueError("ir2c: unsupported slice on " + base.ty)
 
     def subscript_idx(self, base: TE, idx: TE) -> TE:
@@ -1831,20 +1917,23 @@ class Gen:
         if bt == "any":
             return te("0", "any")
         if bt == "str":
-            self.check_key(bt, idx)
+            idx = self.seq_idx_te(idx)
             return self.rt_call2("str_at", base, idx, "str", True)
         if bt == "bytes":
             # CPython indexes bytes to ints; no lowering exists
             raise ValueError("ir2c: indexing a bytes value is not supported")
-        if bt == "obj":
+        if is_obj_ty(bt):
+            idx = self.seq_idx_te(idx)
             return self.rt_call2("pget", base, idx, "obj", False)
         if bt == "JValue" and json_node_class() is not None:
             # indexing a JSON-node instance yields a dynamic value
+            idx = self.seq_idx_te(idx)
             return te("pjv(list_get((" + base.text + ")->arr, " + idx.text + "))", "obj")
         if find_class(bt) is not None:
             # instance iteration over the arr field (the JValue tree)
             if not has_field(find_class(bt), "arr"):
                 raise ValueError("ir2c: indexing an instance of " + bt + " (the class has no arr field)")
+            idx = self.seq_idx_te(idx)
             return te("(" + bt + "*)list_get((" + base.text + ")->arr, " + idx.text + ")", bt)
         if is_dict_ty(bt):
             self.check_key(bt, idx)
@@ -1852,7 +1941,7 @@ class Gen:
                 return self.dict_value_read(bt, self.rt_call2("dicti_get", base, idx, "int", False).text, True)
             return self.dict_value_read(bt, self.rt_call2("dict_get", base, idx, "int", False).text, True)
         if is_list_ty(bt):
-            self.check_key(bt, idx)
+            idx = self.seq_idx_te(idx)
             ety: str = list_elem_ty(bt)
             if not (ety == "int" or ety == "bool" or ety == "float" or ety == "str" or find_class(ety) is not None):
                 raise ValueError("ir2c: cannot read an element of a " + bt + " value")
@@ -1923,13 +2012,14 @@ class Gen:
             return self.rt_call2("list_repeat_n", a, b, a.ty, False)
         if t == "*" and is_list_ty(b.ty) and (a.ty == "int" or a.ty == "bool"):
             return self.rt_call2("list_repeat_n", b, a, b.ty, False)
-        if a.ty == "obj" or b.ty == "obj":
+        if is_obj_ty(a.ty) or is_obj_ty(b.ty):
             # dynamic arithmetic: every box kind gets its CPython result
             # (int + float boxes to a float, int + str raises TypeError,
             # a sequence repeats or concatenates); the value is dynamic
             # from here on. The old path read ->i of the box: 1 + 2.5
             # printed 1
-            return self.rt_call2(obj_binop(t), te(self.box_te(a), "obj"), te(self.box_te(b), "obj"), "obj", False)
+            rty: str = "tuple" if (a.ty == "tuple" and ((t == "+" and b.ty == "tuple") or (t == "*" and (b.ty == "int" or b.ty == "bool")))) or (b.ty == "tuple" and t == "*" and (a.ty == "int" or a.ty == "bool")) else "obj"
+            return self.rt_call2(obj_binop(t), te(self.box_te(a), "obj"), te(self.box_te(b), "obj"), rty, False)
         if t == "//":
             if is_num_ty(a.ty) and is_num_ty(b.ty) and a.ty != "float" and b.ty != "float":
                 # floor division: C's / truncates toward zero (-7 // 2
@@ -1974,7 +2064,7 @@ class Gen:
             return self.equals_te(op, a, b).text
         if op != "<" and op != "<=" and op != ">" and op != ">=":
             raise ValueError("ir2c: unsupported operator '" + op + "' in a chained comparison")
-        if a.ty == "obj" or b.ty == "obj" or is_list_ty(a.ty) or is_list_ty(b.ty):
+        if is_obj_ty(a.ty) or is_obj_ty(b.ty) or is_list_ty(a.ty) or is_list_ty(b.ty):
             # p_cmp raises TypeError on non-comparable box kinds (a list
             # against a str, a list against an int, ...)
             return "(" + self.rt_call2("p_cmp", te(self.box_te(a), "obj"), te(self.box_te(b), "obj"), "int", False).text + " " + op + " 0)"
@@ -2048,7 +2138,7 @@ class Gen:
             return self.none_equals_te(t, a3, b3)
         if a3.ty == "any" or b3.ty == "any":
             return te("1", "bool")
-        if a3.ty == "obj" or b3.ty == "obj":
+        if is_obj_ty(a3.ty) or is_obj_ty(b3.ty):
             e0: TE = self.rt_call2("p_eq", te(self.box_te(a3), "obj"), te(self.box_te(b3), "obj"), "bool", False)
             if b3.ty == "str":
                 # a str box against a str: compare the texts
@@ -2060,6 +2150,8 @@ class Gen:
             if not (is_list_ty(a3.ty) and is_list_ty(b3.ty)):
                 return self.eval_const_bool("0" if t == "==" else "1", a3, b3)
             if list_elem_ty(a3.ty) != list_elem_ty(b3.ty):
+                if is_num_ty(list_elem_ty(a3.ty)) and is_num_ty(list_elem_ty(b3.ty)):
+                    return self.negate_te(self.rt_call2("p_eq", te(self.box_te(a3), "obj"), te(self.box_te(b3), "obj"), "bool", False), t)
                 # elements of different kinds are never equal: only two
                 # empty lists are
                 return self.empty_both_text(a3, b3, t)
@@ -2141,7 +2233,7 @@ class Gen:
             else:
                 b_use: TE = te(nb, b3.ty) if nb != "" else b3
                 inner_a: str = self.equals_te("==", te(na, a3.ty), b_use).text
-                nil_a: str = "p_is(" + nb + ", 0)" if b3.ty == "obj" else "0"
+                nil_a: str = "p_is(" + nb + ", 0)" if is_obj_ty(b3.ty) else "0"
                 body = "(" + na + " ? (" + inner_a + ") : " + nil_a + ")"
         else:
             if a3.ty == "none":
@@ -2149,12 +2241,12 @@ class Gen:
             else:
                 a_use: TE = te(na, a3.ty) if na != "" else a3
                 inner_b: str = self.equals_te("==", a_use, te(nb, b3.ty)).text
-                nil_b: str = "p_is(" + na + ", 0)" if a3.ty == "obj" else "0"
+                nil_b: str = "p_is(" + na + ", 0)" if is_obj_ty(a3.ty) else "0"
                 body = "(" + nb + " ? (" + inner_b + ") : " + nil_b + ")"
         if t == "!=":
             body = "(!" + body + ")"
         return te(self.seq_wrap(body), "bool")
-    def value_expr(self, node: JValue, t: str) -> TE:
+    def value_expr(self, node: JValue, t: str, force_dvo: bool) -> TE:
         # the value forms: boolean connectors, identity, container
         # literals, membership, calls, the conditional expression
         if t == "and" or t == "or":
@@ -2249,7 +2341,7 @@ class Gen:
                 if rhs_is_none:
                     return te("(" + a4.none_src + " " + op2 + " 0)", "bool")
                 raise ValueError("ir2c: `is` between a value that may be None and a value of another type is not supported (use ==)")
-            if a4.ty == "obj":
+            if is_obj_ty(a4.ty):
                 # identity on PObj tags; None rides as ("const", None)
                 if rhs_is_none:
                     body_is: str = "p_is(" + a4.text + ", 0)"
@@ -2269,7 +2361,7 @@ class Gen:
                 r4: TE = self.expr(rhs)
                 if r4.ty == "any":
                     return te("1", "bool")
-                if r4.ty == "obj":
+                if is_obj_ty(r4.ty):
                     return self.c_op(op2, a4, r4, "bool")
                 if r4.ty == "none":
                     qa2: str = self.uniq("is")
@@ -2310,13 +2402,13 @@ class Gen:
             if twrap.kind == JKind.ARR:
                 tn_e = len(twrap.arr)
             if tn_e == 0:
-                return te("ptuple(list_new())", "obj")
+                return te("ptuple(list_new())", "tuple")
             ttes: list[TE] = []
             tk: int = 0
             while tk < tn_e:
                 ttes.append(self.expr(elem(twrap, tk)))
                 tk += 1
-            return te(self.boxed_seq_text(ttes, "ptuple"), "obj")
+            return te(self.boxed_seq_text(ttes, "ptuple"), "tuple")
         if t == "list":
             # elements ride in a wrapping array: [op, [e1, e2, ...]]
             wrap: JValue = elem(node, 1)
@@ -2345,13 +2437,12 @@ class Gen:
                 elif hom_ty != t_e:
                     hom_ty = "mixed"
                 k4 += 1
-            if hom_ty == "int" or hom_ty == "float" or hom_ty == "str" or (hom_ty != "mixed" and find_class(hom_ty) is not None):
-                # one element kind: raw int64 slots (list[int], list[float],
-                # list[str], list[Class])
+            if hom_ty == "int" or hom_ty == "bool" or hom_ty == "float" or hom_ty == "str" or (hom_ty != "mixed" and find_class(hom_ty) is not None):
+                # one element kind: raw int64 slots (list[int], list[bool],
+                # list[float], list[str], list[Class])
                 return te(self.typed_list_text(tes, hom_ty), "list:" + hom_ty)
-            # bools, dynamic values, mixed kinds: every element boxes into a
-            # PObj ([True, False] prints True/False only as boxes). A value
-            # with no boxed form (a dict, a function ref) is loud
+            # dynamic values, mixed kinds, None: every element boxes into a
+            # PObj. A value with no boxed form (a dict, a function ref) is loud
             return te(self.boxed_seq_text(tes, "plist"), "obj")
         if t == "dict":
             # {"k": v, ...}: built here, in order, each key and value
@@ -2384,12 +2475,12 @@ class Gen:
             other_kt: str = ""
             k2: int = 0
             while k2 < n_pairs:
-                if ktes[k2].ty == "any":
+                if ktes[k2].ty == "any" or vtes[k2].ty == "any":
                     return te("0", "any")
                 kt: str = ktes[k2].ty
                 if kt != kt0 and other_kt == "":
                     other_kt = kt
-                if kt != "int" and kt != "bool":
+                if kt != "int":
                     int_keys = False
                 if kt != "str":
                     str_keys = False
@@ -2400,12 +2491,14 @@ class Gen:
                     vk = "mixed"
                 k2 += 1
             if not int_keys and not str_keys:
-                raise ValueError("ir2c: dict keys must be all int or all str (got " + kt0 + " and " + other_kt + ")")
+                if other_kt != "":
+                    raise ValueError("ir2c: dict keys must be all int or all str (got " + kt0 + " and " + other_kt + ")")
+                raise ValueError("ir2c: dict keys must be all int or all str (got " + kt0 + ")")
             if int_keys and not str_keys:
                 key_ty: str = "int"
             else:
                 key_ty = "str"
-            if vk == "mixed" or vk == "none":
+            if force_dvo or vk == "mixed" or vk == "none" or vk == "tuple":
                 vk = "obj"
             if vk == "obj" or vk == "int" or vk == "float" or vk == "str" or vk == "bool" or is_ptr_ty(vk):
                 pass
@@ -2446,12 +2539,20 @@ class Gen:
                 return self.rt_call2("dicti_has", b_in, a_in, "bool", False)
             return self.rt_call2("dict_has", b_in, a_in, "bool", False)
         if bt == "str":
+            if a_in.ty == "obj":
+                return self.rt_call2("str_in_str", te("obj_as_str_at(" + a_in.text + ", \"'in <str>'\")", "str"), b_in, "bool", False)
             if a_in.ty != "str":
                 raise ValueError("ir2c: 'in <str>' requires str, got " + a_in.ty)
             return self.rt_call2("str_in_str", a_in, b_in, "bool", False)
-        if bt == "obj":
+        if is_obj_ty(bt):
+            if a_in.none_src != "":
+                a_in = self.none_box(a_in.none_src, a_in.ty)
             return self.rt_call2("p_in_list", te(self.box_te(a_in), "obj"), b_in, "bool", False)
         if is_list_ty(bt):
+            if a_in.none_src != "":
+                a_in = self.none_box(a_in.none_src, a_in.ty)
+            if is_obj_ty(a_in.ty):
+                return self.rt_call2("p_in_list", a_in, te(self.box_te(b_in), "obj"), "bool", False)
             # a needle of another kind is never an element; numbers meet
             # int and float lists either way (1.0 in [1] is True)
             ety: str = list_elem_ty(bt)
@@ -2679,6 +2780,7 @@ class Gen:
         # oper: the operands in evaluation order; slot: the parameter each
         # one fills; filled: the parameters that have one
         oper: list[TE] = []
+        oper_nodes: list[JValue] = []
         slot: list[int] = []
         filled: list[bool] = []
         bi: int = 0
@@ -2692,11 +2794,14 @@ class Gen:
             # parameters crashed the conversion, and the receiver was
             # coerced to the first parameter's type
             oper.append(recv)
+            oper_nodes.append(jnull())
             slot.append(-1)
         bi = 0
         while bi < n_pos:
-            pos_a: TE = self.expr(elem(args, bi))
+            pos_node: JValue = elem(args, bi)
+            pos_a: TE = self.expr(pos_node)
             oper.append(pos_a)
+            oper_nodes.append(pos_node)
             slot.append(bi)
             filled[bi] = True
             bi += 1
@@ -2716,6 +2821,7 @@ class Gen:
                 raise ValueError("ir2c: " + src_name + "() got multiple values for argument '" + kname + "'")
             kw_a: TE = self.expr(pair.arr[1])
             oper.append(kw_a)
+            oper_nodes.append(pair.arr[1])
             slot.append(found)
             filled[found] = True
             ki += 1
@@ -2726,7 +2832,9 @@ class Gen:
             if not filled[bi]:
                 if defaults is None or defaults.kind != JKind.ARR or bi >= len(defaults.arr) or defaults.arr[bi].kind == JKind.NIL:
                     raise ValueError("ir2c: " + src_name + "() missing required argument: '" + params[bi + skip] + "'")
-                oper.append(self.expr(elem(defaults, bi)))
+                def_node: JValue = elem(defaults, bi)
+                oper.append(self.expr(def_node))
+                oper_nodes.append(def_node)
                 slot.append(bi)
             bi += 1
         # operands that both do work are evaluated by separate statements
@@ -2749,7 +2857,24 @@ class Gen:
                     o: TE = oper[k3]
                     if seq:
                         o = te(names[k3], o.ty)
-                    texts.append(self.coerce_arg(o, ptypes[pi2 + skip], src_name, owned))
+                    real_pi: int = pi2 + skip
+                    pt_i: str = ptypes[real_pi]
+                    anode: JValue = oper_nodes[k3]
+                    fresh_list: bool = anode.kind == JKind.ARR and len(anode.arr) >= 1 and tag(anode) == "list"
+                    if self.probing and not owned and is_unann_param(src_name, real_pi):
+                        record_param_arg(src_name, real_pi, o.ty)
+                        if pt_i == "?" or (o.ty != "any" and o.ty != pt_i and pt_i != "obj"):
+                            texts.append("0")
+                            k3 += 1
+                            continue
+                    if pt_i == "obj" and (o.ty == "list:int" or o.ty == "list:bool" or o.ty == "list:float") and not fresh_list:
+                        if self.probing and self.try_promote_list(anode):
+                            texts.append("0")
+                            k3 += 1
+                            continue
+                    if is_list_ty(pt_i) and o.ty == "obj" and fresh_list:
+                        self.check_list_lit_for_slot(anode, pt_i)
+                    texts.append(self.coerce_arg(o, pt_i, src_name, owned, fresh_list))
                 k3 += 1
             pi2 += 1
         call: str = cname + "(" + ", ".join(texts) + ")"
@@ -2762,7 +2887,7 @@ class Gen:
                     o5: TE = oper[k5]
                     if seq:
                         o5 = te(names[k5], o5.ty)
-                    recv_text = self.coerce_arg(o5, ptypes[0], src_name, False)
+                    recv_text = self.coerce_arg(o5, ptypes[0], src_name, False, False)
                 k5 += 1
             if len(texts) == 0:
                 call = cname + "(" + recv_text + ")"
@@ -2772,7 +2897,7 @@ class Gen:
             return te(call, ret)
         return te(self.seq_wrap(call), ret)
 
-    def coerce_arg(self, a: TE, pt: str, cname: str, owned: bool) -> str:
+    def coerce_arg(self, a: TE, pt: str, cname: str, owned: bool, fresh_list: bool) -> str:
         # C text of operand a passed to a parameter of type pt - or, for a
         # record constructor (owned), stored into a field of type pt:
         # a field comes to OWN its value (a str is copied unless fresh,
@@ -2781,7 +2906,7 @@ class Gen:
         # List*/Dict* pointer with another element kind is a silent
         # reinterpretation
         text: str = a.text
-        if a.ty == "any":
+        if a.ty == "any" or pt == "?":
             return text
         if a.none_src != "" and not owned and is_ptr_ty(pt):
             # a value that may be None goes to a pointer parameter as it
@@ -2796,11 +2921,11 @@ class Gen:
             # None into a pointer parameter (or field) is the null pointer
             return "0"
         if pt == "obj":
-            if a.ty == "list:int" or a.ty == "list:float":
+            if (a.ty == "list:int" or a.ty == "list:bool" or a.ty == "list:float") and not fresh_list:
                 # boxing copies the list: what the callee appends would
                 # not reach the caller's variable
                 raise ValueError("ir2c: passing " + a.ty + " into untyped list/object parameter is not supported")
-            if a.ty != "obj":
+            if not is_obj_ty(a.ty):
                 text = self.box_store(a)
         elif owned:
             text = self.expect_ty(a, pt, "a field of '" + cname + "'")
@@ -2811,19 +2936,20 @@ class Gen:
                 text = "obj_as_str_at(" + a.text + ", " + self.c_string("an argument of '" + cname + "'") + ")"
             elif a.ty != "str":
                 raise ValueError("ir2c: expected str argument, got " + a.ty)
-        elif pt == "int" or pt == "bool":
+        elif pt == "int":
             if a.ty == "obj":
                 text = self.expect_ty(a, pt, "a parameter of '" + cname + "'")
-            elif a.ty != "int" and a.ty != "bool":
+            elif a.ty != "int":
                 raise ValueError("ir2c: expected int argument, got " + a.ty)
+        elif pt == "bool":
+            if a.ty == "obj":
+                text = self.expect_ty(a, pt, "a parameter of '" + cname + "'")
+            elif a.ty != "bool":
+                raise ValueError("ir2c: expected bool argument, got " + a.ty)
         elif pt == "float":
             if a.ty == "obj":
                 text = self.expect_ty(a, pt, "a parameter of '" + cname + "'")
-            elif a.ty == "float":
-                pass
-            elif a.ty == "int" or a.ty == "bool":
-                text = "(double)(" + a.text + ")"
-            else:
+            elif a.ty != "float":
                 raise ValueError("ir2c: expected float argument, got " + a.ty)
         elif a.ty == "obj" and is_list_ty(pt):
             # a dynamic list into a typed list parameter (an empty `[]`
@@ -2880,6 +3006,8 @@ class Gen:
             hit = tn == "bytes"
         elif vt == "none":
             hit = tn == "NoneType"
+        elif vt == "tuple":
+            hit = tn == "tuple"
         elif is_list_ty(vt):
             hit = tn == "list"
         elif is_dict_ty(vt):
@@ -2984,7 +3112,7 @@ class Gen:
             a: TE = self.expr(elem(args, 0))
             if a.ty == "any":
                 return te("0", "int")
-            if a.ty == "obj":
+            if is_obj_ty(a.ty):
                 return self.rt_call1("plen", a, "int", False)
             if is_dict_ty(a.ty):
                 return te("(" + a.text + ")->cnt", "int")
@@ -3173,11 +3301,11 @@ class Gen:
         if recv.ty == "any":
             return te("0", "any")
         if is_dict_ty(recv.ty):
-            return self.dict_method(recv, mname, ates)
+            return self.dict_method(recv, recv_node, mname, ates)
         if recv.ty == "str" or recv.ty == "bytes":
             return self.str_method(recv, mname, ates)
-        if is_list_ty(recv.ty) or recv.ty == "obj":
-            return self.list_method(recv, mname, ates)
+        if is_list_ty(recv.ty) or is_obj_ty(recv.ty):
+            return self.list_method(recv, recv_node, mname, ates)
         raise ValueError("ir2c: unsupported method: ." + mname + " on " + recv.ty)
 
     def own_wrap(self, read: TE) -> TE:
@@ -3189,7 +3317,7 @@ class Gen:
             return TE(self.seq_wrap(read.text), "str", True, "", "")
         return te(self.seq_wrap(read.text), read.ty)
 
-    def dict_method(self, recv: TE, mname: str, ates: list[TE]) -> TE:
+    def dict_method(self, recv: TE, recv_node: JValue, mname: str, ates: list[TE]) -> TE:
         # d.get(k) / d.get(k, default) / d.pop(k[, default]) /
         # d.setdefault(k, v) / d.clear() for every key and value kind.
         # The receiver, the key and the default are each evaluated once,
@@ -3215,9 +3343,17 @@ class Gen:
             raise ValueError("ir2c: unsupported method: ." + mname + " on " + bt)
         if n < 1 or n > 2 or (mname == "setdefault" and n != 2):
             raise ValueError("ir2c: ." + mname + "() on a dict takes " + self.show_int(n) + " arguments here; expected 2" if mname == "setdefault" else "ir2c: ." + mname + "() on a dict takes " + self.show_int(n) + " arguments here; expected 1 or 2")
+        if mname == "setdefault" and intk and pts[0].ty == "bool":
+            raise ValueError("ir2c: bool dict keys are not supported")
         self.check_key(bt, pts[0])
+        if mname == "setdefault" and vt != "obj" and pts[1].ty != "any" and pts[1].ty != vt:
+            if self.try_promote_dict(recv_node):
+                return te("0", "any")
+        if mname == "setdefault" and vt != "obj" and pts[1].ty == "none" and find_class(vt) is None:
+            raise ValueError("ir2c: cannot store None into a " + bt + " container")
         dn: str = self.seq_decl(recv)
-        kn: str = self.seq_decl(te(self.expect_ty(pts[0], kty, "a dict key"), kty))
+        kval: TE = self.seq_idx_te(pts[0]) if intk else te(self.expect_ty(pts[0], kty, "a dict key"), kty)
+        kn: str = self.seq_decl(kval)
         sn: str = self.uniq("s")
         self.seq_stmt("int64_t " + sn + " = " + pre + "_slot(" + dn + ", " + kn + ");")
         raw: str = dn + "->ents[" + sn + "].val"
@@ -3277,15 +3413,26 @@ class Gen:
             return "(int64_t)(intptr_t)" + en
         return en
 
-    def list_method(self, recv: TE, mname: str, ates: list[TE]) -> TE:
+    def list_method(self, recv: TE, recv_node: JValue, mname: str, ates: list[TE]) -> TE:
         lt: str = recv.ty
         pts: list[TE] = te_list(ates)
         n: int = len(ates)
-        if recv.ty == "obj":
+        if is_obj_ty(recv.ty):
             if mname == "append" and n == 1:
                 ln0: str = self.seq_decl(recv)
                 en0: str = self.seq_decl(te(self.box_store(pts[0]), "obj"))
                 self.seq_stmt("pappend(" + ln0 + ", " + en0 + ");")
+                return te(self.seq_wrap("(void)0"), "none")
+            if mname == "insert" and n == 2:
+                ln0b: str = self.seq_decl(recv)
+                ix0b: str = self.seq_decl(self.seq_idx_te(pts[0]))
+                en0b: str = self.seq_decl(te(self.box_store(pts[1]), "obj"))
+                self.seq_stmt("p_insert(" + ln0b + ", " + ix0b + ", " + en0b + ");")
+                return te(self.seq_wrap("(void)0"), "none")
+            if mname == "extend" and n == 1:
+                ln0c: str = self.seq_decl(recv)
+                en0c: str = self.seq_decl(te(self.box_te(pts[0]), "obj"))
+                self.seq_stmt("p_extend(" + ln0c + ", " + en0c + ");")
                 return te(self.seq_wrap("(void)0"), "none")
             if mname == "index" and n == 1:
                 return self.rt_call2("p_index", recv, te(self.box_te(pts[0]), "obj"), "int", False)
@@ -3298,6 +3445,11 @@ class Gen:
         if not self.elem_scalar_ok(ety):
             raise ValueError("ir2c: ." + mname + "() on a " + lt + " value is not supported")
         if mname == "append" and n == 1:
+            if pts[0].ty != "any" and pts[0].ty != ety:
+                if self.try_promote_list(recv_node):
+                    return te("0", "none")
+            if pts[0].ty == "none" and find_class(ety) is None:
+                raise ValueError("ir2c: cannot store None into a " + lt + " container")
             # the receiver, then the element (evaluated once, even when
             # it is a call); the element is stored with the slot's kind
             ln: str = self.seq_decl(recv)
@@ -3309,30 +3461,45 @@ class Gen:
             return self.own_wrap(self.list_elem_read(lt, "list_pop(" + ln2 + ")"))
         if mname == "pop" and n == 1:
             ln3: str = self.seq_decl(recv)
-            ix: str = self.seq_decl(te(self.expect_ty(pts[0], "int", "the index of pop()"), "int"))
+            ix: str = self.seq_decl(self.seq_idx_te(pts[0]))
             return self.own_wrap(self.list_elem_read(lt, "list_pop_at(" + ln3 + ", " + ix + ")"))
         if (mname == "index" or mname == "count" or mname == "remove") and n == 1:
             fn: str = "list_" + mname + "_i"
-            arg: TE = te(self.expect_ty(pts[0], "int", "the argument of ." + mname + "()"), "int")
+            arg: TE = te("0", "int")
             if ety == "str":
                 fn = "list_" + mname + "_s"
                 arg = te(self.expect_ty(pts[0], "str", "the argument of ." + mname + "()"), "str")
             elif ety == "float":
                 fn = "list_" + mname + "_f"
-                arg = self.as_double(te(self.expect_ty(pts[0], "float", "the argument of ." + mname + "()"), "float"))
+                if is_num_ty(pts[0].ty):
+                    arg = self.as_double(pts[0])
+                else:
+                    arg = te(self.expect_ty(pts[0], "float", "the argument of ." + mname + "()"), "float")
+            else:
+                if pts[0].ty == "int" or pts[0].ty == "bool":
+                    arg = te(pts[0].text, "int")
+                else:
+                    arg = te(self.expect_ty(pts[0], "int", "the argument of ." + mname + "()"), "int")
             ln4: str = self.seq_decl(recv)
             an: str = self.seq_decl(arg)
             return te(self.seq_wrap(fn + "(" + ln4 + ", " + an + ")"), "int" if mname != "remove" else "none")
         if mname == "insert" and n == 2:
+            if pts[1].ty != "any" and pts[1].ty != ety:
+                if self.try_promote_list(recv_node):
+                    return te("0", "none")
+            if pts[1].ty == "none" and find_class(ety) is None:
+                raise ValueError("ir2c: cannot store None into a " + lt + " container")
             ln5: str = self.seq_decl(recv)
-            ix2: str = self.seq_decl(te(self.expect_ty(pts[0], "int", "the index of insert()"), "int"))
+            ix2: str = self.seq_decl(self.seq_idx_te(pts[0]))
             en2: str = self.seq_decl(te(self.expect_ty(pts[1], ety, "the argument of insert()"), ety))
             self.seq_stmt("list_insert(" + ln5 + ", " + ix2 + ", " + self.payload_of(en2, ety) + ");")
             return te(self.seq_wrap("(void)0"), "none")
         if mname == "reverse" and n == 0:
             return te(self.seq_wrap("list_reverse(" + self.seq_decl(recv) + ")"), "none")
         if mname == "extend" and n == 1:
-            if pts[0].ty != lt:
+            if pts[0].ty != "any" and pts[0].ty != lt:
+                if self.try_promote_list(recv_node):
+                    return te("0", "none")
                 raise ValueError("ir2c: cannot extend " + lt + " in place with a " + pts[0].ty + " value")
             ln6: str = self.seq_decl(recv)
             on: str = self.seq_decl(pts[0])
@@ -3349,6 +3516,26 @@ class Gen:
                 # is not converted (its reads would need types)
                 return 0
             self.gen_stmt(elem(stmts, i))
+            i += 1
+        return 0
+
+    def check_list_lit_for_slot(self, node: JValue, want: str) -> int:
+        # a non-empty mixed list literal (typed obj) assigned/passed/returned
+        # into a typed list slot list:T whose literal element already conflicts
+        # with T: refuse at compile time instead of failing at run time
+        if self.probing:
+            return 0
+        if not is_list_ty(want) or node is None or node.kind != JKind.ARR or tag(node) != "list":
+            return 0
+        wrap: JValue = elem(node, 1)
+        if wrap.kind != JKind.ARR or len(wrap.arr) == 0:
+            return 0
+        ety: str = list_elem_ty(want)
+        i: int = 0
+        while i < len(wrap.arr):
+            et: str = literal_ty(elem(wrap, i))
+            if et != "" and et != "obj" and et != ety:
+                raise ValueError("ir2c: cannot store a " + et + " element into a " + want + " slot")
             i += 1
         return 0
 
@@ -3387,13 +3574,22 @@ class Gen:
                 self.emit("v_" + nm + " = " + src_none + ";")
                 self.mark_none(nm)
             else:
-                if self.probing and val.ty != "any" and val.ty != "none" and val.ty != old and old != "obj":
-                    # discovery: a value of another kind for a slot whose
-                    # kind is fixed. compute_slot_overrides makes the
-                    # variable dynamic; with that in effect the real
-                    # conversion never comes here
-                    record_kind(self.cur_fn, nm, val.ty)
-                    return 0
+                if self.probing and val.ty != "any" and val.ty != old and old != "obj" and not is_slot_ann(self.cur_fn, nm):
+                    if self.is_param(nm):
+                        pi_b: int = self.param_index(nm)
+                        if pi_b >= 0 and is_unann_param(self.cur_fn, pi_b):
+                            force_param_obj(self.cur_fn, pi_b)
+                            return 0
+                    elif val.ty != "none" or not is_ptr_ty(old):
+                        # discovery: a value of another kind for a slot whose
+                        # kind is fixed. compute_slot_overrides makes the
+                        # variable dynamic; with that in effect the real
+                        # conversion never comes here
+                        if val.ty == "none":
+                            force_slot_obj(self.cur_fn, nm)
+                        else:
+                            record_kind(self.cur_fn, nm, val.ty)
+                        return 0
                 self.emit("v_" + nm + " = " + self.slot_value(val, old) + ";")
                 if val.ty == "none" and is_ptr_ty(old):
                     self.mark_none(nm)
@@ -3456,10 +3652,19 @@ class Gen:
                 want = anno_type(stmt.arr[3])
                 if want == "dict:any":
                     raise ValueError("ir2c: untyped dict annotation requires dict[K, V]")
+                record_slot_ann(self.cur_fn, nm)
             self.str_inplace_ok = nm
+            if want == "" and dict_forced(self.cur_fn, nm) and tag(value_node) == "dict":
+                self.force_dict_val_obj = True
             val: TE = self.expr(value_node)
             self.str_inplace_ok = ""
+            self.force_dict_val_obj = False
             self.pending_none = ""
+            if self.probing and want == "" and tag(value_node) == "name":
+                if slot_forced(self.cur_fn, nm) and is_list_ty(val.ty):
+                    self.try_promote_list(value_node)
+                if dict_forced(self.cur_fn, nm) and is_dict_ty(val.ty):
+                    self.try_promote_dict(value_node)
             if val.none_src != "":
                 self.pending_none = val.none_src
                 val = te(val.none_src, val.ty)
@@ -3480,6 +3685,8 @@ class Gen:
                         val = te("dicti_new()", kind)
                     else:
                         val = te("dict_new()", kind)
+            elif is_list_ty(kind) and val.ty == "obj" and tag(value_node) == "list":
+                self.check_list_lit_for_slot(value_node, kind)
             return self.bind_name(nm, want, val)
         if stmt.arr[1].kind == JKind.ARR and tag(stmt.arr[1]) == "attribute":
             # obj.f = v: the field holds exactly its declared kind. The
@@ -3502,6 +3709,10 @@ class Gen:
     def eval_once(self, v: TE) -> TE:
         # give an already evaluated operand a name: its text is emitted
         # here, exactly once, and the name is what later code repeats
+        if v.ty == "none":
+            if self.does_work(v.text):
+                self.emit(v.text + ";")
+            return te("0", "none")
         nm: str = "v___t" + self.show_int(self.tmp_seq)
         self.tmp_seq += 1
         self.decls.append(cty(v.ty) + " " + nm + ";")
@@ -3526,8 +3737,9 @@ class Gen:
     def expect_ty(self, val: TE, want: str, where: str) -> str:
         if val.ty == "any":
             return val.text
-        # C text of val going into a `want` slot of `where`. Numbers
-        # widen int -> float; a dynamic value unboxes with a runtime
+        # C text of val going into a `want` slot of `where`. Value kinds
+        # stay exact (no silent int->float or bool<->int coercion that
+        # changes printed values); a dynamic value unboxes with a runtime
         # check (a list element by element); a str value is COPIED unless
         # it is a fresh buffer, so the slot owns its text whatever its
         # previous holder does afterwards
@@ -3535,19 +3747,19 @@ class Gen:
             if want == "str" and not val.own:
                 return "str_copy(" + val.text + ")"
             return val.text
-        if (want == "int" and val.ty == "bool") or (want == "bool" and val.ty == "int"):
-            return val.text
-        if want == "float" and is_num_ty(val.ty):
-            return "(double)(" + val.text + ")"
         if val.ty == "obj":
-            if want == "int" or want == "bool":
+            if want == "int":
                 return "obj_as_i64(" + val.text + ")"
+            if want == "bool":
+                return "obj_as_bool(" + val.text + ")"
             if want == "float":
                 return "obj_as_f64(" + val.text + ")"
             if want == "str":
                 return "str_copy(obj_as_str_at(" + val.text + ", " + self.c_string(where) + "))"
-            if want == "list:int" or want == "list:bool":
+            if want == "list:int":
                 return "obj_as_list_int(" + val.text + ")"
+            if want == "list:bool":
+                return "obj_as_list_bool(" + val.text + ")"
             if want == "list:float":
                 return "obj_as_list_float(" + val.text + ")"
             if want == "list" or want == "list:str":
@@ -3560,7 +3772,7 @@ class Gen:
             return "0"
         raise ValueError("ir2c: cannot store a " + val.ty + " value into " + where + " (a " + want + " slot)")
 
-    def emit_store(self, base: TE, key: TE, val: TE) -> int:
+    def emit_store(self, base: TE, key: TE, val: TE, base_node: JValue) -> int:
         # base[key] = val on three ALREADY evaluated operands. Every slot
         # of one container holds one kind, so the value must match it: a
         # str value arrives as a copy unless fresh (the container owns its
@@ -3570,13 +3782,16 @@ class Gen:
         bt: str = base.ty
         if bt == "any" or val.ty == "any":
             return 0
-        if bt == "obj":
-            self.emit("pset(" + base.text + ", " + key.text + ", " + self.box_store(val) + ");")
+        if is_obj_ty(bt):
+            ki: TE = self.seq_idx_te(key)
+            self.emit("pset(" + base.text + ", " + ki.text + ", " + self.box_store(val) + ");")
             return 0
-        self.check_key(bt, key)
         if is_dict_ty(bt):
-            vt: str = dict_val_ty(bt)
             intk: bool = dict_int_keys(bt)
+            if intk and key.ty == "bool":
+                raise ValueError("ir2c: bool dict keys are not supported")
+            self.check_key(bt, key)
+            vt: str = dict_val_ty(bt)
             setter: str = "dicti_set" if intk else "dict_set"
             if vt == "obj":
                 ktxt0: str = key.text
@@ -3584,6 +3799,11 @@ class Gen:
                     ktxt0 = self.keep(key)
                 self.emit(setter + "(" + base.text + ", " + ktxt0 + ", (int64_t)(" + self.box_store(val) + "));")
                 return 0
+            if val.ty != vt:
+                if self.try_promote_dict(base_node):
+                    return 0
+            if val.ty == "none" and find_class(vt) is None:
+                raise ValueError("ir2c: cannot store None into a " + bt + " container")
             vtxt: str = self.expect_ty(val, vt, bt)
             ktxt: str = key.text
             if not intk:
@@ -3595,20 +3815,24 @@ class Gen:
             else:
                 self.emit(setter + "(" + base.text + ", " + ktxt + ", " + vtxt + ");")
             return 0
-        if bt == "list:float":
-            self.emit("list_set_f(" + base.text + ", " + key.text + ", " + self.expect_ty(val, "float", bt) + ");")
-            return 0
         if is_list_ty(bt):
+            ki2: TE = self.seq_idx_te(key)
+            ety: str = list_elem_ty(bt)
+            if val.ty != ety:
+                if self.try_promote_list(base_node):
+                    return 0
+            if val.ty == "none" and find_class(ety) is None:
+                raise ValueError("ir2c: cannot store None into a " + bt + " container")
+            if bt == "list:float":
+                self.emit("list_set_f(" + base.text + ", " + ki2.text + ", " + self.expect_ty(val, "float", bt) + ");")
+                return 0
             # 8-byte slots: str/instance values ride as pointers
             # (instances stay shared: reference semantics)
-            ety: str = bt[5:]
-            if bt == "list":
-                ety = "str"
             vtxt2: str = self.expect_ty(val, ety, bt)
             if ety == "str" or find_class(ety) is not None:
-                self.emit("list_set(" + base.text + ", " + key.text + ", (int64_t)(intptr_t)" + vtxt2 + ");")
+                self.emit("list_set(" + base.text + ", " + ki2.text + ", (int64_t)(intptr_t)" + vtxt2 + ");")
             else:
-                self.emit("list_set(" + base.text + ", " + key.text + ", " + vtxt2 + ");")
+                self.emit("list_set(" + base.text + ", " + ki2.text + ", " + vtxt2 + ");")
             return 0
         raise ValueError("ir2c: cannot store into a " + bt + " value")
 
@@ -3623,7 +3847,7 @@ class Gen:
             if val.ty != cur.ty:
                 raise ValueError("ir2c: cannot extend " + cur.ty + " in place with a " + val.ty + " value")
             return "list_extend(" + cur.text + ", " + val.text + ")"
-        if cur.ty == "obj":
+        if is_obj_ty(cur.ty):
             return "p_iadd(" + cur.text + ", " + self.box_te(val) + ")"
         if cur.ty == "str":
             if val.ty != "str":
@@ -3656,6 +3880,9 @@ class Gen:
                 cur = self.eval_once(cur)
             val: TE = self.eval_once(self.expr(elem(stmt, 3)))
             if binop == "+" and not is_num_ty(cur.ty):
+                if is_list_ty(cur.ty) and val.ty != "any" and val.ty != cur.ty:
+                    if self.try_promote_list(tgt):
+                        return 0
                 if cur.ty == "str" and not self.is_param(nm) and cur.text == "v_" + nm:
                     # the variable's own buffer may grow in place
                     cur.own = True
@@ -3675,7 +3902,7 @@ class Gen:
                 res: TE = self.iadd_te(cur2, sv)
             else:
                 res = self.binop_tes(binop, cur2, sv, None, "")
-            self.emit_store(b, k, res)
+            self.emit_store(b, k, res, tgt.arr[1])
             return 0
         raise ValueError("ir2c: unsupported augmented-assignment target: " + tag(tgt))
 
@@ -3757,7 +3984,7 @@ class Gen:
             val_sa: TE = self.eval_once(self.expr(stmt.arr[3]))
             base_sa: TE = self.eval_once(self.expr(stmt.arr[1]))
             key_sa: TE = self.eval_once(self.expr(stmt.arr[2]))
-            self.emit_store(base_sa, key_sa, val_sa)
+            self.emit_store(base_sa, key_sa, val_sa, stmt.arr[1])
             return 0
         if t == "aug_assign":
             return self.gen_aug_assign(stmt)
@@ -3799,6 +4026,8 @@ class Gen:
                     # None propagates (this function returns None on that path too)
                     self.emit("return " + rv.none_src + ";")
                     return 0
+                if is_list_ty(self.cur_ret) and rv.ty == "obj":
+                    self.check_list_lit_for_slot(elem(stmt, 1), self.cur_ret)
                 self.emit("return " + self.expect_ty(rv, self.cur_ret, "the return value of '" + self.cur_fn + "'") + ";")
                 return 0
             if self.cur_ret == "obj":
@@ -4060,7 +4289,7 @@ class Gen:
                 self.bind_loop_var(utgts.arr[0].s, te(idxv, "int"))
                 self.bind_loop_var(utgts.arr[1].s, elem)
                 return 0
-            if elem.ty != "obj":
+            if not is_obj_ty(elem.ty):
                 raise ValueError("ir2c: cannot unpack an element of a " + elem.ty + " value")
             ev: str = self.eval_once(elem).text
             ui: int = 0
@@ -4095,7 +4324,7 @@ class Gen:
         if a.ty == "int" or a.ty == "bool":
             return te(a.text, "int")
         if a.ty == "obj":
-            return te("obj_as_i64(" + a.text + ")", "int")
+            return te("obj_as_idx(" + a.text + ")", "int")
         raise ValueError("ir2c: range() arguments must be int, got " + a.ty)
 
     def gen_dict_for(self, stmt: JValue, recv_node: JValue, mode: str) -> int:
@@ -4266,7 +4495,7 @@ class Gen:
             self.indent -= 1
             self.emit("}")
             return 0
-        if it.ty == "obj":
+        if is_obj_ty(it.ty):
             iv3: str = self.uniq("oi")
             ev3: str = self.uniq("oe")
             self.decls.append("int64_t " + iv3 + ";")
@@ -4798,6 +5027,8 @@ def fill_signature(fn: FnInfo, params: JValue, annos: JValue, ret_node: JValue) 
             fn.param_types.append(anno_type(elem(annos, pi)))
         else:
             fn.param_types.append("")
+            if not (fn.cls != "" and pi == 0):
+                PARAM_UNANN.append(fn.name + "|" + str(pi))
         pi += 1
     fn.ret = anno_type(ret_node) if ret_node.kind != JKind.NIL else "none"
     return 0
@@ -4816,10 +5047,84 @@ INFERRED: list[str] = []
 SLOT_KEYS: list[str] = []
 SLOT_KINDS: list[str] = []
 SLOT_OBJ: list[str] = []
+# variables with an explicit type annotation ("<function>|<name>"): their
+# representation is fixed by the annotation and never promoted to obj
+SLOT_ANN: list[str] = []
+# unannotated dict variables whose values received more than one kind
+# ("<function>|<name>"): built with boxed values (dict:obj / dict:I:obj)
+DICT_OBJ: list[str] = []
+# unannotated parameters ("<function>|<index>"), those forced to obj
+# (body_uses_as_obj / mixed call sites / mixed mutations), and the argument
+# kinds seen during the current discovery round
+PARAM_UNANN: list[str] = []
+PARAM_FORCE_OBJ: list[str] = []
+PARAM_KEYS: list[str] = []
+PARAM_KINDS: list[str] = []
 
 
 def slot_forced(fname: str, name: str) -> bool:
     return names_has(SLOT_OBJ, fname + "|" + name)
+
+
+def force_slot_obj(fname: str, name: str) -> int:
+    key: str = fname + "|" + name
+    if not names_has(SLOT_OBJ, key):
+        SLOT_OBJ.append(key)
+    return 0
+
+
+def record_slot_ann(fname: str, name: str) -> int:
+    key: str = fname + "|" + name
+    if not names_has(SLOT_ANN, key):
+        SLOT_ANN.append(key)
+    return 0
+
+
+def is_slot_ann(fname: str, name: str) -> bool:
+    return names_has(SLOT_ANN, fname + "|" + name)
+
+
+def dict_forced(fname: str, name: str) -> bool:
+    return names_has(DICT_OBJ, fname + "|" + name)
+
+
+def force_dict_obj(fname: str, name: str) -> int:
+    key: str = fname + "|" + name
+    if not names_has(DICT_OBJ, key):
+        DICT_OBJ.append(key)
+    return 0
+
+
+def is_unann_param(fname: str, pi: int) -> bool:
+    return names_has(PARAM_UNANN, fname + "|" + str(pi))
+
+
+def is_param_forced_obj(fname: str, pi: int) -> bool:
+    return names_has(PARAM_FORCE_OBJ, fname + "|" + str(pi))
+
+
+def force_param_obj(fname: str, pi: int) -> int:
+    key: str = fname + "|" + str(pi)
+    if not names_has(PARAM_FORCE_OBJ, key):
+        PARAM_FORCE_OBJ.append(key)
+    return 0
+
+
+def record_param_arg(fname: str, pi: int, kind: str) -> int:
+    if kind == "any" or kind == "?":
+        return 0
+    key: str = fname + "|" + str(pi)
+    i: int = 0
+    while i < len(PARAM_KEYS):
+        if PARAM_KEYS[i] == key:
+            if PARAM_KINDS[i] != kind:
+                PARAM_KINDS[i] = "obj"
+                force_param_obj(fname, pi)
+            return 0
+        i += 1
+    PARAM_KEYS.append(key)
+    PARAM_KINDS.append(kind)
+    return 0
 
 
 def record_kind(fname: str, name: str, kind: str) -> int:
@@ -4941,21 +5246,77 @@ def module_globals(g: Gen, mg: Gen) -> int:
     return 0
 
 
+def apply_param_discovery() -> bool:
+    changed: bool = False
+    i: int = 0
+    while i < len(FUNCS):
+        fn: FnInfo = FUNCS[i]
+        k: int = 0
+        while k < len(fn.param_types):
+            if is_unann_param(fn.name, k) and fn.param_types[k] != "obj":
+                want: str = ""
+                if is_param_forced_obj(fn.name, k):
+                    want = "obj"
+                else:
+                    key: str = fn.name + "|" + str(k)
+                    j: int = 0
+                    while j < len(PARAM_KEYS):
+                        if PARAM_KEYS[j] == key:
+                            want = PARAM_KINDS[j]
+                        j += 1
+                    if want == "none":
+                        want = "obj"
+                if want != "" and want != fn.param_types[k]:
+                    if fn.param_types[k] != "?" and want != "obj":
+                        # a second concrete kind compared to an earlier
+                        # call-site/forwarded kind promotes to dynamic
+                        if not (is_dict_ty(fn.param_types[k]) and is_dict_ty(want) and dict_int_keys(fn.param_types[k]) == dict_int_keys(want) and dict_val_ty(want) == "obj"):
+                            want = "obj"
+                            force_param_obj(fn.name, k)
+                    fn.param_types[k] = want
+                    changed = True
+            k += 1
+        i += 1
+    return changed
+
+
+def fill_unresolved_params() -> bool:
+    filled: bool = False
+    i: int = 0
+    while i < len(FUNCS):
+        fn: FnInfo = FUNCS[i]
+        j: int = 0
+        while j < len(fn.param_types):
+            if fn.param_types[j] == "?":
+                if body_uses_as_str(fn.body, fn.params[j]):
+                    fn.param_types[j] = "str"
+                else:
+                    fn.param_types[j] = "int"
+                filled = True
+            j += 1
+        i += 1
+    return filled
+
+
 def discover_rets(g: Gen) -> int:
-    # the result types of the functions without an annotation, and the
-    # variables assigned values of more than one kind, are found by
-    # converting the bodies in discovery mode - by the same code that
-    # converts them for real - and collecting types: those of the
-    # returned values, those assigned to each variable. Every round
+    # the result types of the functions without an annotation, the
+    # unannotated parameters whose types come from call-site expressions,
+    # and the variables/containers assigned values of more than one kind,
+    # are found by converting the bodies in discovery mode - by the same
+    # code that converts them for real - and collecting types. Every round
     # first converts the module body the same way: the variable table it
     # builds is the one the functions see. Rounds repeat while some type
     # changes (a callee's type feeds its callers')
     rounds: int = 0
     top: JValue = elem(MOD_ROOT[0], 1)
-    while rounds < 12:
+    while rounds < 16:
         changed: bool = False
-        n_forced: int = len(SLOT_OBJ)
-        mgx: Gen = Gen("", 0, [], [], g.lits, [], [], [], "none", "", [], 0, 0, "<module>", [], [], [], False, [], [], "", False, [])
+        SLOT_KEYS.clear()
+        SLOT_KINDS.clear()
+        PARAM_KEYS.clear()
+        PARAM_KINDS.clear()
+        n_forced: int = len(SLOT_OBJ) + len(DICT_OBJ) + len(PARAM_FORCE_OBJ)
+        mgx: Gen = Gen("", 0, [], [], g.lits, [], [], [], "none", "", [], 0, 0, "<module>", [], [], [], False, [], [], "", False, [], False)
         mgx.probing = True
         mgx.gen_module(top)
         g.g_names = []
@@ -4967,7 +5328,7 @@ def discover_rets(g: Gen) -> int:
             # every function, annotated or not: the variables assigned
             # several kinds are looked for in all of them (only the result
             # type is an unannotated function's business)
-            pg: Gen = Gen("", 0, [], [], g.lits, [], g.g_names, g.g_types, "none", "", [], 0, 0, "", [], [], [], False, [], [], "", False, [])
+            pg: Gen = Gen("", 0, [], [], g.lits, [], g.g_names, g.g_types, "none", "", [], 0, 0, "", [], [], [], False, [], [], "", False, [], False)
             pg.probing = True
             if fnp.cls == "":
                 pg.gen_func(fnp)
@@ -4984,13 +5345,19 @@ def discover_rets(g: Gen) -> int:
                     fnp.ret = rt
                     changed = True
             j += 1
-        if len(SLOT_OBJ) != n_forced:
-            # some variable turned dynamic: the next round converts every
-            # function with that in effect
+        if apply_param_discovery():
+            changed = True
+        if len(SLOT_OBJ) + len(DICT_OBJ) + len(PARAM_FORCE_OBJ) != n_forced:
+            # some variable/container/param turned dynamic: the next round
+            # converts every function with that in effect
             changed = True
         if not changed:
+            if fill_unresolved_params():
+                rounds += 1
+                continue
             return 0
         rounds += 1
+    fill_unresolved_params()
     return 0
 
 
@@ -5118,8 +5485,6 @@ def value_return_type(rv: JValue, body: JValue) -> str:
             if fn is not None:
                 return fn.ret
         return ""
-    if tag(rv) == "binop" or tag(rv) == "+" or tag(rv) == "-" or tag(rv) == "*" or tag(rv) == "/":
-        return "int"
     return ""
 
 
@@ -5236,8 +5601,8 @@ def infer_params() -> int:
     # (outer([1, 2]) used to be rejected with "expected str argument, got
     # list:int"), a parameter of the calling function proves that one's
     # type, forwarding into a typed parameter proves the callee's. What
-    # stays unknown falls back to the old guesses: indexing or iteration
-    # means str, anything else int
+    # stays "?" is resolved in discover_rets from real call-site
+    # expressions (and only uncalled functions fall back to str/int)
     i: int = 0
     while i < len(FUNCS):
         fn: FnInfo = FUNCS[i]
@@ -5246,6 +5611,7 @@ def infer_params() -> int:
             if fn.param_types[j] == "":
                 if body_uses_as_obj(fn.body, fn.params[j]) or body_iterates_dynamic(fn.body, fn.params[j]):
                     fn.param_types[j] = "obj"
+                    force_param_obj(fn.name, j)
                 else:
                     fn.param_types[j] = "?"
             j += 1
@@ -5270,42 +5636,35 @@ def infer_params() -> int:
                     ct: str = common_type(sites)
                     if ct != "":
                         fn2.param_types[j2] = ct
+                        if ct == "obj":
+                            force_param_obj(fn2.name, j2)
                         changed = True
                 j2 += 1
             i += 1
-    i = 0
-    while i < len(FUNCS):
-        fn3: FnInfo = FUNCS[i]
-        j3: int = 0
-        while j3 < len(fn3.param_types):
-            if fn3.param_types[j3] == "?":
-                if body_uses_as_str(fn3.body, fn3.params[j3]):
-                    fn3.param_types[j3] = "str"
-                else:
-                    fn3.param_types[j3] = "int"
-            j3 += 1
-        i += 1
     return 0
 
 
 def common_type(tys: list[str]) -> str:
-    # the one type every entry agrees on ("" when they disagree or there is
-    # nothing)
+    # the one type every entry agrees on, or "obj" when call sites pass
+    # values of more than one kind (or None, which has no static C param
+    # type); "" when there is no evidence yet
     if len(tys) == 0:
         return ""
+    first: str = tys[0]
     i: int = 1
     while i < len(tys):
-        if tys[i] != tys[0]:
-            return ""
+        if tys[i] != first:
+            return "obj"
         i += 1
-    return tys[0]
+    if first == "none":
+        return "obj"
+    return first
 
 
 def literal_ty(node: JValue) -> str:
     # the Silu type a literal argument proves for the parameter it fills:
-    # a numeric / str constant, or a list of such constants of one kind
-    # ("" when it proves nothing: an empty or mixed list boxes its
-    # elements, and so does a list of bools or None)
+    # a scalar constant (including bool and None), a tuple, or a list
+    # (homogeneous raw list:T or dynamic obj for empty/mixed/bool/None)
     if node.kind != JKind.ARR or len(node.arr) < 2:
         return ""
     t: str = tag(node)
@@ -5317,23 +5676,29 @@ def literal_ty(node: JValue) -> str:
             return "float"
         if c.kind == JKind.STR:
             return "str"
+        if c.kind == JKind.BOOL:
+            return "bool"
+        if c.kind == JKind.NIL:
+            return "none"
         return ""
+    if t == "tuple":
+        return "tuple"
     if t != "list":
         return ""
     w: JValue = node.arr[1]
     if w.kind != JKind.ARR or len(w.arr) == 0:
-        return ""
+        return "obj"
     tys: str = ""
     i: int = 0
     while i < len(w.arr):
         et: str = literal_ty(w.arr[i])
-        if et == "int" or et == "float" or et == "str":
+        if et == "int" or et == "bool" or et == "float" or et == "str":
             if tys == "":
                 tys = et
             elif tys != et:
-                return ""
+                return "obj"
         else:
-            return ""
+            return "obj"
         i += 1
     return "list:" + tys
 
@@ -5672,7 +6037,7 @@ RUNTIME: list[str] = [
     "static const char* p_type_name(PObj* o) { switch (o->tag) { case 0: return \"NoneType\"; case 1: return \"int\"; case 2: return \"float\"; case 3: return \"bool\"; case 4: return \"str\"; case 6: return \"tuple\"; case 7: return o->s->data; default: return \"list\"; } }",
     "static int p_is(PObj* o, int tag) { return o->tag == tag; }",
     "static int64_t plen(PObj* o) { return o->tag == 4 ? o->s->cp : ((o->tag == 5 || o->tag == 6) ? o->items->len : 0); }",
-    "static PObj* pget(PObj* o, int64_t i) { if (o->tag == 5 || o->tag == 6) { PObj* e = (PObj*)list_get(o->items, i); return e ? e : pnil(); } if (o->tag == 4) return pstr(str_at(o->s, i)); return pnil(); }",
+    "static PObj* pget(PObj* o, int64_t i) { if (o->tag == 5 || o->tag == 6) { PObj* e = (PObj*)list_get(o->items, i); return e ? e : pnil(); } if (o->tag == 4) return pstr(str_at(o->s, i)); fprintf(stderr, \"TypeError: '%s' object is not subscriptable\\n\", p_type_name(o)); exit(1); return pnil(); }",
     "static PObj* p_slice(PObj* o, int64_t lo, int has_lo, int64_t hi, int has_hi, int64_t step) { if (o->tag == 4) return pstr(str_slice_step(o->s, lo, has_lo, hi, has_hi, step)); if (o->tag != 5 && o->tag != 6) { fprintf(stderr, \"TypeError: object is not subscriptable\\n\"); exit(1); } if (step == 0) { fprintf(stderr, \"ValueError: slice step cannot be zero\\n\"); exit(1); } int64_t n = o->items->len; if (step > 0) { if (!has_lo) lo = 0; else { if (lo < 0) lo += n; if (lo < 0) lo = 0; if (lo > n) lo = n; } if (!has_hi) hi = n; else { if (hi < 0) hi += n; if (hi < 0) hi = 0; if (hi > n) hi = n; } } else { if (!has_lo) lo = n - 1; else { if (lo < 0) lo += n; if (lo < -1) lo = -1; if (lo >= n) lo = n - 1; } if (!has_hi) hi = -1; else { if (hi < 0) hi += n; if (hi < -1) hi = -1; if (hi >= n) hi = n - 1; } } List* out = list_new(); for (int64_t i = lo; step > 0 ? i < hi : i > hi; i += step) list_push(out, o->items->items[i]); return o->tag == 6 ? ptuple(out) : plist(out); }",
     "static Str* str_repr_escape(Str* s) { int has_sq = 0, has_dq = 0; for (int64_t i = 0; i < s->len; i++) { if (s->data[i] == '\\'') has_sq = 1; if (s->data[i] == '\"') has_dq = 1; } char q = (has_sq && !has_dq) ? '\"' : '\\''; char* buf = silu_malloc((size_t)(s->len * 4 + 4)); int64_t w = 0; buf[w++] = q; for (int64_t i = 0; i < s->len; i++) { unsigned char c = (unsigned char)s->data[i]; if (c == '\\\\') { buf[w++] = '\\\\'; buf[w++] = '\\\\'; } else if (c == '\\n') { buf[w++] = '\\\\'; buf[w++] = 'n'; } else if (c == '\\r') { buf[w++] = '\\\\'; buf[w++] = 'r'; } else if (c == '\\t') { buf[w++] = '\\\\'; buf[w++] = 't'; } else if (c == (unsigned char)q) { buf[w++] = '\\\\'; buf[w++] = q; } else if (c < 0x20 || c == 0x7f) { static const char hx[] = \"0123456789abcdef\"; buf[w++] = '\\\\'; buf[w++] = 'x'; buf[w++] = hx[c >> 4]; buf[w++] = hx[c & 15]; } else { buf[w++] = (char)c; } } buf[w++] = q; return str_new(buf, w); }",
     "static Str* prepr_str(PObj* o);",
@@ -5715,9 +6080,12 @@ RUNTIME: list[str] = [
     "static int p_truthy(PObj* o) { switch (o->tag) { case 0: return 0; case 1: case 3: return o->i != 0; case 2: return o->f != 0; case 4: return o->s->cp != 0; case 5: case 6: return o->items->len != 0; case 7: return 1; default: return 0; } }",
     "static PObj* plist_strs(List* l) { List* o = list_new(); for (int64_t i = 0; i < l->len; i++) list_push(o, (int64_t)pstr((Str*)list_get(l, i))); return plist(o); }",
     "static PObj* plist_ints(List* l) { List* o = list_new(); for (int64_t i = 0; i < l->len; i++) list_push(o, (int64_t)pint(list_get(l, i))); return plist(o); }",
+    "static PObj* plist_bools(List* l) { List* o = list_new(); for (int64_t i = 0; i < l->len; i++) list_push(o, (int64_t)pbool(list_get(l, i))); return plist(o); }",
     "static PObj* plist_floats(List* l) { List* o = list_new(); for (int64_t i = 0; i < l->len; i++) { double d; int64_t b = list_get(l, i); memcpy(&d, &b, 8); list_push(o, (int64_t)pfloat(d)); } return plist(o); }",
     "static void pset(PObj* o, int64_t i, PObj* v) { if (o->tag != 5) { fprintf(stderr, \"TypeError: '%s' object does not support item assignment\\n\", p_type_name(o)); exit(1); } if (i < 0) i += o->items->len; if (i < 0 || i >= o->items->len) { fprintf(stderr, \"IndexError: list assignment index out of range\\n\"); exit(1); } o->items->items[i] = (int64_t)v; }",
     "static void pappend(PObj* l, PObj* v) { if (l->tag != 5) { fprintf(stderr, \"AttributeError: '%s' object has no attribute 'append'\\n\", p_type_name(l)); exit(1); } list_push(l->items, (int64_t)v); }",
+    "static void p_insert(PObj* l, int64_t i, PObj* v) { if (l->tag != 5) { fprintf(stderr, \"AttributeError: '%s' object has no attribute 'insert'\\n\", p_type_name(l)); exit(1); } list_insert(l->items, i, (int64_t)v); }",
+    "static void p_extend(PObj* l, PObj* b) { if (l->tag != 5) { fprintf(stderr, \"AttributeError: '%s' object has no attribute 'extend'\\n\", p_type_name(l)); exit(1); } if (b->tag != 5 && b->tag != 6) { fprintf(stderr, \"TypeError: '%s' object is not iterable\\n\", p_type_name(b)); exit(1); } int64_t n = b->items->len; for (int64_t i = 0; i < n; i++) list_push(l->items, b->items->items[i]); }",
     # list + list / list * n build a NEW list: the operands keep their
     # elements and aliases see nothing. Same-representation lists (one
     # element kind in the raw int64 slots) stay raw; other mixes meet in
@@ -5727,8 +6095,8 @@ RUNTIME: list[str] = [
     # xs += ys EXTENDS xs in place (CPython list __iadd__: every alias of
     # xs sees the new elements); tuples/strings/numbers fall to p_add and
     # yield a fresh value
-    "static List* list_extend(List* a, List* b) { for (int64_t i = 0; i < b->len; i++) list_push(a, b->items[i]); return a; }",
-    "static PObj* p_iadd(PObj* a, PObj* b) { if (a->tag == 5 && b->tag == 5) { for (int64_t i = 0; i < b->items->len; i++) list_push(a->items, list_get(b->items, i)); return a; } return p_add(a, b); }",
+    "static List* list_extend(List* a, List* b) { int64_t n = b->len; for (int64_t i = 0; i < n; i++) list_push(a, b->items[i]); return a; }",
+    "static PObj* p_iadd(PObj* a, PObj* b) { if (a->tag == 5 && (b->tag == 5 || b->tag == 6)) { int64_t n = b->items->len; for (int64_t i = 0; i < n; i++) list_push(a->items, list_get(b->items, i)); return a; } return p_add(a, b); }",
     "static PObj* p_mul(PObj* a, PObj* b) { int an = a->tag == 1 || a->tag == 2 || a->tag == 3, bn = b->tag == 1 || b->tag == 2 || b->tag == 3; if (an && bn) { if (a->tag == 2 || b->tag == 2) return pfloat((a->tag == 2 ? a->f : (double)a->i) * (b->tag == 2 ? b->f : (double)b->i)); return pint(a->i * b->i); } PObj* s = 0; PObj* o = 0; if (a->tag >= 4 && a->tag <= 6) { s = a; o = b; } else if (b->tag >= 4 && b->tag <= 6) { s = b; o = a; } if (s && (o->tag == 1 || o->tag == 3)) { if (s->tag == 4) return pstr(str_repeat(s->s, o->i)); List* l = list_new(); for (int64_t k = 0; k < o->i; k++) for (int64_t i = 0; i < s->items->len; i++) list_push(l, list_get(s->items, i)); return s->tag == 6 ? ptuple(l) : plist(l); } if (s) fprintf(stderr, \"TypeError: can't multiply sequence by non-int of type '%s'\\n\", o->tag == 2 ? \"float\" : (o->tag == 0 ? \"NoneType\" : (o->tag == 4 ? \"str\" : \"list\"))); else fprintf(stderr, \"TypeError: unsupported operand type(s) for *\\n\"); exit(1); return pnil(); }",
     # INT64_MIN // -1 has no int64 answer: the typed planes panic with
     # this text (the wrap printed -9223372036854775808 where CPython says
@@ -5749,18 +6117,22 @@ RUNTIME: list[str] = [
     "static PObj* p_fdiv(PObj* a, PObj* b) { if (p_isnum(a) && p_isnum(b)) { if (a->tag != 2 && b->tag != 2) return pint(silu_fdiv(a->i, b->i)); return pfloat(silu_ffdiv(p_fval(a), p_fval(b))); } p_type_err(\"//\"); return pnil(); }",
     "static PObj* p_mod(PObj* a, PObj* b) { if (p_isnum(a) && p_isnum(b)) { if (a->tag != 2 && b->tag != 2) return pint(silu_imod(a->i, b->i)); return pfloat(silu_fmod(p_fval(a), p_fval(b))); } p_type_err(\"%\"); return pnil(); }",
     "static PObj* p_neg(PObj* a) { if (a->tag == 2) return pfloat(-a->f); if (p_isnum(a)) return pint(-a->i); p_type_err(\"unary -\"); return pnil(); }",
+    "static PObj* p_pos(PObj* a) { if (a->tag == 2) return a; if (p_isnum(a)) return pint(a->i); p_type_err(\"unary +\"); return pnil(); }",
     # a dynamic value stored into a typed slot (list[int], an int
     # parameter): unbox with a runtime check instead of reinterpreting
     # the pointer/bits
-    "static int64_t obj_as_i64(PObj* o) { if (o->tag == 1 || o->tag == 3) return o->i; fprintf(stderr, \"TypeError: an int is required, got %s\\n\", p_type_name(o)); exit(1); return 0; }",
-    "static double obj_as_f64(PObj* o) { if (p_isnum(o)) return p_fval(o); fprintf(stderr, \"TypeError: a float is required, got %s\\n\", p_type_name(o)); exit(1); return 0; }",
+    "static int64_t obj_as_idx(PObj* o) { if (o->tag == 1 || o->tag == 3) return o->i; fprintf(stderr, \"TypeError: sequence indices must be integers, not %s\\n\", p_type_name(o)); exit(1); return 0; }",
+    "static int64_t obj_as_i64(PObj* o) { if (o->tag == 1) return o->i; fprintf(stderr, \"TypeError: an int is required, got %s\\n\", p_type_name(o)); exit(1); return 0; }",
+    "static int64_t obj_as_bool(PObj* o) { if (o->tag == 3) return o->i; fprintf(stderr, \"TypeError: a bool is required, got %s\\n\", p_type_name(o)); exit(1); return 0; }",
+    "static double obj_as_f64(PObj* o) { if (o->tag == 2) return o->f; fprintf(stderr, \"TypeError: a float is required, got %s\\n\", p_type_name(o)); exit(1); return 0; }",
     "static Str* obj_as_str(PObj* o) { if (o->tag == 4) return o->s; fprintf(stderr, \"TypeError: a str is required, got %s\\n\", p_type_name(o)); exit(1); return 0; }",
     "static Str* obj_as_str_at(PObj* o, const char* where) { if (o->tag == 4) return o->s; fprintf(stderr, \"TypeError: a str is required, got %s (%s)\\n\", p_type_name(o), where); exit(1); return 0; }",
     # ... and a boxed list stored into a typed list slot: a NEW raw list
     # holding the unboxed elements (the box keeps its own)
-    "static List* obj_as_list_int(PObj* o) { if (o->tag != 5 && o->tag != 6) { fprintf(stderr, \"TypeError: a list is required, got %s\\n\", p_type_name(o)); exit(1); } List* l = list_new(); for (int64_t i = 0; i < o->items->len; i++) list_push(l, obj_as_i64((PObj*)list_get(o->items, i))); return l; }",
-    "static List* obj_as_list_float(PObj* o) { if (o->tag != 5 && o->tag != 6) { fprintf(stderr, \"TypeError: a list is required, got %s\\n\", p_type_name(o)); exit(1); } List* l = list_new(); for (int64_t i = 0; i < o->items->len; i++) list_push_f(l, obj_as_f64((PObj*)list_get(o->items, i))); return l; }",
-    "static List* obj_as_list_str(PObj* o) { if (o->tag != 5 && o->tag != 6) { fprintf(stderr, \"TypeError: a list is required, got %s\\n\", p_type_name(o)); exit(1); } List* l = list_new(); for (int64_t i = 0; i < o->items->len; i++) list_push(l, (int64_t)obj_as_str((PObj*)list_get(o->items, i))); return l; }",
+    "static List* obj_as_list_int(PObj* o) { if (o->tag != 5) { fprintf(stderr, \"TypeError: a list is required, got %s\\n\", p_type_name(o)); exit(1); } List* l = list_new(); for (int64_t i = 0; i < o->items->len; i++) list_push(l, obj_as_i64((PObj*)list_get(o->items, i))); return l; }",
+    "static List* obj_as_list_bool(PObj* o) { if (o->tag != 5) { fprintf(stderr, \"TypeError: a list is required, got %s\\n\", p_type_name(o)); exit(1); } List* l = list_new(); for (int64_t i = 0; i < o->items->len; i++) list_push(l, obj_as_bool((PObj*)list_get(o->items, i))); return l; }",
+    "static List* obj_as_list_float(PObj* o) { if (o->tag != 5) { fprintf(stderr, \"TypeError: a list is required, got %s\\n\", p_type_name(o)); exit(1); } List* l = list_new(); for (int64_t i = 0; i < o->items->len; i++) list_push_f(l, obj_as_f64((PObj*)list_get(o->items, i))); return l; }",
+    "static List* obj_as_list_str(PObj* o) { if (o->tag != 5) { fprintf(stderr, \"TypeError: a list is required, got %s\\n\", p_type_name(o)); exit(1); } List* l = list_new(); for (int64_t i = 0; i < o->items->len; i++) list_push(l, (int64_t)obj_as_str((PObj*)list_get(o->items, i))); return l; }",
     # a local read before any assignment on the path (definite
     # assignment analysis, see Gen.gen_stmt): CPython's message verbatim
     "static void silu_unbound_local(const char* name) { fprintf(stderr, \"UnboundLocalError: cannot access local variable '%s' where it is not associated with a value\\n\", name); exit(1); }",
@@ -5822,7 +6194,7 @@ def main() -> int:
     infer_rets()
     infer_rets()
     infer_rets()
-    gen: Gen = Gen("", 0, [], [], [], [], [], [], "none", "", [], 0, 0, "", [], [], [], False, [], [], "", False, [])
+    gen: Gen = Gen("", 0, [], [], [], [], [], [], "none", "", [], 0, 0, "", [], [], [], False, [], [], "", False, [], False)
     top: JValue = elem(root, 1)
     # The module body is generated FIRST, into its own Gen: the variable
     # table it builds is then the one every function sees. Functions used
@@ -5838,7 +6210,7 @@ def main() -> int:
     # one, with every result type known (a call in the module body used
     # to see `any` for a function whose type was discovered afterwards)
     discover_rets(gen)
-    mg: Gen = Gen("", 0, [], [], gen.lits, [], [], [], "none", "", [], 0, 0, "<module>", [], [], [], False, [], [], "", False, [])
+    mg: Gen = Gen("", 0, [], [], gen.lits, [], [], [], "none", "", [], 0, 0, "<module>", [], [], [], False, [], [], "", False, [], False)
     mg.gen_module(top)
     gen.g_names = []
     gen.g_types = []

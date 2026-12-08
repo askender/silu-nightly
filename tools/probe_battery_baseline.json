@@ -744,10 +744,6 @@
       "verdict": "REJECT",
       "why": "loud: NotImplementedError: call to unknown function 'max'"
     },
-    "func/string_params/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: expected str argument, got int"
-    },
     "func/typed_container_params/pybuild": {
       "verdict": "REJECT",
       "why": "loud: Error building <tmp>/p.si: cannot unbox into rawdict_si"
@@ -1120,10 +1116,6 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: annotating a pyobj parameter or local, or a list or dict local as a scalar: a second slot this emitter has no name for"
     },
-    "pin/match/aug_assign_evaluates_rhs_once/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: passing list:int into untyped list/object parameter is not supported"
-    },
     "pin/match/aug_assign_evaluates_rhs_once/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: expr_i64 type"
@@ -1227,10 +1219,6 @@
     "pin/match/keyword_arguments_str_params/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: keyword arguments on a call to 'g'"
-    },
-    "pin/match/list_count_untyped_unchanged/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: cannot store a str value into the argument of .count() (a int slot)"
     },
     "pin/match/list_count_untyped_unchanged/rust": {
       "verdict": "REJECT",
@@ -1451,10 +1439,6 @@
     "pin/match/typed_dict_update_values_in_loop/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: for iter type in : List([Str(\"for\"), List([Str(\"name\"), Str(\"k\")]), List([Str(\"name\"), Str(\"d\")]), List([List([Str(\"line\"), Int(7)]), List([Str(\"subscript_assig"
-    },
-    "pin/match/typed_list_count_index/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: cannot store a float value into the argument of .count() (a int slot)"
     },
     "pin/match/typed_list_count_index/rust": {
       "verdict": "REJECT",

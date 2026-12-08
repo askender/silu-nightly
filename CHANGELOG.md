@@ -5,6 +5,39 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Fixed value-kind preservation, container/parameter dynamic promotion,
+tuple-vs-list strictness, and dynamic sequence index checks in the C
+backend (`selfhost/ir2c.si`):
+- Removed silent `int`/`bool -> float` and `bool <-> int` coercions in
+  `expect_ty`, `coerce_arg`, and runtime unboxers (`obj_as_i64`/
+  `obj_as_bool`/`obj_as_f64`; sequence indices and `range` use
+  `obj_as_idx`). Extended multi-pass discovery (`SLOT_OBJ`, `DICT_OBJ`,
+  `SLOT_ANN`) so unannotated lists and dicts mutated with another
+  element/value kind (including `None`, aliases, globals mutated in
+  functions, `append`/`insert`/`+=`/`extend`, `setdefault`, and element
+  augmented ops) promote to dynamic `PObj*` / `dict:obj` / `dict:I:obj`,
+  while explicitly annotated slots refuse mismatches loudly (including
+  `bool` dict keys and mixed list literals into typed `list[T]` slots).
+- Fixed unannotated parameter inference (`literal_ty`, `common_type`, and
+  call-site discovery in `discover_rets`) to preserve `bool`, `None`,
+  `tuple`, and mixed call-site/expression/keyword argument kinds instead
+  of folding them into `int` or passing `NULL` into raw `List*` (fixing
+  the `p(None) in p([1])` SIGSEGV); fixed `membership_te` for dynamic
+  needles against typed lists and `pget` on non-subscriptable boxes.
+- Distinguished `"tuple"` from `"obj"` at compile time and tightened
+  `obj_as_list_*` to tag 5 (list) only, refusing tuple-into-`list[T]`
+  coercion loudly instead of reinterpreting `(1, 2)` as `[1, 2]`.
+- Routed `obj`/`tuple`/`list`/`str` subscripting, stores, slice bounds,
+  and `pop`/`insert` indices through `seq_idx_te` (fixing invalid C on
+  `xs = []; xs['ab']` and `t = (10, 20, 30); t['ab']` and silent
+  float/None truncation); fixed cross-numeric list equality
+  (`[1, 2] == [1.0, 2.0]`), unary `+/-` on `bool`, self-extend loops
+  (`xs += xs`), `eval_once` on `none`, and `list.count`/`index`/`remove`
+  argument typing on `list:str`/`list:float`.
+- Dropped 4 newly-`MATCH` `ir2c` entries from
+  `tools/probe_battery_baseline.json` and added 110 tests (including real
+  ASan checks) in `tests/test_wave5_ir2c_kinds.py`.
+
 Refused two families of invalid programs at compile time with CPython's
 message, in `silu/typed_codegen.py` / `silu/typed_expr.py` (36 corpus `.ll`
 files byte-identical):

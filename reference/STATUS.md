@@ -3,21 +3,19 @@
 > 交接快照：当前状态、未决事项、调查现场、关键教训。
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
-> **换客户端第一站 = §四 顶部（2026-12-09，夜间第 5 轮推进中）**：
-> 已全部推 `nightly main`（24 笔连续代码提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> **换客户端第一站 = §四 顶部（2026-12-09，夜间第 5 轮已收口）**：
+> 已全部推 `nightly main`（25 笔连续代码提交 `4af99fe..HEAD`；`ir` 37/37×2、
 > `ll` 36/36×2、前缀快照 `const_prefix.ll` 511,513 B / `tagged_prefix.ll` 8,881 B、探针电池
 > 445×6=2,670 格零发现，35 `parity` / 7 `panicmsg` 基线）：
 > - 第 1–4 波（18 笔，`4af99fe..7aab417`）已全部推 `nightly main` 且 CI 绿。
-> - 第 5 波已落地（5 笔，`483100a..HEAD`）：①`wave5-typed-slots`（`483100a`）；
+> - 第 5 波已落地（6 笔，`483100a..HEAD`）：①`wave5-typed-slots`（`483100a`）；
 >   ②`wave5-comp-scope` + `wave5-rust-oracle` 双实现同提交（`b35534c`，基线 -3、`parity 37→35`）；
 >   ③`wave5-wasm-kinds`（`4e1b241`：`tools/wasm_gates.sh` 8/8 绿）；
 >   ④`wave5-none-literal`（本提交：`None` 字面量作动态操作数编译期拒绝、`pyobj_subscript_key`
 >   运行期键校验、typed str/list float 键与 str 键 dict 的 None 键编译期拒绝 + Rust 镜像、
->   `add_none`/`iterate_none` 删钉、前缀 511,513 B、293 项新测试）。
->
-> **夜间第 5 轮其余待落地工作树（1 棵，已复核完备）**：
-> 1. `/Users/askender/aix1/silu-wt/wave5-ir2c-kinds`（`selfhost/ir2c.si` 值种类保真/容器与形参动态
->   提升/tuple 边界/`seq_idx_te` 下标校验，122 例矩阵 0 WRONG/BADCODE/CRASH，基线 -4 条 `ir2c`）。
+>   `add_none`/`iterate_none` 删钉、前缀 511,513 B、293 项新测试）；
+>   ⑤`wave5-ir2c-kinds`（本提交：`selfhost/ir2c.si` 值种类保真/容器与形参动态提升/tuple 边界/
+>   `seq_idx_te` 下标校验，基线再 -4 条 `ir2c`，110 项新测试含真 ASan）。**第 5 波 6 棵全部落地，零遗留工作树。**
 >
 > **第 6 波待开（2,360 程序"错误种类操作数矩阵"扫出的 5 个根因，脚本 `/tmp/main_sweep/kind_matrix.py`）**：
 > ①记录实例被当成 `i64` 堆地址参与算术/比较/一元 `-`（`_typed_binop`/`_typed_compare` 的 `I64`
@@ -1788,6 +1786,22 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   **仍开着**：运行期才出现的 None（用户裁决项）；`list(None)`/`sum(None)`、`[x for x in None]`、
   `a, b = None`、`xs.insert(None, 9)` 仍崩；`xs.pop(None)` 静默弹末元素；`xs[None:2]` 报
   TypeError（CPython 当开区间端点）；`dict(1)` 答 `{}`。
+- [x] **C 后端（`selfhost/ir2c.si`）值种类保真、容器/形参动态提升、tuple 边界与
+  下标校验（2026-12-09，夜间第 5 轮 `wave5-ir2c-kinds`）**：移除 `expect_ty`/
+  `coerce_arg`/`obj_as_*` 中会改写打印结果的静默 `int/bool -> float` 与 `bool <-> int`
+  强转（索引与 `range` 独立走 `obj_as_idx`）；扩展多轮发现（`SLOT_OBJ`/`DICT_OBJ`/
+  `SLOT_ANN`），未注解 list/dict 写入新元素或值种类时（`[0.0, 0.0]` 写 `int`、`[1]` 写
+  `None`、别名、函数内改全局、`append`/`insert`/`+=`/`extend`/`setdefault`）自动提升为
+  动态 `PObj*`/`dict:obj`，显式注解槽、bool 字典键与混型字面量进 `list[T]` 响亮拒绝；
+  未注解形参推断（`literal_ty`/`common_type` + `discover_rets` 实参发现）保留
+  `bool`/`None`/`tuple` 与混型调用点（修 `p(True); p(1)` 失真与 `p(None) in p([1])`
+  段错误）；`tuple` 独立编译期类型且 `obj_as_list_*` 仅认 tag 5（不再把
+  `q: list[int] = [1]; q = (1, 2)` 重解释为 `[1, 2]`）；序列下标/存储/切片边界统一走
+  `seq_idx_te`（消除 `xs = []; xs['ab']`、`t['ab']` 坏 C 与浮点/None 静默截断）；顺修
+  `[1, 2] == [1.0, 2.0]`、`-True/+True`、`xs += xs` 死循环、`eval_once(none)` 与
+  `list:str/float` 的 `.count/.index`。122 例矩阵 `WRONG 55→0`、`BADCODE 2→0`、
+  `CRASH 1→0`；探针电池 `ir2c` 删 4 条转 MATCH 的基线（445×6 零发现）；新增
+  `tests/test_wave5_ir2c_kinds.py` 110 项（含真 ASan），全套 ir2c 相关 pytest 1,649 通过。
 - [x] **wasm 后端种类规则与 `for` 循环目标修复（2026-12-09，夜间第 5 轮
   `wave5-wasm-kinds`，`tools/wasm_gates.sh` 8/8 全绿）**：①全部 `for` 臂对未注解
   局部量按元素种类重定型（修 `list[int]` / int 键 dict 循环打印残留 `[]`），可能
