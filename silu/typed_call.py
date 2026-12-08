@@ -629,6 +629,10 @@ class TypedCallMixin:
         if func_name in self._funcref_var:
             # indirect call through a funcref local: resolve the
             # target statically (the slot itself is never read)
+            if len(func_node) > 2:
+                # a third element on the name node is _bind_checks' mark:
+                # the name is read here all the same
+                self._unbound_check(func_name)
             mangled = self._funcref_var[func_name]
             static = self.static_funcs.get(mangled)
             fn = static[2] if static is not None else self.functions.get(mangled)
@@ -1324,6 +1328,10 @@ class TypedCallMixin:
         # indirect call through a funcref local: dispatch via the
         # function table (arity from the call site)
         callee_name = func_node[1]
+        if len(func_node) > 2:
+            # a third element on the name node is _bind_checks' mark:
+            # the slot is read here, not through the name arm
+            self._unbound_check(callee_name)
         fn_box = self.current_builder.load(self.variables[callee_name])
         arg_boxes = []
         for an in args_node:

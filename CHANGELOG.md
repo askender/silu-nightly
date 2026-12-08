@@ -5,6 +5,51 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+A local that may be read before any statement assigning it ran raises
+UnboundLocalError on the typed planes, and a module variable the module
+has not bound yet - or that a function reads while the module binds it
+only after its first call - raises NameError. The planes read the slot:
+`def f(n): if n: x = 1` / `return x` printed a stray number for `x`
+(`8661696536` after an empty `for i in range(n)`), a str local was a null
+dereference (SIGSEGV), and `def f(): return z` / `print(f())` / `z = 5`
+printed 0 where CPython raises NameError.
+
+A definite-assignment analysis over the IR statement tree (`_bind_checks`)
+finds every read that no assignment is guaranteed to have reached - a
+branch that may be skipped, a loop that may run zero times, a match case
+that need not match. A `for` target is bound after its loop only when
+the loop provably runs (a range of literal bounds, a non-empty literal, a
+name bound once to one); the bindings its body makes are bound after it
+then. Each such name gets an i1 flag that starts as "unbound" and that
+every statement binding it lowers; the read checks the flag first and
+panics with CPython's own message. A function whose locals are definitely
+assigned keeps its bytes: the 36 corpus modules and 51 of the 53
+benchmarks and examples are byte-identical (the other two have a
+function reading a variable the module binds after an earlier call, and
+carry the check now). The same walk over the module's statements finds
+the module-level reads, and the variables a function reads that no
+assignment is guaranteed to have reached before the module's first
+statement that calls a function.
+
+The Rust oracle carries the analysis without the lowering: a program
+with such a read is refused by name (it printed the slot's content
+too). 93 shapes - 68 in functions, 25 at module level - agree with
+CPython on both typed planes in exit code, error class and text; what
+differs is CPython's "Did you mean" hint, Silu's static hoisting of
+`def` / `class` (a function called before its definition runs), and a
+module-level `x += 1` before `x` is bound (refused at compile time).
+The C backend covers function locals and module-level reads with its own
+flags; a function reading a module variable the module binds late still
+answers 0 there (tests/test_semantics_vs_cpython.py keeps those two
+pins in MUST_PANIC_TYPED, out of the probe battery until it does).
+
+Two shapes the analysis must leave alone are pinned with the rest: a
+match binds its captures before its guard runs, and a comprehension's
+target shadows an enclosing local inside it (both raised falsely at
+first). tests/test_semantics_vs_cpython.py: 13 pins (11 in the probe
+battery); tests/test_ir_invariants.py: the flag's shape and the no-flag
+rule.
+
 A name annotated again as another kind takes a slot of that kind.
 `def f(r): r: str = r + "b"; return r` crashed the product planes: the
 in-place append of `s = s + rhs` keyed on the NEW annotation's kind and

@@ -5655,6 +5655,17 @@ fn convert_func(fd: &Val) -> String {
     let annos = fd.get(4).items();
     let ret_anno = fd.get(5);
     let body = fd.get(3).items();
+    {
+        // a local that may be read before any statement assigning it ran:
+        // the Python plane checks a flag and raises UnboundLocalError;
+        // this emitter would read the slot - refuse the function
+        let unbound = maybe_unbound(&body,
+            &params.iter().map(|p| p.str_of()).collect::<Vec<_>>());
+        if !unbound.is_empty() {
+            bail(&format!("a local of '{}' may be read before any statement that assigns it has run ({}) - definite assignment is not lowered here",
+                fd.get(1).str_of(), unbound.join(", ")));
+        }
+    }
     let mut name = fd.get(1).str_of();
     if name == "main" { name = "__silu_user_main".into(); }
     CUR_FN.with(|f| *f.borrow_mut() = name.clone());
@@ -9981,6 +9992,443 @@ fn match_always_returns(cases: &[Val]) -> bool {
 // if/else whose arms both do, a `while True:` loop no break leaves, a
 // match behind a wildcard whose every case does. A function that can
 // fall off the end yields None there.
+// ---------------------------------------------------------------- bounds
+// Definite assignment of the locals over the IR statement tree - the
+// Python twin's _bind_checks without its marks. That plane lowers a flag
+// and a run-time check for a local that may be read before any statement
+// assigning it ran (UnboundLocalError, NameError for a module variable);
+// this emitter has neither, so a program with such a read is refused by
+// name. It printed whatever sat in the slot.
+
+fn names_with(names: &[String], more: &[String]) -> Vec<String> {
+    let mut out = names.to_vec();
+    for n in more { if !out.contains(n) { out.push(n.clone()); } }
+    out
+}
+
+fn names_both(a: &[String], b: &[String]) -> Vec<String> {
+    // b through a set: scanning a list of names per name makes every
+    // if-statement quadratic in the number of names
+    let seen: std::collections::HashSet<&String> = b.iter().collect();
+    a.iter().filter(|n| seen.contains(n)).cloned().collect()
+}
+
+// the names a binding target makes: a name (a string or a name node),
+// or a tuple / list / tuple_assign / tuple_unpack of them
+fn bound_names(target: &Val, out: &mut Vec<String>) {
+    if let Val::Str(n) = target { out.push(n.clone()); return; }
+    let t = target.items();
+    if t.is_empty() { return; }
+    if let Val::Str(tag) = &t[0] {
+        match tag.as_str() {
+            "name" if t.len() == 2 => {
+                if let Some(Val::Str(n)) = t.get(1) { out.push(n.clone()); }
+            }
+            "tuple" | "list" => {
+                for part in t.get(1).map(|v| v.items()).unwrap_or_default() {
+                    bound_names(&part, out);
+                }
+            }
+            "tuple_assign" | "tuple_unpack" => {
+                for n in t.get(1).map(|v| v.items()).unwrap_or_default() {
+                    if let Val::Str(s) = n { out.push(s.clone()); }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// every name the body binds anywhere: its locals
+fn locals_of(node: &Val, out: &mut Vec<String>) {
+    let items = node.items();
+    if items.is_empty() { return; }
+    if let Val::Str(tag) = &items[0] {
+        match tag.as_str() {
+            "assign" | "ann_assign" if items.len() >= 2 => {
+                if let Val::Str(n) = &items[1] { out.push(n.clone()); }
+            }
+            "tuple_assign" | "tuple_unpack" if items.len() >= 2 => {
+                bound_names(node, out)
+            }
+            "aug_assign" if items.len() >= 2 => bound_names(&items[1], out),
+            "for" if items.len() >= 2 => bound_names(&items[1], out),
+            "match_as" if items.len() >= 3 => {
+                if let Val::Str(n) = &items[2] { out.push(n.clone()); }
+            }
+            _ => {}
+        }
+    }
+    for child in &items { locals_of(child, out); }
+}
+
+// the names an expression reads, in order. A call reads its callee (a
+// function name is filtered out by the caller), its arguments and its
+// keyword values. A comprehension's target belongs to its own scope:
+// inside it, a read of such a name is not a read of the enclosing local
+// (the iterable of a clause sees the targets of the clauses before it)
+fn read_nodes(node: &Val, out: &mut Vec<String>, shadow: &[String]) {
+    let items = node.items();
+    if items.is_empty() { return; }
+    let tagged = matches!(items[0], Val::Str(_));
+    if !tagged {
+        for child in &items { read_nodes(child, out, shadow); }
+        return;
+    }
+    match node.head() {
+        "name" => {
+            if let Some(Val::Str(n)) = items.get(1) {
+                if !shadow.contains(n) { out.push(n.clone()); }
+            }
+        }
+        "const" | "funcref" => {}
+        "call" => {
+            read_nodes(&items[1], out, shadow);
+            read_nodes(&items[2], out, shadow);
+            for pair in items[3].items() {
+                let p = pair.items();
+                if p.len() >= 2 { read_nodes(&p[1], out, shadow); }
+            }
+        }
+        "list_comp" => {
+            let mut inner = shadow.to_vec();
+            for gen in items[2].items() {
+                let g = gen.items();
+                if g.len() < 3 { continue; }
+                read_nodes(&g[1], out, &inner);
+                let mut targets = Vec::new();
+                bound_names(&g[0], &mut targets);
+                inner = names_with(&inner, &targets);
+                read_nodes(&g[2], out, &inner);
+            }
+            read_nodes(&items[1], out, &inner);
+        }
+        _ => { for child in &items[1..] { read_nodes(child, out, shadow); } }
+    }
+}
+
+// note the reads of an expression: a watched name that is not
+// definitely assigned here is read unbound
+fn note_reads(node: &Val, assigned: &[String], watch: &[String],
+              unbound: &mut Vec<String>) {
+    let mut reads = Vec::new();
+    read_nodes(node, &mut reads, &[]);
+    for n in reads {
+        if watch.contains(&n) && !assigned.contains(&n)
+            && !unbound.contains(&n) {
+            unbound.push(n);
+        }
+    }
+}
+
+fn pattern_captures(pattern: &Val, out: &mut Vec<String>) {
+    let items = pattern.items();
+    if items.is_empty() { return; }
+    if pattern.head() == "match_as" && items.len() >= 3 {
+        if let Val::Str(n) = &items[2] { out.push(n.clone()); }
+    }
+    for child in &items { pattern_captures(child, out); }
+}
+
+fn is_nonempty_literal(value: &Val) -> bool {
+    let items = value.items();
+    if items.len() < 2 { return false; }
+    match value.head() {
+        "list" | "tuple" | "dict" => !items[1].items().is_empty(),
+        "const" => matches!(&items[1], Val::Str(s) if !s.is_empty()),
+        _ => false,
+    }
+}
+
+// `once` gets a name bound by an assignment of a non-empty literal,
+// `again` every other binding
+fn literal_bindings(node: &Val, once: &mut Vec<String>, again: &mut Vec<String>) {
+    let items = node.items();
+    if items.is_empty() { return; }
+    if let Val::Str(tag) = &items[0] {
+        match tag.as_str() {
+            "func_def" | "class_def" | "enum_def" | "list_comp" => return,
+            "assign" | "ann_assign" => {
+                if let Val::Str(n) = &items[1] {
+                    if once.contains(n) {
+                        again.push(n.clone());
+                    } else if is_nonempty_literal(items.get(2).unwrap_or(&Val::Null)) {
+                        once.push(n.clone());
+                    } else {
+                        again.push(n.clone());
+                    }
+                    return;
+                }
+            }
+            "tuple_assign" => {
+                for n in items[1].items() {
+                    if let Val::Str(s) = n { again.push(s.clone()); }
+                }
+            }
+            _ => {}
+        }
+    }
+    for child in &items { literal_bindings(child, once, again); }
+}
+
+// the names of a body that exactly one statement binds - with a
+// non-empty literal. A loop over one of them provably runs
+fn literal_bound_names(body: &[Val], params: &[String]) -> Vec<String> {
+    let mut once = Vec::new();
+    let mut again = params.to_vec();
+    for st in body { literal_bindings(st, &mut once, &mut again); }
+    once.into_iter().filter(|n| !again.contains(n)).collect()
+}
+
+// does this loop provably run at least once?
+fn loop_runs(iter_node: &Val, literals: &[String]) -> bool {
+    let items = iter_node.items();
+    if items.len() < 2 { return false; }
+    match iter_node.head() {
+        "name" => {
+            if let Some(Val::Str(n)) = items.get(1) { return literals.contains(n); }
+            false
+        }
+        "call" => {
+            let callee = items[1].items();
+            if !(callee.len() == 2 && callee[0].str_of() == "name"
+                 && callee[1].str_of() == "range") {
+                return false;
+            }
+            let mut vals = Vec::new();
+            for arg in items[2].items() {
+                let a = arg.items();
+                if a.len() >= 2 && a[0].str_of() == "const" {
+                    match &a[1] {
+                        Val::Int(v) => vals.push(*v),
+                        _ => return false,
+                    }
+                } else { return false; }
+            }
+            match vals.len() {
+                1 => vals[0] >= 1,
+                2 => vals[1] > vals[0],
+                3 => if vals[2] > 0 { vals[1] > vals[0] }
+                     else if vals[2] < 0 { vals[1] < vals[0] }
+                     else { false },
+                _ => false,
+            }
+        }
+        "list" | "tuple" | "dict" => !items[1].items().is_empty(),
+        "const" => matches!(&items[1], Val::Str(s) if !s.is_empty()),
+        _ => false,
+    }
+}
+
+// (does control reach the end of the list, the names definitely
+// assigned there), noting the unbound reads on the way
+fn flow_stmts(stmts: &[Val], assigned: &[String], watch: &[String],
+              literals: &[String], unbound: &mut Vec<String>)
+    -> (bool, Vec<String>) {
+    let mut assigned = assigned.to_vec();
+    for st in stmts {
+        let (reaches, after) = flow_stmt(st, &assigned, watch, literals, unbound);
+        assigned = after;
+        if !reaches { return (false, assigned); }
+    }
+    (true, assigned)
+}
+
+fn flow_stmt(st: &Val, assigned: &[String], watch: &[String],
+             literals: &[String], unbound: &mut Vec<String>)
+    -> (bool, Vec<String>) {
+    let items = st.items();
+    if items.is_empty() || !matches!(items[0], Val::Str(_)) {
+        return (true, assigned.to_vec());
+    }
+    match st.head() {
+        "line" | "pass" | "mark_bound" => (true, assigned.to_vec()),
+        "if" => {
+            note_reads(&items[1], assigned, watch, unbound);
+            let (then_reaches, then_set) =
+                flow_stmts(&items[2].items(), assigned, watch, literals, unbound);
+            let else_part = items.get(3).cloned().unwrap_or(Val::Null).items();
+            let (else_reaches, else_set) = if items.len() > 3 {
+                flow_stmts(&else_part, assigned, watch, literals, unbound)
+            } else { (true, assigned.to_vec()) };
+            if then_reaches && else_reaches {
+                (true, names_both(&then_set, &else_set))
+            } else if then_reaches { (true, then_set) }
+            else if else_reaches { (true, else_set) }
+            else { (false, assigned.to_vec()) }
+        }
+        // the body may not run, and a later turn starts with whatever an
+        // earlier one left: only what was bound before the loop is sure
+        "while" => {
+            note_reads(&items[1], assigned, watch, unbound);
+            flow_stmts(&items[2].items(), assigned, watch, literals, unbound);
+            (true, assigned.to_vec())
+        }
+        "for" => {
+            note_reads(&items[2], assigned, watch, unbound);
+            let mut targets = Vec::new();
+            bound_names(&items[1], &mut targets);
+            let body_set = names_with(assigned, &targets);
+            let (body_reaches, body_out) =
+                flow_stmts(&items[3].items(), &body_set, watch, literals, unbound);
+            if items.len() > 4 {
+                flow_stmts(&items[4].items(), &body_set, watch, literals, unbound);
+            }
+            // it runs: what the body binds before its end is bound after
+            if loop_runs(&items[2], literals) {
+                (true, if body_reaches { body_out } else { body_set })
+            } else { (true, assigned.to_vec()) }
+        }
+        "assign" | "ann_assign" => {
+            let value = items.get(2).unwrap_or(&Val::Null);
+            if let Val::Str(target) = &items[1] {
+                if matches!(value, Val::Null) {
+                    // `x: int` declares the local and binds nothing
+                    return (true, assigned.to_vec());
+                }
+                note_reads(value, assigned, watch, unbound);
+                return (true, names_with(assigned, &[target.clone()]));
+            }
+            // a subscript / attribute target reads its own operands
+            note_reads(&items[1], assigned, watch, unbound);
+            if !matches!(value, Val::Null) { note_reads(value, assigned, watch, unbound); }
+            (true, assigned.to_vec())
+        }
+        "tuple_assign" | "tuple_unpack" => {
+            if items.len() > 2 { note_reads(&items[2], assigned, watch, unbound); }
+            let mut names = Vec::new();
+            bound_names(st, &mut names);
+            (true, names_with(assigned, &names))
+        }
+        "multi_assign" => flow_stmts(&items[1].items(), assigned, watch, literals, unbound),
+        "aug_assign" => {
+            let target = &items[1];
+            if target.head() == "name" {
+                // the current value is read before the store
+                note_reads(target, assigned, watch, unbound);
+                let n = target.get(1).str_of();
+                return (true, names_with(assigned, &[n]));
+            }
+            note_reads(target, assigned, watch, unbound);
+            note_reads(&items[3], assigned, watch, unbound);
+            (true, assigned.to_vec())
+        }
+        "return" | "raise" => {
+            for value in &items[1..] { note_reads(value, assigned, watch, unbound); }
+            (false, assigned.to_vec())
+        }
+        "break" | "continue" => (false, assigned.to_vec()),
+        "match" => {
+            note_reads(&items[1], assigned, watch, unbound);
+            // no case needs to match: what was bound before still is
+            let mut result = assigned.to_vec();
+            for case in items[2].items() {
+                if case.head() != "match_case" { continue; }
+                let c = case.items();
+                let mut captures = Vec::new();
+                pattern_captures(c.get(1).unwrap_or(&Val::Null), &mut captures);
+                let case_set = names_with(assigned, &captures);
+                if c.len() > 2 && !matches!(c[2], Val::Null) {
+                    // the captures are bound before the guard runs
+                    note_reads(&c[2], &case_set, watch, unbound);
+                }
+                if c.len() > 3 {
+                    let (case_reaches, case_out) =
+                        flow_stmts(&c[3].items(), &case_set, watch, literals, unbound);
+                    if case_reaches { result = names_both(&result, &case_out); }
+                }
+            }
+            (true, result)
+        }
+        "func_def" | "class_def" | "enum_def" => (true, assigned.to_vec()),
+        _ => { note_reads(st, assigned, watch, unbound); (true, assigned.to_vec()) }
+    }
+}
+
+// the locals of a function body that may be read before any statement
+// assigning them has run (the Python plane's _bind_checks, first pass)
+fn maybe_unbound(body: &[Val], params: &[String]) -> Vec<String> {
+    let mut locals = params.to_vec();
+    for st in body { locals_of(st, &mut locals); }
+    let literals = literal_bound_names(body, params);
+    let mut unbound = Vec::new();
+    flow_stmts(body, params, &locals, &literals, &mut unbound);
+    unbound
+}
+
+// does this tree call one of the functions in `fns`, or a method? (a
+// call to anything else - a builtin - reads no variable of the module
+// unless its arguments call again, and those are met too)
+fn reads_calling(node: &Val, fns: &[String]) -> bool {
+    let items = node.items();
+    if items.is_empty() { return false; }
+    if let Val::Str(tag) = &items[0] {
+        match tag.as_str() {
+            "call" => {
+                let callee = &items[1];
+                if callee.head() == "attribute" { return true; }
+                if callee.head() == "name" && fns.contains(&callee.get(1).str_of()) {
+                    return true;
+                }
+            }
+            "func_def" | "class_def" | "enum_def" => return false,
+            _ => {}
+        }
+    }
+    items.iter().any(|child| reads_calling(child, fns))
+}
+
+// the module-level names the module's functions read as free names
+// (not a parameter, not a local of theirs)
+fn names_functions_read(body: &[Val], out: &mut Vec<String>) {
+    for st in body {
+        if st.head() == "class_def" {
+            names_functions_read(&st.get(3).items(), out);
+            continue;
+        }
+        if st.head() != "func_def" { continue; }
+        let mut locals: Vec<String> =
+            st.get(2).items().iter().map(|p| p.str_of()).collect();
+        locals_of(&st.get(3), &mut locals);
+        let mut reads = Vec::new();
+        read_nodes(&st.get(3), &mut reads, &[]);
+        for n in reads {
+            if !locals.contains(&n) && !out.contains(&n) { out.push(n); }
+        }
+    }
+}
+
+// The module's own variables that a function reads although no
+// assignment is guaranteed to have reached them before the module's
+// first statement that calls a function: called from there, the
+// function reads them unbound (NameError)
+fn late_module_names(body: &[Val], fns: &[String]) -> Vec<String> {
+    let mut bound = Vec::new();
+    for st in body {
+        if matches!(st.head(), "func_def" | "class_def" | "enum_def") { continue; }
+        locals_of(st, &mut bound);
+    }
+    let mut read = Vec::new();
+    names_functions_read(body, &mut read);
+    let mut late: Vec<String> = read.into_iter()
+        .filter(|n| bound.contains(n)).collect();
+    if late.is_empty() { return late; }
+    let literals = literal_bound_names(body, &[]);
+    let mut assigned: Vec<String> = Vec::new();
+    for st in body {
+        if matches!(st.head(), "func_def" | "class_def" | "enum_def") { continue; }
+        if reads_calling(st, fns) {
+            late.retain(|n| !assigned.contains(n));
+            return late;
+        }
+        let mut unbound = Vec::new();
+        let (reaches, after) = flow_stmt(st, &assigned, &[], &literals, &mut unbound);
+        assigned = after;
+        if !reaches { break; }
+    }
+    Vec::new()
+}
+
 fn definitely_returns(stmts: &[Val]) -> bool {
     for st in stmts {
         match st.head() {
@@ -11492,6 +11940,21 @@ fn main() {
     // instead of emitting the old silent drop (f(b=3, a=4) became a
     // zero-argument call). After sig_of so FN_SIGS is complete.
     for st in stmts.iter() { reject_unbound_calls(st); }
+    {
+        // the module level: a variable the module reads where no
+        // assignment is guaranteed to have run, or one its functions
+        // read that the module binds only after its first call - the
+        // Python plane checks a flag and raises NameError
+        let fns: Vec<String> = FN_SIGS.with(|m| m.borrow().iter()
+            .map(|(k, _, _)| k.clone()).collect());
+        let late = late_module_names(&stmts, &fns);
+        let mut unbound = maybe_unbound(&stmts, &[]);
+        if !late.is_empty() || !unbound.is_empty() {
+            for n in late { if !unbound.contains(&n) { unbound.push(n); } }
+            bail(&format!("a module variable may be read before any statement that assigns it has run ({}) - definite assignment is not lowered here",
+                unbound.join(", ")));
+        }
+    }
     let func_defs = walk_module(&stmts);
 
     let mut out = String::new();

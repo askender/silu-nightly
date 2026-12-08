@@ -470,27 +470,27 @@
     },
     "fe2/chain_contexts/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv (the Rust oracle converter) has no chained_compare lowering - it bails 'unsupported in R2 milestone: ... chained_compare'; interpret, pybuild, siluc, siluc1 and ir2c evaluate the chain like CPython (each operand once, stopped at the first false link; tests/test_frontend_agreement.py)"
+      "why": "loud: silu-conv: unsupported in R2 milestone: i1 expr: List([Str(\"chained_compare\"), List([List([Str(\"<\"), List([Str(\"const\"), Int(1)]), List([Str(\"name\"), Str(\"x\")])]), List([Str(\"<\"), List([Str(\"name\"), S"
     },
     "fe2/chain_each_operand_once/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv (the Rust oracle converter) has no chained_compare lowering - it bails 'unsupported in R2 milestone: ... chained_compare'; interpret, pybuild, siluc, siluc1 and ir2c evaluate the chain like CPython (each operand once, stopped at the first false link; tests/test_frontend_agreement.py)"
+      "why": "loud: silu-conv: unsupported in R2 milestone: eval expr: List([Str(\"chained_compare\"), List([List([Str(\"<\"), List([Str(\"call\"), List([Str(\"name\"), Str(\"f\")]), List([List([Str(\"const\"), Int(1)])]), List([])]"
     },
     "fe2/chain_kinds/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv (the Rust oracle converter) has no chained_compare lowering - it bails 'unsupported in R2 milestone: ... chained_compare'; interpret, pybuild, siluc, siluc1 and ir2c evaluate the chain like CPython (each operand once, stopped at the first false link; tests/test_frontend_agreement.py)"
+      "why": "loud: silu-conv: unsupported in R2 milestone: eval expr: List([Str(\"chained_compare\"), List([List([Str(\"<\"), List([Str(\"const\"), Float(1.0)]), List([Str(\"name\"), Str(\"x\")])]), List([Str(\"<\"), List([Str(\"nam"
     },
     "fe2/chain_short_circuit/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv (the Rust oracle converter) has no chained_compare lowering - it bails 'unsupported in R2 milestone: ... chained_compare'; interpret, pybuild, siluc, siluc1 and ir2c evaluate the chain like CPython (each operand once, stopped at the first false link; tests/test_frontend_agreement.py)"
+      "why": "loud: silu-conv: unsupported in R2 milestone: eval expr: List([Str(\"chained_compare\"), List([List([Str(\"<\"), List([Str(\"const\"), Int(5)]), List([Str(\"call\"), List([Str(\"name\"), Str(\"f\")]), List([List([Str(\""
     },
     "fe2/chain_skips_index/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv (the Rust oracle converter) has no chained_compare lowering - it bails 'unsupported in R2 milestone: ... chained_compare'; interpret, pybuild, siluc, siluc1 and ir2c evaluate the chain like CPython (each operand once, stopped at the first false link; tests/test_frontend_agreement.py)"
+      "why": "loud: silu-conv: unsupported in R2 milestone: eval expr: List([Str(\"chained_compare\"), List([List([Str(\"<\"), List([Str(\"const\"), Int(9)]), List([Str(\"call\"), List([Str(\"name\"), Str(\"at\")]), List([List([Str("
     },
     "fe2/chain_skips_zero_division/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv (the Rust oracle converter) has no chained_compare lowering - it bails 'unsupported in R2 milestone: ... chained_compare'; interpret, pybuild, siluc, siluc1 and ir2c evaluate the chain like CPython (each operand once, stopped at the first false link; tests/test_frontend_agreement.py)"
+      "why": "loud: silu-conv: unsupported in R2 milestone: eval expr: List([Str(\"chained_compare\"), List([List([Str(\"<\"), List([Str(\"const\"), Int(5)]), List([Str(\"call\"), List([Str(\"name\"), Str(\"one\")]), List([]), List("
     },
     "float/arithmetic/rust": {
       "verdict": "REJECT",
@@ -1096,6 +1096,14 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: float arg type"
     },
+    "pin/interp/comprehension_target_shadows_a_maybe_unbound_local/ir2c": {
+      "verdict": "REJECT",
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported expression: list_comp"
+    },
+    "pin/interp/comprehension_target_shadows_a_maybe_unbound_local/rust": {
+      "verdict": "REJECT",
+      "why": "loud: a pre-existing gap of the oracle (not the definite-assignment refusal): silu-conv: unsupported in R2 milestone: i1 expr: List([Str(\"name\"), Str(\"n\")]) - a comprehension whose result is a list value"
+    },
     "pin/interp/constructor_keyword_arguments/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: class default ctor: non-strbuf field"
@@ -1112,13 +1120,25 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: attribute base r in : List([Str(\"attribute\"), List([Str(\"name\"), Str(\"r\")]), Str(\"name\")])"
     },
+    "pin/interp/match_binds_its_captures_before_the_guard/ir2c": {
+      "verdict": "REJECT",
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: name 'n' is not defined"
+    },
+    "pin/interp/match_binds_its_captures_before_the_guard/rust": {
+      "verdict": "REJECT",
+      "why": "loud: the Rust oracle carries the definite-assignment analysis but lowers no flag - a read that may be unbound is refused by name (a match capture read after the match is not certainly bound)"
+    },
+    "pin/interp/maybe_unbound_but_bound_at_run_time/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: a local of 'f' may be read before any statement that assigns it has run (i) - definite assignment is not lowered here"
+    },
     "pin/interp/module_level_field_store/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: attribute assign class"
     },
     "pin/interp/reannotate_a_parameter/rust": {
       "verdict": "REJECT",
-      "why": "loud: the Rust oracle has no name for a second local slot - a parameter or local annotated again as another kind is refused by name (it used to declare the same local twice, C clang rejects the module); interpret, pybuild, siluc, siluc1 and ir2c answer as CPython (tests/test_semantics_vs_cpython.py reannotate_a_parameter)"
+      "why": "loud: silu-conv: unsupported in R2 milestone: annotating a pyobj parameter or local, or a list or dict local as a scalar: a second slot this emitter has no name for"
     },
     "pin/match/aug_assign_evaluates_rhs_once/ir2c": {
       "verdict": "REJECT",
@@ -1591,6 +1611,62 @@
     "pin/panic/typed_dict_insert_under_loop/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: for iter type in : List([Str(\"for\"), List([Str(\"name\"), Str(\"k\")]), List([Str(\"name\"), Str(\"d\")]), List([List([Str(\"line\"), Int(3)]), List([Str(\"subscript_assig"
+    },
+    "pin/panic/unbound_local_after_empty_for/interpret": {
+      "verdict": "REJECT",
+      "why": "loud: Runtime Error: cannot access local variable 'x' where it is not associated with a value"
+    },
+    "pin/panic/unbound_local_after_empty_for/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: a local of 'f' may be read before any statement that assigns it has run (x) - definite assignment is not lowered here"
+    },
+    "pin/panic/unbound_local_after_if/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: a local of 'f' may be read before any statement that assigns it has run (x) - definite assignment is not lowered here"
+    },
+    "pin/panic/unbound_local_after_while/interpret": {
+      "verdict": "REJECT",
+      "why": "loud: Runtime Error: cannot access local variable 'y' where it is not associated with a value"
+    },
+    "pin/panic/unbound_local_after_while/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: a local of 'f' may be read before any statement that assigns it has run (y) - definite assignment is not lowered here"
+    },
+    "pin/panic/unbound_local_aug_assign/interpret": {
+      "verdict": "REJECT",
+      "why": "loud: Runtime Error: cannot access local variable 'x' where it is not associated with a value"
+    },
+    "pin/panic/unbound_local_aug_assign/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: a local of 'f' may be read before any statement that assigns it has run (x) - definite assignment is not lowered here"
+    },
+    "pin/panic/unbound_local_in_a_method/interpret": {
+      "verdict": "REJECT",
+      "why": "loud: Runtime Error: cannot access local variable 'x' where it is not associated with a value"
+    },
+    "pin/panic/unbound_local_in_a_method/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: method base in : List([Str(\"call\"), List([Str(\"attribute\"), List([Str(\"call\"), List([Str(\"name\"), Str(\"C\")]), List([]), List([])]), Str(\"m\")]), List([List([Str("
+    },
+    "pin/panic/unbound_module_after_empty_for/interpret": {
+      "verdict": "REJECT",
+      "why": "loud: Runtime Error: Name 'i' is not defined"
+    },
+    "pin/panic/unbound_module_after_empty_for/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: a module variable may be read before any statement that assigns it has run (i) - definite assignment is not lowered here"
+    },
+    "pin/panic/unbound_module_after_if/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: a module variable may be read before any statement that assigns it has run (t) - definite assignment is not lowered here"
+    },
+    "pin/panic/unbound_str_local/interpret": {
+      "verdict": "REJECT",
+      "why": "loud: Runtime Error: cannot access local variable 's' where it is not associated with a value"
+    },
+    "pin/panic/unbound_str_local/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: a local of 'f' may be read before any statement that assigns it has run (s) - definite assignment is not lowered here"
     },
     "set/basic/ir2c": {
       "verdict": "REJECT",

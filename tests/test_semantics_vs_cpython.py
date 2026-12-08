@@ -663,6 +663,27 @@ MATCH_INTERPRETER = [
      "def h(xs):\n    xs: list[int] = xs + [3]\n    return len(xs)\n\n"
      "def twice(s):\n    s: str = s + 'b'\n    s = s + 'c'\n    return s\n\n"
      "print(f('a'), g(2), h([1, 2]), twice('x'))\n"),
+    # a read that is maybe-unbound for the definite-assignment analysis
+    # but bound on the path that runs: the flag its binding lowers lets
+    # it through (the last one: a variable the module binds after its
+    # first call, read by a function called later)
+    ("maybe_unbound_but_bound_at_run_time",
+     "def f(n):\n    for i in range(n):\n        pass\n    return i\n\n"
+     "def g(c):\n    x = 0\n    while c:\n        x = 5\n        c = False\n    return x\n\n"
+     "def h(n):\n    if n:\n        s = 'a'\n        xs = [1]\n    else:\n        s = 'b'\n        xs = [2]\n"
+     "    return s + str(xs[0])\n\n"
+     "def k():\n    return late + 1\n\n"
+     "print('start')\nlate = 41\n"
+     "print(f(3), g(True), g(False), h(1), h(0), k())\n"),
+    # the same analysis, on two shapes it must not flag: a match binds
+    # its captures before the guard runs, and a comprehension's target
+    # shadows an enclosing local of the same name inside it
+    ("match_binds_its_captures_before_the_guard",
+     "x: int = 42\nmatch x:\n    case 0:\n        r = 'zero'\n    case n if n > 10:\n"
+     "        r = 'big'\n    case _:\n        r = 'small'\nprint(r, n)\n"),
+    ("comprehension_target_shadows_a_maybe_unbound_local",
+     "def f(n: int) -> list:\n    if n:\n        x = 1\n    return [x for x in range(3)]\n"
+     "print(f(0), f(1))\n"),
 ]
 
 # (id, source, stdout before the failure, message fragment). CPython
@@ -670,6 +691,39 @@ MATCH_INTERPRETER = [
 # language (i64 integers, no float result from an int pow) and a Python
 # exception - the contract is the loud, non-zero, explained exit.
 MUST_PANIC = [
+    # --- a local that may be read before any statement assigning it ran:
+    # UnboundLocalError in CPython. The typed planes read the slot (an
+    # int: a stray number; a str: a null dereference); a flag that the
+    # bindings lower is checked now, for every binding form that is not
+    # guaranteed to run
+    ("unbound_local_after_if",
+     "def f(n):\n    if n:\n        x = 1\n    return x\nprint('before')\nprint(f(0))\n",
+     "before\n", "UnboundLocalError: cannot access local variable 'x'"),
+    ("unbound_local_after_empty_for",
+     "def f(n):\n    for i in range(n):\n        x = i\n    return x\nprint(f(0))\n",
+     "", "UnboundLocalError"),
+    ("unbound_local_after_while",
+     "def f(n):\n    while n > 0:\n        n -= 1\n        y = n\n    return y\nprint(f(0))\n",
+     "", "UnboundLocalError"),
+    ("unbound_str_local",
+     "def f(n):\n    if n:\n        s = 'a'\n    return s + 'b'\nprint(f(0))\n",
+     "", "UnboundLocalError"),
+    ("unbound_local_aug_assign",
+     "def f(n):\n    if n:\n        x = 1\n    x += 1\n    return x\nprint(f(0))\n",
+     "", "UnboundLocalError"),
+    ("unbound_local_in_a_method",
+     "class C:\n    def m(self, n):\n        if n:\n            x = 1\n        return x\n\n"
+     "print(C().m(0))\n", "", "UnboundLocalError"),
+    # --- the module level: a variable the module reads where no
+    # assignment is guaranteed to have run, or one a function reads that
+    # the module binds only after its first call: NameError in CPython.
+    # The typed planes answered 0
+    ("unbound_module_after_if",
+     "if 0:\n    t = 1\nprint('before')\nprint(t)\n",
+     "before\n", "NameError: name 't' is not defined"),
+    ("unbound_module_after_empty_for",
+     "for i in range(0):\n    pass\nprint(i)\n", "",
+     "NameError: name 'i' is not defined"),
     ("pow_overflow_panics",
      "a = 10\nb = 40\nprint('before')\nprint(a ** b)\n",
      "before\n", "OverflowError"),
@@ -929,9 +983,25 @@ def test_unsupported_construct_is_a_compile_error(plane, name, src, text):
     assert text in message, message
 
 
+# The same contract, on the typed planes only for now: a function that
+# reads a module variable the module binds only after it may have called
+# the function (NameError in CPython). The typed planes check a flag the
+# module's bindings lower; the C backend (ir2c) still reads the zero the
+# variable starts as, so these stay out of the probe battery until it
+# does the same (reference/STATUS.md)
+MUST_PANIC_TYPED = [
+    ("function_reads_module_variable_before_its_assignment",
+     "def f():\n    return z\n\nprint('before')\nprint(f())\nz = 5\n",
+     "before\n", "NameError: name 'z' is not defined"),
+    ("function_reads_module_variable_bound_on_one_path",
+     "def f():\n    return t\n\nc = 0\nif c:\n    t = 2\nprint(f())\n", "",
+     "NameError: name 't' is not defined"),
+]
+
+
 @pytest.mark.parametrize("plane", PLANES)
-@pytest.mark.parametrize("name,src,before,text", MUST_PANIC,
-                         ids=[c[0] for c in MUST_PANIC])
+@pytest.mark.parametrize("name,src,before,text", MUST_PANIC + MUST_PANIC_TYPED,
+                         ids=[c[0] for c in MUST_PANIC + MUST_PANIC_TYPED])
 def test_documented_divergence_panics_loudly(plane, name, src, before, text):
     rc, out = _plane(plane)(src)
     assert rc is not None, out  # build error

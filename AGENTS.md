@@ -93,8 +93,21 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
 ——门禁不会再跑在陈旧二进制上。**lint 属于门禁**：`tests/test_lint.py`
 跑的就是 CI 的那条 ruff 命令，pytest 全绿即蕴含 ruff 干净。
 
-## 当前状态锚点（2026-12-07 核对）
+## 当前状态锚点（2026-12-08 核对）
 
+- **typed 平面"可能未赋值"的读取 → UnboundLocalError / NameError（2026-12-08，
+  STATUS §四；12-04 记的"最高优先"项）**：`def f(n): if n: x = 1 / return x`
+  在编译平面上读槽里的残留值（int 打印 `8661696536`，str 段错误）；函数读
+  模块在它被调用之后才绑定的变量打 0。现在 `_bind_checks`（`silu/typed_
+  codegen.py`，自举孪生同一份源码）在 IR 语句树上做定值分析，可能未绑定的
+  读点先查一个入口块 i1 标志（绑定语句清零）再 `_panic_if`；模块层的标志是
+  全局，`_late_module_names` 给出函数读到的晚绑定模块变量。**定值完整的
+  程序字节不变**（语料 36/36、基准与示例 51/53 逐字节相同）。Rust 神谕移植
+  同一套分析、遇到就按名拒绝（没有标志的降级）。93 个形状两个 typed 平面
+  与 CPython 同退出码同类同文案。**仍开着**：ir2c 的"函数读晚绑定模块变量"
+  （钉在 `MUST_PANIC_TYPED`，不进电池）。分析是保守的：循环只有在对常量范围、
+  非空字面量或"只绑定过一次且绑的是非空字面量"的名字时才算必然执行；
+  其余循环的目标在循环后算"可能未绑定"——带检查，运行时已绑定则通过。
 - **三前端一致 + 比较链惰性求值（2026-12-07，STATUS §四）**：`_parse_file`
   在入口文件与每个被导入文件上跑两张规则表——解释器自己的（哪个平面都
   跑不了）与前端自己的（解释器按 CPython 跑得对、没有编译器翻译得对）；
@@ -683,6 +696,28 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   `silu_fe.si` 时别把方法调用套在另一个调用的结果上
   （`self.text(...).lower()` 让 Rust 神谕 bail `str method 'lower' on a
   non-str receiver`）：先落一个带注解的局部名字。
+- **可能未赋值的读取 = 定值分析 + 标志（2026-12-08）**：`_bind_checks` 标记
+  读点（名字节点第三个元素 `may-be-unbound`）并在每条"在这条路径上绑定了
+  该名字"的语句之后插 `mark_bound`（循环目标、match 捕获在体首插——标志必须在
+  **每条**绑定路径上清，不能只在"所有路径都绑定"的语句后清，否则循环跑过之后
+  的读会假警报）。发射：`_declare_unbound_flag`（入口块 alloca，名字带空格
+  `"unbound " + name`，用户变量不可能同名）、`_unbound_check`（函数里
+  UnboundLocalError 文案，模块层 NameError 文案）、函数读晚绑定模块变量走
+  `_module_name_check`。**读点不止 `_convert_node` 的 name 臂**：方法接收者经
+  name 臂，但 aug 目标（`_conv_aug_assign`）、函数值局部量的调用
+  （`typed_call.py` 的 `_funcref_var` 臂与 `_call_obj_var`）直接取槽——新增
+  "直接取槽"的读路径时同步补 `_unbound_check`。**IR 的绑定形式要认全**：
+  `assign`/`ann_assign`（有值才绑定，`x: int` 不绑定）、`tuple_assign`、
+  `tuple_unpack`（for 目标）、`multi_assign`、`aug_assign`、for 目标、
+  `match_as` 捕获。**作用域规则要与 CPython 一致，否则是假警报**：match
+  的捕获在守卫求值之前绑定（守卫里的读按"捕获已绑定"算）；推导式目标在
+  推导式内部遮蔽同名的外层局部量（`_read_nodes` 带 shadow 表）。**分析里
+  名字集合的成员判断别用列表扫描**：每条语句后"哪些名字刚被绑定"只在第二遍
+  （被监视的只是少数）且集合长度变了才算，分支汇合求交走 dict——2000 个
+  模块级赋值的程序曾因此编译 50 秒。**写进转换器的代码要在自举子集里能跑**：
+  没有带 `__init__` 的记录类（上下文用元组）、没有 `type()`、没有默认参数
+  （flatten 拒绝，且先重生成孪生再下结论）、没有嵌套 def。Rust 神谕里
+  `Val::head()` 只对 List 有意义，比较 `Val::Str` 元素用 `str_of()`。
 - **按"新种类"为键的原地优化臂，先确认槽**现在**就是这个种类**（2026-12-07）：
   `_conv_assign` 的 `s = s + rhs` 窄窗原地追加只看 annotation_kind——
   `def f(r): r: str = r + "b"` 让它按 str 读 pyobj 形参槽（盒子进了
@@ -872,6 +907,12 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
 - **语义测试的源码字符串也是程序**：写错缩进就是死循环（`i += 1`
   顶格写在 while 外，三个平面一起"超时"）。用例先在 pb 式四平面
   脚本里过一遍再入表。
+- **进程内 MCJIT 的测试会无声地杀掉 pytest 自己**：`tests/test_str_
+  builtins.run_mcjit` / `tests/test_compiled_match.py` 在 pytest 进程里执行
+  编译出的程序，程序一旦 panic（`exit(1)`），pytest 就以 rc=1 消失、没有
+  汇总行——全量门禁表现为进度条停在某个百分比。定位：数进度字符得到已完成
+  的测试数，对照 `pytest tests/ -q --collect-only` 的顺序取下一个；或按
+  文件逐个跑（每个文件单独一个 pytest 进程，死掉的只是它自己）。
 - gates.sh 失败时把完整 pytest 输出留在 `gates-last-failure.log`
   （*.log 已忽略）；屏幕上只有最后 25 行，大面失败时要看这个文件。
   **日志里的一条瞬态失败不要靠重跑放过去**：先看

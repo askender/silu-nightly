@@ -33,6 +33,13 @@ in the compiler runtime or text emitter:
      it panics with the one message, compile time and run time.
   10. An attribute of None: the dynamic dispatch head loaded the tag
      through the null box (SIGSEGV on `x.foo`, `x.foo = v`, `x.m()`).
+  11. A local read before any statement assigning it ran: the typed
+      planes read the slot (an int: a stray number, `8661696536` for
+      `x`; a str: a null dereference) where CPython raises
+      UnboundLocalError. Every read the definite-assignment analysis
+      (_bind_checks) finds maybe-unbound is preceded by the check of a
+      flag that every binding of the name lowers; a function whose
+      locals are definitely assigned has no flag at all.
 """
 
 import ast
@@ -343,6 +350,7 @@ ENTRY_BLOCK_SITES = {
     "silu/typed_codegen.py": {
         "_entry_alloca": 1,
         "_declare_var": 1,  # positions at the start of entry first
+        "_declare_unbound_flag": 1,  # ditto: the flag and its init store
         "_cursor_slot": 2,  # slot at the start of entry, seed at its end
         "_generate_dynamic_function_body": 2,  # parameter prologue
     },
@@ -1093,3 +1101,54 @@ def test_the_null_test_detector_sees_a_tag_load_on_a_null_box(runtime_names):
         'br label %"dyn_tag"', 1)
     assert _tag_loads_without_a_null_test(
         bent, runtime_names - {"main"}) == (5, ["f::dyn_tag"])
+
+
+MAYBE_UNBOUND = (
+    "def f(n: int) -> int:\n"
+    "    if n:\n"
+    "        x = 1\n"
+    "    return x\n"
+    "print(f(0))\n"
+)
+
+
+def _function_body(ll_text, name):
+    a = ll_text.index(f'@"{name}"(')
+    return ll_text[ll_text.rfind("\n", 0, a) + 1:ll_text.index("\n}\n", a) + 3]
+
+
+def test_a_maybe_unbound_read_checks_a_flag_its_binding_lowers():
+    body = _function_body(_user_ll(MAYBE_UNBOUND), "f")
+    flag = '%"unbound x"'
+    # the flag lives in the entry block and starts as "unbound"
+    entry = body[:body.index("if_then:")]
+    assert f"{flag} = alloca i1\n  store i1 1, i1* {flag}" in entry
+    # the one statement that binds x lowers it
+    assert body.count(f"store i1 0, i1* {flag}") == 1
+    then_block = body[body.index("if_then:"):body.index("if_else:")]
+    assert then_block.index("store i64 1, i64* %\"x\"") < \
+        then_block.index(f"store i1 0, i1* {flag}")
+    # the read is checked first, and the failure is CPython's
+    merge = body[body.index("if_merge:"):]
+    check = merge.index(f"load i1, i1* {flag}")
+    assert check < merge.index("load i64, i64* %\"x\"")
+    # (a string constant is named by its escaped content)
+    assert '@"str.UnboundLocalError_3a_20cannot_20access_20local_20variable' \
+        '_20_27x_27_20where_20it_20is_20not_20associated_20with_20a_20value"' in body
+    bad = body[body.index("panic_bad:"):body.index("panic_ok:")]
+    assert 'call void @"silu_panic"' in bad
+
+
+@pytest.mark.parametrize("src", [
+    # assigned on every path before it is read
+    "def f(n: int) -> int:\n    if n:\n        x = 1\n    else:\n        x = 2\n"
+    "    return x\nprint(f(0))\n",
+    # a range of literal bounds runs; its target is bound after the loop
+    "def f() -> int:\n    for i in range(3):\n        pass\n    return i\nprint(f())\n",
+    # a loop over a name bound once to a non-empty literal runs too
+    "def f() -> int:\n    xs = [1, 2]\n    for x in xs:\n        pass\n    return x\n"
+    "print(f())\n",
+])
+def test_a_definitely_assigned_function_has_no_flag(src):
+    assert "unbound " not in _user_ll(src)
+

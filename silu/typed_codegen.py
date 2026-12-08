@@ -42,6 +42,530 @@ from silu.typed_match import TypedMatchMixin
 from silu.typed_call import TypedCallMixin
 
 
+# ---------------------------------------------------------------- bounds
+# Definite assignment of a function's locals, over its IR statement tree.
+# A read of a local that no assignment is guaranteed to have reached is
+# a read of an uninitialised slot: the typed planes printed whatever sat
+# in it (an int slot: a stray number; a str slot: a null dereference)
+# where CPython raises UnboundLocalError. Every such read gets a
+# run-time check of a flag that the statements binding the name lower
+# (_bind_checks marks the tree; _unbound_check emits the check). A loop
+# may run zero times, so its target is not bound after it - unless the
+# loop provably runs (a range of literal bounds, a non-empty literal).
+# A program whose locals are definitely assigned keeps its bytes.
+
+_UNBOUND_MARK = "may-be-unbound"
+
+
+def _names_with(names: List[str], more: Any) -> List[str]:
+    """names plus the ones in `more` that were not there (a new list)"""
+    out = list(names)
+    for name in more:
+        if name not in out:
+            out.append(name)
+    return out
+
+
+def _names_both(a: List[str], b: List[str]) -> List[str]:
+    """the names in both lists (the order of the first). b is looked
+    up through a dict: scanning a list of names per name makes every
+    if-statement quadratic in the number of names"""
+    seen: Dict[str, bool] = {}
+    for name in b:
+        seen[name] = True
+    out = []
+    for name in a:
+        if name in seen:
+            out.append(name)
+    return out
+
+
+def _bound_names(target: Any, out: List[str]) -> None:
+    """The names a binding target makes: a name (a string, or a name
+    node), or a tuple / list / tuple_unpack of them"""
+    if isinstance(target, str):
+        out.append(target)
+        return
+    if not isinstance(target, (list, tuple)) or not target:
+        return
+    tag = target[0]
+    if tag == "name" and len(target) == 2:
+        out.append(target[1])
+    elif tag in ("tuple", "list"):
+        for part in target[1]:
+            _bound_names(part, out)
+    elif tag in ("tuple_assign", "tuple_unpack"):
+        for name in target[1]:
+            if isinstance(name, str):
+                out.append(name)
+
+
+def _locals_of(node: Any, out: List[str]) -> None:
+    """every name the function binds anywhere: its locals"""
+    if not isinstance(node, (list, tuple)) or not node:
+        return
+    if isinstance(node[0], str):
+        tag = node[0]
+        if tag in ("assign", "ann_assign") and len(node) >= 2:
+            if isinstance(node[1], str):
+                out.append(node[1])
+        elif tag in ("tuple_assign", "tuple_unpack") and len(node) >= 2:
+            _bound_names(node, out)
+        elif tag == "aug_assign" and len(node) >= 2:
+            _bound_names(node[1], out)
+        elif tag == "for" and len(node) >= 2:
+            _bound_names(node[1], out)
+        elif tag == "match_as" and len(node) >= 3 and isinstance(node[2], str):
+            out.append(node[2])
+    for child in node:
+        _locals_of(child, out)
+
+
+# The walk's context is a 4-tuple (watch, marking, unbound, literals):
+# the names of interest (the locals, then the flagged ones); whether
+# reads are being marked; the name nodes read while unbound; the names
+# bound once to a non-empty literal (a loop over one of them runs)
+
+
+def _read_nodes(node: Any, out: List[Any], shadow: List[str]) -> None:
+    """the name nodes an expression reads, in order. A call reads its
+    callee (a function name is filtered out by the caller), its
+    arguments and its keyword values. A comprehension's target belongs
+    to its own scope: inside it, a read of such a name is not a read
+    of the enclosing local (the iterable of a clause sees the targets of
+    the clauses before it)"""
+    if not isinstance(node, (list, tuple)) or not node:
+        return
+    if not isinstance(node[0], str):
+        # a list of nodes (arguments, items)
+        for child in node:
+            _read_nodes(child, out, shadow)
+        return
+    tag = node[0]
+    if tag == "name":
+        if node[1] not in shadow:
+            out.append(node)
+        return
+    if tag in ("const", "funcref"):
+        return
+    if tag == "call":
+        _read_nodes(node[1], out, shadow)
+        _read_nodes(node[2], out, shadow)
+        for pair in node[3]:
+            _read_nodes(pair[1], out, shadow)
+        return
+    if tag == "list_comp":
+        inner: List[str] = list(shadow)
+        for gen in node[2]:
+            _read_nodes(gen[1], out, inner)
+            targets: List[str] = []
+            _bound_names(gen[0], targets)
+            inner = _names_with(inner, targets)
+            _read_nodes(gen[2], out, inner)
+        _read_nodes(node[1], out, inner)
+        return
+    for child in node[1:]:
+        _read_nodes(child, out, shadow)
+
+
+def _note_reads(node: Any, assigned: List[str], ctx: Any) -> None:
+    """note every name node an expression reads: one of the watched
+    names that is not definitely assigned here is read unbound"""
+    nodes: List[Any] = []
+    _read_nodes(node, nodes, [])
+    for read in nodes:
+        name = read[1]
+        if ctx[1] and name in ctx[0] and name not in assigned and len(read) == 2:
+            ctx[2].append(read)
+
+
+def _is_nonempty_literal(value: Any) -> bool:
+    """a list / dict / tuple / str literal with at least one element"""
+    if not isinstance(value, (list, tuple)) or len(value) < 2:
+        return False
+    tag = value[0]
+    if tag in ("list", "tuple"):
+        return len(value[1]) > 0
+    if tag == "dict":
+        return len(value[1]) > 0
+    if tag == "const":
+        return isinstance(value[1], str) and len(value[1]) > 0
+    return False
+
+
+def _literal_bindings(node: Any, once: List[str], again: List[str]) -> None:
+    """note the bindings in a tree: `once` gets a name bound by an
+    assignment of a non-empty literal, `again` every other binding"""
+    if not isinstance(node, (list, tuple)) or not node:
+        return
+    if isinstance(node[0], str):
+        tag = node[0]
+        if tag in ("func_def", "class_def", "enum_def", "list_comp"):
+            return
+        if tag in ("assign", "ann_assign") and isinstance(node[1], str):
+            name = node[1]
+            if name in once:
+                again.append(name)
+            elif _is_nonempty_literal(node[2] if len(node) > 2 else None):
+                once.append(name)
+            else:
+                again.append(name)
+            return
+        if tag == "tuple_assign":
+            for name in node[1]:
+                again.append(name)
+    for child in node:
+        _literal_bindings(child, once, again)
+
+
+def _literal_bound_names(body: Any, params: Any) -> List[str]:
+    """The names of a body that exactly one statement binds - with a
+    non-empty literal. A loop over one of them provably runs"""
+    once: List[str] = []
+    again: List[str] = _params_of(params)
+    _literal_bindings(body, once, again)
+    out: List[str] = []
+    for name in once:
+        if name not in again:
+            out.append(name)
+    return out
+
+
+def _pattern_captures(pattern: Any, out: List[str]) -> None:
+    if not isinstance(pattern, (list, tuple)) or not pattern:
+        return
+    if isinstance(pattern[0], str):
+        if (
+            pattern[0] == "match_as"
+            and len(pattern) >= 3
+            and isinstance(pattern[2], str)
+        ):
+            out.append(pattern[2])
+    for child in pattern:
+        _pattern_captures(child, out)
+
+
+def _loop_runs(iter_node: Any, literals: List[str]) -> bool:
+    """does this loop provably run at least once?"""
+    if not isinstance(iter_node, (list, tuple)) or len(iter_node) < 2:
+        return False
+    tag = iter_node[0]
+    if tag == "name" and iter_node[1] in literals:
+        return True
+    if tag == "call" and iter_node[1] == ["name", "range"]:
+        args = iter_node[2]
+        vals = []
+        for arg in args:
+            if (
+                isinstance(arg, (list, tuple))
+                and arg[0] == "const"
+                and isinstance(arg[1], int)
+                and not isinstance(arg[1], bool)
+            ):
+                vals.append(arg[1])
+            else:
+                return False
+        if len(vals) == 1:
+            return vals[0] >= 1
+        if len(vals) == 2:
+            return vals[1] > vals[0]
+        if len(vals) == 3:
+            if vals[2] > 0:
+                return vals[1] > vals[0]
+            if vals[2] < 0:
+                return vals[1] < vals[0]
+        return False
+    if tag in ("list", "tuple", "dict") and len(iter_node) > 1:
+        return len(iter_node[1]) > 0
+    if tag == "const" and isinstance(iter_node[1], str):
+        return len(iter_node[1]) > 0
+    return False
+
+
+def _mark_bound_at_start(stmts: Any, names: List[str], ctx: Any) -> None:
+    """In the second pass: a mark_bound statement at the top of a loop
+    body (its target) or of a match case body (its captures) for the
+    watched names among them - those are bound whenever the body runs"""
+    if ctx[1] or not isinstance(stmts, list):
+        return
+    bound = []
+    for name in names:
+        if name in ctx[0]:
+            bound.append(name)
+    if bound:
+        stmts.insert(0, ["mark_bound", bound])
+
+
+def _flow_stmts(stmts: Any, assigned: List[str], ctx: Any) -> Tuple[bool, List[str]]:
+    """(does control reach the end of the list, the names definitely
+    assigned there). In the marking pass the unbound reads are noted; in
+    the second one every statement that binds a watched name on the path
+    being walked gets a mark_bound statement right after it"""
+    if not isinstance(stmts, (list, tuple)):
+        return True, assigned
+    i = 0
+    while i < len(stmts):
+        st = stmts[i]
+        before = assigned
+        reaches, assigned = _flow_stmt(st, assigned, ctx)
+        if reaches and not ctx[1] and len(assigned) != len(before):
+            # the second pass only (the watched names are the flagged
+            # few), and only where a binding happened: the scan below
+            # is watched x bound names, per statement
+            newly = []
+            for name in ctx[0]:
+                if name in assigned and name not in before:
+                    newly.append(name)
+            if newly:
+                stmts.insert(i + 1, ["mark_bound", newly])
+                i += 1
+        if not reaches:
+            return False, assigned
+        i += 1
+    return True, assigned
+
+
+def _flow_stmt(st: Any, assigned: List[str], ctx: Any) -> Tuple[bool, List[str]]:
+    if not isinstance(st, (list, tuple)) or not st or not isinstance(st[0], str):
+        return True, assigned
+    tag = st[0]
+    if tag in ("line", "pass", "mark_bound"):
+        return True, assigned
+    if tag == "if":
+        _note_reads(st[1], assigned, ctx)
+        then_reaches, then_set = _flow_stmts(st[2], assigned, ctx)
+        else_reaches, else_set = (
+            _flow_stmts(st[3], assigned, ctx) if len(st) > 3
+            else (True, assigned)
+        )
+        if then_reaches and else_reaches:
+            return True, _names_both(then_set, else_set)
+        if then_reaches:
+            return True, then_set
+        if else_reaches:
+            return True, else_set
+        return False, assigned
+    if tag == "while":
+        # the body may not run, and a later turn starts with whatever a
+        # earlier one left: only what was bound before the loop is sure
+        _note_reads(st[1], assigned, ctx)
+        _flow_stmts(st[2], assigned, ctx)
+        return True, assigned
+    if tag == "for":
+        _note_reads(st[2], assigned, ctx)
+        targets: List[str] = []
+        _bound_names(st[1], targets)
+        body_set = _names_with(assigned, targets)
+        _mark_bound_at_start(st[3], targets, ctx)
+        body_reaches, body_out = _flow_stmts(st[3], body_set, ctx)
+        if len(st) > 4:
+            _flow_stmts(st[4], body_set, ctx)
+        if _loop_runs(st[2], ctx[3]):
+            # it runs: what the body binds before its end is bound after
+            return True, body_out if body_reaches else body_set
+        return True, assigned
+    if tag in ("assign", "ann_assign"):
+        target = st[1]
+        value = st[2] if len(st) > 2 else None
+        if isinstance(target, str):
+            if value is None:
+                # `x: int` declares the local and binds nothing
+                return True, assigned
+            _note_reads(value, assigned, ctx)
+            return True, _names_with(assigned, [target])
+        # a subscript / attribute target reads its own operands
+        _note_reads(target, assigned, ctx)
+        if value is not None:
+            _note_reads(value, assigned, ctx)
+        return True, assigned
+    if tag in ("tuple_assign", "tuple_unpack"):
+        if len(st) > 2:
+            _note_reads(st[2], assigned, ctx)
+        names: List[str] = []
+        _bound_names(st, names)
+        return True, _names_with(assigned, names)
+    if tag == "multi_assign":
+        # e = f = expr: one assignment statement per target
+        return _flow_stmts(st[1], assigned, ctx)
+    if tag == "aug_assign":
+        target = st[1]
+        if (
+            isinstance(target, (list, tuple))
+            and target[0] == "name"
+        ):
+            # the current value is read before the store
+            _note_reads(target, assigned, ctx)
+            return True, _names_with(assigned, [target[1]])
+        _note_reads(target, assigned, ctx)
+        _note_reads(st[3], assigned, ctx)
+        return True, assigned
+    if tag in ("return", "raise"):
+        for value in st[1:]:
+            _note_reads(value, assigned, ctx)
+        return False, assigned
+    if tag in ("break", "continue"):
+        return False, assigned
+    if tag == "match":
+        _note_reads(st[1], assigned, ctx)
+        # no case needs to match: what was bound before still is
+        result = assigned
+        cases = st[2] if len(st) > 2 else []
+        for case in cases:
+            if (
+                not isinstance(case, (list, tuple))
+                or not case
+                or case[0] != "match_case"
+            ):
+                continue
+            captures: List[str] = []
+            _pattern_captures(case[1], captures)
+            case_set = _names_with(assigned, captures)
+            if len(case) > 2 and case[2] is not None:
+                # the captures are bound before the guard runs
+                _note_reads(case[2], case_set, ctx)
+            if len(case) > 3:
+                _mark_bound_at_start(case[3], captures, ctx)
+                case_reaches, case_set = _flow_stmts(case[3], case_set, ctx)
+                if case_reaches:
+                    result = _names_both(result, case_set)
+        return True, result
+    if tag in ("func_def", "class_def", "enum_def"):
+        return True, assigned
+    _note_reads(st, assigned, ctx)
+    return True, assigned
+
+
+def _bind_checks(body: Any, params: Any, forced: Any) -> List[str]:
+    """Mark a body for the unbound-read checks: every read of a local
+    that no assignment is guaranteed to have reached gets the
+    _UNBOUND_MARK (a third element on its name node), and every
+    statement that binds such a local gets a mark_bound statement. The
+    names in `forced` get the statements and the flag without a read
+    here (the module's late names, which its functions read). Answers
+    the names that need a flag, in order - none for a body whose locals
+    are all definitely assigned, which leaves the body as it was"""
+    if not isinstance(body, list):
+        return []
+    # the parameters are assigned when the function is entered
+    assigned_at_entry = _params_of(params)
+    locals_ = list(assigned_at_entry)
+    _locals_of(body, locals_)
+    forced_names: List[str] = list(forced) if forced is not None else []
+    for name in forced_names:
+        if name not in locals_:
+            locals_.append(name)
+    literals = _literal_bound_names(body, params)
+    ctx: Any = (locals_, True, [], literals)
+    _flow_stmts(body, assigned_at_entry, ctx)
+    flagged: List[str] = []
+    for node in ctx[2]:
+        if node[1] not in flagged:
+            flagged.append(node[1])
+    for name in forced_names:
+        if name not in flagged:
+            flagged.append(name)
+    if not flagged:
+        return []
+    _flow_stmts(body, assigned_at_entry, (flagged, False, [], literals))
+    for node in ctx[2]:
+        node.append(_UNBOUND_MARK)
+    return flagged
+
+
+def _params_of(params: Any) -> List[str]:
+    out: List[str] = []
+    for name in params:
+        if isinstance(name, str):
+            out.append(name)
+    return out
+
+
+def _reads_calling(node: Any, fns: Any) -> bool:
+    """does this tree call one of the functions in `fns`, or a method?
+    (a call to anything else - a builtin - reads no variable of the
+    module unless its arguments call again, and those are met too)"""
+    if not isinstance(node, (list, tuple)) or not node:
+        return False
+    if isinstance(node[0], str):
+        if node[0] == "call":
+            callee = node[1]
+            if isinstance(callee, (list, tuple)) and callee[0] == "attribute":
+                return True
+            if isinstance(callee, (list, tuple)) and callee[0] == "name":
+                if callee[1] in fns:
+                    return True
+        if node[0] in ("func_def", "class_def", "enum_def"):
+            return False
+    for child in node:
+        if _reads_calling(child, fns):
+            return True
+    return False
+
+
+def _names_functions_read(body: Any, out: List[str]) -> None:
+    """the module-level names the module's functions read as free
+    names (not a parameter, not a local of theirs)"""
+    for st in body:
+        if not isinstance(st, (list, tuple)) or not st:
+            continue
+        if st[0] == "class_def":
+            _names_functions_read(st[3], out)
+            continue
+        if st[0] != "func_def":
+            continue
+        locals_: List[str] = _params_of(st[2])
+        _locals_of(st[3], locals_)
+        nodes: List[Any] = []
+        _read_nodes(st[3], nodes, [])
+        for read in nodes:
+            if read[1] not in locals_ and read[1] not in out:
+                out.append(read[1])
+
+
+def _late_module_names(body: Any, fns: Any) -> List[str]:
+    """The module's own variables that a function reads although no
+    assignment is guaranteed to have reached them before the module's
+    first statement that calls a function: called from there, the
+    function reads them unbound (NameError). Functions and classes are
+    bound when the module starts and are not among them"""
+    bound: List[str] = []
+    for st in body:
+        if (
+            not isinstance(st, (list, tuple))
+            or not st
+            or st[0] in ("func_def", "class_def", "enum_def")
+        ):
+            continue
+        _locals_of(st, bound)
+    read: List[str] = []
+    _names_functions_read(body, read)
+    late: List[str] = []
+    for name in read:
+        if name in bound and name not in late:
+            late.append(name)
+    if not late:
+        return []
+    assigned: List[str] = []
+    none: Any = ([], False, [], _literal_bound_names(body, []))
+    for st in body:
+        if (
+            not isinstance(st, (list, tuple))
+            or not st
+            or st[0] in ("func_def", "class_def", "enum_def")
+        ):
+            continue
+        if _reads_calling(st, fns):
+            still_unbound = []
+            for name in late:
+                if name not in assigned:
+                    still_unbound.append(name)
+            return still_unbound
+        reaches, assigned = _flow_stmt(st, assigned, none)
+        if not reaches:
+            break
+    return []
+
+
 class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCallMixin):
     """LLVM backend with unboxed scalars driven by source annotations."""
 
@@ -65,6 +589,12 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         )
         self._class_ids = {}
         self._fn_dispatch_cache = {}
+        # per function: the unbound-read flag of each local that has one
+        # (_bind_checks, _declare_unbound_flag); per module: the flags of
+        # the variables its functions read before the module binds them
+        # (_declare_module_flags)
+        self._unbound_flags: Dict[str, Any] = {}
+        self._module_unbound_flags: Dict[str, Any] = {}
         self._fn_table: list = []
         self._fn_table_used = False
         # static functions referenced as values: name -> PObj-ABI thunk
@@ -7854,6 +8384,59 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self._emit_panic(self.current_builder, msg)
         self.current_builder.position_at_end(ok_block)
 
+    def _declare_unbound_flag(self, name: str) -> None:
+        """An entry-block flag of the local `name`: 1 until a statement
+        that binds it has run (the mark_bound statement lowers it). The
+        name carries a space: no local of the program can be called that"""
+        builder = self.current_builder
+        block = builder.block
+        builder.position_at_start(self.current_function.entry_basic_block)
+        flag = builder.alloca(ir.IntType(1), None, "unbound " + name)
+        builder.store(ir.const_(ir.IntType(1), 1), flag)
+        builder.position_at_end(block)
+        self._unbound_flags[name] = flag
+
+    def _unbound_check(self, name: str) -> None:
+        """A read marked by _bind_checks - a local that may not be
+        assigned yet: CPython's UnboundLocalError instead of whatever
+        the slot holds; at module level a variable the module has not
+        bound yet: NameError"""
+        flag = self._unbound_flags.get(name)
+        if flag is None:
+            return
+        if self.current_function is not None and self.current_function.name == "main":
+            self._module_name_check(flag, name)
+            return
+        self._panic_if(
+            self.current_builder.load(flag),
+            "UnboundLocalError: cannot access local variable '"
+            + name
+            + "' where it is not associated with a value",
+        )
+
+    def _module_name_check(self, flag: Any, name: str) -> None:
+        self._panic_if(
+            self.current_builder.load(flag),
+            "NameError: name '" + name + "' is not defined",
+        )
+
+    def _declare_module_flags(self, body: Any) -> None:
+        """The module-level flags: one per variable the module reads
+        where no assignment is guaranteed to have run, and per variable
+        its functions read that the module binds only after its first
+        call (_late_module_names). Module code is converted before the
+        function bodies, which find them in _module_unbound_flags"""
+        self._unbound_flags = {}
+        self._module_unbound_flags = {}
+        if not isinstance(body, list):
+            return
+        fns = list(self.function_defs.keys()) + list(self.static_funcs.keys())
+        for name in _bind_checks(body, [], _late_module_names(body, fns)):
+            flag = ir.gvar_(self.module, ir.IntType(1), "unbound " + name)
+            flag.initializer = ir.const_(ir.IntType(1), 1)
+            self._unbound_flags[name] = flag
+            self._module_unbound_flags[name] = flag
+
     def _refuse_bad_str_operand(self, tv: Tuple[str, Any]) -> None:
         """A static non-str value where a str argument is due is a
         TypeError in CPython. The rawstr boundary used to answer with
@@ -11593,6 +12176,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             ):
                 self._var_class[pname] = ann[1]
 
+        self._unbound_flags = {}
+        for name in _bind_checks(func_def[3], func_def[2], None):
+            self._declare_unbound_flag(name)
+
         for stmt in func_def[3]:
             self._convert_statement(stmt)
             if self.current_builder.block.is_terminated:
@@ -11744,6 +12331,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 self.variables[param_name] = param_alloca
                 self.var_kinds[param_name] = OBJ
 
+        self._unbound_flags = {}
+        for name in _bind_checks(func_def[3], func_def[2], None):
+            self._declare_unbound_flag(name)
+
         try:
             for stmt in func_def[3]:
                 self._convert_statement(stmt)
@@ -11799,12 +12390,26 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             )
             return (OBJ, null_obj)
 
+        if op == "mark_bound":
+            # _bind_checks put it after a statement that made each of
+            # these locals definite on every path: from here their flag
+            # says "bound"
+            for name in node[1]:
+                flag = self._unbound_flags.get(name)
+                if flag is not None:
+                    self.current_builder.store(
+                        ir.const_(ir.IntType(1), 0), flag
+                    )
+            return (OBJ, null_obj)
+
         if op == "module":
+            body = node[1] if len(node) > 1 else []
             self._inferred_kinds = self._infer_assign_kinds(
-                node[1] if len(node) > 1 else [],
+                body,
                 None,
             )
-            for stmt in node[1] if len(node) > 1 else []:
+            self._declare_module_flags(body)
+            for stmt in body:
                 self._convert_statement_scoped(stmt, skip_func_defs)
             return (OBJ, null_obj)
 
@@ -11877,6 +12482,22 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             )
 
         if op == "name":
+            if len(node) > 2 and node[2] == _UNBOUND_MARK:
+                # no assignment of this name is guaranteed to have run
+                # (_bind_checks marked the read)
+                self._unbound_check(node[1])
+            elif (
+                node[1] in self._module_unbound_flags
+                and node[1] not in self._scope_local_vars
+                and node[1] not in self._unbound_flags
+                and self.current_function is not None
+                and self.current_function.name != "main"
+            ):
+                # a function's read of a variable the module binds only
+                # after it may have called this function
+                self._module_name_check(
+                    self._module_unbound_flags[node[1]], node[1]
+                )
             if node[1] in self._char_aliases:
                 # live char-view alias: replay the window (register
                 # arithmetic, no allocation)
@@ -13148,6 +13769,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             and len(target_node) >= 2
             and target_node[0] == "name"
         )
+        if plain_target and len(target_node) > 2 and target_node[2] == _UNBOUND_MARK:
+            # the current value is the first thing read (may-be-unbound:
+            # _bind_checks), and the arms below read the slot themselves
+            self._unbound_check(target_node[1])
         stream_literal = (
             plain_target
             and self.var_kinds.get(target_node[1]) == RAWSTR

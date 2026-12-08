@@ -3,26 +3,26 @@
 > 交接快照：当前状态、未决事项、调查现场、关键教训。
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
-> **换客户端第一站 = §四 顶部八条（2026-12-07，夜间第 2 轮）**：always-inline
+> **换客户端第一站 = §四 顶部九条（2026-12-08，夜间第 3 轮）**：always-inline
 > 按函数大小设阈值 → 构建锁线程安全 → C 后端重写落地 → C 后端链式比较 →
 > 三前端一致 + 比较链惰性 → wasm 第二次审计修复 → typed 平面换种类再注解的
-> 段错误 → Rust 神谕动态列表实参的错字节。全部已推 `nightly main`；
-> 09180db 上跑过一次真正的全量 gates（pytest 3679 通过），其后每个提交各自
-> 在"主树 + 该提交"的工作树里跑过完整 gates。
+> 段错误 → Rust 神谕动态列表实参的错字节 → typed 平面"可能未赋值"的读取
+> （UnboundLocalError / NameError）。全部已推 `nightly main`；每个提交都在
+> "主树 + 该提交"的工作树里跑过完整 gates。
 > **仍开着的线索（按价值排序，都已有探针复现）**：
-> ① **语言级·函数在模块赋值前读模块全局**：`def f(): return z` /
->   `print(f())` / `z = 5`——解释器 NameError，pybuild / siluc1 / rust / ir2c /
->   wasm 全部打 **0**（静默错答案）。根治要么给有风险的模块全局加"已绑定"
->   标志的运行期检查（只对"首个绑定之前有模块语句调用了传递读它的函数"的
->   全局加），要么对"直线模块代码里赋值前直接调用"的形状编译期拒绝；涉及
->   typed_codegen + Rust 镜像 + ir2c + wasm，是输出变化。
-> ② **wasm**：局部量同时持有 float 与另一种值没有机器形状（WAT 类型不匹配，
+> ① **ir2c·函数读晚绑定的模块变量**：`def f(): return z` / `print(f())` /
+>   `z = 5`——typed 平面与 Rust 神谕本轮已对（NameError / 按名拒绝），ir2c
+>   仍打 0，wasm 未量。ir2c 已有函数局部量与模块层读的定值分析，缺的是
+>   "函数读模块层晚绑定名字"（全局标志）；钉在
+>   `tests/test_semantics_vs_cpython.py` 的 `MUST_PANIC_TYPED`，补上后并入
+>   `MUST_PANIC`（进电池）。
+> ② **Rust 神谕**：未注解函数 `return <模块 int 变量>` 产出坏 .ll（clang：
+>   `value doesn't match function result type`，探针 m04/m07/m18，主树就有）；
+>   定值检查只拒绝不镜像；转换器缺 chained_compare 降级（响亮 bail）；
+>   `method base type` 等 bail。
+> ③ **wasm**：局部量同时持有 float 与另一种值没有机器形状（WAT 类型不匹配，
 >   响亮）；能力组 11（dict 相等、str/list/dict 方法族、推导式、f-string、
 >   切片…）仍响亮。
-> ③ **Rust 神谕**：转换器缺 chained_compare 降级（响亮 bail，电池 6 条基线）；
->   换种类的再注解按名拒绝（没有"第二个槽"的名字，电池 1 条基线）；同形的方法
->   调用（`c.m(ys)`）因 `method base type` 提前 bail。（两条错字节本轮已修，见
->   §四：动态列表名字传 typed list 形参答 4、换种类再注解声明两个同名局部量。）
 > ④ **.ll 平面**：list.index 未命中文案是固定串 `list.index(x): x not in
 >   list`，CPython 3.12 与 ir2c 点名值（`9 is not in list`）——电池 panicmsg
 >   3 条基线。
@@ -33,7 +33,8 @@
 > ⑥ **用户裁决**：None 作动态操作数的空指针入口检查；set 打印/迭代顺序；
 >   版本重钉与 tag。
 > ⑦ **其它**：AST 解释器跑转换器对深嵌套递归超限；ir2c 编不了自己的源码
->   （响亮拒绝）。
+>   （响亮拒绝）；Silu 对 def/class 静态提升——先调用后定义能跑，CPython 抛
+>   NameError（语言差异）。
 >
 > **v1.25.0 已重钉（2026-11-26）**：语义轮——容器边迭代边改、
 > 推导式作用域、dss 借用语义、ll 门禁 verifier；同日续**内存安全轮**
@@ -1750,6 +1751,59 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **读取"可能未赋值"的局部变量 / 模块变量——typed 平面整类静默错误
+  （2026-12-08，夜间第 3 轮；优先级 A 结构性根因，12-04 记的"最高优先"项）**：
+  `def f(n): if n: x = 1 / return x`——解释器与 CPython 抛 UnboundLocalError，
+  而 siluc / pybuild / siluc1 / rust 读槽里的残留值（int 打印 `8661696536`，
+  str 段错误）；模块层同理（`for i in range(0): pass / print(i)`），以及函数读
+  模块在它被调用之后才绑定的变量（`def f(): return z` / `print(f())` / `z = 5`
+  打 0，应 NameError——即上一轮交接的线索①）。**先量再做**：定值分析（严格）
+  在 36 个语料文件上命中 0 个函数（`for i in range(3)` 这类常量范围视为必然
+  执行），所以运行期检查不改变任何定值完整的程序。**根治**（Python 转换器 +
+  自举孪生，同一份源码）：`_bind_checks` 在 IR 语句树上做定值分析——可能没执行
+  的分支、可能跑零次的循环、不必匹配的 match case；读点名字节点加第三元素
+  `may-be-unbound`，每条"在这条路径上绑定了该名字"的语句后插 `mark_bound`
+  语句（循环目标、match 捕获在体首插）；每个这样的名字一个入口块 i1 标志
+  `%"unbound x"`（1 = 未绑定），绑定语句清零，读点先 `_panic_if(load flag,
+  "UnboundLocalError: cannot access local variable 'x' …")`。模块层：标志是
+  全局；`_late_module_names` = 某个函数读到的、且在模块第一条"调用函数"的
+  语句之前不保证已绑定的模块变量，函数里读这些名字时检查。**Rust 神谕**
+  （硬约束 4）：移植同一套分析，遇到就按名拒绝（它没有标志的降级，此前同样
+  读槽）。**证据**：93 个形状（函数级 68 + 模块级 25）pybuild 与 siluc 都与
+  CPython 同退出码、同错误类、同文案；余下差异只有 CPython 的 "Did you mean"
+  提示、Silu 对 def/class 的静态提升（先调用后定义能跑，CPython NameError，
+  语言差异）、模块层 `x += 1` 先于绑定的编译期拒绝。**语料 .ll**：36/36
+  逐字节不变；基准/示例 51/53（另两个 = wasm 的 empty_containers / globals，
+  确有晚绑定名字，现在带检查，输出不变）。转换器自身只有 2 个函数带保守
+  命中（`_conv_comprehension` 的 src_obj/total、`_call_named` 的 fmt：运行时
+  都已绑定，检查通过）。钉：`tests/test_semantics_vs_cpython.py` 13 条
+  （MUST_PANIC 8 条 + MATCH_INTERPRETER 3 条进电池，`MUST_PANIC_TYPED` 2 条），
+  `tests/test_ir_invariants.py` 4 条；电池 437×6 零发现，基线 +19 条
+  （rust 按名拒绝、interpret 的 Runtime Error、ir2c 两条既有缺口）。
+  **仍开着**：ir2c 的"函数读晚绑定模块变量"仍答 0（它自己的定值分析只覆盖
+  函数局部量与模块层读）——那两条钉先留在 `MUST_PANIC_TYPED`，ir2c 补上后
+  并入 `MUST_PANIC`。**实现教训**：(a) 自举子集没有带 `__init__` 的记录类
+  ——分析上下文用元组；(b) 不能用 `type(x) is int`、不能有默认参数（flatten
+  拒绝）、不能有嵌套 def；(c) Rust 的 `Val::head()` 只对 List 有效，对
+  `Val::Str` 元素要用 `str_of()`；(d) IR 的绑定形式要认全：`assign`/
+  `ann_assign`（有值才绑定，`x: int` 不绑定）、`tuple_assign`、
+  `tuple_unpack`（for 目标）、`multi_assign`、`aug_assign`、for 目标、
+  `match_as` 捕获——漏一个就是一整类假警报（转换器自己先撞上）；
+  (e) 读点不止 `_convert_node` 的 name 臂：方法接收者、aug 目标、函数值
+  局部量的调用（`_call_obj_var`、`_funcref_var`）都直接取槽，各补一处；
+  (f) 标志必须在"这条路径上绑定"的每条语句后清，而不只在"所有路径都绑定"
+  的语句后——否则循环跑了以后的读会假警报；(g) **两处假警报都是全量 pytest
+  抓到的**：match 的捕获在守卫求值**之前**绑定（守卫里的读要按"捕获已绑定"
+  算，而清标志语句在 case 体首、守卫之后），推导式目标在推导式内部遮蔽同名的
+  外层局部量（`[x for x in range(3)]` 里的 `x` 不是外层 `x`）——第一处的症状
+  是 **pytest 整个进程无输出地消失**（rc=1、没有汇总行）：测试用进程内 MCJIT
+  跑编译结果，程序的 `exit(1)` 就是 pytest 的退出码，完整门禁两次死在同一位置
+  才定位到；按文件逐个跑全量（`/tmp/ub/per_file.sh`）能把它圈出来，以后
+  遇到"进度条停在某个百分比、没有汇总行"先想到这一种；(h) 分析里名字集合的
+  成员判断别用列表扫描：每条语句后"哪些被监视的名字刚被绑定"的扫描是
+  监视名 × 已绑定名（2000 个模块级赋值的程序编译 50 秒，`test_utf8_lexer_
+  perf` 抓到）——只在第二遍（被监视的只是少数被标记的名字）且长度变了才算；
+  分支汇合求交用 dict（300 个 if + 1500 个名字：4.9 秒 → 0.9 秒）。
 - [x] **typed 平面误编译：形参再注解成另一类型 → 自举平面段错误（2026-12-07，核对交接
   线索时探针复现；优先级 B 根治）**：`def f(r): r: str = r + "b"; return r` /
   `print(f("a"))`——`_conv_assign` 的 `s = s + rhs` 窄窗原地追加臂只看**新注解**的
@@ -2400,8 +2454,10 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   True（bytes 字面量共用 str tag；自举的 `llvmlite.si` 依赖这一点）；
   多重 `for` 子句的推导式 `[a + b for a in r1 for b in r2]` 各平面
   响亮拒绝（silu_fe 语法错误、pybuild `name 'b' is not defined`）。
-- [ ] **读取"可能未赋值"的局部变量——主编译器整类静默错误
-  （2026-12-04 实测，最高优先）**：`def f(c: bool) -> int:`
+- [x] **读取"可能未赋值"的局部变量——主编译器整类静默错误
+  （2026-12-04 实测，最高优先；2026-12-08 已修，见 §四 顶部——typed 平面
+  运行期标志 + Rust 神谕按名拒绝；ir2c 在重写里自带标志；仍开的只有
+  "ir2c 的函数读晚绑定模块变量"）**：`def f(c: bool) -> int:`
   `    if c:` `        x = 1` `    return x` 这类程序，interpret 平面与
   CPython 一致（UnboundLocalError），而 **siluc / pybuild / siluc1 /
   rust / ir2c 五个编译平面：int/float 局部打印垃圾值且退出码 0
