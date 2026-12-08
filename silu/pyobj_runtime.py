@@ -5385,6 +5385,51 @@ class PyobjRuntimeMixin:
         )
         self._emit_panic(builder, err_msg)
 
+        # void pyobj_subscript_key(PObj* key, i8* fmt) - the key of a
+        # list / tuple / str subscript must be an int or a bool box (a
+        # bool is an int). list_get / list_set / pyobj_str_char_at read
+        # the payload of ANY box as the index: a str key's length became
+        # the index (`xs['ab']` answered the 3rd element of a 3-list), a
+        # float key's bits went out of range as an IndexError, a None
+        # key was a null dereference. fmt is CPython's message for the
+        # receiver, one %s for the key's type name. The null test comes
+        # BEFORE the tag load, and pyobj_type_name knows a null box too:
+        # nothing here reads through one. (Only the KEY: a None RECEIVER
+        # still fails in the tag dispatch of the caller - the null
+        # pointer entry-check item, untouched.)
+        self.pyobj_subscript_key = ir.func_(
+            self.module,
+            ir.FunctionType(
+                ir.VoidType(),
+                [pyobj_ptr, ir.PointerType(ir.IntType(8))],
+                False,
+            ),
+            'pyobj_subscript_key',
+        )
+        fn = self.pyobj_subscript_key
+        b = ir.builder_(fn.append_basic_block("entry"))
+        key_arg, fmt_arg = fn.args
+        sk_have = fn.append_basic_block("sk_have")
+        sk_bad = fn.append_basic_block("sk_bad")
+        b.cbranch(
+            b.icmp_signed("!=", key_arg, ir.const_(pyobj_ptr, None)),
+            sk_have, sk_bad,
+        )
+        b.position_at_end(sk_have)
+        sk_ok = fn.append_basic_block("sk_ok")
+        sk_tag = b.load(b.gep(key_arg, [zero32, zero32]))
+        sk_int = b.icmp_signed("==", sk_tag, ir.const_(i32, 0))
+        sk_bool = b.icmp_signed("==", sk_tag, ir.const_(i32, 3))
+        b.cbranch(b.or_(sk_int, sk_bool), sk_ok, sk_bad)
+        b.position_at_end(sk_bad)
+        b.call(self.pyobj_panic_fmt, [
+            key_arg, fmt_arg,
+            self._create_global_string_with_builder("", b),
+        ])
+        b.unreachable()
+        b.position_at_end(sk_ok)
+        b.ret_void()
+
         # {i32,i8*}* pyobj_subscript(PyObject* obj, PyObject* key)
         # tag dispatch: 4 -> list_get, 5 -> dict_get_or(key, null)
         self.pyobj_subscript = ir.func_(
@@ -5413,9 +5458,31 @@ class PyobjRuntimeMixin:
         builder.cbranch(is_str, str_do, dict_check)
 
         builder.position_at_end(str_do)
+        builder.call(self.pyobj_subscript_key, [
+            key_arg,
+            self._create_global_string_with_builder(
+                "TypeError: string indices must be integers, not '%s'",
+                builder,
+            ),
+        ])
         builder.ret(builder.call(self.pyobj_str_char_at, [obj_arg, key_arg]))
 
         builder.position_at_end(list_block)
+        # tag 9 is the tuple: CPython names the receiver in the message
+        builder.call(self.pyobj_subscript_key, [
+            key_arg,
+            builder.select(
+                builder.icmp_signed("==", tag, ir.const_(i32, 9)),
+                self._create_global_string_with_builder(
+                    "TypeError: tuple indices must be integers or slices, not %s",
+                    builder,
+                ),
+                self._create_global_string_with_builder(
+                    "TypeError: list indices must be integers or slices, not %s",
+                    builder,
+                ),
+            ),
+        ])
         builder.ret(builder.call(self.list_get, [obj_arg, key_arg]))
 
         builder.position_at_end(dict_check)
@@ -5476,6 +5543,13 @@ class PyobjRuntimeMixin:
         builder.cbranch(is_list, list_block, dict_check)
 
         builder.position_at_end(list_block)
+        builder.call(self.pyobj_subscript_key, [
+            key_arg,
+            self._create_global_string_with_builder(
+                "TypeError: list indices must be integers or slices, not %s",
+                builder,
+            ),
+        ])
         builder.call(self.list_set, [obj_arg, key_arg, value_arg])
         builder.ret_void()
 

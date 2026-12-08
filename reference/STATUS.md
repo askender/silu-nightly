@@ -4,20 +4,33 @@
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
 > **换客户端第一站 = §四 顶部（2026-12-09，夜间第 5 轮推进中）**：
-> 已全部推 `nightly main`（21 笔连续代码提交 `4af99fe..HEAD`；`ir` 37/37×2、
-> `ll` 36/36×2、前缀快照 `const_prefix.ll` 509,519 B / `tagged_prefix.ll` 8,881 B、探针电池
+> 已全部推 `nightly main`（24 笔连续代码提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> `ll` 36/36×2、前缀快照 `const_prefix.ll` 511,513 B / `tagged_prefix.ll` 8,881 B、探针电池
 > 445×6=2,670 格零发现，35 `parity` / 7 `panicmsg` 基线）：
 > - 第 1–4 波（18 笔，`4af99fe..7aab417`）已全部推 `nightly main` 且 CI 绿。
-> - 第 5 波已落地（3 笔，`483100a..HEAD`）：①`wave5-typed-slots`（`483100a`）；
+> - 第 5 波已落地（5 笔，`483100a..HEAD`）：①`wave5-typed-slots`（`483100a`）；
 >   ②`wave5-comp-scope` + `wave5-rust-oracle` 双实现同提交（`b35534c`，基线 -3、`parity 37→35`）；
->   ③`wave5-wasm-kinds`（本提交：`selfhost/wasm_backend.si` `for` 目标重定型/编译期拒绝/LIVE 修复、
->   浮点容器不再静默强转、`wasm/examples/for_reuse_kinds.si` + 23 新探针、`tools/wasm_gates.sh` 8/8 绿）。
+>   ③`wave5-wasm-kinds`（`4e1b241`：`tools/wasm_gates.sh` 8/8 绿）；
+>   ④`wave5-none-literal`（本提交：`None` 字面量作动态操作数编译期拒绝、`pyobj_subscript_key`
+>   运行期键校验、typed str/list float 键与 str 键 dict 的 None 键编译期拒绝 + Rust 镜像、
+>   `add_none`/`iterate_none` 删钉、前缀 511,513 B、293 项新测试）。
 >
-> **夜间第 5 轮其余待落地工作树（2 棵均已复核完备）**：
-> 1. `/Users/askender/aix1/silu-wt/wave5-ir2c-kinds`（已复核，122 例矩阵 0 WRONG/BADCODE/CRASH，
->    基线 -4 条 `ir2c`，1,649 pytest 通过）。
-> 2. `/Users/askender/aix1/silu-wt/wave5-none-literal`（已复核，`None` 字面量编译期拒绝 +
->    `pyobj_subscript_key` 运行期键校验 + `add_none`/`iterate_none` 删钉，合入时重生成前缀快照）。
+> **夜间第 5 轮其余待落地工作树（1 棵，已复核完备）**：
+> 1. `/Users/askender/aix1/silu-wt/wave5-ir2c-kinds`（`selfhost/ir2c.si` 值种类保真/容器与形参动态
+>   提升/tuple 边界/`seq_idx_te` 下标校验，122 例矩阵 0 WRONG/BADCODE/CRASH，基线 -4 条 `ir2c`）。
+>
+> **第 6 波待开（2,360 程序"错误种类操作数矩阵"扫出的 5 个根因，脚本 `/tmp/main_sweep/kind_matrix.py`）**：
+> ①记录实例被当成 `i64` 堆地址参与算术/比较/一元 `-`（`_typed_binop`/`_typed_compare` 的 `I64`
+>   提升臂未排除 `INSTANCE`：`c + 1` 打印 `4829764785`、`-c`、`c < 1`）；②`pyobj_pow`（`silu/typed_codegen.py`
+>   `_create_pyobj_pow`）读了标签却不校验即 `_load_number_as_f64`（`[1, 2] ** [1, 2]` 得 `4.0`、
+>   `{"a": 1} ** "ab"` 得 `1.0`），且 `bool ** int` 返回 `1.0`；③`_create_unary_minus`（`silu/pyobj_runtime.py`）
+>   的 `error_block` 静默返回 `null`（`-[1, 2]`/`-mk` 打印 `None`）；④`bool` 位运算 `&`/`|`/`^`
+>   返回 `I64`（`True & True` 打印 `1`）；⑤函数值相等判假（`mk == mk` 答 `False`）。
+> **已知的下一批线索（子代理实测，未分派）**：`list(None)`/`tuple(None)`/`dict(None)`/`sum(None)`、
+>   `[x for x in None]`、`a, b = None`、`xs.insert(None, 9)` 仍崩；`xs.pop(None)` 静默弹末元素；
+>   `xs[None:2]` 报 TypeError（CPython 当开区间端点）；`dict(1)` 答 `{}`；`def g(xs): xs[0] = 7`
+>   作用于 `list[int]` 时写回被跳过（长度未变时 `_rawlist_writeback` 不拷回）；`list[T]` 与
+>   `list[int]` 共用 `rawlist_i64` 解箱器无法区分。
 >
 > **主会话审计结论（2026-12-09，脚本在 `/tmp/main_sweep/`：`sweep.py` 目标名碰撞 1,170 程序、
 > `order_sweep.py` 求值顺序约 150 形状×5 平面、`probe2-5.py` 定点复现）**：`siluc1` 对电池
@@ -1758,6 +1771,23 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **`None` 字面量作动态操作数 + 非整数下标键（2026-12-09，夜间第 5 轮
+  `wave5-none-literal`；优先级 A 根治，36 语料 `.ll` 用户函数逐字节不变）**：
+  ①`None + 1`/`1 + None`/其余二元与 `**`/`-None`/`1 in None`/`for x in None`/`None[0]`
+  （读/写/`+=`）原先段错误，`None < 1` 原先静默答 False——现在编译期按 CPython 文案拒绝，
+  `pybuild` 与 `siluc1` 文案一致（`_is_none_node` 按 IR 节点判，`None.foo += 1` 的运行期
+  `AttributeError` 不变；`None` 作值处处合法）；②键检查：动态 list/tuple/str 的 str/None/
+  float 键原先 `xs['ab']` 答 30、`xs[None]` 段错误——新增运行时 `pyobj_subscript_key`
+  （int/bool 放行，其余按 CPython 文案 panic；只对键判空，接收者照旧不判），typed str/list
+  的 float 键、str 键 typed dict 的 None 字面量键编译期拒绝（Rust 神谕同 commit 镜像：
+  `d[None] = 2` 原先存进一个零字节键，现 `bail("None cannot be used as str")`）；③按
+  `tests/test_asan_open_reports.py` 自身约定删 `add_none`/`iterate_none` 两条钉（降为普通
+  测试，`subscript_none` 仍钉着）。前缀 `const_prefix.ll` 509,519 → 511,513 B；新增
+  `tests/test_wave5_none_literal.py` + `tests/test_wave5_subscript_key.py`（293 项，含双平面
+  真 ASan）；`docs/python_differences.md` 同步。电池 445×6 零发现、`parity` 35。
+  **仍开着**：运行期才出现的 None（用户裁决项）；`list(None)`/`sum(None)`、`[x for x in None]`、
+  `a, b = None`、`xs.insert(None, 9)` 仍崩；`xs.pop(None)` 静默弹末元素；`xs[None:2]` 报
+  TypeError（CPython 当开区间端点）；`dict(1)` 答 `{}`。
 - [x] **wasm 后端种类规则与 `for` 循环目标修复（2026-12-09，夜间第 5 轮
   `wave5-wasm-kinds`，`tools/wasm_gates.sh` 8/8 全绿）**：①全部 `for` 臂对未注解
   局部量按元素种类重定型（修 `list[int]` / int 键 dict 循环打印残留 `[]`），可能

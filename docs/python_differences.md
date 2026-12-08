@@ -174,8 +174,9 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
   `TypeError: None cannot be used as str`。
 - **None 上的属性读写**：`x.attr` / `x.attr = v` →
   `AttributeError: 'NoneType' object has no attribute 'attr'`（2026-12-06
-  起）。None 上的方法调用、`len(None)`、`None + 1` 仍会崩溃，`None < 1`
-  静默答 False——待空指针入口检查。
+  起）。None 上的方法调用、`len(None)`、`None + 1`、`None < 1`、`1 in None`、
+  `for x in None`、`None[0]` 都是编译期错误，文案同 CPython（2026-12-09 起）；
+  运行期才出现的 None 作操作数仍会崩溃——待空指针入口检查。
 - **带返回注解的函数每条路径都必须 return**（注解不是 `object` 时）：
   可能落空的函数编译期拒绝（`function 'f' can fall off the end without
   returning ...`，2026-12-06 起）；`while True:` 无 break、通配符之后的

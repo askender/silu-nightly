@@ -10410,6 +10410,47 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             return False
         return True
 
+    def _is_none_node(self, node: Any) -> bool:
+        """True iff the IR node is the None literal (`const None`).
+        Checking the IR node (rather than an LLVM null constant) keeps
+        dead null placeholders such as `_emit_dyn_attr_read` from
+        masquerading as a literal None operand."""
+        return (
+            node is not None
+            and isinstance(node, (list, tuple))
+            and len(node) >= 2
+            and node[0] == "const"
+            and node[1] is None
+        )
+
+    def _refuse_none_node(self, node: Any, message: str) -> None:
+        if self._is_none_node(node):
+            raise TypeError(message)
+
+    def _refuse_float_key(self, obj_tv: Tuple[str, Any], key_tv: Tuple[str, Any]) -> None:
+        """A float is never an index: CPython raises for xs[1.0] even
+        where the value is whole. The int coercion of a typed str / list
+        subscript took a whole float silently (s[1.0] answered 'b', the
+        typed list its second element). A typed dict keeps float keys; a
+        dynamic receiver is checked by pyobj_subscript_key at run time."""
+        if key_tv[0] != F64:
+            return
+        if obj_tv[0] == RAWSTR:
+            raise TypeError("string indices must be integers, not 'float'")
+        if obj_tv[0] in RAWLIST_KINDS:
+            raise TypeError(
+                "list indices must be integers or slices, not float"
+            )
+
+    def _refuse_none_str_key(self, kind: Any, key_node: Any) -> None:
+        """The None literal for a str-keyed typed dict: a str key is a
+        str slot, so the None-cannot-be-used-as-str rule applies at
+        compile time (the rawdict str-key path trapped on the null)."""
+        if kind not in RAWDICT_STR_KINDS:
+            return
+        if self._is_none_node(key_node):
+            raise TypeError("None cannot be used as str")
+
     def _typed_contains(self, op: str, item_node: Any, container_node: Any):
         """item in container: native scans for raw containers, boxed
         pyobj_contains for everything else. Result is always i1.
@@ -10437,6 +10478,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         else:
             item_tv = self._convert_node(item_node)
         container_tv = self._convert_node(container_node)
+        # the item is evaluated first, as in CPython - then `in` on the
+        # None literal is a TypeError (pyobj_contains read the null box)
+        self._refuse_none_node(
+            container_node, "argument of type 'NoneType' is not iterable"
+        )
         if view is not None and container_tv[0] not in RAWDICT_STR_KINDS:
             raise NotImplementedError(
                 "slice key on kind '" + str(container_tv[0]) + "'"
@@ -13736,12 +13782,18 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 if is_bare_name and not self._node_contains_call(node[4]):
                     current = self._emit_field_read(node[1], node[2])
                     rhs = self._convert_node(node[4])
+                    self._refuse_none_binop(
+                        op_str + "=", current, rhs, None, node[4]
+                    )
                     result = self._typed_binop(op_str, current, rhs)
                     self._emit_field_write(node[1], node[2], result)
                 else:
                     inst_tv = self._convert_node(node[1])
                     current = self._emit_field_read_tv(cls, inst_tv, node[2])
                     rhs = self._convert_node(node[4])
+                    self._refuse_none_binop(
+                        op_str + "=", current, rhs, None, node[4]
+                    )
                     result = self._typed_binop(op_str, current, rhs)
                     self._emit_field_write_tv(cls, inst_tv, node[2], result)
             else:
@@ -13784,6 +13836,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     )
                 return (F64, ir.const_(ir.DoubleType(), folded))
             operand = self._convert_node(node[1])
+            # -None: CPython's TypeError (the boxed unary minus read the
+            # null operand's tag word, SIGTRAP)
+            self._refuse_none_node(
+                node[1], "bad operand type for unary -: 'NoneType'"
+            )
             if operand[0] == OBJ:
                 boxed = self._box(operand)
                 return (OBJ, self._create_unary_minus(boxed))
@@ -13812,9 +13869,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             return (I64, self._overflow_checked(pair, "sub"))
 
         if op == "**" and len(node) >= 3:
-            return self._typed_pow(
-                self._convert_node(node[1]), self._convert_node(node[2])
-            )
+            left = self._convert_node(node[1])
+            right = self._convert_node(node[2])
+            self._refuse_none_binop("**", left, right, node[1], node[2])
+            return self._typed_pow(left, right)
 
         if (
             op in ("+", "-", "*", "/", "//", "%", "|", "&", "^", "<<", ">>")
@@ -13853,6 +13911,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                             self._owned_fresh_add(
                                 self._owned_str_fresh, right[1].name
                             )
+            self._refuse_none_binop(op, left, right, node[1], node[2])
             return self._typed_binop(op, left, right)
 
         if op in ("==", "!=", "<", "<=", ">", ">="):
@@ -15345,12 +15404,16 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 slot = self._cursor_slot(target_node[1][1])
                 current = (I64, self.current_builder.load(slot))
                 right_tv = self._convert_node(rhs_node)
+                self._refuse_none_binop(
+                    bin_op + "=", current, right_tv, None, rhs_node
+                )
                 result = self._typed_binop(bin_op, current, right_tv)
                 coerced = self._coerce(result, I64)
                 self.current_builder.store(coerced[1], slot)
                 return coerced
             obj_tv = self._convert_node(target_node[1])
             key_tv = self._convert_node(target_node[2])
+            self._refuse_float_key(obj_tv, key_tv)
             if obj_tv[0] == RAWLIST_S:
                 # l[i] <op>= v on str elements: copy-out, combine,
                 # set (which drops the old slot and copies in)
@@ -15362,6 +15425,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     ),
                 )
                 right_tv = self._convert_node(rhs_node)
+                self._refuse_none_binop(
+                    bin_op + "=", current, right_tv, None, rhs_node
+                )
                 result = self._typed_binop("+", current, right_tv) if bin_op == "+" else None
                 if result is None:
                     # unsupported op on strings: fallback via boxed
@@ -15394,6 +15460,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                         self.current_builder.bitcast(current[1], ir.DoubleType()),
                     )
                 right_tv = self._convert_node(rhs_node)
+                self._refuse_none_binop(
+                    bin_op + "=", current, right_tv, None, rhs_node
+                )
                 result = self._typed_binop(bin_op, current, right_tv)
                 coerced = self._coerce(result, elem_kind)
                 stored = coerced[1]
@@ -15405,6 +15474,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 return coerced
             if obj_tv[0] in RAWDICT_KINDS:
                 # d[k] <op>= v: lookup, combine, store back
+                self._refuse_none_str_key(obj_tv[0], target_node[2])
                 value_kind = RAWDICT_KINDS[obj_tv[0]]
                 current_bits = self._rawdict_key_call_tv(
                     obj_tv[0], obj_tv[1], key_tv,
@@ -15432,6 +15502,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 else:
                     current_tv = (value_kind, current_bits)
                 right_tv = self._convert_node(rhs_node)
+                self._refuse_none_binop(
+                    bin_op + "=", current_tv, right_tv, None, rhs_node
+                )
                 result = self._typed_binop(bin_op, current_tv, right_tv)
                 coerced = self._coerce(result, value_kind)
                 stored_bits = coerced[1]
@@ -15451,12 +15524,18 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     (stored_bits,),
                 )
                 return coerced
+            self._refuse_none_node(
+                target_node[1], "'NoneType' object is not subscriptable"
+            )
             obj = self._box(obj_tv)
             key = self._box(key_tv)
             current_obj = self.current_builder.call(
                 self.pyobj_subscript, [obj, key]
             )
             right_tv = self._convert_node(rhs_node)
+            self._refuse_none_binop(
+                bin_op + "=", (OBJ, current_obj), right_tv, None, rhs_node
+            )
             result = self._typed_binop(
                 bin_op, (OBJ, current_obj), right_tv
             )
@@ -15511,6 +15590,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 return (RAWSTR, grown)
             if bin_op == "*":
                 current = self._load_var(target_name)
+                self._refuse_none_binop(
+                    "*=", current, right_tv, None, rhs_node
+                )
                 result = self._typed_binop("*", current, right_tv)
                 coerced = (
                     result
@@ -15527,6 +15609,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 "unsupported operand type(s) for " + bin_op + "=: 'str'"
             )
         current = self._load_var(target_name)
+        self._refuse_none_binop(
+            bin_op + "=", current, right_tv, None, rhs_node
+        )
         result = self._typed_binop(bin_op, current, right_tv)
         coerced = self._coerce(result, self.var_kinds[target_name])
         self.current_builder.store(coerced[1], self.variables[target_name])
@@ -15554,6 +15639,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             if obj_tv is None:
                 obj_tv = self._convert_node(node[1])
             if obj_tv[0] in RAWDICT_KINDS:
+                self._refuse_none_str_key(obj_tv[0], node[2])
                 # machine-word lookup; rawdict_get panics KeyError
                 # on a missing key (Python raises, Rust panics).
                 # The key node goes in unevaluated so slice keys
@@ -15615,6 +15701,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     else self._coerce(
                         self._convert_node(step_node), I64
                     )[1]
+                )
+                # bounds first, as in CPython; then the None literal
+                # is not sliceable (pyobj_slice_any read a null box)
+                self._refuse_none_node(
+                    node[1], "'NoneType' object is not subscriptable"
                 )
                 return (
                     OBJ,
@@ -15683,6 +15774,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 key_tv = (I64, ir.const_(ir.IntType(64), 0))
             else:
                 key_tv = self._convert_node(node[2])
+                # the key is evaluated first, as in CPython - then a
+                # float is no index of a typed str / list
+                self._refuse_float_key(obj_tv, key_tv)
             if obj_tv[0] == RAWLIST_S:
                 # element read hands the caller its own copy (slots
                 # are shared; the reading slot owns the copy)
@@ -15821,6 +15915,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                         self._owned_view_parent, view[1].name, obj_tv[1]
                     )
                 return view
+            # receiver, then key, as in CPython - then the None literal
+            # is not subscriptable (pyobj_subscript read the null box)
+            self._refuse_none_node(
+                node[1], "'NoneType' object is not subscriptable"
+            )
             obj = self._box(obj_tv)
             key = self._box(key_tv)
             return (
@@ -15956,6 +16055,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 and node[1][0] == "name"
             ):
                 target_kind = self.var_kinds.get(node[1][1])
+            self._refuse_none_str_key(target_kind, node[2])
             if (
                 target_kind in RAWDICT_KINDS
                 and self._is_counting_idiom(
@@ -15995,6 +16095,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     )
                 else:
                     current_tv = (I64, current_bits)
+                self._refuse_none_binop(
+                    binop, current_tv, right_tv, None, value_node[2]
+                )
                 result = self._typed_binop(binop, current_tv, right_tv)
                 coerced = self._coerce(result, value_kind)
                 store_bits = coerced[1]
@@ -16030,7 +16133,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             if obj_tv[0] == RAWLIST_S:
                 # copy-on-write into the slot (old element freed)
                 value = self._coerce(val_tv, RAWSTR)
-                index = self._coerce(self._convert_node(node[2]), I64)[1]
+                key_tv = self._convert_node(node[2])
+                self._refuse_float_key(obj_tv, key_tv)
+                index = self._coerce(key_tv, I64)[1]
                 self.current_builder.call(
                     self.rawlist_str_set,
                     [obj_tv[1], index, value[1]],
@@ -16044,7 +16149,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     value = self._convert_node_to_kind(
                         node[3], val_tv, elem_kind
                     )
-                index = self._coerce(self._convert_node(node[2]), I64)[1]
+                key_tv = self._convert_node(node[2])
+                self._refuse_float_key(obj_tv, key_tv)
+                index = self._coerce(key_tv, I64)[1]
                 items_i64, index_eff = self._inline_list_slot(
                     obj_tv[1], index, "set",
                     "IndexError: list assignment index out of range",
@@ -16065,6 +16172,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 return (OBJ, null_obj)
             if obj_tv[0] in RAWDICT_KINDS:
                 value_kind = RAWDICT_KINDS[obj_tv[0]]
+                self._refuse_none_str_key(obj_tv[0], node[2])
                 if val_built and obj_tv[0] == RAWDICT_SJ:
                     value = val_tv
                 else:
@@ -16088,6 +16196,12 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 return (OBJ, null_obj)
             obj = self._box(obj_tv)
             key = self._box(self._convert_node(node[2]))
+            # value, receiver, key - CPython's right-to-left order - then
+            # the None literal takes no item assignment
+            # (pyobj_subscript_set read the null box)
+            self._refuse_none_node(
+                node[1], "'NoneType' object does not support item assignment"
+            )
             value = self._box(val_tv)
             self.current_builder.call(self.pyobj_subscript_set, [obj, key, value])
         return (OBJ, null_obj)
@@ -17426,6 +17540,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 target_node, iter_attr[1], mode, body_stmts
             )
         iter_tv = self._convert_node(iter_node)
+        # `for x in None`: CPython's TypeError. The generic path boxed
+        # the null and pyobj_iter_keys read its tag word (SIGSEGV)
+        self._refuse_none_node(
+            iter_node, "'NoneType' object is not iterable"
+        )
         if iter_tv[0] in RAWDICT_KINDS:
             # `for k in d` on a raw dict iterates the keys
             return self._convert_rawdict_for_loop(

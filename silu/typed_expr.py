@@ -28,6 +28,48 @@ class TypedExprMixin:
     def _promote_pair(self, left: Tuple[str, Any], right: Tuple[str, Any], target: str) -> Tuple:
         return self._coerce(left, target), self._coerce(right, target)
 
+    def _operand_type_name(self, tv: Tuple[str, Any], node: Any) -> str:
+        """CPython's name for the type of an operand in a compile-time
+        TypeError: 'NoneType' for a const-None node, the scalar and
+        container names for static kinds, 'object' for a dynamic value."""
+        if self._is_none_node(node):
+            return "NoneType"
+        if tv[0] in _SCALAR_NAMES:
+            return _SCALAR_NAMES[tv[0]]
+        if tv[0] == RAWSTR or tv[0] == RAWCHAR_VIEW:
+            return "str"
+        if tv[0] in RAWLIST_KINDS:
+            return "list"
+        if tv[0] in RAWDICT_KINDS:
+            return "dict"
+        return "object"
+
+    def _refuse_none_binop(
+        self,
+        op: str,
+        left: Tuple[str, Any],
+        right: Tuple[str, Any],
+        left_node: Any,
+        right_node: Any,
+    ) -> None:
+        """A const-None literal operand to a binary/pow/augmented op is
+        always a TypeError; the boxed runtime read the null box's tag
+        word (SIGSEGV/SIGTRAP). Tested on the IR node so a dead null
+        placeholder from _emit_dyn_attr_read never masquerades as None."""
+        l_none = self._is_none_node(left_node)
+        r_none = self._is_none_node(right_node)
+        if not l_none and not r_none:
+            return
+        if op == "**":
+            what = "** or pow()"
+        else:
+            what = op
+        raise TypeError(
+            "unsupported operand type(s) for " + what + ": '"
+            + self._operand_type_name(left, left_node) + "' and '"
+            + self._operand_type_name(right, right_node) + "'"
+        )
+
     def _typed_binop(self, op: str, left: Tuple[str, Any], right: Tuple[str, Any]) -> Tuple:
         # RAWCHAR_VIEW operands join the concat dispatch: a char view
         # coerces to its one-char RAWSTR via _rawstr_operand - falling
@@ -651,6 +693,14 @@ class TypedExprMixin:
         )
 
     def _typed_compare(self, op: str, left: Tuple[str, Any], right: Tuple[str, Any], left_node: Any, right_node: Any):
+        if op in ("<", "<=", ">", ">=") and (
+            self._is_none_node(left_node) or self._is_none_node(right_node)
+        ):
+            raise TypeError(
+                "'" + op + "' not supported between instances of '"
+                + self._operand_type_name(left, left_node) + "' and '"
+                + self._operand_type_name(right, right_node) + "'"
+            )
         if left[0] == RAWCHAR_VIEW or right[0] == RAWCHAR_VIEW:
             # view <op> view / const / rawstr: wrap each side in a
             # stack header (borrowed, no allocation) and memcmp.

@@ -6321,6 +6321,26 @@ sa_error:
 }
 
 @"str.TypeError_3a_20object_20is_20not_20sliceable" = constant [35 x i8] c"TypeError: object is not sliceable\00"
+define void @"pyobj_subscript_key"({i32, i8*}* %".1", i8* %".2")
+{
+entry:
+  %".4" = icmp ne {i32, i8*}* %".1", null
+  br i1 %".4", label %"sk_have", label %"sk_bad"
+sk_have:
+  %".6" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 0
+  %".7" = load i32, i32* %".6"
+  %".8" = icmp eq i32 %".7", 0
+  %".9" = icmp eq i32 %".7", 3
+  %".10" = or i1 %".8", %".9"
+  br i1 %".10", label %"sk_ok", label %"sk_bad"
+sk_bad:
+  %".12" = getelementptr [1 x i8], [1 x i8]* @"str.", i32 0, i32 0
+  call void @"pyobj_panic_fmt"({i32, i8*}* %".1", i8* %".2", i8* %".12")
+  unreachable
+sk_ok:
+  ret void
+}
+
 define {i32, i8*}* @"pyobj_subscript"({i32, i8*}* %".1", {i32, i8*}* %".2")
 {
 entry:
@@ -6331,50 +6351,60 @@ entry:
   %".8" = or i1 %".6", %".7"
   br i1 %".8", label %"sub_list", label %"sub_str_check"
 sub_list:
-  %".14" = call {i32, i8*}* @"list_get"({i32, i8*}* %".1", {i32, i8*}* %".2")
-  ret {i32, i8*}* %".14"
+  %".16" = icmp eq i32 %".5", 9
+  %".17" = getelementptr [60 x i8], [60 x i8]* @"str.TypeError_3a_20tuple_20indices_20must_20be_20integers_20or_20slices_2c_20not_20_25s", i32 0, i32 0
+  %".18" = getelementptr [59 x i8], [59 x i8]* @"str.TypeError_3a_20list_20indices_20must_20be_20integers_20or_20slices_2c_20not_20_25s", i32 0, i32 0
+  %".19" = select  i1 %".16", i8* %".17", i8* %".18"
+  call void @"pyobj_subscript_key"({i32, i8*}* %".2", i8* %".19")
+  %".21" = call {i32, i8*}* @"list_get"({i32, i8*}* %".1", {i32, i8*}* %".2")
+  ret {i32, i8*}* %".21"
 sub_str_check:
   %".10" = icmp eq i32 %".5", 2
   br i1 %".10", label %"sub_str_do", label %"sub_dict_check"
 sub_str_do:
-  %".12" = call {i32, i8*}* @"pyobj_str_char_at"({i32, i8*}* %".1", {i32, i8*}* %".2")
-  ret {i32, i8*}* %".12"
+  %".12" = getelementptr [53 x i8], [53 x i8]* @"str.TypeError_3a_20string_20indices_20must_20be_20integers_2c_20not_20_27_25s_27", i32 0, i32 0
+  call void @"pyobj_subscript_key"({i32, i8*}* %".2", i8* %".12")
+  %".14" = call {i32, i8*}* @"pyobj_str_char_at"({i32, i8*}* %".1", {i32, i8*}* %".2")
+  ret {i32, i8*}* %".14"
 sub_dict_check:
-  %".16" = icmp eq i32 %".5", 5
-  br i1 %".16", label %"sub_dict_do", label %"sub_error"
+  %".23" = icmp eq i32 %".5", 5
+  br i1 %".23", label %"sub_dict_do", label %"sub_error"
 sub_dict_do:
   %"sub_slot" = alloca i64
-  %".18" = call i64 @"dict_find_probe"({i32, i8*}* %".1", {i32, i8*}* %".2", i64* %"sub_slot")
-  %".19" = icmp sge i64 %".18", 0
-  br i1 %".19", label %"sub_dict_hit", label %"sub_key_error"
+  %".25" = call i64 @"dict_find_probe"({i32, i8*}* %".1", {i32, i8*}* %".2", i64* %"sub_slot")
+  %".26" = icmp sge i64 %".25", 0
+  br i1 %".26", label %"sub_dict_hit", label %"sub_key_error"
 sub_error:
-  %".41" = getelementptr [39 x i8], [39 x i8]* @"str.TypeError_3a_20object_20is_20not_20subscriptable", i32 0, i32 0
-  call void @"silu_panic"(i8* %".41")
+  %".48" = getelementptr [39 x i8], [39 x i8]* @"str.TypeError_3a_20object_20is_20not_20subscriptable", i32 0, i32 0
+  call void @"silu_panic"(i8* %".48")
   unreachable
 sub_dict_hit:
-  %".21" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 1
-  %".22" = load i8*, i8** %".21"
-  %".23" = bitcast i8* %".22" to {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}*
-  %".24" = getelementptr {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}, {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}* %".23", i32 0, i32 0
-  %".25" = load i64, i64* %".24"
-  %".26" = getelementptr {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}, {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}* %".23", i32 0, i32 1
-  %".27" = load i64, i64* %".26"
-  %".28" = getelementptr {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}, {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}* %".23", i32 0, i32 2
-  %".29" = load i64, i64* %".28"
-  %".30" = getelementptr {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}, {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}* %".23", i32 0, i32 3
-  %".31" = load i64*, i64** %".30"
-  %".32" = getelementptr {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}, {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}* %".23", i32 0, i32 4
-  %".33" = load [0 x {{i32, i8*}*, {i32, i8*}*}]*, [0 x {{i32, i8*}*, {i32, i8*}*}]** %".32"
-  %".34" = getelementptr [0 x {{i32, i8*}*, {i32, i8*}*}], [0 x {{i32, i8*}*, {i32, i8*}*}]* %".33", i32 0, i64 %".18"
-  %".35" = getelementptr {{i32, i8*}*, {i32, i8*}*}, {{i32, i8*}*, {i32, i8*}*}* %".34", i32 0, i32 1
-  %".36" = load {i32, i8*}*, {i32, i8*}** %".35"
-  ret {i32, i8*}* %".36"
+  %".28" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 1
+  %".29" = load i8*, i8** %".28"
+  %".30" = bitcast i8* %".29" to {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}*
+  %".31" = getelementptr {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}, {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}* %".30", i32 0, i32 0
+  %".32" = load i64, i64* %".31"
+  %".33" = getelementptr {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}, {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}* %".30", i32 0, i32 1
+  %".34" = load i64, i64* %".33"
+  %".35" = getelementptr {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}, {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}* %".30", i32 0, i32 2
+  %".36" = load i64, i64* %".35"
+  %".37" = getelementptr {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}, {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}* %".30", i32 0, i32 3
+  %".38" = load i64*, i64** %".37"
+  %".39" = getelementptr {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}, {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}* %".30", i32 0, i32 4
+  %".40" = load [0 x {{i32, i8*}*, {i32, i8*}*}]*, [0 x {{i32, i8*}*, {i32, i8*}*}]** %".39"
+  %".41" = getelementptr [0 x {{i32, i8*}*, {i32, i8*}*}], [0 x {{i32, i8*}*, {i32, i8*}*}]* %".40", i32 0, i64 %".25"
+  %".42" = getelementptr {{i32, i8*}*, {i32, i8*}*}, {{i32, i8*}*, {i32, i8*}*}* %".41", i32 0, i32 1
+  %".43" = load {i32, i8*}*, {i32, i8*}** %".42"
+  ret {i32, i8*}* %".43"
 sub_key_error:
-  %".38" = getelementptr [24 x i8], [24 x i8]* @"str.KeyError_3a_20key_20not_20found", i32 0, i32 0
-  call void @"silu_panic"(i8* %".38")
+  %".45" = getelementptr [24 x i8], [24 x i8]* @"str.KeyError_3a_20key_20not_20found", i32 0, i32 0
+  call void @"silu_panic"(i8* %".45")
   unreachable
 }
 
+@"str.TypeError_3a_20string_20indices_20must_20be_20integers_2c_20not_20_27_25s_27" = constant [53 x i8] c"TypeError: string indices must be integers, not '%s'\00"
+@"str.TypeError_3a_20tuple_20indices_20must_20be_20integers_20or_20slices_2c_20not_20_25s" = constant [60 x i8] c"TypeError: tuple indices must be integers or slices, not %s\00"
+@"str.TypeError_3a_20list_20indices_20must_20be_20integers_20or_20slices_2c_20not_20_25s" = constant [59 x i8] c"TypeError: list indices must be integers or slices, not %s\00"
 @"str.TypeError_3a_20object_20is_20not_20subscriptable" = constant [39 x i8] c"TypeError: object is not subscriptable\00"
 define void @"pyobj_subscript_set"({i32, i8*}* %".1", {i32, i8*}* %".2", {i32, i8*}* %".3")
 {
@@ -6384,17 +6414,19 @@ entry:
   %".7" = icmp eq i32 %".6", 4
   br i1 %".7", label %"sub_list", label %"sub_dict_check"
 sub_list:
+  %".9" = getelementptr [59 x i8], [59 x i8]* @"str.TypeError_3a_20list_20indices_20must_20be_20integers_20or_20slices_2c_20not_20_25s", i32 0, i32 0
+  call void @"pyobj_subscript_key"({i32, i8*}* %".2", i8* %".9")
   call void @"list_set"({i32, i8*}* %".1", {i32, i8*}* %".2", {i32, i8*}* %".3")
   ret void
 sub_dict_check:
-  %".11" = icmp eq i32 %".6", 5
-  br i1 %".11", label %"sub_dict_do", label %"sub_error"
+  %".13" = icmp eq i32 %".6", 5
+  br i1 %".13", label %"sub_dict_do", label %"sub_error"
 sub_dict_do:
   call void @"dict_set"({i32, i8*}* %".1", {i32, i8*}* %".2", {i32, i8*}* %".3")
   ret void
 sub_error:
-  %".15" = getelementptr [51 x i8], [51 x i8]* @"str.TypeError_3a_20object_20does_20not_20support_20item_20assignment", i32 0, i32 0
-  call void @"silu_panic"(i8* %".15")
+  %".17" = getelementptr [51 x i8], [51 x i8]* @"str.TypeError_3a_20object_20does_20not_20support_20item_20assignment", i32 0, i32 0
+  call void @"silu_panic"(i8* %".17")
   unreachable
 }
 

@@ -4237,6 +4237,12 @@ fn conv_subscript_assign(b: &mut FnB, st: &Val) {
             // alias rule (dict_store_value_bits)
             let fs = F_SLOTS.with(|f| f.borrow().clone());
             let vv = eval_mod(b, &st.get(3), &fs);
+            // the None literal is never a str key (the Python twin's
+            // _refuse_none_str_key): it rode through to_raw as a null
+            // i8* and rawdict_str_set stored a key of no bytes
+            if st.get(2).head() == "const" && matches!(st.get(2).get(1), Val::Null) {
+                bail("None cannot be used as str");
+            }
             let l = b.nx();
             b.line(format!("  %\"{}\" = load i8*, i8** {}", l, dct_slot(&obj)));
             let vbits = dict_store_value_bits(b, &st.get(3), vv, &dct_val_ty(&obj));

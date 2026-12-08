@@ -5,6 +5,33 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Refused two families of invalid programs at compile time with CPython's
+message, in `silu/typed_codegen.py` / `silu/typed_expr.py` (36 corpus `.ll`
+files byte-identical):
+- The None LITERAL as a dynamic operand: `None + 1`, `1 + None`, the other
+  binary operators and `**`, `-None`, `1 in None`, `for x in None`,
+  `None[0]`, `None[0] = 1`, `None[0] += 1` (all SIGSEGV/SIGTRAP before) and
+  `None < 1` (silently False before). The check is on the IR node
+  (`_is_none_node`), so run-time attribute errors on None are unchanged.
+  None as a value is legal everywhere. A None that is only a run-time
+  value is unchanged (still the reserved null-pointer entry-check item).
+- A float key on a typed str/list subscript (read, write, aug: `s[1.0]`
+  answered 'b', `xs[1.0] += 5` answered [10, 25, 30]) and the None literal
+  as a key of a str-keyed typed dict — mirrored in the Rust oracle
+  (`d[None] = 2` on a `dict[str, int]` stored a key of no bytes).
+Added a run-time key check, `pyobj_subscript_key` (`silu/pyobj_runtime.py`):
+a non-int/non-bool key on a dynamic list, tuple or str now panics
+`TypeError: ... indices must be integers ... not <type>` where it silently
+indexed (`xs['ab']` answered 30) or crashed (`xs[None]`). The dict branch
+is untouched. Runtime functions changed: `pyobj_subscript`,
+`pyobj_subscript_set` modified, `pyobj_subscript_key` added; the prefix
+snapshot grew 509,519 -> 511,513 B (tagged unchanged, 8,881 B).
+Tests: `tests/test_wave5_none_literal.py`,
+`tests/test_wave5_subscript_key.py` (293 tests, both typed planes, real
+ASan on the key check); the `add_none` / `iterate_none` pins in
+`tests/test_asan_open_reports.py` are ordinary tests now.
+`docs/python_differences.md` describes the compile-time refusals.
+
 Fixed `for`-loop target kind tracking, container element kind enforcement,
 numeric slot boundaries, and LIVE kind-tracking holes in the WASM backend
 (`selfhost/wasm_backend.si`):

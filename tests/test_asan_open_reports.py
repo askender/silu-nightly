@@ -9,19 +9,34 @@ to two lines or fewer.
 
 None of the root causes is a runtime emitter, so none was fixed here:
 
-- five programs share one cause: `None` is a NULL `pyobj*`, and the
-  boxed runtime reads the tag word of its receiver or argument before
-  it checks for one (`SEGV on unknown address 0x0`, first frame in the
-  table). The fix is an entry check on every pointer-taking runtime
-  function with a loud TypeError - the "null pointer entry check" item
-  of reference/STATUS.md, a user decision that touches four
-  implementations. `x: str = None` is the same family one layer up: the
-  converter stores None into a typed str slot.
+- `None` is a NULL `pyobj*`, and the boxed runtime reads the tag word
+  of its receiver or argument before it checks for one (`SEGV on
+  unknown address 0x0`, first frame in the table). The fix is an entry
+  check on every pointer-taking runtime function with a loud TypeError
+  - the "null pointer entry check" item of reference/STATUS.md, a user
+  decision that touches four implementations. `x: str = None` is the
+  same family one layer up: the converter stores None into a typed str
+  slot.
 
-Two programs that used to be listed here are gone: `d.update()` is a
-valid no-op in CPython (the argument-count gate of silu/typed_call.py
-no longer pads it with a null the runtime read), and a method on the
-None literal is refused at compile time.
+ONE report is still open and pinned: `subscript_none` (`o: object =
+None; print(o[0])`) - a None that is only a RUN-TIME value.
+
+Four programs that used to be pinned here are ordinary tests now:
+
+- `d.update()` is a valid no-op in CPython (the argument-count gate of
+  silu/typed_call.py no longer pads it with a null the runtime read);
+- a method on the None literal is refused at compile time;
+- `add_none` (`print(None + 1)`) and `iterate_none` (`for c in None`)
+  are refused at compile time since 2026-12-09: the None LITERAL as a
+  dynamic operand (a binary operand, an iterable, the container of an
+  `in`, a subscripted object, an ordering comparison) is a TypeError in
+  CPython's words, in the converter's `_refuse_none_node` /
+  `_refuse_none_binop` (tests/test_wave5_none_literal.py). Their pins
+  were dropped the documented way - last column None - so the gate
+  keeps asserting that these two stay refusals. No entry check was
+  added to any runtime function: a None that only appears at run time
+  (`o: object = None`, a parameter, a container element) still fails
+  the old way, by design, until the user decides that item.
 
 The contract is the one the language promises for an invalid program:
 a loud, explained, non-zero exit - never a report, never a signal. A
@@ -65,12 +80,12 @@ OPEN = [
      "print(None + 1)\n",
      "pyobj_add + 28 (tag word of a null operand)",
      "TypeError: unsupported operand type(s) for +: 'NoneType' and 'int'",
-     NONE_FAMILY),
+     None),
     ("iterate_none",
      "for c in None:\n    print(c)\n",
      "pyobj_iter_keys + 32 (tag word of a null iterable)",
      "TypeError: 'NoneType' object is not iterable",
-     NONE_FAMILY),
+     None),
     ("method_on_none",
      "print(None.upper())\n",
      "main + 28 (the receiver's tag word, inlined)",

@@ -882,6 +882,11 @@ REFUSE_CASES = [
         xs: list[int] = [1, 2, 3]
         print(xs.pop(0))
     """),
+    ("extra_none_key_str_dict_store", "None cannot be used as str", """\
+        d: dict[str, int] = {"a": 1}
+        d[None] = 2
+        print(len(d))
+    """),
 ]
 
 
