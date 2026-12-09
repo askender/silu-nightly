@@ -4,12 +4,12 @@
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
 > **换客户端第一站 = §四 顶部（2026-12-10，夜间第 7 轮已收口、第 8 轮进行中）**：
-> 已全部推 `nightly main`（38 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
-> `ll` 36/36×2、前缀快照 `const_prefix.ll` 551,968 B / `tagged_prefix.ll` 8,881 B、探针电池
+> 已全部推 `nightly main`（39 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> `ll` 36/36×2、前缀快照 `const_prefix.ll` 550,730 B / `tagged_prefix.ll` 8,881 B、探针电池
 > 445×6=2,670 格零发现，35 `parity` / 7 `panicmsg` 基线。GitHub CI：`d39b995`、`9832a35`、
 > `5b633ce` 绿（最后一个在单 runner 上跑了 64 分钟）；其间与 `05fd45d` 的红见下面"CI 更正"；
 > `b7467d3` 起 fast 层分两片并行，`a5cd43c`、`ee95000`（33 + 25 分钟）、`6d8d964`（36 + 24）、
-> `6afcadb`（36 + 36）两片都绿（单 runner 时 64 分钟）；更新的结论以
+> `6afcadb`（36 + 36）、`4068280`（31 + 29）两片都绿（单 runner 时 64 分钟）；更新的结论以
 > `gh run list -R askender/silu-nightly --limit 3` 为准）：
 > - 第 1–4 波（18 笔，`4af99fe..7aab417`）已全部推 `nightly main` 且 CI 绿。
 > - 第 5 波已落地（6 笔，`483100a..e788398`）：①`wave5-typed-slots`（`483100a`）；
@@ -82,8 +82,10 @@
 >   wasm：动态 ABI 函数里对 typed 列表 `pop`/`insert` 陷阱、`x: object` 的 `**` 陷阱、`xl[0] + 1`
 >   （`list[C]`）答 1049。
 > **第 8 轮进行中（2026-12-10 01:20 起派出，各自工作树 `/Users/askender/aix1/silu-wt/wave8-*`，
-> 交付前不落地；`tools/wasm_gates.sh` 固定 /tmp 文件名，同一时刻只能一棵树跑）**：
-> ①**已落地：wasm 后端的程序入口**（`wave8-wasm-main`，§四首条）——原来只有模块级语句执行：
+> 交付前不落地；`tools/wasm_gates.sh` 固定 /tmp 文件名，同一时刻只能一棵树跑。
+> 02:50–07:00 四个编码子代理与主会话被"5 小时用量上限"掐断（半成品当时另存为
+> `/Users/askender/aix1/silu-wt/*_wip.*`），07:02 全部带"收敛"指令恢复）**：
+> ①**已落地：wasm 后端的程序入口**（`wave8-wasm-main`，`4068280`，§四）——原来只有模块级语句执行：
 >   `def main(): print(1); return 0` 在 wasm 上输出为空、rc=0（原生与解释器打印 `1`）。规范程序形状在
 >   wasm 平面**静默答空**（`wasm/examples/` 全是没有 `main` 的脚本式程序，所以门禁没照到）。
 >   入口语义（解释器实测，探针 `/tmp/wave7_alias_rev/wt/w1–w14.si`）：模块级语句按序执行，然后
@@ -113,10 +115,23 @@
 >   探针 `/tmp/wave8_main_repro/shapes/s1–s25.si`。顺带：`def main(n)` 在 pybuild 上是内部异常文本
 >   `list index out of range`；模块变量叫 `main` 而没有 def 时合法程序被拒 `Error building: main`。
 >   落地后 wasm 后端撤掉"main 返回 bool"的拒绝（参照平面届时一致）。
-> ⑥**语法构造族矩阵差分扫描**（`wave8-sweep`，只读，02:10 派出）：记录类 / match / 推导式 / 异常 /
->   f-string / str 方法族 / 数值 / 内建 / 作用域 / 容器 / 元组 / import / 执行序等 17 族，
->   1,500–2,500 个程序，interpret / pybuild / siluc / siluc1 / ir2c 对拍真 CPython，只出经复核的
->   发现清单（`/tmp/wave8_sweep/REPORT.md`），不改仓库文件。
+> ⑥**语法构造族矩阵差分扫描已出报告**（`wave8-sweep`，只读）：17 族 1,740 个程序 + 两轮跟进
+>   530 个，interpret / pybuild / siluc / siluc1 / ir2c 对拍真 CPython，**36 条经单独重跑复核的
+>   发现**（4 个崩溃根因、9 条与 `docs/python_differences.md` 现有文字相反、2 条参考解释器自己的
+>   错答案），复现 `/tmp/wave8_sweep/repro/`、报告 `/tmp/wave8_sweep/REPORT.md`。首个落地见 §四首条
+>   （循环里覆盖 dict 的值）；其余按根因排队，等在飞的四个代理交付后再派（同文件冲突）：
+>   **崩溃**：C1 函数名被赋值重绑定后调用（siluc/siluc1 SIGBUS）、C2 用户函数叫 `sum`（三个 .ll
+>   平面段错误：调用点按内建名分派）、C3 内建 `sum` 重绑定后调用、C4 模块变量叫 `main`（SIGBUS；
+>   已并入 ⑤）；**静默错答案**：S1 `print(list[str])` 不转义、S2 模块级条件函数定义"最后一个 def
+>   胜出"、S3 记录类 list/dict 字段读写都是拷贝、S5/S6 内建名重绑定/用户函数与内建同名、S8 None
+>   键打印不出、S9 `(1, 2).append(3)` 生效、S10 `find` 空针越界、S11 `"".isalpha()` 为真、S12 bytes
+>   字面量当 str、S13 int 键与 float 键不等价、S14 先用后定义被接受、S15 `chr(0xD800)`、S16 set
+>   并交差；**坏码**：B1 模块级 `raise` 之后还有语句（非法 IR）、ir2c 的 B2 类名撞 C 标识符、B3
+>   同名函数定义两次；**ir2c**：I1 非 BMP 码点、I2 整数溢出回绕、I3 `chr`/`ord` 不校验、I4 列表
+>   装箱是拷贝、I5 `r = xs.append(2)` 丢调用、I6 `abs(-0.0)`、I7 dict 循环无看门狗、I8
+>   `SystemExit(str)` 退出码是垃圾值；**参考平面**：R1 解释器星号序列模式永不匹配、R2 被导入
+>   模块的 `__name__` 是 `__main__`；**待用户裁决**：`main()` 入口约定没有任何用户文档（显式
+>   `main()` 跑两遍、返回值即退出码）。
 > **操作数矩阵已基本清空**（主树 `8d037c5`：动态 2,360 / typed 2,783 程序，`/tmp/wave7_repro/
 > kind_matrix2.py`、`typed_matrix.py`，`KM_PLANES=interp,pybuild`）：除 None 操作数外的剩余项
 > 全部归入上面的 ④ 与"其余线索"。
@@ -1872,8 +1887,29 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **循环里覆盖 dict 的值：某些大小下 panic——已落地（2026-12-10，夜间第 8 轮；只动
+  `silu/pyobj_runtime.py` 的 `dict_set`，前缀 551,968 → 550,730 B，语料用户代码字节不变）**：
+  `d = {"a": 1, "b": 2}` + `for k in d: d[k] = d[k] * 10` 在 pybuild / siluc1 上
+  `RuntimeError: dictionary modified during iteration`（3 项却正常）；CPython、解释器、ir2c 都对。
+  构造族扫描（文件头 ⑥ 的 S7）抽测 22 个大小里 2、5、10 项触发——正是哈希表"刚扩容完"的大小。
+  **根因**：`dict_set` 的负载检查 `(used+1)*3 > cap*2` 写在探测**之前**，表停在阈值上时任何一次
+  赋值（哪怕只是覆盖已有键、甚至写的是另一个已有键）都调用 `dict_rehash`，它重新分配 entries
+  数组并压紧，循环看门狗 `pyobj_dict_watch` 如实报告 entries 指针变了。**修法**：检查挪到探测
+  未命中之后——只有真正插入新键才判断是否扩表（扩表仍在放置新键之前，表永远不会被填满），
+  覆盖不碰表结构；大小看门狗不变。证据：`/tmp/wave8_s7/` 五个探针六个平面全对；135 个程序对拍
+  真 CPython（1–120 项全扫 + 删除后覆盖 + 循环后插入 + update/setdefault）在 pybuild 上只剩
+  两处既定的 panic 输出位置差异（插入/删除改变大小的循环：两个平面都抛同类同文案的
+  RuntimeError）和一处既有缺口（`d |= {...}` 不支持）。新钉 `tests/test_wave8_dict_overwrite.py`
+  （111 项：两个转换器平面 × 尺寸 1–24 与后续各次扩容后的首批大小、16 个形状、看门狗两条、
+  `dict_set` 在两个平面的 IR 形状、真 ASan）；同一文件在旧转换器上 52 项红（失败的正是
+  2/5/10/21/42/85/170/341 与阈值上的形状）。
+  **教训**：⑫"每次写入前的扩容检查"这类**无条件**的前置动作，等价于"写操作必然改变结构"——
+  看门狗、迭代器、快照都会把它当成一次结构变更；负载检查属于**插入路径**（typed raw dict 的
+  "覆盖写永不 reindex"早就是这样，动态 dict 漏了）。⑬触发条件与**大小**相关的 bug，扫描时按
+  1..N 全扫而不是抽样——2、5、10 恰好是 `(n+1)*3 > 2*cap` 的解。
+
 - [x] **wasm 后端的程序入口：模块代码之后调用 main()（2026-12-10，夜间第 8 轮 `wave8-wasm-main`；
-  已落地；没有 main 的模块 WAT 逐字节不变）**：
+  已落地 `4068280`；没有 main 的模块 WAT 逐字节不变）**：
   `$silu_main` 过去只跑模块级语句——`def main(): print(1); return 3` 在 wasm 平面什么都不打印、
   退出 0（解释器与 native：打印 `1`、退出 3）。给定 9 个探针（w1/w5/w7/w9/w10/w11/w12/w13/w14）
   的 wasm 列全是"少一段输出 / 退出 0"，根因只有一个：后端把 `emit_toplevel` 的语句装进

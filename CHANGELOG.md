@@ -5,6 +5,26 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Runtime: overwriting the value of an existing key of a dynamic dict no
+longer rehashes the table (`silu/pyobj_runtime.py`, `dict_set`; the
+runtime snapshot 551,968 -> 550,730 B, the corpus `.ll` files
+byte-identical in user code). `for k in d: d[k] = d[k] * 10` died with
+`RuntimeError: dictionary modified during iteration` on both converter
+planes whenever the dict had 2, 5, 10, 21, 42, ... entries - the sizes
+at which a hash table stands right after a growth. The load check
+(`(used + 1) * 3 > cap * 2`) ran before the probe, so at the threshold
+every store called `dict_rehash`, which builds a new entries array, and
+the loop's watchdog reports a moved entries array as it should. The
+check now runs on a miss of the probe alone: an insert still grows the
+table before it places the new key, an overwrite leaves the entries
+where they are, and the size guard is unchanged (a key inserted or
+deleted under a loop over the dict still stops the loop). Found by a
+2,270-program construct sweep against CPython; the reference interpreter
+and the C backend were right all along. New
+`tests/test_wave8_dict_overwrite.py` (111 tests: sizes 1..24 and past
+the following growths on both converter planes, the guarded shapes, the
+IR shape of `dict_set` on both planes, real ASan; 52 of them are red on
+the previous converter).
 Converter & runtime: five silent wrong answers at builtin and method
 argument boundaries (`silu/typed_codegen.py`, `silu/typed_call.py`,
 `silu/pyobj_runtime.py` and the Rust oracle

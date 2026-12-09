@@ -4238,50 +4238,56 @@ class PyobjRuntimeMixin:
 
         )
         entry = self.dict_set.append_basic_block("entry")
-        capacity_check = self.dict_set.append_basic_block("capacity_check")
-        rehash_block = self.dict_set.append_basic_block("do_rehash")
         probe_block = self.dict_set.append_basic_block("probe")
         replace_block = self.dict_set.append_basic_block("replace")
+        load_block = self.dict_set.append_basic_block("load_check")
+        rehash_block = self.dict_set.append_basic_block("do_rehash")
         insert_block = self.dict_set.append_basic_block("insert")
         builder = ir.builder_(entry)
         dict_arg, key_arg, value_arg = self.dict_set.args
         self._require_tag(builder, dict_arg, 1 << 5, "__setitem__")
-        struct_ptr, count, used, mask, itable, entries = self._load_dict_parts(
-            builder, dict_arg, zero32, one32
-        )
         out_slot = builder.alloca(i64, None, 'set_slot')
-        # grow the table BEFORE probing at 2/3 load, not at full: a
-        # table that becomes exactly full after this insert would send
-        # the NEXT read-side probe (dict_get on a missing key never
-        # grows) circling forever without finding an empty slot
-        table_cap = builder.add(mask, one64)
-        load_exceeded = builder.icmp_signed(
-            ">",
-            builder.mul(builder.add(used, one64), ir.const_(i64, 3)),
-            builder.mul(table_cap, ir.const_(i64, 2)),
-        )
-        builder.cbranch(load_exceeded, rehash_block, capacity_check)
-
-        builder.position_at_end(rehash_block)
-        builder.call(self.dict_rehash, [dict_arg])
-        builder.branch(capacity_check)
-
-        builder.position_at_end(capacity_check)
         builder.branch(probe_block)
 
         builder.position_at_end(probe_block)
         _, count, used, mask, itable, entries = self._load_dict_parts(builder, dict_arg, zero32, one32)
         found = builder.call(self.dict_find_probe, [dict_arg, key_arg, out_slot])
         hit = builder.icmp_signed(">=", found, zero64)
-        builder.cbranch(hit, replace_block, insert_block)
+        builder.cbranch(hit, replace_block, load_block)
 
         builder.position_at_end(replace_block)
         entry_ptr = builder.gep(entries, [zero32, found])
         builder.store(value_arg, builder.gep(entry_ptr, [zero32, one32]))
         builder.ret_void()
 
+        # Only an INSERT grows the table, and it grows BEFORE the new
+        # key is placed, at 2/3 load, not at full: a table that became
+        # exactly full after this insert would send the NEXT read-side
+        # probe (dict_get on a missing key never grows) circling forever
+        # without finding an empty slot. The check runs after the probe
+        # on purpose: dict_rehash builds a new entries array, and a loop
+        # over the dict takes a moved array as a modification. With the
+        # check before the probe, a table that stood right at the
+        # threshold (2, 5, 10, ... entries, just after a growth)
+        # rehashed on EVERY store, so `for k in d: d[k] = d[k] * 10`
+        # died with "dictionary modified during iteration" - overwriting
+        # the value of an existing key must leave the entries alone.
+        builder.position_at_end(load_block)
+        table_cap = builder.add(mask, one64)
+        load_exceeded = builder.icmp_signed(
+            ">",
+            builder.mul(builder.add(used, one64), ir.const_(i64, 3)),
+            builder.mul(table_cap, ir.const_(i64, 2)),
+        )
+        builder.cbranch(load_exceeded, rehash_block, insert_block)
+
+        builder.position_at_end(rehash_block)
+        builder.call(self.dict_rehash, [dict_arg])
+        builder.branch(insert_block)
+
         builder.position_at_end(insert_block)
-        _, count, used, mask, itable, entries = self._load_dict_parts(builder, dict_arg, zero32, one32)
+        # the parts again: a rehash moved the table and the entries
+        struct_ptr, count, used, mask, itable, entries = self._load_dict_parts(builder, dict_arg, zero32, one32)
         found = builder.call(self.dict_find_probe, [dict_arg, key_arg, out_slot])
         slot = builder.load(out_slot)
         builder.store(builder.add(used, one64), builder.gep(itable, [slot]))
