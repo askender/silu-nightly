@@ -33,7 +33,15 @@ jobs:
     # runs CPython), 2,369 -> 6,119 tests: 32-36 minutes when a run
     # finishes, and four runs stopped at the 45-minute cap since 483100a
     # (a timeout reads as "cancelled" with no failing test in the log).
+    # 2026-12-10: the suite runs in two shards on two runners at once
+    # (the test files alternate between them) instead of a third raise
+    # of the cap: 5b633ce took 64 of the 75 minutes on one runner
+    # (6,568 tests), and every wave adds a few hundred more.
     timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -44,35 +52,34 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e . pytest ruff==0.11.12
       - name: Lint (ruff, F403/F405 exempted in pyproject)
+        if: matrix.shard == 1
         run: ruff check silu/ tools/
-      - name: Fast tests
+      - name: Fast tests (shard ${{ matrix.shard }} of 2)
         # The ASan slow layer (test_asan_reachers/panics/battery/ir2c)
         # compiles and runs hundreds of sanitizer builds - about four
         # CPU-minutes on the development machine, far more on a 2-vCPU
         # runner. test_runtime_reachability is static, but in this job
         # the three modules it sums up are ignored, so it would have to
         # compile their ~200 cells itself (about 84 s of children CPU
-        # on the development machine). This job was at 26.5 of its 30
-        # minutes before any of them existed (2026-12-05: 2369 passed
-        # in 1595 s). What stays here: test_asan_runtime and
-        # test_asan_open_reports.
-        run: >
-          pytest tests/ -q -x
-          --ignore=tests/test_selfhost_fixed_point.py
-          --ignore=tests/test_pipeline_fixed_point.py
-          --ignore=tests/test_si_converter_native_parity.py
-          --ignore=tests/test_frontend_parity_corpus.py
-          --ignore=tests/test_siluc_driver.py
-          --ignore=tests/test_selfhost_m1.py
-          --ignore=tests/test_selfhost_m2.py
-          --ignore=tests/test_selfhost_m3.py
-          --ignore=tests/test_selfhost_m4.py
-          --ignore=tests/test_asan_compiler.py
-          --ignore=tests/test_asan_reachers.py
-          --ignore=tests/test_asan_panics.py
-          --ignore=tests/test_asan_battery.py
-          --ignore=tests/test_asan_ir2c.py
-          --ignore=tests/test_runtime_reachability.py
+        # on the development machine). What stays here: test_asan_runtime
+        # and test_asan_open_reports.
+        #
+        # The files of the layer, in name order, alternate between the
+        # two shards (odd lines to shard 1, even lines to shard 2), so
+        # neither runner walks the whole list. Each shard stops at its
+        # own first failure (-x).
+        run: |
+          slow="test_selfhost_fixed_point.py test_pipeline_fixed_point.py \
+          test_si_converter_native_parity.py test_frontend_parity_corpus.py \
+          test_siluc_driver.py test_selfhost_m1.py test_selfhost_m2.py \
+          test_selfhost_m3.py test_selfhost_m4.py test_asan_compiler.py \
+          test_asan_reachers.py test_asan_panics.py test_asan_battery.py \
+          test_asan_ir2c.py test_runtime_reachability.py"
+          args=""
+          for f in $slow; do args="$args --ignore=tests/$f"; done
+          files=$(ls tests/test_*.py | awk -v s="${{ matrix.shard }}" \
+            'NR % 2 == s % 2')
+          pytest $files -q -x $args
 
   gates:
     # The slow layer: the byte-identity self-hosting gates. Requires

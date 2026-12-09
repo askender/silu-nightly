@@ -72,6 +72,10 @@ Runtime and CI, after the first Linux run of the wave-7 tests:
   about 2,300 dual-plane tests (2,369 -> 6,119); four runs had stopped
   at the cap, which GitHub reports as "cancelled" with no failing test
   in the log.
+- CI: the fast layer runs in two shards on two runners at once (the
+  test files alternate between them) instead of a third raise of the
+  cap: `5b633ce` took 64 of the 75 minutes on one runner (6,568 tests),
+  and every nightly wave adds a few hundred more.
 
 Fixed three more wrong answers of the dynamic layer - the boxed `**`,
 `&`/`|`/`^` of two bool boxes and unary minus of INT64_MIN - the same
