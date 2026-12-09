@@ -1688,8 +1688,13 @@ fn is_declared(name: &str) -> bool {
 /// it (a function-local int under a module-level float of the same name
 /// was loaded as the module's double).
 fn has_fn_slot(n: &str) -> bool {
+    // FN_PY too: a dynamic parameter or local under the name of a
+    // module-level typed list or dict is that local inside its function
+    // (the callee of `def g(d): d.clear()` with a module-level
+    // `d: dict[str, int]` cleared the MODULE dict, never its own copy)
     is_local_s(n) || is_local_buf(n) || is_local_i(n) || is_local_f(n)
         || is_local_b(n)
+        || FN_PY.with(|f| f.borrow().iter().any(|k| k == n))
         || FN_L.with(|f| f.borrow().iter().any(|(k, _)| k == n))
         || FN_D.with(|f| f.borrow().iter().any(|k| k == n))
         || FN_JSON.with(|f| f.borrow().iter().any(|k| k == n))
@@ -7359,6 +7364,7 @@ fn convert_func(fd: &Val) -> String {
     // whatever this function registers under a module global's name
     // stays inside it (restored at its end)
     let saved_names = module_names();
+    ALIAS_MODULE.with(|m| *m.borrow_mut() = Some(saved_names.clone()));
     FN_I.with(|f| *f.borrow_mut() = Vec::new());
     FN_F.with(|f| *f.borrow_mut() = Vec::new());
     FN_L.with(|f| *f.borrow_mut() = Vec::new());
@@ -7810,8 +7816,11 @@ fn is_str_expr(e: &Val) -> bool {
 // is unboxed to the parameter's kind, as the Python plane does. Loaded
 // as a raw list it handed the callee a box where a {len, cap, items}
 // header belongs (`ys = [1, 2]; print(f(ys))` answered 4 for 2); a
-// typed list is its slot's pointer
-fn list_arg(b: &mut FnB, nm: &str, ty: &str) -> String {
+// typed list is its slot's pointer. For a dynamic name the second answer
+// is (the box loaded, the copy made of it): the copy may have to go
+// back into the box after the call (alias calls)
+fn list_arg(b: &mut FnB, nm: &str, ty: &str)
+    -> (String, Option<(String, String)>) {
     if is_py(nm) {
         check_comp_dead(nm);
         let l = b.nx();
@@ -7823,11 +7832,13 @@ fn list_arg(b: &mut FnB, nm: &str, ty: &str) -> String {
         let rl = b.nx();
         b.line(format!("  %\"{}\" = call i8* @\"{}\"({{i32, i8*}}* %\"{}\")",
             rl, conv, l));
-        return format!("i8* %\"{}\"", rl);
+        return (format!("i8* %\"{}\"", rl),
+                Some((format!("{{i32, i8*}}* %\"{}\"", l),
+                      format!("i8* %\"{}\"", rl))));
     }
     let l = b.nx();
     b.line(format!("  %\"{}\" = load i8*, i8** {}", l, lst_slot(nm)));
-    format!("i8* %\"{}\"", l)
+    (format!("i8* %\"{}\"", l), None)
 }
 
 fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
@@ -10019,16 +10030,40 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                 };
                 let args = e.get(2).items();
                 let mut parts = vec![format!("i8* {}", or_)];
+                // alias calls: which arguments are dynamic values (self
+                // first), and the dynamic lists unboxed into a typed
+                // parameter's copy
+                let mut alias_fams: Vec<Option<String>> = vec![None];
+                let mut alias_backs: Vec<(usize, String, String, String, String)> = Vec::new();
+                // typed lists boxed into a dynamic parameter's copy
+                let mut alias_t2d: Vec<(usize, String, String, String, String)> = Vec::new();
                 for (i, a) in args.iter().enumerate() {
                     let ty = atys.get(i + 1).map(|s| s.as_str()).unwrap_or("int");
                     if ty == "pyobj" {
                         let av = eval_expr(b, a, slot_i, slot_f, fslots);
+                        alias_fams.push(alias_arg_family(a, &av));
+                        // a typed list or dict NAME is a copy inside
+                        // the method (alias calls)
+                        let t2d = match &av {
+                            Typed::Inst(raw) | Typed::Str(raw)
+                                if a.head() == "name" => {
+                                alias_arg_family(a, &av)
+                                    .filter(|f| alias_is_typed_family(f))
+                                    .map(|f| (i + 1, a.get(1).str_of(), f,
+                                              raw.clone()))
+                            }
+                            _ => None,
+                        };
                         let r = to_pyobj_expr(b, a, av);
+                        if let Some((index, nm, fam, raw)) = t2d {
+                            alias_t2d.push((index, nm, fam, raw, r.clone()));
+                        }
                         parts.push(format!("{{i32, i8*}}* {}", r));
                         continue;
                     }
                     if ty.starts_with("inst:") || ty == "str" {
                         let av = eval_expr(b, a, slot_i, slot_f, fslots);
+                        alias_fams.push(alias_arg_family(a, &av));
                         match av {
                             Typed::Str(r) | Typed::Inst(r)
                                 if ty == "str" && rty != "none" && rty != "pyobj" => {
@@ -10054,12 +10089,21 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                         // user-call arm - name -> load the slot pointer
                         // (self.peek_cp(cps): cps is a list[int] param)
                         if a.head() == "name" {
-                            parts.push(list_arg(b, &a.get(1).str_of(), ty));
+                            let nm = a.get(1).str_of();
+                            let (part, unboxed) = list_arg(b, &nm, ty);
+                            if let Some((ref bx, ref raw)) = unboxed {
+                                alias_backs.push(
+                                    (i + 1, nm, ty.to_string(), bx.clone(), raw.clone()));
+                            }
+                            // an unboxed dynamic list is a dynamic value
+                            alias_fams.push(alias_unboxed_family(a, unboxed.is_some()));
+                            parts.push(part);
                             continue;
                         }
                         bail("method list arg");
                     }
                     let av = eval_expr(b, a, slot_i, slot_f, fslots);
+                    alias_fams.push(alias_arg_family(a, &av));
                     match av {
                         Typed::Bool(r) if ty == "bool" =>
                             parts.push(format!("i1 {}", r)),
@@ -10090,6 +10134,9 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                 let rll = rty_to_ll(&rty);
                 b.line(format!("  %\"{}\" = call {} @\"{}\"({})",
                     c, rll, target, parts.join(", ")));
+                alias_emit_backs(b, &target, &alias_backs, &alias_fams,
+                    &args, 1);
+                alias_emit_t2d(b, &target, &alias_t2d, &alias_fams, &args, 1);
                 if rty == "float" { return Typed::F64(format!("%\"{}\"", c)); }
                 if rty == "bool" { return Typed::Bool(format!("%\"{}\"", c)); }
                 if rty.starts_with("inst:") || rty == "str"
@@ -10117,6 +10164,12 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
             let args = e.get(2).items();
             let mut parts = Vec::new();
             let mut writebacks: Vec<(String, String, String, String)> = Vec::new();
+            // alias calls: which arguments are dynamic values, and the
+            // dynamic lists unboxed into a typed parameter's copy
+            let mut alias_fams: Vec<Option<String>> = Vec::new();
+            let mut alias_backs: Vec<(usize, String, String, String, String)> = Vec::new();
+            // typed lists boxed into a dynamic parameter's copy
+            let mut alias_t2d: Vec<(usize, String, String, String, String)> = Vec::new();
             for (i, a) in args.iter().enumerate() {
                 let ty = atys.get(i).map(|s| s.as_str()).unwrap_or("int");
                 if std::env::var("SB_DBG").is_ok() {
@@ -10126,7 +10179,14 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                     // container arg: name -> load slot; literal -> inline
                     // rawlist_new + element pushes (jsonparse [0] evidence)
                     if a.head() == "name" {
-                        parts.push(list_arg(b, &a.get(1).str_of(), ty));
+                        let nm = a.get(1).str_of();
+                        let (part, unboxed) = list_arg(b, &nm, ty);
+                        if let Some((ref bx, ref raw)) = unboxed {
+                            alias_backs.push((i, nm, ty.to_string(), bx.clone(), raw.clone()));
+                        }
+                        // an unboxed dynamic list is a dynamic value
+                        alias_fams.push(alias_unboxed_family(a, unboxed.is_some()));
+                        parts.push(part);
                         continue;
                     }
                     if a.head() == "list" {
@@ -10154,6 +10214,7 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                             b.line(format!(
                                 "  %\"{}\" = call i8* @\"pylist_to_rawlist_str\"({{i32, i8*}}* %\"{}\")",
                                 rl, c));
+                            alias_fams.push(None);
                             parts.push(format!("i8* %\"{}\"", rl));
                             continue;
                         }
@@ -10183,6 +10244,7 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                             b.line(format!(
                                 "  %\"{}\" = call i8* @\"pylist_to_rawlist\"({{i32, i8*}}* %\"{}\")",
                                 rl, c));
+                            alias_fams.push(None);
                             parts.push(format!("i8* %\"{}\"", rl));
                             continue;
                         }
@@ -10200,12 +10262,14 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                                     pu, c, r));
                             }
                         }
+                        alias_fams.push(None);
                         parts.push(format!("i8* %\"{}\"", c));
                         continue;
                     }
                     bail("call list arg");
                 }
                 let av = eval_expr(b, a, slot_i, slot_f, fslots);
+                alias_fams.push(alias_arg_family(a, &av));
                 match (av, ty) {
                     (Typed::I64(r), "int") => parts.push(format!("i64 {}", r)),
                     (Typed::Pyo(r), "int") => {
@@ -10227,14 +10291,40 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                             _ => bail("raw list call writeback"),
                         };
                         let boxed = to_pyobj_expr(b, a, v);
-                        let before = b.nx();
-                        b.line(format!("  %\"{}\" = call i64 @\"rawlist_len\"(i8* {})",
-                            before, raw));
                         parts.push(format!("{{i32, i8*}}* {}", boxed));
-                        writebacks.push((a.get(1).str_of(), raw, before, boxed));
+                        // a callee that only reads the list keeps the
+                        // write-back the call always had; one that changes
+                        // its copy gets the copy back into the list, in
+                        // place (alias calls)
+                        if alias_reads(&fname, i) {
+                            let before = b.nx();
+                            b.line(format!("  %\"{}\" = call i64 @\"rawlist_len\"(i8* {})",
+                                before, raw));
+                            writebacks.push(
+                                (a.get(1).str_of(), raw, before, boxed));
+                        } else {
+                            alias_t2d.push((i, a.get(1).str_of(),
+                                "rawlist_str".to_string(), raw, boxed));
+                        }
                     }
                     (v, "pyobj") => {
+                        // a typed list NAME of another family (int,
+                        // float) or a typed dict NAME: a copy inside the
+                        // callee (alias calls)
+                        let t2d = match &v {
+                            Typed::Inst(raw) | Typed::Str(raw)
+                                if a.head() == "name" => {
+                                alias_arg_family(a, &v)
+                                    .filter(|f| alias_is_typed_family(f))
+                                    .map(|f| (i, a.get(1).str_of(), f,
+                                              raw.clone()))
+                            }
+                            _ => None,
+                        };
                         let r = to_pyobj_expr(b, a, v);
+                        if let Some((index, nm, fam, raw)) = t2d {
+                            alias_t2d.push((index, nm, fam, raw, r.clone()));
+                        }
                         parts.push(format!("{{i32, i8*}}* {}", r));
                     }
                     (Typed::Pyo(r), "float") => {
@@ -10296,6 +10386,8 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                 b.silent();
                 b.line(format!("  store i8* %\"{}\", i8** {}", sel, lst_slot(&nm)));
             }
+            alias_emit_backs(b, &fname, &alias_backs, &alias_fams, &args, 0);
+            alias_emit_t2d(b, &fname, &alias_t2d, &alias_fams, &args, 0);
             if rty == "float" { return Typed::F64(format!("%\"{}\"", c)); }
             if rty == "bool" { return Typed::Bool(format!("%\"{}\"", c)); }
             if rty == "str" || rty == "json" || rty.starts_with("inst:")
@@ -13755,6 +13847,2250 @@ fn eval_mod(b: &mut FnB, e: &Val, fslots: &[String]) -> Typed {
         &|n: &str| format!("@\"{}\"", n), fslots)
 }
 
+// ---- alias calls ----------------------------------------------------------
+// What a function does to a container parameter: the mirror of the Python
+// plane's `_alias_*` walk (silu/typed_codegen.py, "alias calls"). A
+// container that crosses between the typed and the dynamic world at a
+// call is COPIED there (`list_arg` unboxes a dynamic list into a fresh raw
+// one); a callee that changes the copy in place needs the copy put back
+// into the caller's object after the call, and a callee that gives the
+// copy out of the call - or that may reach the caller's object a second
+// time, to change it or to read it after the change, through another
+// parameter, a module-level name, an instance field or an object this
+// walk cannot place - is refused. The second-time rules do not apply to
+// an OWN argument, one nobody else can reach (an expression that built
+// it, or a name bound only to such expressions that never gave its
+// object away). The walk is the same one with the same answers on both
+// planes: a call site either carries the copy-back on both or on neither
+// (the battery compares their bytes), and a refusal names the same thing
+// in the same words.
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+enum ATag {
+    P(usize),   // the object of parameter number n
+    G(String),  // the object of a module-level name
+    K(String),  // a typed instance field of this kind
+    U,          // an object this walk cannot place
+}
+
+// what the walk met in a function body, in its order: objects changed
+// in place, objects read, a call of a function of the module with the
+// provenance of its arguments
+#[derive(Clone)]
+enum AEvent {
+    M(Vec<ATag>),
+    T(Vec<ATag>),
+    C(String, Vec<(usize, Vec<ATag>)>),
+}
+
+#[derive(Clone, Default)]
+struct AliasRec {
+    mutp: Vec<usize>, // parameters changed in place
+    escp: Vec<usize>, // parameters given out of the call
+    fg: Vec<ATag>,    // other objects changed in place
+    fu: bool,         // ...one this walk cannot place
+    unk: bool,        // a construct this walk cannot read is in the body
+    ev: Vec<AEvent>,  // the body's events, for alias_close to replay
+    tg: Vec<ATag>,    // every object the function touches
+    hz: Vec<(usize, ATag)>, // (parameter, object) read after the
+                     // parameter's copy was (possibly) changed
+}
+
+// (name, parameters, what it does to them)
+type AliasFn = (String, Vec<String>, AliasRec);
+// (class, [(field, type)], [(method, function name)])
+type AliasClass = (String, Vec<(String, String)>, Vec<(String, String)>);
+
+thread_local! {
+    static ALIAS_FNS: RefCell<Vec<AliasFn>> = RefCell::new(Vec::new());
+    static ALIAS_CLASSES: RefCell<Vec<AliasClass>> = RefCell::new(Vec::new());
+    // every function of the module with its parameters (the summaries
+    // are complete only once alias_build has walked them all)
+    static ALIAS_PARAMS: RefCell<Vec<(String, Vec<String>)>> =
+        RefCell::new(Vec::new());
+    // the module-level registries as they stand between functions (set
+    // when the first function is converted; a function's own locals are
+    // registered in the same tables while it is converted)
+    static ALIAS_MODULE: RefCell<Option<ModuleNames>> = RefCell::new(None);
+    // the module's own statements
+    static ALIAS_MODULE_BODY: RefCell<Vec<Val>> = RefCell::new(Vec::new());
+    // every function of the module with its definition and, for a
+    // method, its class (methods under Class__method): the own-name walk
+    // reads bodies here, and a function's summary is walked from here at
+    // its first use
+    static ALIAS_DEFS: RefCell<Vec<(String, Option<String>, Val)>> =
+        RefCell::new(Vec::new());
+    // own[name] per scope ("" is the module's own code)
+    static ALIAS_OWN: RefCell<Vec<(String, Vec<(String, bool)>)>> =
+        RefCell::new(Vec::new());
+}
+
+// builtins the call compiler knows whose arguments are only read
+const ALIAS_READ_CALLEES: &[&str] = &[
+    "print", "len", "sum", "str", "repr", "fmt", "bool", "all", "sorted",
+    "zip", "list", "tuple", "set", "dict", "isinstance", "require", "int",
+    "float", "ord", "chr", "range", "input", "read_stdin", "file_exists",
+    "read_file", "strbuf", "json_tag", "json_int", "json_float", "json_bool",
+    "json_str", "json_list", "json_dict", "json_free", "enumerate",
+    // the planes refuse these three by name (they are not compiled yet):
+    // that refusal must not be masked by an alias one
+    "min", "max", "any",
+];
+// builtins whose answer is a NEW container
+const ALIAS_FRESH_CALLS: &[&str] =
+    &["list", "tuple", "set", "dict", "sorted", "zip"];
+// builtin methods that only read their receiver (a method of any other
+// name may change it; so may one of these when a class of the module
+// defines a method of that name)
+const ALIAS_READ_METHODS: &[&str] = &[
+    "index", "count", "get", "keys", "values", "items", "copy", "len",
+    "find", "rfind", "startswith", "endswith", "split", "strip",
+    "replace", "join", "upper", "lower", "isdigit", "isalpha", "isspace",
+    "to_str", "__getitem__",
+];
+// methods that only read their ARGUMENTS (the receiver may change)
+const ALIAS_READ_ARG_METHODS: &[&str] = &[
+    "index", "count", "join", "startswith", "endswith", "find", "rfind",
+    "remove", "extend", "update", "get", "pop", "copy", "keys", "values",
+    "items", "len", "split", "strip", "replace", "upper", "lower",
+    "isdigit", "isalpha", "isspace", "to_str", "__getitem__", "__delitem__",
+    "discard", "push",
+];
+// methods that store their ARGUMENT in the receiver
+const ALIAS_STORE_ARG_METHODS: &[&str] = &[
+    "append", "insert", "add", "setdefault", "update", "extend", "push",
+    "__setitem__",
+];
+// methods that answer an element of their receiver
+const ALIAS_ELEM_METHODS: &[&str] =
+    &["get", "pop", "setdefault", "__getitem__"];
+// methods that answer a new object (a copy of the receiver, or a view)
+const ALIAS_FRESH_METHODS: &[&str] = &["copy", "keys", "values", "items"];
+
+static A_NULL: Val = Val::Null;
+
+// the children of an IR node (none for a leaf), by reference
+fn a_kids(node: &Val) -> &[Val] {
+    match node { Val::List(v) => v, _ => &[] }
+}
+fn a_at<'a>(node: &'a Val, k: usize) -> &'a Val {
+    a_kids(node).get(k).unwrap_or(&A_NULL)
+}
+fn a_text(node: &Val) -> String { node.str_of() }
+fn a_null(node: &Val) -> bool { matches!(node, Val::Null) }
+fn a_name(node: &Val) -> bool {
+    node.head() == "name" && matches!(a_at(node, 1), Val::Str(_))
+}
+fn a_has(list: &[&str], s: &str) -> bool { list.contains(&s) }
+fn a_push<T: PartialEq>(v: &mut Vec<T>, x: T) {
+    if !v.contains(&x) { v.push(x); }
+}
+// ...answers whether `x` was new
+fn a_add<T: PartialEq>(v: &mut Vec<T>, x: T) -> bool {
+    if v.contains(&x) { return false; }
+    v.push(x);
+    true
+}
+// is `node` a field read (`base.field`)?
+fn is_attribute(node: &Val) -> bool {
+    node.head() == "attribute" && a_kids(node).len() >= 3
+}
+fn a_name_node(n: &str) -> Val {
+    Val::List(vec![Val::Str("name".into()), Val::Str(n.to_string())])
+}
+
+fn alias_is_function(name: &str) -> bool {
+    ALIAS_PARAMS.with(|p| p.borrow().iter().any(|(k, _)| k == name))
+}
+fn alias_params(name: &str) -> Vec<String> {
+    ALIAS_PARAMS.with(|p| p.borrow().iter().find(|(k, _)| k == name)
+        .map(|(_, v)| v.clone()).unwrap_or_default())
+}
+// the summary of a function. Walked at its first use - the Python
+// plane's rule - and the closure over the summaries walked so far is run
+// again: a module-level name has its kind only once the module's own
+// statement that binds it was converted, and the walk needs the kind to
+// tell a typed container's scalar elements from objects anyone may hold
+fn alias_fn(name: &str) -> Option<AliasFn> {
+    ALIAS_FNS.with(|f| {
+        let mut fns = f.borrow_mut();
+        if !fns.iter().any(|(k, _, _)| k == name) {
+            match alias_scan_named(name) {
+                Some(new) => fns.push(new),
+                None => return None,
+            }
+            alias_close(&mut fns);
+        }
+        fns.iter().find(|(k, _, _)| k == name).cloned()
+    })
+}
+fn alias_class(cls: &str) -> Option<AliasClass> {
+    ALIAS_CLASSES.with(|c| c.borrow().iter().find(|(k, _, _)| k == cls).cloned())
+}
+fn alias_method_of(cls: &str, m: &str) -> Option<String> {
+    alias_class(cls).and_then(|(_, _, ms)| {
+        ms.into_iter().find(|(n, _)| n == m).map(|(_, f)| f)
+    })
+}
+// does a class of this module define a method called `m`? Then a call of
+// that name may reach it, whatever the receiver
+fn alias_user_method(m: &str) -> bool {
+    ALIAS_CLASSES.with(|c| c.borrow().iter()
+        .any(|(_, _, ms)| ms.iter().any(|(n, _)| n == m)))
+}
+
+// the kind of a class field, in the Python plane's kind names: "" for a
+// scalar or an instance (never a container), "obj" for a dynamic field
+fn alias_field_kind(t: &str) -> String {
+    let c: String = t.chars().filter(|ch| *ch != ' ').collect();
+    if matches!(c.as_str(), "int" | "float" | "bool" | "str" | "strbuf" | "Json")
+        || alias_class(&c).is_some()
+    {
+        return String::new();
+    }
+    if is_obj_annotation(&c) { return "obj".into(); }
+    match c.as_str() {
+        "list[int]" => "rawlist_i64",
+        "list[str]" => "rawlist_str",
+        "list[float]" => "rawlist_f64",
+        "list[Json]" => "rawlist_json",
+        "dict[int,int]" => "rawdict_ii",
+        "dict[int,float]" => "rawdict_if",
+        "dict[str,int]" => "rawdict_si",
+        "dict[str,float]" => "rawdict_sf",
+        "dict[str,Json]" => "rawdict_sj",
+        "dict[str,str]" => "rawdict_ss",
+        _ => "obj",
+    }
+    .to_string()
+}
+
+// the class id of the elements of a list[Class] parameter, 0 for scalars
+fn alias_elem_cid(ty: &str) -> i64 {
+    if ty.starts_with("list:") {
+        let el = &ty[5..];
+        if !matches!(el, "int" | "float" | "str" | "json") {
+            return class_cid(el);
+        }
+    }
+    0
+}
+
+// the class of parameter number `index`: the method's own class for
+// self, else a class written in the annotation
+fn alias_param_class(info: &AliasInfo, index: usize) -> Option<String> {
+    if index == 0 {
+        if let Some(c) = &info.cls { return Some(c.clone()); }
+    }
+    if let Some(ann) = info.anns.get(index) {
+        if ann.head() == "name" {
+            let c = a_at(ann, 1).str_of();
+            if alias_class(&c).is_some() { return Some(c); }
+        }
+    }
+    None
+}
+
+// the provenance of `<base>.field` for each provenance of the base
+fn alias_field_tags(info: &AliasInfo, base_tags: &[ATag], field: &str) -> Vec<ATag> {
+    let mut out = Vec::new();
+    for tag in base_tags {
+        let i = match tag {
+            ATag::P(i) => *i,
+            _ => { out.push(ATag::U); continue; }
+        };
+        let mut kind: Option<String> = None;
+        if let Some(cls) = alias_param_class(info, i) {
+            if let Some((_, fields, _)) = alias_class(&cls) {
+                if let Some((_, t)) = fields.into_iter().find(|(f, _)| f == field) {
+                    kind = Some(alias_field_kind(&t));
+                }
+            }
+        }
+        match kind {
+            None => out.push(ATag::U),
+            Some(k) if k.is_empty() => {}
+            Some(k) if k == "obj" => out.push(ATag::U),
+            Some(k) => out.push(ATag::K(k)),
+        }
+    }
+    out
+}
+
+// is the object behind `tag` a typed container? Its elements are scalars
+// (a number, a str, an instance), never an object of the program
+fn alias_typed_container(info: &AliasInfo, tag: &ATag) -> bool {
+    match tag {
+        ATag::P(i) => info.kinds.get(*i)
+            .map(|k| k.starts_with("list:")).unwrap_or(false),
+        ATag::K(_) => true,
+        ATag::G(n) => alias_module_kind(n)
+            .map(|k| alias_is_typed_family(&k)).unwrap_or(false),
+        ATag::U => false,
+    }
+}
+
+// is this exactly one parameter of a builtin kind (not a dynamic value,
+// not an instance)?
+fn alias_is_builtin_receiver(info: &AliasInfo, tags: &[ATag]) -> bool {
+    if tags.len() != 1 { return false; }
+    match &tags[0] {
+        ATag::P(i) => match info.kinds.get(*i) {
+            None => false,
+            Some(k) => {
+                !(k.is_empty() || k == "pyobj" || k == "none"
+                    || k.starts_with("inst:"))
+            }
+        },
+        _ => false,
+    }
+}
+
+// does `x += v` store a NEW object in x? So it is for a str, a number,
+// an instance or a dynamic value on every plane (the value is
+// concatenated / added and the result stored); only a typed container
+// extends in place
+fn alias_aug_rebinds(s: &mut AliasCtx, info: &AliasInfo, target: &Val) -> bool {
+    if !a_name(target) { return false; }
+    let tags = s.tags_of(info, &a_text(a_at(target, 1)));
+    if tags.is_empty() { return true; }
+    if tags.len() != 1 { return false; }
+    let kind: Option<String> = match &tags[0] {
+        ATag::P(i) => info.kinds.get(*i).cloned(),
+        ATag::G(n) => alias_module_kind(n),
+        ATag::K(k) => Some(k.clone()),
+        ATag::U => None,
+    };
+    match kind {
+        None => false,
+        Some(k) => {
+            matches!(k.as_str(), "obj" | "str" | "buf" | "int" | "float" | "bool")
+                || k.starts_with("inst:")
+        }
+    }
+}
+
+// does `case name:` capture the whole subject?
+fn alias_whole_capture(pattern: &Val, name: &str) -> bool {
+    pattern.head() == "match_as" && a_null(a_at(pattern, 1))
+        && a_at(pattern, 2).str_of() == name
+}
+
+struct AliasInfo {
+    params: Vec<String>,
+    local: Vec<String>,
+    anns: Vec<Val>,
+    cls: Option<String>,
+    kinds: Vec<String>, // parameter kinds, from the signatures
+}
+
+// the walk of one function body: `src` is what each name refers to at
+// this point of the body (a nested block starts from a copy of it)
+struct AliasCtx<'a> {
+    src: Vec<(String, Vec<ATag>)>,
+    rec: &'a mut AliasRec,
+}
+
+impl<'a> AliasCtx<'a> {
+    fn find(&self, name: &str) -> Option<Vec<ATag>> {
+        self.src.iter().find(|(n, _)| n == name).map(|(_, t)| t.clone())
+    }
+    fn put(&mut self, name: &str, tags: Vec<ATag>) {
+        match self.src.iter_mut().find(|(n, _)| n == name) {
+            Some(slot) => slot.1 = tags,
+            None => self.src.push((name.to_string(), tags)),
+        }
+    }
+    fn add_tags(&mut self, name: &str, tags: &[ATag]) {
+        if tags.is_empty() { return; }
+        let mut have = self.find(name).unwrap_or_default();
+        for t in tags { a_push(&mut have, t.clone()); }
+        self.put(name, have);
+    }
+    // a binding gives its target names exactly these provenances (an
+    // empty list is a provenance too: a parameter rebound to a new object
+    // is no longer the parameter)
+    fn set_tags(&mut self, info: &AliasInfo, target: &Val, tags: &[ATag]) {
+        let mut names = Vec::new();
+        bound_names(target, &mut names);
+        for n in names {
+            if tags.is_empty() {
+                if info.params.contains(&n) {
+                    self.put(&n, vec![]);
+                } else {
+                    self.src.retain(|(k, _)| *k != n);
+                }
+            } else {
+                self.put(&n, tags.to_vec());
+            }
+        }
+    }
+    // a nested statement list: it starts from a copy of the
+    // provenances, and a new alias it creates is one after it too
+    fn nested(&mut self, f: impl FnOnce(&mut Self)) {
+        let outer = std::mem::take(&mut self.src);
+        self.src = outer.clone();
+        f(self);
+        let inner = std::mem::replace(&mut self.src, outer);
+        for (n, t) in inner { self.add_tags(&n, &t); }
+    }
+    fn scan(&mut self, info: &AliasInfo, stmts: &[Val]) {
+        for st in stmts { self.stmt(info, st); }
+    }
+    fn block(&mut self, info: &AliasInfo, stmts: &[Val]) {
+        self.nested(|s| s.scan(info, stmts));
+    }
+    // what a name refers to at this point of the body. Looking it up is
+    // a read of that object: it goes into the function's events
+    fn tags_of(&mut self, info: &AliasInfo, name: &str) -> Vec<ATag> {
+        let t = self.find(name).unwrap_or_else(|| {
+            if let Some(i) = info.params.iter().position(|p| p == name) {
+                vec![ATag::P(i)]
+            } else if info.local.iter().any(|l| l == name) {
+                vec![]
+            } else {
+                // never bound here: a module-level name
+                vec![ATag::G(name.to_string())]
+            }
+        });
+        if !t.is_empty() { self.rec.ev.push(AEvent::T(t.clone())); }
+        t
+    }
+    // the objects behind these provenances are changed in place
+    fn mutate_tags(&mut self, tags: &[ATag]) {
+        if !tags.is_empty() { self.rec.ev.push(AEvent::M(tags.to_vec())); }
+        for tag in tags {
+            match tag {
+                ATag::P(i) => a_push(&mut self.rec.mutp, *i),
+                ATag::U => self.rec.fu = true,
+                _ => a_push(&mut self.rec.fg, tag.clone()),
+            }
+        }
+    }
+    // ...are stored somewhere or handed to a callee that may keep them
+    fn stored_tags(&mut self, tags: &[ATag]) {
+        for tag in tags {
+            match tag {
+                ATag::P(i) => a_push(&mut self.rec.escp, *i),
+                _ => self.mutate_tags(std::slice::from_ref(tag)),
+            }
+        }
+    }
+    // an expression whose VALUE is kept by someone else
+    fn stored_arg(&mut self, info: &AliasInfo, node: &Val) {
+        if a_name(node) {
+            let t = self.tags_of(info, &a_text(a_at(node, 1)));
+            self.stored_tags(&t);
+            return;
+        }
+        self.expr(info, node);
+    }
+    // a construct this walk cannot read (a nested function, a lambda,
+    // try, with): every tracked name in it may be anything
+    fn unknown_node(&mut self, info: &AliasInfo, node: &Val) {
+        self.rec.unk = true;
+        let mut reads = Vec::new();
+        read_nodes(node, &mut reads, &[]);
+        for n in reads {
+            let t = self.tags_of(info, &n);
+            self.stored_tags(&t);
+        }
+    }
+    // the provenance of an element of `base`
+    fn element_tags(&mut self, info: &AliasInfo, base: &Val) -> Vec<ATag> {
+        if base.head() == "call" {
+            let func = a_at(base, 1);
+            let args = a_at(base, 2);
+            if a_name(func) {
+                let f = a_text(a_at(func, 1));
+                if f == "range" && !alias_is_function(&f) { return vec![]; }
+                if a_has(ALIAS_FRESH_CALLS, &f) || f == "enumerate" {
+                    if !alias_is_function(&f) && !a_kids(args).is_empty() {
+                        return self.element_tags(info, &a_kids(args)[0]);
+                    }
+                }
+                return vec![ATag::U];
+            }
+            if func.head() == "attribute"
+                && matches!(a_text(a_at(func, 2)).as_str(),
+                    "keys" | "values" | "items" | "copy")
+            {
+                return self.element_tags(info, a_at(func, 1));
+            }
+            return vec![ATag::U];
+        }
+        let tags = if a_name(base) {
+            self.tags_of(info, &a_text(a_at(base, 1)))
+        } else if is_attribute(base) {
+            let bt = self.value_tags(info, a_at(base, 1));
+            alias_field_tags(info, &bt, &a_text(a_at(base, 2)))
+        } else {
+            return vec![ATag::U];
+        };
+        if tags.is_empty() {
+            // a fresh container holds a tracked object only after a
+            // store, and that store was noted as an escape
+            return vec![];
+        }
+        if tags.len() == 1 && matches!(tags[0], ATag::P(_)) {
+            // an element of a parameter is never the object of another
+            // parameter: a typed container's elements are scalars, and a
+            // dynamic container that reaches a callee as a typed copy
+            // had scalar elements too
+            return vec![];
+        }
+        if tags.iter().all(|t| alias_typed_container(info, t)) {
+            // an element of a typed container is a scalar: nobody's object
+            return vec![];
+        }
+        vec![ATag::U]
+    }
+    // the provenance of the VALUE of an expression (its reads were
+    // scanned by the caller)
+    fn value_tags(&mut self, info: &AliasInfo, node: &Val) -> Vec<ATag> {
+        if !matches!(node, Val::List(_)) || a_kids(node).is_empty() {
+            return vec![];
+        }
+        match node.head() {
+            "name" => self.tags_of(info, &a_text(a_at(node, 1))),
+            "attribute" => alias_field_tags(info,
+                &self.value_tags(info, a_at(node, 1)), &a_text(a_at(node, 2))),
+            "subscript" => self.element_tags(info, a_at(node, 1)),
+            "if_expr" if a_kids(node).len() >= 4 => {
+                let mut out = self.value_tags(info, a_at(node, 2));
+                for m in self.value_tags(info, a_at(node, 3)) {
+                    if !out.contains(&m) { out.push(m); }
+                }
+                out
+            }
+            "call" => self.result_tags(info, node),
+            _ => vec![],
+        }
+    }
+    // the provenance of a call's answer
+    fn result_tags(&mut self, info: &AliasInfo, node: &Val) -> Vec<ATag> {
+        let func = a_at(node, 1);
+        if a_name(func) {
+            let f = a_text(a_at(func, 1));
+            if a_has(ALIAS_READ_CALLEES, &f) && !alias_is_function(&f)
+                && !info.local.iter().any(|l| l == &f)
+            {
+                return vec![];
+            }
+            return vec![ATag::U];
+        }
+        if func.head() == "attribute" {
+            let name = a_text(a_at(func, 2));
+            if a_has(ALIAS_ELEM_METHODS, &name) {
+                return self.element_tags(info, a_at(func, 1));
+            }
+            if a_has(ALIAS_FRESH_METHODS, &name) {
+                // a copy of the receiver, or a view of it: a new object
+                return vec![];
+            }
+            if a_has(ALIAS_READ_METHODS, &name) && !alias_user_method(&name) {
+                // a builtin method (no class of the module defines one of
+                // that name) answers a new value or a scalar, never an
+                // object anyone else holds
+                return vec![];
+            }
+            let recv_tags = self.value_tags(info, a_at(func, 1));
+            if recv_tags.is_empty() {
+                // an object this function made itself, or a scalar
+                return vec![];
+            }
+            if alias_is_builtin_receiver(info, &recv_tags) {
+                // a method of a str, a number or a typed container is a
+                // builtin one: it answers a new value or a scalar (a
+                // method of a dynamic value or of an instance may answer
+                // an object someone else holds)
+                return vec![];
+            }
+        }
+        vec![ATag::U]
+    }
+    // `target = value`: the value's reads first, then the target refers
+    // to what the value refers to
+    fn bind(&mut self, info: &AliasInfo, target: &Val, value: &Val) {
+        if a_name(value) {
+            let t = self.tags_of(info, &a_text(a_at(value, 1)));
+            self.set_tags(info, target, &t);
+            return;
+        }
+        self.expr(info, value);
+        let t = self.value_tags(info, value);
+        self.set_tags(info, target, &t);
+    }
+    // the container written by `node[i] = v`, `del node[i]`,
+    // `node.mutating_method()`
+    fn mutate_target(&mut self, info: &AliasInfo, node: &Val) {
+        if a_name(node) {
+            let t = self.tags_of(info, &a_text(a_at(node, 1)));
+            self.mutate_tags(&t);
+            return;
+        }
+        if node.head() == "attribute" {
+            let bt = self.value_tags(info, a_at(node, 1));
+            let ft = alias_field_tags(info, &bt, &a_text(a_at(node, 2)));
+            self.mutate_tags(&ft);
+            if !a_name(a_at(node, 1)) { self.expr(info, a_at(node, 1)); }
+            return;
+        }
+        if node.head() == "subscript" {
+            // xs[i] = v / xs[i] += v changes the container behind the
+            // base; the element it addresses is only read, so is the key
+            let bt = self.value_tags(info, a_at(node, 1));
+            self.mutate_tags(&bt);
+            if !a_name(a_at(node, 1)) { self.expr(info, a_at(node, 1)); }
+            self.expr(info, a_at(node, 2));
+            return;
+        }
+        // a target this walk cannot place (a call's answer, an element):
+        // whatever it changes, it cannot say
+        self.rec.unk = true;
+        self.expr(info, node);
+    }
+    // a comprehension: its targets are its own (they shadow)
+    fn comp(&mut self, info: &AliasInfo, node: &Val) {
+        self.nested(|s| {
+            for gen in a_kids(a_at(node, 2)) {
+                let iterable = a_at(gen, 1);
+                if !a_name(iterable) { s.expr(info, iterable); }
+                let mut names = Vec::new();
+                bound_names(a_at(gen, 0), &mut names);
+                let et = s.element_tags(info, iterable);
+                for n in names { s.put(&n, et.clone()); }
+                for cond in a_kids(a_at(gen, 2)) { s.expr(info, cond); }
+            }
+            if node.head() == "dict_comp" {
+                for p in a_kids(a_at(node, 1)) { s.stored_arg(info, p); }
+            } else {
+                s.stored_arg(info, a_at(node, 1));
+            }
+        });
+    }
+    // argument `index` of a call to a user function: its reads, and
+    // what its value refers to
+    fn pass_arg(&mut self, info: &AliasInfo, arg: &Val, index: usize,
+        entries: &mut Vec<(usize, Vec<ATag>)>) {
+        let tags = if a_name(arg) {
+            self.tags_of(info, &a_text(a_at(arg, 1)))
+        } else {
+            self.expr(info, arg);
+            self.value_tags(info, arg)
+        };
+        entries.push((index, tags));
+    }
+    fn pass_kwargs(&mut self, info: &AliasInfo, params: &[String],
+        kwargs: &Val, entries: &mut Vec<(usize, Vec<ATag>)>) {
+        for pair in a_kids(kwargs) {
+            if a_kids(pair).len() < 2 { continue; }
+            let key = a_at(pair, 0).str_of();
+            match params.iter().position(|p| *p == key) {
+                Some(p) => self.pass_arg(info, a_at(pair, 1), p, entries),
+                None => self.stored_arg(info, a_at(pair, 1)),
+            }
+        }
+    }
+    // a call of a function defined in the module: one site for the
+    // closure. `skip` is 1 for a method (its self is passed separately)
+    fn user_call(&mut self, info: &AliasInfo, callee: &str, args: &Val,
+        kwargs: &Val, skip: usize) {
+        let params = alias_params(callee);
+        let mut entries = Vec::new();
+        for (i, a) in a_kids(args).iter().enumerate() {
+            self.pass_arg(info, a, i + skip, &mut entries);
+        }
+        self.pass_kwargs(info, &params, kwargs, &mut entries);
+        self.rec.ev.push(AEvent::C(callee.to_string(), entries));
+    }
+    // a callee this walk cannot look into (a function value, a method of
+    // a receiver whose class is unknown): every tracked argument may be
+    // kept and changed, and so may anything else
+    fn unknown_call(&mut self, info: &AliasInfo, args: &Val, kwargs: &Val) {
+        self.rec.unk = true;
+        for a in a_kids(args) { self.stored_arg(info, a); }
+        for pair in a_kids(kwargs) {
+            if a_kids(pair).len() >= 2 { self.stored_arg(info, a_at(pair, 1)); }
+        }
+    }
+    // a record constructor: the arguments land in the fields of a fresh
+    // instance. A parameter stored there is not an escape this walk
+    // refuses: a typed field cannot hold a dynamic object, so the copy
+    // is the conversion every such field makes, the function changed
+    // nothing, and what the program does later to either of the two is
+    // the field's own detachment. Anything else an argument refers to
+    // may be changed through the instance
+    fn ctor_call(&mut self, info: &AliasInfo, args: &Val, kwargs: &Val) {
+        for a in a_kids(args) { self.ctor_arg(info, a); }
+        for pair in a_kids(kwargs) {
+            if a_kids(pair).len() >= 2 { self.ctor_arg(info, a_at(pair, 1)); }
+        }
+    }
+    fn ctor_arg(&mut self, info: &AliasInfo, node: &Val) {
+        if a_name(node) {
+            let tags = self.tags_of(info, &a_text(a_at(node, 1)));
+            for tag in tags {
+                if !matches!(tag, ATag::P(_)) { self.mutate_tags(&[tag]); }
+            }
+            return;
+        }
+        self.expr(info, node);
+    }
+    // `recv.m(args)`: a method of a class this walk can name is a user
+    // call; otherwise a builtin method (or one of a class it cannot name
+    // here), which may change its receiver and keeps an argument unless
+    // the method only reads it
+    fn method(&mut self, info: &AliasInfo, func: &Val, args: &Val, kwargs: &Val) {
+        let recv = a_at(func, 1);
+        let name = a_text(a_at(func, 2));
+        let mut recv_tags: Option<Vec<ATag>> = None;
+        if a_name(recv) {
+            recv_tags = Some(self.tags_of(info, &a_text(a_at(recv, 1))));
+        }
+        let mut target: Option<String> = None;
+        if let Some(rt) = &recv_tags {
+            if let [ATag::P(i)] = rt[..] {
+                if let Some(cls) = alias_param_class(info, i) {
+                    target = alias_method_of(&cls, &name);
+                }
+            }
+        }
+        if let Some(t) = target.clone().filter(|t| alias_is_function(t)) {
+            let mut entries = vec![(0usize, recv_tags.clone().unwrap_or_default())];
+            for (i, a) in a_kids(args).iter().enumerate() {
+                self.pass_arg(info, a, i + 1, &mut entries);
+            }
+            let params = alias_params(&t);
+            self.pass_kwargs(info, &params, kwargs, &mut entries);
+            self.rec.ev.push(AEvent::C(t, entries));
+            return;
+        }
+        let user_named = alias_user_method(&name);
+        let reads_recv = a_has(ALIAS_READ_METHODS, &name) && !user_named;
+        match &recv_tags {
+            Some(rt) => {
+                if !reads_recv { self.mutate_tags(rt); }
+            }
+            None if reads_recv => self.expr(info, recv),
+            None => self.mutate_target(info, recv),
+        }
+        let reads_args = a_has(ALIAS_READ_ARG_METHODS, &name) && !user_named;
+        for a in a_kids(args) {
+            if reads_args { self.expr(info, a); } else { self.stored_arg(info, a); }
+        }
+        for pair in a_kids(kwargs) {
+            if a_kids(pair).len() < 2 { continue; }
+            if reads_args { self.expr(info, a_at(pair, 1)); }
+            else { self.stored_arg(info, a_at(pair, 1)); }
+        }
+    }
+    // a call expression
+    fn call(&mut self, info: &AliasInfo, node: &Val) {
+        let func = a_at(node, 1);
+        let args = a_at(node, 2);
+        let kwargs = a_at(node, 3);
+        if a_name(func) {
+            let f = a_text(a_at(func, 1));
+            let is_local = info.local.iter().any(|l| l == &f);
+            if alias_is_function(&f) && !is_local {
+                self.user_call(info, &f, args, kwargs, 0);
+                return;
+            }
+            let is_class = alias_class(&f).is_some();
+            if a_has(ALIAS_READ_CALLEES, &f) && !is_local && !is_class {
+                for a in a_kids(args) { self.expr(info, a); }
+                for pair in a_kids(kwargs) {
+                    if a_kids(pair).len() >= 2 { self.expr(info, a_at(pair, 1)); }
+                }
+                return;
+            }
+            if is_class { self.ctor_call(info, args, kwargs); return; }
+            self.unknown_call(info, args, kwargs);
+            return;
+        }
+        if func.head() == "attribute" {
+            self.method(info, func, args, kwargs);
+            return;
+        }
+        self.expr(info, func);
+        self.unknown_call(info, args, kwargs);
+    }
+    // an expression evaluated for its value: every tracked name in it is
+    // read, unless the node stores the value or passes it on
+    fn expr(&mut self, info: &AliasInfo, node: &Val) {
+        let items = a_kids(node);
+        if items.is_empty() { return; }
+        let tag = match &items[0] {
+            Val::Str(s) => s.as_str(),
+            _ => {
+                for child in items { self.expr(info, child); }
+                return;
+            }
+        };
+        match tag {
+            "name" => {
+                self.tags_of(info, &a_text(a_at(node, 1)));
+            }
+            "const" | "const_b" | "funcref" | "line" | "mark_bound"
+            | "pass" | "break" | "continue" => {}
+            "call" => self.call(info, node),
+            "attribute" if items.len() >= 3 => {
+                // a field read for its value: an object of a typed field
+                // kind, or one this walk cannot place
+                let held: Vec<ATag> = self.value_tags(info, node).into_iter()
+                    .filter(|t| matches!(t, ATag::U | ATag::K(_))).collect();
+                self.log_touch(&held);
+                for child in items.iter().skip(1) { self.expr(info, child); }
+            }
+            "subscript" if items.len() >= 3 => {
+                // an element read for its value. A name or a field as the
+                // base tells what it holds in its own arm (an element of a
+                // typed container is a scalar, nobody's object); anything
+                // else - a call's answer, an element - may hold anything
+                let base = a_at(node, 1);
+                if !a_name(base) && !is_attribute(base) {
+                    let held: Vec<ATag> = self.element_tags(info, base)
+                        .into_iter().filter(|t| matches!(t, ATag::U)).collect();
+                    self.log_touch(&held);
+                }
+                for child in items.iter().skip(1) { self.expr(info, child); }
+            }
+            "list" | "tuple" | "set" => {
+                for el in a_kids(a_at(node, 1)) { self.stored_arg(info, el); }
+            }
+            "dict" => {
+                for pair in a_kids(a_at(node, 1)) {
+                    self.stored_arg(info, a_at(pair, 0));
+                    self.stored_arg(info, a_at(pair, 1));
+                }
+            }
+            "list_comp" | "dict_comp" | "set_comp" => self.comp(info, node),
+            "lambda" | "func_def" | "yield" | "yield_from" | "starred" | "try"
+            | "with" | "except" => self.unknown_node(info, node),
+            _ => {
+                for child in items.iter().skip(1) { self.expr(info, child); }
+            }
+        }
+    }
+    // objects read through something that is not a name of their own (a
+    // field, an element): read here, in the walk's order
+    fn log_touch(&mut self, tags: &[ATag]) {
+        if !tags.is_empty() { self.rec.ev.push(AEvent::T(tags.to_vec())); }
+    }
+    // the expressions inside a match pattern (case c.v:)
+    fn pattern(&mut self, info: &AliasInfo, p: &Val) {
+        let items = a_kids(p);
+        if items.is_empty() { return; }
+        let tag = match &items[0] { Val::Str(s) => s.as_str(), _ => return };
+        match tag {
+            "match_value" if items.len() > 1 => self.expr(info, a_at(p, 1)),
+            "match_as" if items.len() > 1 && !a_null(a_at(p, 1)) => {
+                self.pattern(info, a_at(p, 1))
+            }
+            "match_or" | "match_sequence" if items.len() > 1 => {
+                for sub in a_kids(a_at(p, 1)) { self.pattern(info, sub); }
+            }
+            "match_mapping" if items.len() > 2 => {
+                for key in a_kids(a_at(p, 1)) { self.expr(info, key); }
+                for sub in a_kids(a_at(p, 2)) { self.pattern(info, sub); }
+            }
+            "match_class" if items.len() > 2 => {
+                self.expr(info, a_at(p, 1));
+                for sub in a_kids(a_at(p, 2)) { self.pattern(info, sub); }
+                if items.len() > 4 {
+                    for sub in a_kids(a_at(p, 4)) { self.pattern(info, sub); }
+                }
+            }
+            _ => {}
+        }
+    }
+    // one statement, in its position of the body
+    fn stmt(&mut self, info: &AliasInfo, st: &Val) {
+        let items = a_kids(st);
+        if items.is_empty() { return; }
+        let op = match &items[0] {
+            Val::Str(s) => s.as_str(),
+            _ => {
+                for child in items { self.stmt(info, child); }
+                return;
+            }
+        };
+        let n = items.len();
+        match op {
+            "assign" => {
+                let target = a_at(st, 1);
+                if let Val::Str(name) = target {
+                    let tn = a_name_node(name);
+                    self.bind(info, &tn, a_at(st, 2));
+                } else if target.head() == "attribute" {
+                    // obj.f = value rebinds the field (no container
+                    // changes in place); the value is kept by the instance
+                    self.expr(info, target);
+                    self.stored_arg(info, a_at(st, 2));
+                } else {
+                    self.expr(info, st);
+                }
+            }
+            "ann_assign" => {
+                if n >= 3 {
+                    if let Val::Str(name) = a_at(st, 1) {
+                        let tn = a_name_node(name);
+                        self.bind(info, &tn, a_at(st, 2));
+                    }
+                }
+            }
+            "aug_assign" => {
+                if n >= 4 { self.expr(info, a_at(st, 3)); }
+                if n >= 2 {
+                    if alias_aug_rebinds(self, info, a_at(st, 1)) {
+                        // x += v stores a NEW object in x: from here on x
+                        // is no more what it was
+                        self.set_tags(info, a_at(st, 1), &[]);
+                    } else {
+                        // xs += [x] extends a typed list in place
+                        self.mutate_target(info, a_at(st, 1));
+                    }
+                }
+            }
+            "attribute_aug_assign" => {
+                if n >= 5 { self.expr(info, a_at(st, 4)); }
+                if n >= 4 {
+                    let t = Val::List(vec![Val::Str("attribute".into()),
+                        a_at(st, 1).clone(), a_at(st, 2).clone()]);
+                    self.mutate_target(info, &t);
+                }
+            }
+            // CPython's order: the value, the container, the key
+            "subscript_assign" => {
+                if n >= 4 {
+                    self.stored_arg(info, a_at(st, 3));
+                    self.mutate_target(info, a_at(st, 1));
+                    self.expr(info, a_at(st, 2));
+                }
+            }
+            "subscript_aug_assign" => {
+                if n >= 5 {
+                    self.mutate_target(info, a_at(st, 1));
+                    self.expr(info, a_at(st, 2));
+                    self.expr(info, a_at(st, 4));
+                }
+            }
+            "delete" => {
+                if n >= 3 {
+                    self.mutate_target(info, a_at(st, 1));
+                    self.expr(info, a_at(st, 2));
+                }
+            }
+            "tuple_assign" => self.unpack(info, a_at(st, 1), a_at(st, 2)),
+            "multi_assign" => {
+                if n >= 2 {
+                    for sub in a_kids(a_at(st, 1)) { self.stmt(info, sub); }
+                }
+            }
+            "if" => {
+                if n >= 4 {
+                    self.expr(info, a_at(st, 1));
+                    self.block(info, a_kids(a_at(st, 2)));
+                    self.block(info, a_kids(a_at(st, 3)));
+                }
+            }
+            "while" => {
+                if n >= 3 {
+                    // the body twice: a read before a change in it comes
+                    // after that change in the next round
+                    self.expr(info, a_at(st, 1));
+                    self.block(info, a_kids(a_at(st, 2)));
+                    self.expr(info, a_at(st, 1));
+                    self.block(info, a_kids(a_at(st, 2)));
+                }
+            }
+            "for" => {
+                if n >= 4 { self.for_(info, st); }
+            }
+            "match" => {
+                if n >= 3 { self.match_(info, st); }
+            }
+            "return" => {
+                if n > 1 && !a_null(a_at(st, 1)) { self.stored_arg(info, a_at(st, 1)); }
+            }
+            "raise" => {
+                // the exception's arguments are printed, nothing keeps them
+                if n > 1 && !a_null(a_at(st, 1)) { self.raise_(info, a_at(st, 1)); }
+            }
+            "line" | "mark_bound" | "pass" | "break" | "continue" | "class_def"
+            | "enum_def" => {}
+            "func_def" => self.unknown_node(info, st),
+            _ => self.expr(info, st),
+        }
+    }
+    // a, b = value: a tuple literal hands each target what its element
+    // refers to; anything else unpacks into unknown elements
+    fn unpack(&mut self, info: &AliasInfo, targets: &Val, value: &Val) {
+        let elems = a_kids(a_at(value, 1));
+        let mut per: Option<Vec<Vec<ATag>>> = None;
+        if value.head() == "tuple" && elems.len() == a_kids(targets).len() {
+            let mut v = Vec::new();
+            for el in elems {
+                if a_name(el) {
+                    v.push(self.tags_of(info, &a_text(a_at(el, 1))));
+                } else {
+                    self.expr(info, el);
+                    v.push(vec![ATag::U]);
+                }
+            }
+            per = Some(v);
+        } else {
+            self.expr(info, value);
+        }
+        for (i, t) in a_kids(targets).iter().enumerate() {
+            match &per {
+                None => self.set_tags(info, t, &[ATag::U]),
+                Some(p) => self.set_tags(info, t, &p[i]),
+            }
+        }
+    }
+    // for target in iterable: the target names are the elements inside
+    // the body, and after it (the last one)
+    fn for_(&mut self, info: &AliasInfo, st: &Val) {
+        let iterable = a_at(st, 2);
+        if !a_name(iterable) { self.expr(info, iterable); }
+        let mut names = Vec::new();
+        bound_names(a_at(st, 1), &mut names);
+        let et = self.element_tags(info, iterable);
+        self.nested(|s| {
+            for n in &names { s.put(n, et.clone()); }
+            // the body twice: a read before a change in it comes after
+            // that change in the next round
+            s.scan(info, a_kids(a_at(st, 3)));
+            s.scan(info, a_kids(a_at(st, 3)));
+            if a_kids(st).len() > 4 { s.scan(info, a_kids(a_at(st, 4))); }
+        });
+    }
+    // match subject: the patterns' expressions, then each case with its
+    // captures (`case y:` binds the subject, a capture inside a larger
+    // pattern binds a part of it)
+    fn match_(&mut self, info: &AliasInfo, st: &Val) {
+        self.expr(info, a_at(st, 1));
+        let subj = a_at(st, 1);
+        let subject_tags: Option<Vec<ATag>> = if a_name(subj) {
+            Some(self.tags_of(info, &a_text(a_at(subj, 1))))
+        } else {
+            None
+        };
+        for case in a_kids(a_at(st, 2)) {
+            if !(case.head() == "match_case" && a_kids(case).len() >= 4) {
+                continue;
+            }
+            self.pattern(info, a_at(case, 1));
+            let mut captures = Vec::new();
+            pattern_captures(a_at(case, 1), &mut captures);
+            self.nested(|s| {
+                for n in &captures {
+                    match &subject_tags {
+                        Some(t) if !t.is_empty() => {
+                            if alias_whole_capture(a_at(case, 1), n) {
+                                s.put(n, t.clone());
+                            } else {
+                                s.put(n, vec![ATag::U]);
+                            }
+                        }
+                        _ => s.put(n, vec![]),
+                    }
+                }
+                if !a_null(a_at(case, 2)) { s.expr(info, a_at(case, 2)); }
+                s.scan(info, a_kids(a_at(case, 3)));
+            });
+        }
+    }
+    // raise X(...): X is not a function of the program, its arguments
+    // are evaluated (they may call) and printed
+    fn raise_(&mut self, info: &AliasInfo, value: &Val) {
+        if value.head() == "call" && a_name(a_at(value, 1))
+            && !alias_is_function(&a_text(a_at(a_at(value, 1), 1)))
+        {
+            for arg in a_kids(a_at(value, 2)) {
+                if !a_name(arg) { self.expr(info, arg); }
+            }
+            return;
+        }
+        self.expr(info, value);
+    }
+}
+
+// the summary of one function: its own statements are walked here (no
+// recursion into callees: each call is recorded with the provenance of
+// its arguments); alias_close adds what the callees do
+fn alias_scan_function(name: &str, cls: Option<&str>, fd: &Val) -> AliasFn {
+    let params: Vec<String> = a_kids(a_at(fd, 2)).iter().map(|p| p.str_of()).collect();
+    let mut local = Vec::new();
+    for st in a_kids(a_at(fd, 3)) { locals_of(st, &mut local); }
+    let info = AliasInfo {
+        params: params.clone(),
+        local,
+        anns: a_kids(a_at(fd, 4)).to_vec(),
+        cls: cls.map(|c| c.to_string()),
+        kinds: FN_SIGS.with(|s| s.borrow().iter().find(|(k, _, _)| k == name)
+            .map(|(_, a, _)| a.clone()).unwrap_or_default()),
+    };
+    let mut rec = AliasRec::default();
+    let mut ctx = AliasCtx {
+        src: params.iter().enumerate()
+            .map(|(i, p)| (p.clone(), vec![ATag::P(i)])).collect(),
+        rec: &mut rec,
+    };
+    ctx.scan(&info, a_kids(a_at(fd, 3)));
+    (name.to_string(), params, rec)
+}
+
+// the function reads the object behind `tag`: it is one of the objects it
+// reads at all, and one it reads after changing the copy of every
+// parameter in `live`
+fn alias_touch(rec: &mut AliasRec, tag: ATag, live: &[usize]) -> bool {
+    let mut changed = a_add(&mut rec.tg, tag.clone());
+    for index in live {
+        if a_add(&mut rec.hz, (*index, tag.clone())) { changed = true; }
+    }
+    changed
+}
+
+// everything the argument of parameter `index` refers to
+fn alias_entry_tags(entries: &[(usize, Vec<ATag>)], index: usize) -> Vec<ATag> {
+    let mut out = Vec::new();
+    for (i, tags) in entries {
+        if *i != index { continue; }
+        for t in tags {
+            if !out.contains(t) { out.push(t.clone()); }
+        }
+    }
+    out
+}
+
+// a tag of the callee's, in the caller's terms: the object of its
+// parameter j is what the caller passed for j
+fn alias_map_tags(tag: &ATag, entries: &[(usize, Vec<ATag>)]) -> Vec<ATag> {
+    match tag {
+        ATag::P(j) => alias_entry_tags(entries, *j),
+        _ => vec![tag.clone()],
+    }
+}
+
+// One pass over the function `this`'s events, in order. `live` is the
+// set of parameters whose copy has (possibly) been changed so far:
+// whatever is read after that is a hazard with them. Answers whether
+// anything new was recorded. The other summaries are read as they stand
+// in `fns` (the order of the updates changes nothing but the number of
+// rounds: the sets only grow); a function met here for the first time is
+// walked at once, and its callers see it in the next round.
+fn alias_replay(rec: &mut AliasRec, this: &str, fns: &mut Vec<AliasFn>) -> bool {
+    let mut changed = false;
+    let mut live: Vec<usize> = Vec::new();
+    let events = rec.ev.clone();
+    for event in &events {
+        match event {
+            AEvent::M(tags) => {
+                for tag in tags {
+                    if let ATag::P(i) = tag { a_push(&mut live, *i); }
+                }
+            }
+            AEvent::T(tags) => {
+                for tag in tags {
+                    if alias_touch(rec, tag.clone(), &live) { changed = true; }
+                }
+            }
+            AEvent::C(callee, entries) => {
+                if !fns.iter().any(|(k, _, _)| k == callee) {
+                    // not walked yet: walk it now (its callers see it in
+                    // the next round)
+                    if let Some(f) = alias_scan_named(callee) { fns.push(f); }
+                    changed = true;
+                }
+                // the function's own summary as it stands at this point
+                // of the pass (a recursive call), else the callee's
+                let (ctg, chz, cmut, cesc, cfg, cfu, cunk) = if callee == this {
+                    (rec.tg.clone(), rec.hz.clone(), rec.mutp.clone(),
+                     rec.escp.clone(), rec.fg.clone(), rec.fu, rec.unk)
+                } else {
+                    match fns.iter().find(|(k, _, _)| k == callee) {
+                        Some((_, _, c)) => (c.tg.clone(), c.hz.clone(),
+                            c.mutp.clone(), c.escp.clone(), c.fg.clone(),
+                            c.fu, c.unk),
+                        None => continue,
+                    }
+                };
+                // everything the callee reads, it reads here
+                for tag in &ctg {
+                    for mapped in alias_map_tags(tag, entries) {
+                        if alias_touch(rec, mapped, &live) { changed = true; }
+                    }
+                }
+                // and what it reads after changing one of the copies it
+                // was given is read after the caller's own change of that
+                // same object
+                for (cindex, ctag) in &chz {
+                    for here in alias_entry_tags(entries, *cindex) {
+                        let ATag::P(p) = here else { continue; };
+                        for mapped in alias_map_tags(ctag, entries) {
+                            if a_add(&mut rec.hz, (p, mapped)) { changed = true; }
+                        }
+                    }
+                }
+                for (index, tags) in entries {
+                    let km = cmut.contains(index);
+                    let ke = cesc.contains(index);
+                    for tag in tags {
+                        match tag {
+                            ATag::P(p) => {
+                                if km {
+                                    a_push(&mut live, *p);
+                                    if a_add(&mut rec.mutp, *p) { changed = true; }
+                                }
+                                if ke && a_add(&mut rec.escp, *p) { changed = true; }
+                            }
+                            _ if km => {
+                                // the callee changes an object this
+                                // function reached some other way
+                                if matches!(tag, ATag::U) {
+                                    if !rec.fu { rec.fu = true; changed = true; }
+                                } else if a_add(&mut rec.fg, tag.clone()) {
+                                    changed = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                // what the callee changes anywhere it runs
+                for tag in &cfg {
+                    if a_add(&mut rec.fg, tag.clone()) { changed = true; }
+                }
+                if cfu && !rec.fu { rec.fu = true; changed = true; }
+                if cunk && !rec.unk { rec.unk = true; changed = true; }
+            }
+        }
+    }
+    changed
+}
+
+// Replay every function's events in order, round after round, until
+// nothing changes. Optimistic, like every dataflow closure: the sets only
+// grow, and they stop at the least solution - a group of functions that
+// only read what they hand around stays read-only.
+fn alias_close(fns: &mut Vec<AliasFn>) {
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut i = 0;
+        while i < fns.len() {
+            let this = fns[i].0.clone();
+            let mut rec = std::mem::take(&mut fns[i].2);
+            if alias_replay(&mut rec, &this, fns) { changed = true; }
+            fns[i].2 = rec;
+            i += 1;
+        }
+    }
+}
+
+// the summary of the function the converter converts under `name`:
+// its own statements walked (alias_close adds what its callees do)
+fn alias_scan_named(name: &str) -> Option<AliasFn> {
+    let key = if name == "__silu_user_main" { "main" } else { name };
+    ALIAS_DEFS.with(|d| d.borrow().iter().find(|(k, _, _)| k == key)
+        .map(|(_, c, fd)| alias_scan_function(key, c.as_deref(), fd)))
+}
+
+// the tables the copy-back decisions read: the classes of the module,
+// every function's parameters, and the definitions the own-name walk and
+// the summaries come from (a summary is walked at its first use)
+fn alias_build(stmts: &[Val]) {
+    let mut classes: Vec<AliasClass> = Vec::new();
+    for st in stmts {
+        if st.head() != "class_def" { continue; }
+        let cname = a_text(a_at(st, 1));
+        let mut fields = Vec::new();
+        let mut methods = Vec::new();
+        for b in a_kids(a_at(st, 3)) {
+            match b.head() {
+                "ann_assign" => {
+                    let f = a_at(b, 1).str_of();
+                    if !f.is_empty() {
+                        fields.push((f, annotation_text(a_at(b, 3))));
+                    }
+                }
+                "func_def" => {
+                    let m = a_text(a_at(b, 1));
+                    methods.push((m.clone(), format!("{}__{}", cname, m)));
+                }
+                _ => {}
+            }
+        }
+        classes.push((cname, fields, methods));
+    }
+    let param_names = |fd: &Val| -> Vec<String> {
+        a_kids(a_at(fd, 2)).iter().map(|p| p.str_of()).collect()
+    };
+    let mut names: Vec<(String, Vec<String>)> = Vec::new();
+    for st in stmts {
+        if st.head() == "func_def" {
+            names.push((a_text(a_at(st, 1)), param_names(st)));
+        }
+    }
+    for (cname, _, methods) in &classes {
+        if methods.is_empty() { continue; }
+        for st in stmts {
+            if st.head() != "class_def" || a_text(a_at(st, 1)) != *cname { continue; }
+            for b in a_kids(a_at(st, 3)) {
+                if b.head() == "func_def" {
+                    names.push((format!("{}__{}", cname, a_text(a_at(b, 1))),
+                        param_names(b)));
+                }
+            }
+        }
+    }
+    ALIAS_PARAMS.with(|n| *n.borrow_mut() = names);
+    ALIAS_CLASSES.with(|c| *c.borrow_mut() = classes);
+    // the module's own code and every function's definition, for the
+    // own-name walk (methods by the name they are converted under)
+    ALIAS_MODULE_BODY.with(|m| *m.borrow_mut() = stmts.to_vec());
+    let mut defs: Vec<(String, Option<String>, Val)> = Vec::new();
+    for st in stmts {
+        if st.head() == "func_def" {
+            defs.push((a_text(a_at(st, 1)), None, st.clone()));
+        }
+    }
+    for st in stmts {
+        if st.head() != "class_def" { continue; }
+        let cname = a_text(a_at(st, 1));
+        for b in a_kids(a_at(st, 3)) {
+            if b.head() == "func_def" {
+                defs.push((format!("{}__{}", cname, a_text(a_at(b, 1))),
+                    Some(cname.clone()), b.clone()));
+            }
+        }
+    }
+    ALIAS_DEFS.with(|d| *d.borrow_mut() = defs);
+    // no summary is walked here: alias_fn walks a function at its first
+    // use (the module's own statements are converted first, and a
+    // module-level name's kind is known from then on)
+    ALIAS_FNS.with(|f| *f.borrow_mut() = Vec::new());
+}
+
+
+// the module-level registries as they stand between functions
+fn alias_modules() -> ModuleNames {
+    ALIAS_MODULE.with(|m| m.borrow().clone()).unwrap_or_else(module_names)
+}
+
+// the kind of a module-level name, in the Python plane's kind names
+// (None: no module variable of that name)
+fn alias_module_kind(name: &str) -> Option<String> {
+    let m = alias_modules();
+    if m.pyobjs.iter().any(|n| n == name) { return Some("obj".into()); }
+    if m.strs.iter().any(|n| n == name) { return Some("str".into()); }
+    if m.floats.iter().any(|n| n == name) { return Some("float".into()); }
+    if m.jsons.iter().any(|n| n == name) { return Some("json".into()); }
+    if m.lists.iter().any(|n| n == name) {
+        let el = m.list_elem.iter().find(|(n, _)| n == name)
+            .map(|(_, e)| e.clone()).unwrap_or_else(|| "int".into());
+        return Some(alias_list_family_of(&el));
+    }
+    if m.dicts.iter().any(|n| n == name) {
+        let key = m.dict_keys.iter().find(|(n, _)| n == name)
+            .map(|(_, t)| t.clone()).unwrap_or_else(|| "int".into());
+        let val = m.dict_vals.iter().find(|(n, _)| n == name)
+            .map(|(_, t)| t.clone()).unwrap_or_else(|| "int".into());
+        return Some(format!("rawdict_{}_{}", alias_family_letter(&key),
+            alias_family_letter(&val)));
+    }
+    if m.global_ty.iter().any(|(n, _)| n == name) { return Some("inst".into()); }
+    None
+}
+
+// the family of a typed dict NAME (None for any other expression)
+fn alias_dict_family(a: &Val) -> Option<String> {
+    let conv = raw_dict_expr_tag(a)?;
+    Some(format!("rawdict_{}", &conv["rawdict_to_pydict_".len()..]))
+}
+
+fn alias_family_letter(ty: &str) -> char {
+    match ty {
+        "int" => 'i',
+        "float" => 'f',
+        "str" => 's',
+        _ => '?',
+    }
+}
+
+fn alias_list_family_of(elem: &str) -> String {
+    match elem {
+        "int" => "rawlist_i64",
+        "float" => "rawlist_f64",
+        "str" => "rawlist_str",
+        _ => "?",
+    }
+    .to_string()
+}
+
+// what an argument of the call is (None: a scalar or a fresh literal;
+// "obj": a dynamic value): two arguments of one family may be the same
+// object. A typed value that is not a name ("?") may be any typed one
+fn alias_arg_family(a: &Val, av: &Typed) -> Option<String> {
+    match av {
+        Typed::Pyo(_) => Some("obj".into()),
+        Typed::Inst(_) | Typed::Str(_) => {
+            if a.head() != "name" {
+                // an instance an expression builds (a constructor call, a
+                // function's or a method's answer) is never a typed
+                // container: it is nobody's argument of this call
+                if inst_cls_of_expr(a).is_some() { return None; }
+                return Some("?".into());
+            }
+            if let Some(f) = alias_dict_family(a) { return Some(f); }
+            if raw_str_list_expr(a) { return Some("rawlist_str".into()); }
+            match raw_other_list_expr(a) {
+                Some(el) => Some(alias_list_family_of(&el)),
+                None => Some("str".into()),
+            }
+        }
+        _ => None,
+    }
+}
+
+// the family of a list NAME handed to a typed list parameter: the
+// dynamic kind when it was unboxed into a copy, else its typed one
+fn alias_is_typed_family(f: &str) -> bool {
+    f.starts_with("rawlist_") || f.starts_with("rawdict_")
+}
+
+fn alias_unboxed_family(a: &Val, dynamic: bool) -> Option<String> {
+    if dynamic {
+        Some("obj".into())
+    } else {
+        alias_arg_family(a, &Typed::Inst(String::new()))
+    }
+}
+
+// may an object of kind `other` be the very object of family `fam`?
+fn alias_may_alias(other: &Option<String>, fam: &str) -> bool {
+    match other {
+        None => false,
+        Some(o) => o == fam || (o == "?" && fam != "obj"),
+    }
+}
+
+// does the function only READ the object of its parameter number
+// `index`? A function that changes something this walk cannot place may
+// have reached the parameter that way, so it does not count as a reader.
+fn alias_reads(fname: &str, index: usize) -> bool {
+    match alias_fn(fname) {
+        Some((_, _, rec)) => {
+            !rec.mutp.contains(&index) && !rec.escp.contains(&index) && !rec.fu
+                && !rec.unk
+        }
+        None => true,
+    }
+}
+
+// are two arguments of a call two objects? They are when they are not
+// the same name (`one`, with its node) and each of them is own
+// (`one_own` for the first; `two` may be a position the call does not
+// pass)
+fn alias_two_objects(one: &str, two: Option<&Val>, one_own: bool) -> bool {
+    if let Some(t) = two {
+        if a_name(t) && a_text(a_at(t, 1)) == one { return false; }
+    }
+    if !one_own { return false; }
+    two.map(alias_arg_is_own).unwrap_or(false)
+}
+
+// of the module-level names among `tags` that may be the object the
+// argument `arg` named, the first by name (None when there is none, and
+// never the very name the argument is when it is own: such an argument
+// is nobody else's object)
+fn alias_pick_module<'a>(tags: impl Iterator<Item = &'a ATag>, arg: &str,
+    own: bool, fam: &str) -> Option<String> {
+    let mut best: Option<String> = None;
+    for tag in tags {
+        let ATag::G(n) = tag else { continue; };
+        if !alias_may_alias(&alias_module_kind(n), fam) { continue; }
+        if own && n != arg { continue; }
+        if best.as_deref().map_or(true, |b| n.as_str() < b) {
+            best = Some(n.clone());
+        }
+    }
+    best
+}
+
+// the same for the instance fields of a typed container kind among
+// `tags`: the first by kind; None when there is none, and always for an
+// own argument (no field holds an own object)
+fn alias_pick_field<'a>(tags: impl Iterator<Item = &'a ATag>, own: bool,
+    fam: &str) -> Option<String> {
+    if own { return None; }
+    let mut best: Option<String> = None;
+    for tag in tags {
+        let ATag::K(k) = tag else { continue; };
+        if !alias_may_alias(&Some(k.clone()), fam) { continue; }
+        if best.as_deref().map_or(true, |b| k.as_str() < b) {
+            best = Some(k.clone());
+        }
+    }
+    best
+}
+
+// A container NAME crossed between the typed and the dynamic world at
+// this call: the callee received a copy of it. Answers whether the
+// function changes that copy (it has to go back into the caller's object
+// after the call). `fams` says what each argument of the call is, `fam`
+// this one; `args` are the call's argument nodes and `skip` the number
+// of leading parameters they do not cover (a method's self). Refused
+// first, loudly: a callee that gives the copy out of the call, or that
+// may reach the caller's object a second time (to change it again, or to
+// read it once it has changed its copy) through another parameter, a
+// module-level name, an instance field of the same kind, an object this
+// walk cannot place - its two views of one object could not be merged,
+// and one of them would answer stale values. None of the second-time
+// rules applies to an OWN argument (nobody else can reach it), but the
+// very module-level name the function changes. Of several applicable
+// refusals the first in a fixed order is taken (a parameter by position,
+// a module-level name by name, a field kind by kind): the planes close
+// the call graph in different orders, and must still name the same one.
+fn alias_needs_back(fname: &str, index: usize, arg: &str, args: &[Val],
+    skip: usize, fams: &[Option<String>], fam: &str) -> bool {
+    let Some((_, params, rec)) = alias_fn(fname) else { return false; };
+    if !rec.mutp.contains(&index) && !rec.escp.contains(&index) && !rec.fu
+        && !rec.unk {
+        return false;
+    }
+    let noun = if fam.starts_with("rawdict_") { "dict" } else { "list" };
+    let pname = params.get(index).cloned()
+        .unwrap_or_else(|| format!("{}", index + 1));
+    let arg_desc = if arg.is_empty() {
+        format!("argument {}", index + 1)
+    } else {
+        format!("the argument '{}'", arg)
+    };
+    let head = format!(
+        "cannot compile the call of '{}' with {} (a {} of another representation inside '{}', where its parameter '{}' is a copy): ",
+        fname, arg_desc, noun, fname, pname);
+    let own = index.checked_sub(skip).and_then(|i| args.get(i))
+        .map(alias_arg_is_own).unwrap_or(false);
+    // the node of the argument at position `other`, if the call passes one
+    let node = |other: usize| other.checked_sub(skip).and_then(|i| args.get(i));
+    if rec.escp.contains(&index) {
+        bail(&format!("{}the function gives that copy out of the call - it is returned or stored - and a copy that outlives the call would detach from the original", head));
+    }
+    if rec.unk {
+        bail(&format!("{}the function has a construct this analysis cannot read (a nested function, a call through a function value), and that may reach the same {}", head, noun));
+    }
+    for other in 0..fams.len() {
+        if other == index || !rec.mutp.contains(&other) { continue; }
+        if !alias_may_alias(&fams[other], fam) { continue; }
+        if alias_two_objects(arg, node(other), own) { continue; }
+        let other_name = params.get(other).cloned()
+            .unwrap_or_else(|| format!("number {}", other + 1));
+        bail(&format!(
+            "{}the function changes its parameter '{}' in place as well, and that may be the same {}",
+            head, other_name, noun));
+    }
+    if let Some(n) = alias_pick_module(rec.fg.iter(), arg, own, fam) {
+        bail(&format!(
+            "{}the function changes the module-level name '{}' in place, and that may be the same {}",
+            head, n, noun));
+    }
+    if let Some(k) = alias_pick_field(rec.fg.iter(), own, fam) {
+        bail(&format!(
+            "{}the function changes an instance field of kind '{}' in place, and that may be the same {}",
+            head, k, noun));
+    }
+    if rec.fu && !own {
+        bail(&format!("{}the function changes in place a container this analysis cannot place (a call result, an element, a field of unknown type), and that may be the same {}", head, noun));
+    }
+    // what the function reads after changing its copy of this parameter
+    for other in 0..fams.len() {
+        if other == index || !rec.hz.contains(&(index, ATag::P(other))) {
+            continue;
+        }
+        if !alias_may_alias(&fams[other], fam) { continue; }
+        if alias_two_objects(arg, node(other), own) { continue; }
+        let other_name = params.get(other).cloned()
+            .unwrap_or_else(|| format!("number {}", other + 1));
+        bail(&format!(
+            "{}the function reads its parameter '{}' after changing its copy, and that may be the same {}",
+            head, other_name, noun));
+    }
+    let hazards = || rec.hz.iter().filter(|(i, _)| *i == index).map(|(_, t)| t);
+    if let Some(n) = alias_pick_module(hazards(), arg, own, fam) {
+        bail(&format!(
+            "{}the function reads the module-level name '{}' after changing its copy, and that may be the same {}",
+            head, n, noun));
+    }
+    if let Some(k) = alias_pick_field(hazards(), own, fam) {
+        bail(&format!(
+            "{}the function reads an instance field of kind '{}' after changing its copy, and that may be the same {}",
+            head, k, noun));
+    }
+    if !own && rec.hz.contains(&(index, ATag::U)) {
+        bail(&format!("{}the function reads a container this analysis cannot place (a call result, an element, a field of unknown type) after changing its copy, and that may be the same {}", head, noun));
+    }
+    true
+}
+
+// ---- own names -------------------------------------------------------------
+// (the mirror of the Python plane's `_alias_own_*` walk) An argument is
+// OWN when nobody else can reach its object: an expression that built it,
+// or a name of the scope that is bound only to such expressions and never
+// gave its object away (it is nobody's right-hand side, argument of a
+// call that may keep it, element, stored value or result). A parameter is
+// never own. The module's table also follows its names through every
+// function of the module, where they are read (and can be handed on)
+// without being rebound.
+//
+// The walk of one scope. `shadow` is the set of names of another scope
+// (the scope's parameters; inside a function of the module, that
+// function's own names), `foreign` is set inside those functions, and
+// `fn_scope` says the scope classified is a function's (in the module's
+// scope a nested function is walked for the module's names; in a
+// function's it is a construct of its own).
+
+#[derive(Default)]
+struct OwnWalk {
+    own: Vec<String>,  // names bound to objects an expression of their own built
+    bad: Vec<String>,  // ...or, some time, to one that came from elsewhere
+    flow: Vec<String>, // names that gave their object away
+    shadow: Vec<String>,
+    foreign: bool,
+    fn_scope: bool,
+}
+
+fn own_has(v: &[String], n: &str) -> bool { v.iter().any(|x| x == n) }
+fn own_push(v: &mut Vec<String>, n: &str) {
+    if !own_has(v, n) { v.push(n.to_string()); }
+}
+
+impl OwnWalk {
+    fn stmts(&mut self, stmts: &[Val]) {
+        for st in stmts { self.stmt(st); }
+    }
+    // the name gave its object away
+    fn flow(&mut self, name: &str) {
+        if !own_has(&self.shadow, name) { own_push(&mut self.flow, name); }
+    }
+    // a binding in the scope classified: to an object an expression built
+    // (fresh), or to one that came from somewhere else. Inside a function
+    // of the module's scope a name it does not bind itself cannot be
+    // rebound (there is no `global`); should the walk see one, it counts
+    // as handed on
+    fn bound(&mut self, name: &str, fresh: bool) {
+        if own_has(&self.shadow, name) { return; }
+        if self.foreign {
+            own_push(&mut self.flow, name);
+            return;
+        }
+        own_push(&mut self.own, name);
+        if !fresh { own_push(&mut self.bad, name); }
+    }
+    // `name = value`: the value is kept by the name
+    fn bind(&mut self, name: &str, value: &Val) {
+        self.expr(value, true);
+        let fresh = alias_arg_is_fresh(value);
+        self.bound(name, fresh);
+    }
+    // a construct this walk does not follow (a nested function, a
+    // lambda, try, with): every name of the scope it reads, it may keep
+    fn unknown(&mut self, node: &Val) {
+        let mut reads = Vec::new();
+        read_nodes(node, &mut reads, &[]);
+        for n in reads { self.flow(&n); }
+    }
+    // a function defined in the scope classified. In a function's scope
+    // it is a construct of its own. In the module's scope its own names
+    // are its: the walk goes on inside it for the module's names, in
+    // foreign mode
+    fn nested(&mut self, st: &Val) {
+        if self.fn_scope && !self.foreign {
+            self.unknown(st);
+            return;
+        }
+        let saved = std::mem::take(&mut self.shadow);
+        self.shadow = saved.clone();
+        for p in a_kids(a_at(st, 2)) { own_push(&mut self.shadow, &p.str_of()); }
+        let mut local = Vec::new();
+        locals_of(a_at(st, 3), &mut local);
+        for n in &local { own_push(&mut self.shadow, n); }
+        self.foreign = true;
+        self.fn_scope = true;
+        self.stmts(a_kids(a_at(st, 3)));
+        self.foreign = false;
+        self.fn_scope = false;
+        self.shadow = saved;
+    }
+    // one statement of the scope classified
+    fn stmt(&mut self, st: &Val) {
+        let items = a_kids(st);
+        if items.is_empty() { return; }
+        let op = match &items[0] {
+            Val::Str(s) => s.as_str(),
+            _ => {
+                for child in items { self.stmt(child); }
+                return;
+            }
+        };
+        let n = items.len();
+        match op {
+            "assign" => {
+                let target = a_at(st, 1);
+                let value = a_at(st, 2);
+                if let Val::Str(name) = target {
+                    self.bind(name, value);
+                    return;
+                }
+                if a_name(target) {
+                    let name = a_text(a_at(target, 1));
+                    self.bind(&name, value);
+                    return;
+                }
+                // a field or an element is bound: the value is kept by
+                // the object that holds it
+                self.expr(target, false);
+                self.expr(value, true);
+            }
+            "ann_assign" => {
+                if let Val::Str(name) = a_at(st, 1) {
+                    if n >= 3 && !a_null(a_at(st, 2)) {
+                        self.bind(name, a_at(st, 2));
+                    }
+                }
+            }
+            // xs += v extends a typed container in place: nothing is
+            // bound, and v is read
+            "aug_assign" => {
+                if n > 3 { self.expr(a_at(st, 3), false); }
+            }
+            "subscript_assign" => {
+                if n >= 4 {
+                    self.expr(a_at(st, 1), false);
+                    self.expr(a_at(st, 2), false);
+                    self.expr(a_at(st, 3), true);
+                }
+            }
+            "tuple_assign" => {
+                if n >= 3 { self.unpack(a_at(st, 1), a_at(st, 2)); }
+            }
+            "multi_assign" => {
+                if n >= 2 {
+                    for sub in a_kids(a_at(st, 1)) { self.stmt(sub); }
+                }
+            }
+            "if" => {
+                if n >= 4 {
+                    self.expr(a_at(st, 1), false);
+                    self.stmts(a_kids(a_at(st, 2)));
+                    self.stmts(a_kids(a_at(st, 3)));
+                }
+            }
+            "while" => {
+                if n >= 3 {
+                    self.expr(a_at(st, 1), false);
+                    self.stmts(a_kids(a_at(st, 2)));
+                }
+            }
+            "for" => {
+                if n >= 4 {
+                    self.expr(a_at(st, 2), false);
+                    let mut names = Vec::new();
+                    bound_names(a_at(st, 1), &mut names);
+                    // the target names are bound to elements of the
+                    // iterable: objects that came from somewhere else
+                    for name in &names { self.bound(name, false); }
+                    self.stmts(a_kids(a_at(st, 3)));
+                    if n > 4 { self.stmts(a_kids(a_at(st, 4))); }
+                }
+            }
+            "match" => self.match_(st),
+            "return" => {
+                if n > 1 && !a_null(a_at(st, 1)) { self.expr(a_at(st, 1), true); }
+            }
+            "raise" => {
+                // the exception's arguments are evaluated and printed
+                if n > 1 && !a_null(a_at(st, 1)) { self.raise_(a_at(st, 1)); }
+            }
+            "line" | "mark_bound" | "pass" | "break" | "continue" | "enum_def" => {}
+            "class_def" => {
+                // the methods of a class of the module's scope are
+                // functions of it (a class inside a function is a
+                // construct of its own)
+                if self.fn_scope && !self.foreign {
+                    self.unknown(st);
+                    return;
+                }
+                for sub in a_kids(a_at(st, 3)) { self.stmt(sub); }
+            }
+            "func_def" => self.nested(st),
+            // an element or a field is changed in place; its base and the
+            // value are read
+            "delete" | "subscript_aug_assign" | "attribute_aug_assign" => {
+                for child in items.iter().skip(1) { self.expr(child, false); }
+            }
+            _ => self.expr(st, false),
+        }
+    }
+    // a, b = value: a tuple literal of as many elements hands each
+    // target what its element refers to; anything else hands it an
+    // element of an object that came from somewhere else
+    fn unpack(&mut self, targets: &Val, value: &Val) {
+        let tel = a_kids(targets);
+        let vel = a_kids(value);
+        let mut per: Option<&[Val]> = None;
+        if value.head() == "tuple" && vel.len() == tel.len() {
+            for el in vel { self.expr(el, true); }
+            per = Some(vel);
+        } else {
+            self.expr(value, true);
+        }
+        for (i, t) in tel.iter().enumerate() {
+            let fresh = match per {
+                Some(p) => !a_name(&p[i]) && alias_arg_is_fresh(&p[i]),
+                None => false,
+            };
+            let mut names = Vec::new();
+            bound_names(t, &mut names);
+            for name in &names { self.bound(name, fresh); }
+        }
+    }
+    // match subject: the patterns' expressions, then each case with its
+    // captures. A capture is bound to the subject or to a part of it;
+    // one of the whole subject hands it over
+    fn match_(&mut self, st: &Val) {
+        self.expr(a_at(st, 1), false);
+        for case in a_kids(a_at(st, 2)) {
+            if !(case.head() == "match_case" && a_kids(case).len() >= 4) {
+                continue;
+            }
+            self.pattern(a_at(case, 1));
+            let mut captures = Vec::new();
+            pattern_captures(a_at(case, 1), &mut captures);
+            for name in &captures {
+                self.bound(name, false);
+                if a_name(a_at(st, 1))
+                    && alias_whole_capture(a_at(case, 1), name) {
+                    let subj = a_text(a_at(a_at(st, 1), 1));
+                    self.flow(&subj);
+                }
+            }
+            if !a_null(a_at(case, 2)) { self.expr(a_at(case, 2), false); }
+            self.stmts(a_kids(a_at(case, 3)));
+        }
+    }
+    // the expressions inside a match pattern (case c.v:)
+    fn pattern(&mut self, p: &Val) {
+        let items = a_kids(p);
+        if items.is_empty() { return; }
+        let tag = match &items[0] { Val::Str(s) => s.as_str(), _ => return };
+        match tag {
+            "match_value" if items.len() > 1 => self.expr(a_at(p, 1), false),
+            "match_as" if items.len() > 1 && !a_null(a_at(p, 1)) => {
+                self.pattern(a_at(p, 1))
+            }
+            "match_or" | "match_sequence" if items.len() > 1 => {
+                for sub in a_kids(a_at(p, 1)) { self.pattern(sub); }
+            }
+            "match_mapping" if items.len() > 2 => {
+                for key in a_kids(a_at(p, 1)) { self.expr(key, false); }
+                for sub in a_kids(a_at(p, 2)) { self.pattern(sub); }
+            }
+            "match_class" if items.len() > 2 => {
+                self.expr(a_at(p, 1), false);
+                for sub in a_kids(a_at(p, 2)) { self.pattern(sub); }
+                if items.len() > 4 {
+                    for sub in a_kids(a_at(p, 4)) { self.pattern(sub); }
+                }
+            }
+            _ => {}
+        }
+    }
+    // raise X(...): X is not a function of the program, its arguments
+    // are evaluated (they may call) and printed
+    fn raise_(&mut self, value: &Val) {
+        if value.head() == "call" && a_name(a_at(value, 1))
+            && !alias_is_function(&a_text(a_at(a_at(value, 1), 1))) {
+            for arg in a_kids(a_at(value, 2)) { self.expr(arg, false); }
+            return;
+        }
+        self.expr(value, false);
+    }
+    // an expression evaluated for a value that somebody keeps (`kept`: a
+    // name of the scope hands its object over) or for one that is only
+    // used
+    fn expr(&mut self, node: &Val, kept: bool) {
+        let items = a_kids(node);
+        if items.is_empty() { return; }
+        let tag = match &items[0] {
+            Val::Str(s) => s.as_str(),
+            _ => {
+                for child in items { self.expr(child, false); }
+                return;
+            }
+        };
+        match tag {
+            "name" => {
+                if kept { self.flow(&a_text(a_at(node, 1))); }
+            }
+            "const" | "const_b" | "funcref" | "line" | "mark_bound"
+            | "pass" | "break" | "continue" => {}
+            "call" => self.call(node),
+            "list" | "tuple" | "set" => {
+                for el in a_kids(a_at(node, 1)) { self.expr(el, true); }
+            }
+            "dict" => {
+                for pair in a_kids(a_at(node, 1)) {
+                    self.expr(a_at(pair, 0), true);
+                    self.expr(a_at(pair, 1), true);
+                }
+            }
+            "list_comp" | "dict_comp" | "set_comp" => self.comp(node),
+            "if_expr" if items.len() >= 4 => {
+                self.expr(a_at(node, 1), false);
+                self.expr(a_at(node, 2), kept);
+                self.expr(a_at(node, 3), kept);
+            }
+            "and" | "or" => {
+                // the value is one of the operands
+                for child in items.iter().skip(1) { self.expr(child, kept); }
+            }
+            "lambda" | "func_def" | "yield" | "yield_from" | "starred" | "try"
+            | "with" | "except" => self.unknown(node),
+            _ => {
+                for child in items.iter().skip(1) { self.expr(child, false); }
+            }
+        }
+    }
+    // a comprehension: its targets are its own, its element is kept by
+    // the container it builds, its iterables and conditions are read
+    fn comp(&mut self, node: &Val) {
+        let outer = std::mem::take(&mut self.shadow);
+        self.shadow = outer.clone();
+        for gen in a_kids(a_at(node, 2)) {
+            let mut names = Vec::new();
+            bound_names(a_at(gen, 0), &mut names);
+            for n in names { own_push(&mut self.shadow, &n); }
+        }
+        for gen in a_kids(a_at(node, 2)) {
+            self.expr(a_at(gen, 1), false);
+            for cond in a_kids(a_at(gen, 2)) { self.expr(cond, false); }
+        }
+        if node.head() == "dict_comp" {
+            self.expr(a_at(a_at(node, 1), 0), true);
+            self.expr(a_at(a_at(node, 1), 1), true);
+        } else {
+            self.expr(a_at(node, 1), true);
+        }
+        self.shadow = outer;
+    }
+    // a call: an argument is handed to the callee. A function of the
+    // module that gives that parameter out of its call keeps it, one
+    // that only reads or changes it does not; a builtin this converter
+    // knows only reads; a constructor stores its arguments in the
+    // fields, and a callee this walk cannot name may keep them
+    fn call(&mut self, node: &Val) {
+        let func = a_at(node, 1);
+        let args = a_kids(a_at(node, 2));
+        let kwargs = a_kids(a_at(node, 3));
+        if a_name(func) {
+            let fname = a_text(a_at(func, 1));
+            if alias_is_function(&fname) && !own_has(&self.shadow, &fname) {
+                let params = alias_params(&fname);
+                let escp = alias_fn(&fname).map(|(_, _, r)| r.escp)
+                    .unwrap_or_default();
+                for (i, a) in args.iter().enumerate() {
+                    self.expr(a, escp.contains(&i));
+                }
+                for pair in kwargs {
+                    if a_kids(pair).len() < 2 { continue; }
+                    let key = a_at(pair, 0).str_of();
+                    match params.iter().position(|p| *p == key) {
+                        Some(p) => self.expr(a_at(pair, 1), escp.contains(&p)),
+                        None => self.expr(a_at(pair, 1), true),
+                    }
+                }
+                return;
+            }
+            let reads = a_has(ALIAS_READ_CALLEES, &fname)
+                && !own_has(&self.shadow, &fname)
+                && alias_class(&fname).is_none();
+            for a in args { self.expr(a, !reads); }
+            for pair in kwargs {
+                if a_kids(pair).len() >= 2 { self.expr(a_at(pair, 1), !reads); }
+            }
+            return;
+        }
+        if is_attribute(func) {
+            // recv.m(args): the receiver is where the method runs (it
+            // stays with its name). A builtin method keeps an argument
+            // unless it only reads its arguments, and one that stores its
+            // argument keeps it even when a class of the module defines a
+            // method of the same name (either may run). A method of a
+            // name no storing builtin has keeps an argument when one of
+            // the module's methods of that name gives that parameter out
+            // of its call. An unknown name may keep everything
+            self.expr(a_at(func, 1), false);
+            let name = a_text(a_at(func, 2));
+            let targets: Vec<String> = ALIAS_CLASSES.with(|c| {
+                let mut out = Vec::new();
+                for (_, _, ms) in c.borrow().iter() {
+                    if let Some((_, f)) = ms.iter().find(|(m, _)| m == &name) {
+                        if !out.contains(f) { out.push(f.clone()); }
+                    }
+                }
+                out
+            });
+            let builtin_reads = a_has(ALIAS_READ_ARG_METHODS, &name);
+            let user_named = !targets.is_empty()
+                && !a_has(ALIAS_STORE_ARG_METHODS, &name);
+            for (i, a) in args.iter().enumerate() {
+                let mut kept = !builtin_reads;
+                if builtin_reads || user_named {
+                    kept = false;
+                    for t in &targets {
+                        if alias_fn(t).map(|(_, _, r)| r.escp.contains(&(i + 1)))
+                            .unwrap_or(false) {
+                            kept = true;
+                        }
+                    }
+                }
+                self.expr(a, kept);
+            }
+            for pair in kwargs {
+                if a_kids(pair).len() >= 2 { self.expr(a_at(pair, 1), true); }
+            }
+            return;
+        }
+        self.expr(func, false);
+        for a in args { self.expr(a, true); }
+        for pair in kwargs {
+            if a_kids(pair).len() >= 2 { self.expr(a_at(pair, 1), true); }
+        }
+    }
+}
+
+// an argument expression that builds its own container: a literal, a
+// comprehension, an operator's answer (a concatenation, a repetition),
+// or the copy a constructor builtin answers. A name is not fresh, nor is
+// anything loaded out of another object (an element, a field, a user
+// function's answer) - those are the caller's own objects
+fn alias_arg_is_fresh(node: &Val) -> bool {
+    let items = a_kids(node);
+    let tag = match items.first() {
+        Some(Val::Str(s)) => s.as_str(),
+        _ => return false,
+    };
+    if a_has(&["list", "tuple", "set", "dict", "list_comp", "dict_comp",
+        "set_comp", "+", "-", "*", "/", "//", "%", "**", "|", "&", "^",
+        "<<", ">>", "==", "!=", "<", "<=", ">", ">=", "in", "not in",
+        "is", "is not", "not", "and", "or", "chained_compare", "fmt"], tag) {
+        return true;
+    }
+    if tag == "subscript" && a_at(node, 2).head() == "slice" { return true; }
+    if tag == "call" {
+        let func = a_at(node, 1);
+        if is_attribute(func)
+            && a_has(&["copy", "keys", "values", "items"], &a_text(a_at(func, 2))) {
+            return true;
+        }
+        if a_name(func) {
+            let f = a_text(a_at(func, 1));
+            return a_has(ALIAS_FRESH_CALLS, &f) && !alias_is_function(&f)
+                && alias_class(&f).is_none();
+        }
+    }
+    false
+}
+
+// the definition of the function the converter converts under `name`
+fn alias_def(name: &str) -> Option<Val> {
+    let key = if name == "__silu_user_main" { "main" } else { name };
+    ALIAS_DEFS.with(|d| d.borrow().iter().find(|(k, _, _)| k == key)
+        .map(|(_, _, v)| v.clone()))
+}
+
+// own[name] in the scope being converted ("" is the module's own code):
+// `name` is bound only to objects an expression of its own built and
+// never gave one to anybody else. Memoized per scope.
+fn alias_own_table(scope: &str) -> Vec<(String, bool)> {
+    let have = ALIAS_OWN.with(|o| o.borrow().iter()
+        .find(|(s, _)| s == scope).map(|(_, t)| t.clone()));
+    if let Some(t) = have { return t; }
+    let mut w = OwnWalk::default();
+    if scope.is_empty() {
+        let body = ALIAS_MODULE_BODY.with(|m| m.borrow().clone());
+        w.stmts(&body);
+    } else if let Some(fd) = alias_def(scope) {
+        for p in a_kids(a_at(&fd, 2)) { own_push(&mut w.shadow, &p.str_of()); }
+        w.fn_scope = true;
+        w.stmts(a_kids(a_at(&fd, 3)));
+    }
+    let table: Vec<(String, bool)> = w.own.iter()
+        .map(|n| (n.clone(), !own_has(&w.bad, n) && !own_has(&w.flow, n)))
+        .collect();
+    ALIAS_OWN.with(|o| o.borrow_mut().push((scope.to_string(), table.clone())));
+    table
+}
+
+// is the argument an object nobody else can reach? An expression that
+// built it is; a name is when its scope says so; a parameter, an
+// element, a field and a call's answer are not
+fn alias_arg_is_own(node: &Val) -> bool {
+    if !a_name(node) { return alias_arg_is_fresh(node); }
+    let name = a_text(a_at(node, 1));
+    let scope = CUR_FN.with(|f| f.borrow().clone());
+    if !scope.is_empty() {
+        if let Some(fd) = alias_def(&scope) {
+            if a_kids(a_at(&fd, 2)).iter().any(|p| p.str_of() == name) {
+                return false;
+            }
+            let mut local = Vec::new();
+            locals_of(a_at(&fd, 3), &mut local);
+            if local.iter().any(|l| *l == name) {
+                return alias_own_table(&scope).iter()
+                    .any(|(n, o)| *n == name && *o);
+            }
+        }
+    }
+    alias_own_table("").iter().any(|(n, o)| *n == name && *o)
+}
+
+// dynamic -> typed, after the call: the typed copy goes back into the
+// caller's box (`backs`: parameter, argument, parameter type, box, copy)
+fn alias_emit_backs(b: &mut FnB, fname: &str,
+    backs: &[(usize, String, String, String, String)],
+    fams: &[Option<String>], args: &[Val], skip: usize) {
+    for (index, arg, ty, bx, raw) in backs {
+        if !alias_needs_back(fname, *index, arg, args, skip, fams, "obj") {
+            continue;
+        }
+        let cid = alias_elem_cid(ty);
+        let f = if ty == "list:str" {
+            "pylist_replace_from_rawlist_str"
+        } else if ty == "list:int" || cid != 0 {
+            "pylist_replace_from_rawlist"
+        } else {
+            bail(&format!(
+                "cannot compile the call of '{}' with the argument '{}' (a list of another representation inside '{}'): a {} parameter has no copy-back here",
+                fname, arg, fname, ty));
+        };
+        b.nx();
+        b.line(format!(
+            "  call void @\"{}\"({}, {}, i64 {})", f, bx, raw, cid));
+    }
+}
+
+// A name that is both a parameter of `fname` and a module-level typed
+// container of family `fam` (answers that parameter's name). Inside the
+// function this converter answers it with the MODULE object wherever a
+// dispatch of that family consults the module registry before the
+// function's own slots (a subscript store on a dict, a list's pop):
+// `def g(d): d["k"] = 1` beside a module-level `d: dict[str, int]`
+// changes that dict and never the copy it was handed.
+fn alias_param_shadows_module(fname: &str, index: usize, fam: &str) -> Option<String> {
+    let (_, params, _) = alias_fn(fname)?;
+    let p = params.get(index)?;
+    let m = alias_modules();
+    let named = if fam.starts_with("rawdict_") {
+        m.dicts.iter().any(|n| n == p)
+    } else {
+        m.lists.iter().any(|n| n == p)
+    };
+    if named { Some(p.clone()) } else { None }
+}
+
+// What a call of `fname` does about such a parameter, once the analysis
+// says the function changes its copy in place (otherwise there is nothing
+// to bring back and the call keeps the bytes it always had):
+//   - the argument is that very name: the module object IS the object
+//     passed and the function already changed it - a copy-back would
+//     overwrite its work with the stale copy, so the call keeps the bytes
+//     it always had;
+//   - any other argument is one the function cannot reach: the change
+//     lands on the module object - refused, never answered.
+// `arg` is the argument's name, `fam` its typed family.
+fn alias_shadowed_call(fname: &str, index: usize, arg: &str, fam: &str) {
+    let Some(p) = alias_param_shadows_module(fname, index, fam) else { return; };
+    if &p == arg { return; }
+    let noun = if fam.starts_with("rawdict_") { "dict" } else { "list" };
+    bail(&format!(
+        "cannot compile the call of '{}' with the argument '{}' (a {} of another representation inside '{}'): its parameter '{}' is also the name of a module-level container, which this converter answers for that parameter - the change would not reach '{}'",
+        fname, arg, noun, fname, p, arg));
+}
+
+// typed -> dynamic, after the call: the dynamic copy goes back into the
+// caller's typed list or dict, in place (`t2d`: parameter, argument,
+// family, typed object, boxed copy)
+fn alias_emit_t2d(b: &mut FnB, fname: &str,
+    t2d: &[(usize, String, String, String, String)],
+    fams: &[Option<String>], args: &[Val], skip: usize) {
+    for (index, arg, fam, typed, boxed) in t2d {
+        if alias_param_shadows_module(fname, *index, fam).is_some() {
+            let mutates = alias_fn(fname)
+                .map(|(_, _, rec)| rec.mutp.contains(index))
+                .unwrap_or(false);
+            if !mutates { continue; }
+            alias_shadowed_call(fname, *index, arg, fam);
+            // the argument is that very name (alias_shadowed_call
+            // refused every other): the function already changed it
+            continue;
+        }
+        if !alias_needs_back(fname, *index, arg, args, skip, fams, fam) {
+            continue;
+        }
+        // (runtime function, trailing argument): a list[int]'s are the
+        // elements' class id (0) and the text of its refusal; a dict's
+        // is the value mode its set functions take. A list of another
+        // element type - the instances of a class ride as words the
+        // oracle's box does not make - has no copy-back here.
+        let (f, mode, elem) = match fam.as_str() {
+            "rawlist_i64" => {
+                let e = lst_elem_ty(arg);
+                if e != "int" {
+                    bail(&format!(
+                        "cannot compile the call of '{}' with the argument '{}' (a typed list of '{}' has no copy-back here)",
+                        fname, arg, e));
+                }
+                ("rawlist_replace_from_pylist", None, true)
+            }
+            "rawlist_str" => ("rawlist_replace_from_pylist_str", None, false),
+            "rawlist_f64" => ("rawlist_replace_from_pylist_f64", None, false),
+            "rawdict_ii" => ("rawdict_replace_from_pydict_int", Some(0), false),
+            "rawdict_if" => ("rawdict_replace_from_pydict_int", Some(1), false),
+            "rawdict_si" => ("rawdict_replace_from_pydict_str", Some(0), false),
+            "rawdict_sf" => ("rawdict_replace_from_pydict_str", Some(1), false),
+            "rawdict_ss" => ("rawdict_replace_from_pydict_str", Some(2), false),
+            _ => bail(&format!(
+                "cannot compile the call of '{}' with the argument '{}' (a typed container of kind '{}' has no copy-back here)",
+                fname, arg, fam)),
+        };
+        let g = b.nx();
+        if elem {
+            const MSG: &str = "TypeError: expected an int value";
+            let name = add_str(MSG);
+            let len = MSG.len() + 1;
+            b.line(format!(
+                "  %\"{}\" = getelementptr [{} x i8], [{} x i8]* @\"{}\", i32 0, i32 0",
+                g, len, len, name));
+            b.line(format!(
+                "  call void @\"{}\"(i8* {}, {{i32, i8*}}* {}, i64 0, i8* %\"{}\")",
+                f, typed, boxed, g));
+            b.silent(); // the void call's slot
+            continue;
+        }
+        match mode {
+            None => b.line(format!(
+                "  call void @\"{}\"(i8* {}, {{i32, i8*}}* {})", f, typed, boxed)),
+            Some(m) => b.line(format!(
+                "  call void @\"{}\"(i8* {}, {{i32, i8*}}* {}, i64 {})", f, typed, boxed, m)),
+        }
+    }
+}
+
 fn main() {
     // P6: the embedded runtime prefixes already define string globals;
     // their names occupy the namespace exactly like the Python side's
@@ -14015,6 +16351,9 @@ fn main() {
     // instead of emitting the old silent drop (f(b=3, a=4) became a
     // zero-argument call). After sig_of so FN_SIGS is complete.
     for st in stmts.iter() { reject_unbound_calls(st); }
+    // what every function does to its container parameters (the
+    // copy-back decisions at the call sites read this)
+    alias_build(&stmts);
     {
         // the module level: a variable the module reads where no
         // assignment is guaranteed to have run, or one its functions

@@ -3,11 +3,13 @@
 > 交接快照：当前状态、未决事项、调查现场、关键教训。
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
-> **换客户端第一站 = §四 顶部（2026-12-09，夜间第 6 轮已收口、第 7 轮进行中）**：
-> 已全部推 `nightly main`（31 笔连续代码提交 `4af99fe..HEAD`；`ir` 37/37×2、
-> `ll` 36/36×2、前缀快照 `const_prefix.ll` 516,322 B / `tagged_prefix.ll` 8,881 B、探针电池
-> 445×6=2,670 格零发现，35 `parity` / 7 `panicmsg` 基线。GitHub CI：`d39b995` 绿；其后的红见
-> 下面"CI 更正"，`9832a35` 起待复核）：
+> **换客户端第一站 = §四 顶部（2026-12-10，夜间第 6 轮已收口、第 7 轮进行中）**：
+> 已全部推 `nightly main`（33 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> `ll` 36/36×2、前缀快照 `const_prefix.ll` 540,946 B / `tagged_prefix.ll` 8,881 B、探针电池
+> 445×6=2,670 格零发现，35 `parity` / 7 `panicmsg` 基线。GitHub CI：`d39b995`、`9832a35`、
+> `5b633ce` 绿（最后一个在单 runner 上跑了 64 分钟）；其间与 `05fd45d` 的红见下面"CI 更正"；
+> `b7467d3` 起 fast 层分两片并行，更新的结论以
+> `gh run list -R askender/silu-nightly --limit 3` 为准）：
 > - 第 1–4 波（18 笔，`4af99fe..7aab417`）已全部推 `nightly main` 且 CI 绿。
 > - 第 5 波已落地（6 笔，`483100a..e788398`）：①`wave5-typed-slots`（`483100a`）；
 >   ②`wave5-comp-scope` + `wave5-rust-oracle` 双实现同提交（`b35534c`，基线 -3、`parity 37→35`）；
@@ -27,21 +29,25 @@
 >
 > **第 7 轮进行中（主会话先用真 CPython 六平面复核，探针在 `/tmp/wave7_repro/`、`/tmp/wave7_inst/`，
 > 六平面跑法 `/tmp/wave7_repro/planes.py <仓库根> <scratch> [--only=...] 探针名...`）**：
-> ①**【最高优】typed ↔ dynamic 容器交接静默破坏引用语义**（`docs/semantics.md §3` 承诺
->   "`b = a` 共享同一对象，函数参数传入的也是引用"）。24 个形状在 pybuild/siluc1 全部静默答错
->   （Rust 神谕对"动态列表 → typed 形参"同错，其余响亮 bail），解释器、ir2c（24/24）、wasm（23/24）都对：
->   动态列表传 `list[int]` 形参后被调方原地改——`ys = [1, 2]; g(ys)` 仍打印 `[1, 2]`（应 `[7, 2]`）；
->   typed 列表/dict 传未注解形参——原地元素写全部丢失（只有 append 靠"长度变了"写回，且写回的是
->   新列表，typed 别名被甩开）；`a: list[int] = …; b = a` 得到的是装箱拷贝（`b[0] = 9` 不影响 `a`）。
->   根因：`_box`（`rawlist_to_pylist`）与 `_coerce(OBJ→RAWLIST_I)`（`pylist_to_rawlist`）都是拷贝，
->   `_rawlist_writeback` 只管列表、只看长度、替换调用方槽位。**子代理 `wave7-alias-call` 在修调用边界**
->   （只读被调方分类器 + 原地写回 + 逃逸响亮拒绝 + Rust 镜像）；"`b = a` 赋值"待它落地后分派
->   （`_add_kind_candidate` 只允许未注解名字推断成 `I64/F64/I1/RAWSTR/RAWLIST_S/JSON`，
->   `list[int]`/dict 一律装箱）。
+> ①**typed ↔ dynamic 容器交接静默破坏引用语义——调用边界已落地**（`wave7-alias-call`，§四
+>   首条；`docs/semantics.md §3` 承诺"`b = a` 共享同一对象，函数参数传入的也是引用"）。24 个
+>   形状在 pybuild/siluc1 全部静默答错（Rust 神谕对"动态列表 → typed 形参"同错，其余响亮 bail），
+>   解释器、ir2c（24/24）、wasm（23/24）都对：动态列表传 `list[int]` 形参后被调方原地改——
+>   `ys = [1, 2]; g(ys)` 仍打印 `[1, 2]`（应 `[7, 2]`）；typed 列表/dict 传未注解形参——原地元素写
+>   全部丢失。根因：`_box`（`rawlist_to_pylist`）与 `_coerce(OBJ→RAWLIST_I)`（`pylist_to_rawlist`）
+>   都是拷贝，`_rawlist_writeback` 只管列表、只看长度、替换调用方槽位。现在改副本的被调方调用后
+>   **原地**写回（7 个运行时函数），带出副本或第二次够到调用方对象的编译期拒绝，OWN 实参不受
+>   第二次规则约束；57 个复审探针在合并后的树上 pybuild = siluc1：MATCH 41 / NO-RAISE 1 /
+>   REJECT 15（12 条是设计内的别名拒绝，其余是既有拒绝），0 DIFF / 0 CRASH。
+>   **仍开着（①的余项）**：赋值别名 `a: list[int] = …; b = a` 得到的仍是装箱拷贝（`b[0] = 9` 不
+>   影响 `a`；`_add_kind_candidate` 只允许未注解名字推断成 `I64/F64/I1/RAWSTR/RAWLIST_S/JSON`，
+>   `list[int]`/dict 一律装箱）；动态 `xs += [9]` 在每个 Silu 平面（含参考解释器）都是重绑定；
+>   Rust 神谕"形参与模块级 typed 容器同名"丢更新（Python 平面已拒绝）；ir2c 的
+>   "动态列表 → typed 形参 + append"仍答 `[]`（ir2c 吃前端 IR，独立于转换器的别名分析）。
 > ②**装箱算术失真——已落地**（`85551f1`，§四）：装箱 pow 按 tag 分派、整数对走
 >   `int_pow_checked`（与 typed 路径共用 `_emit_int_pow_loop`）；两个 bool 盒的 `& | ^` 答 bool；
 >   动态一元负号溢出检查。
-> ③**`list[C]` 元素与类记录——已落地**（本提交 `wave7-inst-elem`，§四首条）：原先
+> ③**`list[C]` 元素与类记录——已落地**（`5b633ce`，§四）：原先
 >   `xl[0] + 1`、`[t + 1 for t in xl]`、`t = xl[0]; t + 1` 打印地址；`xl[0] += 1` 写回坏指针；
 >   类记录陈旧 → 两个 typed 平面段错误（`t = xl[0]; t = 7; print(t.x)`、`xl = [8]`、`xl.append(5)`）；
 >   `[t.x for t in xl]` 误报 `AttributeError: 'int' object`；`c == 1.5` 被误拒；`xl[0:1][0] < 1`、
@@ -68,6 +74,13 @@
 >   值时打印 `<unknown object>`；`list[T]` 与 `list[int]` 共用 `rawlist_i64` 解箱器无法区分；
 >   wasm：动态 ABI 函数里对 typed 列表 `pop`/`insert` 陷阱、`x: object` 的 `**` 陷阱、`xl[0] + 1`
 >   （`list[C]`）答 1049。
+> **新线索（2026-12-10，六平面复核时发现，未分派）**：①**wasm 后端不隐式调用 `main()`**——只有
+>   模块级语句执行：`def main(): print(1); return 0` 在 wasm 上输出为空、rc=0（原生与解释器打印
+>   `1`）；模块级写了 `main()` 时 wasm 调一次、原生两次。规范程序形状在 wasm 平面**静默答空**
+>   （`selfhost/wasm_backend.si`；`wasm/examples/` 全是没有 `main` 的脚本式程序，所以门禁没照到；
+>   修前先跑 `tools/wasm_gates.sh` 留参考，修后 `wasm/test_run.mjs` 的 `INTERP_LOUD`/示例要补
+>   `main` 形状）。②ir2c：动态列表传 `list[int]` 形参、被调方 `append`，调用方仍答 `[]`
+>   （探针 `/tmp/wave7_alias_rev/base/b_d2t.si`；ir2c 吃前端 IR，独立于转换器的别名分析）。
 > **操作数矩阵已基本清空**（主树 `8d037c5`：动态 2,360 / typed 2,783 程序，`/tmp/wave7_repro/
 > kind_matrix2.py`、`typed_matrix.py`，`KM_PLANES=interp,pybuild`）：除 None 操作数外的剩余项
 > 全部归入上面的 ④ 与"其余线索"。
@@ -1823,6 +1836,34 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **typed ↔ 动态容器跨调用交接（2026-12-09，夜间第 7 轮 `wave7-alias-call`；36 语料 `.ll`
+  用户代码逐字节不变）**：`def g(xs): xs.append(1)` 以 `g(a)`（`a: list[int] = []`）调用时，
+  被调方改的是副本、调用方打印 `[]`（三个编译平面同错的家族：元素写全部丢失、只有 append
+  靠"长度变了"写回且甩开 typed 别名）。根因：`_box`（`rawlist_to_pylist`）与
+  `_coerce(OBJ→RAWLIST_I)`（`pylist_to_rawlist`）都是拷贝，旧的 `_rawlist_writeback` 只管列表、
+  只看长度、替换调用方槽位。现在：只读的被调方字节不变；改副本的被调方调用后把副本**原地**
+  写回调用方的对象（7 个运行时函数在 `pyobj_pow` 之前，前缀 516,322 → 540,946 B）；把副本带出
+  调用、或第二次够到调用方对象（再改、或改完再读）的被调方编译期拒绝（点名函数、形参、实参）。
+  **OWN 实参**（没人够得到：新建它的表达式，或每次赋值都是这种表达式且从不外流的名字；形参
+  永不是）不受第二次规则约束。几条拒绝同时成立时按固定顺序取第一条，pybuild/siluc1/silu-conv
+  文案一致。**`list[C]` 的写回只收本类实例**（合并 `wave7-inst-elem` 时发现：被调方往
+  `list[C]` 的副本里 append 一个 int，写回把 9 当元素字存进去，下一次字段读解引用它——两个
+  typed 平面 SIGSEGV；`ys[0] = 7` 则静默存入）：`rawlist_replace_from_pylist` 多带 class id 与
+  拒绝文案，其余元素 `TypeError: expected an instance of C`。**顺带修掉的静默错答案**：被调方
+  改完副本再经另一形参/模块名/字段读到调用方对象——事件按序重放（循环体走两遍）。
+  `min`/`max`/`any` 进只读表（本版尚无平面编译它们，仍是它们自己的拒绝）。Rust 神谕同规则；
+  函数摘要在首次使用时才走。测试 `tests/test_wave7_alias_call.py` 325 项。
+  **仍开着**：①神谕对"形参与模块级 typed 容器同名"的形状（部分操作落到模块对象、部分落到
+  副本）——`def g(xs): xs[0] = 5` 配模块级 `xs: list[int]` 再 `g(xs)` 丢更新，Python 平面已拒绝；
+  ②赋值别名 `b = a`（`a: list[int]`）仍是装箱拷贝（`_add_kind_candidate` 不让未注解名字推断成
+  typed 容器）、动态 `xs += [9]` 在每个 Silu 平面（含参考解释器）都是重绑定；③ir2c 独立于
+  转换器的别名分析，"动态列表 → typed 形参 + append"仍答 `[]`（探针 `b_d2t`）；D→T 的 dict 与
+  `list[float]` 形参仍拒绝（`cannot unbox into rawdict_si`）。
+  **教训**：⑦拒绝规则放宽前先给每个"必须拒绝"的形状留探针，改完重跑全部探针集（own 判定里
+  写反一个条件会让 11 个正确程序被拒、7 个该拒的被接受）；⑧**rebase 两个都碰调用点的分支时，
+  冲突解决完先 `py_compile`**——我第一版解决多留了一个右括号，到 flatten 才炸；⑨神谕发射
+  `call void` 也要占一个匿名槽（`b.nx()`/`b.silent()`），多一个 `getelementptr` 就要多占一个，
+  与 Python 平面对拍槽号才算镜像完整。
 - [x] **`list[Class]` 的元素与类记录（2026-12-09，夜间第 7 轮 `wave7-inst-elem`；36 语料 `.ll`
   三平面逐字节不变、前缀不变）**：`list[C]` 的元素以 i64 字（实例指针）传递，类只在按名字的
   记录里、没有任何检查——`xl[0] + 1` 打印堆地址（`5047868593`）、`[t + 1 for t in xl]`、

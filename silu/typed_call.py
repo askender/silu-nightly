@@ -751,6 +751,8 @@ class TypedCallMixin:
                     f"call to '{func_name}' with {len(args_node)} args "
                     f"(expected {want})")
             raw_args = []
+            syncs = []
+            arg_kinds = []
             for index, arg_node in enumerate(args_node):
                 kind = (
                     param_kinds[index]
@@ -758,6 +760,7 @@ class TypedCallMixin:
                     else OBJ
                 )
                 arg_tv = self._convert_node(arg_node)
+                arg_kinds.append(arg_tv[0])
                 if kind == OBJ:
                     raw_args.append(self._box(arg_tv))
                 elif kind == RAWSTR and arg_tv[0] == RAWSTR:
@@ -775,7 +778,13 @@ class TypedCallMixin:
                             arg_tv, kind, self.function_defs.get(mangled), index
                         )[1]
                     )
+                self._alias_note(
+                    syncs, mangled, index, arg_node, arg_tv, kind,
+                    raw_args[-1],
+                )
             call = self.current_builder.call(fn, raw_args)
+            for plan in syncs:
+                self._alias_sync(plan, arg_kinds, args_node)
             if ret_kind == INSTANCE:
                 cls = self._call_ret_class.get(mangled)
                 return (_inst_kind(cls) if cls else INSTANCE, call)
@@ -1354,6 +1363,8 @@ class TypedCallMixin:
                 for p_idx, a_node in eval_order:
                     eval_tvs[p_idx] = self._convert_node(a_node)
             raw_args = []
+            syncs = []
+            arg_kinds = []
             for index, arg_node in enumerate(args_node):
                 kind = (
                     param_kinds[index]
@@ -1365,6 +1376,7 @@ class TypedCallMixin:
                     if eval_order is not None
                     else self._convert_node(arg_node)
                 )
+                arg_kinds.append(arg_tv[0])
                 if kind == RAWSTR and arg_tv[0] == RAWSTR:
                     # borrow, not copy (the callee only reads)
                     raw_args.append(arg_tv[1])
@@ -1381,8 +1393,14 @@ class TypedCallMixin:
                             arg_tv, kind, self.function_defs.get(func_name), index
                         )[1]
                     )
+                self._alias_note(
+                    syncs, func_name, index, arg_node, arg_tv, kind,
+                    raw_args[-1],
+                )
             if len(raw_args) == len(param_kinds):
                 call = self.current_builder.call(func, raw_args)
+                for plan in syncs:
+                    self._alias_sync(plan, arg_kinds, args_node)
                 if ret_kind == INSTANCE:
                     # instance returns carry their class into the box
                     cls = self._call_ret_class.get(func_name)
@@ -1413,12 +1431,15 @@ class TypedCallMixin:
                     eval_tvs[p_idx] = self._convert_node(a_node)
             boxed_args = []
             writebacks = []
+            syncs = []
+            arg_kinds = []
             for arg_index, arg_node in enumerate(args_node):
                 arg_tv = (
                     eval_tvs[arg_index]
                     if eval_order is not None
                     else self._convert_node(arg_node)
                 )
+                arg_kinds.append(arg_tv[0])
                 expected = (
                     callee_kinds[arg_index]
                     if arg_index < len(callee_kinds)
@@ -1460,7 +1481,19 @@ class TypedCallMixin:
                             arg_tv, expected, callee_def, arg_index
                         )[1]
                     )
-                if expected == OBJ and arg_tv[0] in RAWLIST_KINDS:
+                # a container that crossed into the other representation
+                # is a copy: a callee that may change it gets a
+                # copy-back after the call (_alias_sync), one that only
+                # reads it the write-back it always had
+                reads_only = self._alias_note(
+                    syncs, func_name, arg_index, arg_node, arg_tv,
+                    expected, boxed_args[-1],
+                )
+                if (
+                    reads_only
+                    and expected == OBJ
+                    and arg_tv[0] in RAWLIST_KINDS
+                ):
                     before_len = self.current_builder.call(
                         self.rawlist_len, [arg_tv[1]]
                     )
@@ -1473,6 +1506,8 @@ class TypedCallMixin:
                     self._rawlist_writeback(
                         wb_node, wb_boxed, self.current_builder, wb_len
                     )
+                for plan in syncs:
+                    self._alias_sync(plan, arg_kinds, args_node)
                 return (OBJ, result)
             raise NotImplementedError(
                 f"call to '{func_name}' with {len(args_node)} args "
@@ -1521,7 +1556,11 @@ class TypedCallMixin:
         fn_box = self.current_builder.load(self.variables[callee_name])
         arg_boxes = []
         for an in args_node:
-            arg_boxes.append(self._box(self._convert_node(an)))
+            arg_tv = self._convert_node(an)
+            # a typed container is boxed into a COPY and nothing can
+            # look into the callee here to tell whether it changes it
+            self._alias_refuse_value_call(arg_tv, an, callee_name)
+            arg_boxes.append(self._box(arg_tv))
         result = self.current_builder.call(
             self._fn_call_dispatch(len(arg_boxes)),
             [fn_box] + arg_boxes,

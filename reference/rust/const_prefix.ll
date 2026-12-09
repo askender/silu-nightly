@@ -12773,6 +12773,584 @@ sjoin_item:
 
 @"str.join" = constant [5 x i8] c"join\00"
 @"str.TypeError_3a_20can_20only_20join_20an_20iterable_20of_20str_2c_20not_20_27_25s_27" = constant [54 x i8] c"TypeError: can only join an iterable of str, not '%s'\00"
+define void @"pylist_replace_from_rawlist"({i32, i8*}* %".1", i8* %".2", i64 %".3")
+{
+entry:
+  %".5" = bitcast i8* %".2" to {i64, i64, i8*}*
+  %".6" = getelementptr {i64, i64, i8*}, {i64, i64, i8*}* %".5", i32 0, i32 0
+  %".7" = load i64, i64* %".6"
+  %".8" = getelementptr {i64, i64, i8*}, {i64, i64, i8*}* %".5", i32 0, i32 2
+  %".9" = load i8*, i8** %".8"
+  %".10" = bitcast i8* %".9" to i64*
+  %".11" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 1
+  %".12" = load i8*, i8** %".11"
+  %".13" = bitcast i8* %".12" to {i64, i64, {i32, i8*}**}*
+  %".14" = getelementptr {i64, i64, {i32, i8*}**}, {i64, i64, {i32, i8*}**}* %".13", i32 0, i32 0
+  %".15" = load i64, i64* %".14"
+  %".16" = getelementptr {i64, i64, {i32, i8*}**}, {i64, i64, {i32, i8*}**}* %".13", i32 0, i32 2
+  %".17" = load {i32, i8*}**, {i32, i8*}*** %".16"
+  %".18" = getelementptr {i64, i64, {i32, i8*}**}, {i64, i64, {i32, i8*}**}* %".13", i32 0, i32 1
+  %".19" = load i64, i64* %".18"
+  %".20" = icmp sgt i64 %".7", %".19"
+  br i1 %".20", label %"rlr_grow", label %"rlr_init"
+rlr_grow:
+  %".22" = mul i64 %".19", 2
+  %".23" = icmp slt i64 %".22", %".7"
+  %".24" = select  i1 %".23", i64 %".7", i64 %".22"
+  %".25" = mul i64 %".24", 8
+  %".26" = call i8* @"malloc"(i64 %".25")
+  %".27" = bitcast i8* %".26" to {i32, i8*}**
+  %".28" = getelementptr {i64, i64, {i32, i8*}**}, {i64, i64, {i32, i8*}**}* %".13", i32 0, i32 1
+  store i64 %".24", i64* %".28"
+  %".30" = getelementptr {i64, i64, {i32, i8*}**}, {i64, i64, {i32, i8*}**}* %".13", i32 0, i32 2
+  store {i32, i8*}** %".27", {i32, i8*}*** %".30"
+  br label %"rlr_init"
+rlr_init:
+  %"rlr_i" = alloca i64
+  store i64 0, i64* %"rlr_i"
+  br label %"rlr_check"
+rlr_check:
+  %".35" = load i64, i64* %"rlr_i"
+  %".36" = icmp slt i64 %".35", %".7"
+  br i1 %".36", label %"rlr_body", label %"rlr_done"
+rlr_body:
+  %".38" = getelementptr i64, i64* %".10", i64 %".35"
+  %".39" = load i64, i64* %".38"
+  %".40" = icmp eq i64 %".3", 0
+  br i1 %".40", label %"rlr_int", label %"rlr_had"
+rlr_int:
+  %".42" = call {i32, i8*}* @"create_int"(i64 %".39")
+  br label %"rlr_store"
+rlr_had:
+  %".44" = icmp slt i64 %".35", %".15"
+  br i1 %".44", label %"rlr_tag", label %"rlr_make"
+rlr_tag:
+  %".46" = getelementptr {i32, i8*}*, {i32, i8*}** %".17", i64 %".35"
+  %".47" = load {i32, i8*}*, {i32, i8*}** %".46"
+  %".48" = icmp ne {i32, i8*}* %".47", null
+  br i1 %".48", label %"rlr_tag_ok", label %"rlr_make"
+rlr_same:
+  %".54" = call i8* @"pyobj_instance_ptr"({i32, i8*}* %".47")
+  %".55" = ptrtoint i8* %".54" to i64
+  %".56" = icmp eq i64 %".55", %".39"
+  br i1 %".56", label %"rlr_keep", label %"rlr_make"
+rlr_keep:
+  br label %"rlr_store"
+rlr_make:
+  %".59" = inttoptr i64 %".39" to i8*
+  %".60" = call {i32, i8*}* @"pyobj_make_instance"(i64 %".3", i8* %".59")
+  br label %"rlr_store"
+rlr_store:
+  %".62" = phi  {i32, i8*}* [%".42", %"rlr_int"], [%".47", %"rlr_keep"], [%".60", %"rlr_make"]
+  %".63" = getelementptr {i64, i64, {i32, i8*}**}, {i64, i64, {i32, i8*}**}* %".13", i32 0, i32 2
+  %".64" = load {i32, i8*}**, {i32, i8*}*** %".63"
+  %".65" = getelementptr {i32, i8*}*, {i32, i8*}** %".64", i64 %".35"
+  store {i32, i8*}* %".62", {i32, i8*}** %".65"
+  %".67" = add i64 %".35", 1
+  store i64 %".67", i64* %"rlr_i"
+  br label %"rlr_check"
+rlr_done:
+  %".70" = getelementptr {i64, i64, {i32, i8*}**}, {i64, i64, {i32, i8*}**}* %".13", i32 0, i32 0
+  store i64 %".7", i64* %".70"
+  ret void
+rlr_tag_ok:
+  %".50" = getelementptr {i32, i8*}, {i32, i8*}* %".47", i32 0, i32 0
+  %".51" = load i32, i32* %".50"
+  %".52" = icmp eq i32 %".51", 6
+  br i1 %".52", label %"rlr_same", label %"rlr_make"
+}
+
+define void @"pylist_replace_from_rawlist_str"({i32, i8*}* %".1", i8* %".2")
+{
+entry:
+  %".4" = bitcast i8* %".2" to {i64, i64, i8*}*
+  %".5" = getelementptr {i64, i64, i8*}, {i64, i64, i8*}* %".4", i32 0, i32 0
+  %".6" = load i64, i64* %".5"
+  %".7" = getelementptr {i64, i64, i8*}, {i64, i64, i8*}* %".4", i32 0, i32 2
+  %".8" = load i8*, i8** %".7"
+  %".9" = bitcast i8* %".8" to i64*
+  %".10" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 1
+  %".11" = load i8*, i8** %".10"
+  %".12" = bitcast i8* %".11" to {i64, i64, {i32, i8*}**}*
+  %".13" = getelementptr {i64, i64, {i32, i8*}**}, {i64, i64, {i32, i8*}**}* %".12", i32 0, i32 1
+  %".14" = load i64, i64* %".13"
+  %".15" = icmp sgt i64 %".6", %".14"
+  br i1 %".15", label %"rls_grow", label %"rls_init"
+rls_grow:
+  %".17" = mul i64 %".14", 2
+  %".18" = icmp slt i64 %".17", %".6"
+  %".19" = select  i1 %".18", i64 %".6", i64 %".17"
+  %".20" = mul i64 %".19", 8
+  %".21" = call i8* @"malloc"(i64 %".20")
+  %".22" = bitcast i8* %".21" to {i32, i8*}**
+  %".23" = getelementptr {i64, i64, {i32, i8*}**}, {i64, i64, {i32, i8*}**}* %".12", i32 0, i32 1
+  store i64 %".19", i64* %".23"
+  %".25" = getelementptr {i64, i64, {i32, i8*}**}, {i64, i64, {i32, i8*}**}* %".12", i32 0, i32 2
+  store {i32, i8*}** %".22", {i32, i8*}*** %".25"
+  br label %"rls_init"
+rls_init:
+  %"rls_i" = alloca i64
+  store i64 0, i64* %"rls_i"
+  br label %"rls_check"
+rls_check:
+  %".30" = load i64, i64* %"rls_i"
+  %".31" = icmp slt i64 %".30", %".6"
+  br i1 %".31", label %"rls_body", label %"rls_done"
+rls_body:
+  %".33" = getelementptr i64, i64* %".9", i64 %".30"
+  %".34" = load i64, i64* %".33"
+  %".35" = inttoptr i64 %".34" to i8*
+  %".36" = call {i32, i8*}* @"rawstr_to_pystr"(i8* %".35")
+  %".37" = getelementptr {i64, i64, {i32, i8*}**}, {i64, i64, {i32, i8*}**}* %".12", i32 0, i32 2
+  %".38" = load {i32, i8*}**, {i32, i8*}*** %".37"
+  %".39" = getelementptr {i32, i8*}*, {i32, i8*}** %".38", i64 %".30"
+  store {i32, i8*}* %".36", {i32, i8*}** %".39"
+  %".41" = add i64 %".30", 1
+  store i64 %".41", i64* %"rls_i"
+  br label %"rls_check"
+rls_done:
+  %".44" = getelementptr {i64, i64, {i32, i8*}**}, {i64, i64, {i32, i8*}**}* %".12", i32 0, i32 0
+  store i64 %".6", i64* %".44"
+  ret void
+}
+
+define void @"rawlist_replace_from_pylist"(i8* %".1", {i32, i8*}* %".2", i64 %".3", i8* %".4")
+{
+entry:
+  %".6" = icmp eq {i32, i8*}* %".2", null
+  br i1 %".6", label %"rpr_bad_tag", label %"rpr_is_list"
+rpr_is_list:
+  %".8" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 0
+  %".9" = load i32, i32* %".8"
+  %".10" = icmp eq i32 %".9", 4
+  br i1 %".10", label %"rpr_ok", label %"rpr_bad_tag"
+rpr_ok:
+  %".12" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 1
+  %".13" = load i8*, i8** %".12"
+  %".14" = bitcast i8* %".13" to {i64, i64, {i32, i8*}**}*
+  %".15" = getelementptr {i64, i64, {i32, i8*}**}, {i64, i64, {i32, i8*}**}* %".14", i32 0, i32 0
+  %".16" = load i64, i64* %".15"
+  %".17" = getelementptr {i64, i64, {i32, i8*}**}, {i64, i64, {i32, i8*}**}* %".14", i32 0, i32 2
+  %".18" = load {i32, i8*}**, {i32, i8*}*** %".17"
+  %".19" = bitcast i8* %".1" to {i64, i64, i8*}*
+  %".20" = getelementptr {i64, i64, i8*}, {i64, i64, i8*}* %".19", i32 0, i32 1
+  %".21" = load i64, i64* %".20"
+  %".22" = icmp sgt i64 %".16", %".21"
+  br i1 %".22", label %"rpr_grow", label %"rpr_init"
+rpr_grow:
+  %".24" = mul i64 %".21", 2
+  %".25" = icmp slt i64 %".24", %".16"
+  %".26" = select  i1 %".25", i64 %".16", i64 %".24"
+  %".27" = mul i64 %".26", 8
+  %".28" = call i8* @"malloc"(i64 %".27")
+  %".29" = getelementptr {i64, i64, i8*}, {i64, i64, i8*}* %".19", i32 0, i32 1
+  store i64 %".26", i64* %".29"
+  %".31" = getelementptr {i64, i64, i8*}, {i64, i64, i8*}* %".19", i32 0, i32 2
+  store i8* %".28", i8** %".31"
+  br label %"rpr_init"
+rpr_init:
+  %"rpr_i" = alloca i64
+  store i64 0, i64* %"rpr_i"
+  br label %"rpr_check"
+rpr_check:
+  %".36" = load i64, i64* %"rpr_i"
+  %".37" = icmp slt i64 %".36", %".16"
+  br i1 %".37", label %"rpr_body", label %"rpr_done"
+rpr_body:
+  %".39" = getelementptr {i32, i8*}*, {i32, i8*}** %".18", i64 %".36"
+  %".40" = load {i32, i8*}*, {i32, i8*}** %".39"
+  %".41" = icmp eq {i32, i8*}* %".40", null
+  br i1 %".41", label %"rpr_bad_elem", label %"rpr_tag"
+rpr_tag:
+  %".43" = icmp ne i64 %".3", 0
+  br i1 %".43", label %"rpr_inst", label %"rpr_data"
+rpr_data:
+  %".51" = getelementptr {i32, i8*}, {i32, i8*}* %".40", i32 0, i32 0
+  %".52" = load i32, i32* %".51"
+  %".53" = getelementptr {i32, i8*}, {i32, i8*}* %".40", i32 0, i32 1
+  %".54" = load i8*, i8** %".53"
+  %".55" = icmp eq i32 %".52", 0
+  %".56" = icmp eq i32 %".52", 3
+  %".57" = icmp eq i32 %".52", 6
+  %".58" = or i1 %".56", %".57"
+  %".59" = or i1 %".55", %".58"
+  br i1 %".59", label %"rpr_word", label %"rpr_bad_elem"
+rpr_inst:
+  %".45" = call i64 @"pyobj_instance_cid"({i32, i8*}* %".40")
+  %".46" = icmp eq i64 %".45", %".3"
+  br i1 %".46", label %"rpr_inst_word", label %"rpr_bad_elem"
+rpr_inst_word:
+  %".48" = call i8* @"pyobj_instance_ptr"({i32, i8*}* %".40")
+  %".49" = ptrtoint i8* %".48" to i64
+  br label %"rpr_store"
+rpr_word:
+  %".61" = icmp eq i32 %".52", 6
+  %".62" = bitcast i8* %".54" to {i64, i8*}*
+  %".63" = getelementptr {i64, i8*}, {i64, i8*}* %".62", i32 0, i32 1
+  %".64" = bitcast i8** %".63" to i64*
+  %".65" = bitcast i8* %".54" to i64*
+  %".66" = select  i1 %".61", i64* %".64", i64* %".65"
+  %".67" = load i64, i64* %".66"
+  br label %"rpr_store"
+rpr_store:
+  %".69" = phi  i64 [%".49", %"rpr_inst_word"], [%".67", %"rpr_word"]
+  %".70" = getelementptr {i64, i64, i8*}, {i64, i64, i8*}* %".19", i32 0, i32 2
+  %".71" = load i8*, i8** %".70"
+  %".72" = bitcast i8* %".71" to i64*
+  %".73" = getelementptr i64, i64* %".72", i64 %".36"
+  store i64 %".69", i64* %".73"
+  %".75" = add i64 %".36", 1
+  store i64 %".75", i64* %"rpr_i"
+  br label %"rpr_check"
+rpr_done:
+  %".78" = getelementptr {i64, i64, i8*}, {i64, i64, i8*}* %".19", i32 0, i32 0
+  store i64 %".16", i64* %".78"
+  ret void
+rpr_bad_elem:
+  call void @"silu_panic"(i8* %".4")
+  unreachable
+rpr_bad_tag:
+  %".83" = getelementptr [27 x i8], [27 x i8]* @"str.TypeError_3a_20expected_20a_20list", i32 0, i32 0
+  call void @"silu_panic"(i8* %".83")
+  unreachable
+}
+
+define void @"rawlist_replace_from_pylist_f64"(i8* %".1", {i32, i8*}* %".2")
+{
+entry:
+  %".4" = icmp eq {i32, i8*}* %".2", null
+  br i1 %".4", label %"rpf_bad_tag", label %"rpf_is_list"
+rpf_is_list:
+  %".6" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 0
+  %".7" = load i32, i32* %".6"
+  %".8" = icmp eq i32 %".7", 4
+  br i1 %".8", label %"rpf_ok", label %"rpf_bad_tag"
+rpf_ok:
+  %".10" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 1
+  %".11" = load i8*, i8** %".10"
+  %".12" = bitcast i8* %".11" to {i64, i64, {i32, i8*}**}*
+  %".13" = getelementptr {i64, i64, {i32, i8*}**}, {i64, i64, {i32, i8*}**}* %".12", i32 0, i32 0
+  %".14" = load i64, i64* %".13"
+  %".15" = getelementptr {i64, i64, {i32, i8*}**}, {i64, i64, {i32, i8*}**}* %".12", i32 0, i32 2
+  %".16" = load {i32, i8*}**, {i32, i8*}*** %".15"
+  %".17" = bitcast i8* %".1" to {i64, i64, i8*}*
+  %".18" = getelementptr {i64, i64, i8*}, {i64, i64, i8*}* %".17", i32 0, i32 1
+  %".19" = load i64, i64* %".18"
+  %".20" = icmp sgt i64 %".14", %".19"
+  br i1 %".20", label %"rpf_grow", label %"rpf_init"
+rpf_grow:
+  %".22" = mul i64 %".19", 2
+  %".23" = icmp slt i64 %".22", %".14"
+  %".24" = select  i1 %".23", i64 %".14", i64 %".22"
+  %".25" = mul i64 %".24", 8
+  %".26" = call i8* @"malloc"(i64 %".25")
+  %".27" = getelementptr {i64, i64, i8*}, {i64, i64, i8*}* %".17", i32 0, i32 1
+  store i64 %".24", i64* %".27"
+  %".29" = getelementptr {i64, i64, i8*}, {i64, i64, i8*}* %".17", i32 0, i32 2
+  store i8* %".26", i8** %".29"
+  br label %"rpf_init"
+rpf_init:
+  %"rpf_i" = alloca i64
+  store i64 0, i64* %"rpf_i"
+  br label %"rpf_check"
+rpf_check:
+  %".34" = load i64, i64* %"rpf_i"
+  %".35" = icmp slt i64 %".34", %".14"
+  br i1 %".35", label %"rpf_body", label %"rpf_done"
+rpf_body:
+  %".37" = getelementptr {i32, i8*}*, {i32, i8*}** %".16", i64 %".34"
+  %".38" = load {i32, i8*}*, {i32, i8*}** %".37"
+  %".39" = call double @"unbox_float"({i32, i8*}* %".38")
+  %".40" = bitcast double %".39" to i64
+  %".41" = getelementptr {i64, i64, i8*}, {i64, i64, i8*}* %".17", i32 0, i32 2
+  %".42" = load i8*, i8** %".41"
+  %".43" = bitcast i8* %".42" to i64*
+  %".44" = getelementptr i64, i64* %".43", i64 %".34"
+  store i64 %".40", i64* %".44"
+  %".46" = add i64 %".34", 1
+  store i64 %".46", i64* %"rpf_i"
+  br label %"rpf_check"
+rpf_done:
+  %".49" = getelementptr {i64, i64, i8*}, {i64, i64, i8*}* %".17", i32 0, i32 0
+  store i64 %".14", i64* %".49"
+  ret void
+rpf_bad_tag:
+  %".52" = getelementptr [27 x i8], [27 x i8]* @"str.TypeError_3a_20expected_20a_20list", i32 0, i32 0
+  call void @"silu_panic"(i8* %".52")
+  unreachable
+}
+
+define void @"rawlist_replace_from_pylist_str"(i8* %".1", {i32, i8*}* %".2")
+{
+entry:
+  %".4" = icmp eq {i32, i8*}* %".2", null
+  br i1 %".4", label %"rps_bad_tag", label %"rps_is_list"
+rps_is_list:
+  %".6" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 0
+  %".7" = load i32, i32* %".6"
+  %".8" = icmp eq i32 %".7", 4
+  br i1 %".8", label %"rps_ok", label %"rps_bad_tag"
+rps_ok:
+  %".10" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 1
+  %".11" = load i8*, i8** %".10"
+  %".12" = bitcast i8* %".11" to {i64, i64, {i32, i8*}**}*
+  %".13" = getelementptr {i64, i64, {i32, i8*}**}, {i64, i64, {i32, i8*}**}* %".12", i32 0, i32 0
+  %".14" = load i64, i64* %".13"
+  %".15" = getelementptr {i64, i64, {i32, i8*}**}, {i64, i64, {i32, i8*}**}* %".12", i32 0, i32 2
+  %".16" = load {i32, i8*}**, {i32, i8*}*** %".15"
+  %".17" = bitcast i8* %".1" to {i64, i64, i8*}*
+  %".18" = getelementptr {i64, i64, i8*}, {i64, i64, i8*}* %".17", i32 0, i32 0
+  %".19" = load i64, i64* %".18"
+  %".20" = getelementptr {i64, i64, i8*}, {i64, i64, i8*}* %".17", i32 0, i32 2
+  %".21" = load i8*, i8** %".20"
+  %".22" = bitcast i8* %".21" to i8**
+  %".23" = getelementptr {i64, i64, i8*}, {i64, i64, i8*}* %".17", i32 0, i32 1
+  %".24" = load i64, i64* %".23"
+  %"rps_d" = alloca i64
+  store i64 0, i64* %"rps_d"
+  br label %"rps_drop_check"
+rps_drop_check:
+  %".27" = load i64, i64* %"rps_d"
+  %".28" = icmp slt i64 %".27", %".19"
+  br i1 %".28", label %"rps_drop_body", label %"rps_drop_done"
+rps_drop_body:
+  %".30" = getelementptr i8*, i8** %".22", i64 %".27"
+  %".31" = load i8*, i8** %".30"
+  call void @"rawstr_free"(i8* %".31")
+  %".33" = add i64 %".27", 1
+  store i64 %".33", i64* %"rps_d"
+  br label %"rps_drop_check"
+rps_drop_done:
+  %".36" = icmp sgt i64 %".14", %".24"
+  br i1 %".36", label %"rps_grow", label %"rps_init"
+rps_grow:
+  %".38" = mul i64 %".24", 2
+  %".39" = icmp slt i64 %".38", %".14"
+  %".40" = select  i1 %".39", i64 %".14", i64 %".38"
+  %".41" = mul i64 %".40", 8
+  %".42" = call i8* @"malloc"(i64 %".41")
+  %".43" = getelementptr {i64, i64, i8*}, {i64, i64, i8*}* %".17", i32 0, i32 1
+  store i64 %".40", i64* %".43"
+  %".45" = getelementptr {i64, i64, i8*}, {i64, i64, i8*}* %".17", i32 0, i32 2
+  store i8* %".42", i8** %".45"
+  br label %"rps_init"
+rps_init:
+  %"rps_i" = alloca i64
+  store i64 0, i64* %"rps_i"
+  br label %"rps_check"
+rps_check:
+  %".50" = load i64, i64* %"rps_i"
+  %".51" = icmp slt i64 %".50", %".14"
+  br i1 %".51", label %"rps_body", label %"rps_done"
+rps_body:
+  %".53" = getelementptr {i32, i8*}*, {i32, i8*}** %".16", i64 %".50"
+  %".54" = load {i32, i8*}*, {i32, i8*}** %".53"
+  %".55" = call i8* @"pystr_to_rawstr"({i32, i8*}* %".54")
+  %".56" = getelementptr {i64, i64, i8*}, {i64, i64, i8*}* %".17", i32 0, i32 2
+  %".57" = load i8*, i8** %".56"
+  %".58" = bitcast i8* %".57" to i8**
+  %".59" = getelementptr i8*, i8** %".58", i64 %".50"
+  store i8* %".55", i8** %".59"
+  %".61" = add i64 %".50", 1
+  store i64 %".61", i64* %"rps_i"
+  br label %"rps_check"
+rps_done:
+  %".64" = getelementptr {i64, i64, i8*}, {i64, i64, i8*}* %".17", i32 0, i32 0
+  store i64 %".14", i64* %".64"
+  ret void
+rps_bad_tag:
+  %".67" = getelementptr [27 x i8], [27 x i8]* @"str.TypeError_3a_20expected_20a_20list", i32 0, i32 0
+  call void @"silu_panic"(i8* %".67")
+  unreachable
+}
+
+define void @"rawdict_replace_from_pydict_int"(i8* %".1", {i32, i8*}* %".2", i64 %".3")
+{
+entry:
+  %".5" = icmp eq {i32, i8*}* %".2", null
+  br i1 %".5", label %"rdi_bad_tag", label %"rdi_is_dict"
+rdi_is_dict:
+  %".7" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 0
+  %".8" = load i32, i32* %".7"
+  %".9" = icmp eq i32 %".8", 5
+  br i1 %".9", label %"rdi_ok", label %"rdi_bad_tag"
+rdi_ok:
+  %".11" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 1
+  %".12" = load i8*, i8** %".11"
+  %".13" = bitcast i8* %".12" to {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}*
+  %".14" = getelementptr {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}, {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}* %".13", i32 0, i32 0
+  %".15" = load i64, i64* %".14"
+  %".16" = getelementptr {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}, {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}* %".13", i32 0, i32 1
+  %".17" = load i64, i64* %".16"
+  %".18" = getelementptr {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}, {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}* %".13", i32 0, i32 2
+  %".19" = load i64, i64* %".18"
+  %".20" = getelementptr {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}, {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}* %".13", i32 0, i32 3
+  %".21" = load i64*, i64** %".20"
+  %".22" = getelementptr {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}, {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}* %".13", i32 0, i32 4
+  %".23" = load [0 x {{i32, i8*}*, {i32, i8*}*}]*, [0 x {{i32, i8*}*, {i32, i8*}*}]** %".22"
+  %".24" = bitcast [0 x {{i32, i8*}*, {i32, i8*}*}]* %".23" to {{i32, i8*}*, {i32, i8*}*}*
+  call void @"rawdict_clear"(i8* %".1")
+  %"rdi_i" = alloca i64
+  store i64 0, i64* %"rdi_i"
+  br label %"rdi_check"
+rdi_check:
+  %".28" = load i64, i64* %"rdi_i"
+  %".29" = icmp slt i64 %".28", %".17"
+  br i1 %".29", label %"rdi_body", label %"rdi_done"
+rdi_body:
+  %".31" = getelementptr {{i32, i8*}*, {i32, i8*}*}, {{i32, i8*}*, {i32, i8*}*}* %".24", i64 %".28"
+  %".32" = getelementptr {{i32, i8*}*, {i32, i8*}*}, {{i32, i8*}*, {i32, i8*}*}* %".31", i32 0, i32 0
+  %".33" = load {i32, i8*}*, {i32, i8*}** %".32"
+  %".34" = getelementptr {{i32, i8*}*, {i32, i8*}*}, {{i32, i8*}*, {i32, i8*}*}* %".31", i32 0, i32 1
+  %".35" = load {i32, i8*}*, {i32, i8*}** %".34"
+  %".36" = icmp eq {i32, i8*}* %".33", null
+  br i1 %".36", label %"rdi_step", label %"rdi_key_tag"
+rdi_key_tag:
+  %".38" = getelementptr {i32, i8*}, {i32, i8*}* %".33", i32 0, i32 0
+  %".39" = load i32, i32* %".38"
+  %".40" = icmp eq i32 %".39", 0
+  %".41" = icmp eq i32 %".39", 3
+  %".42" = or i1 %".40", %".41"
+  br i1 %".42", label %"rdi_key_word", label %"rdi_bad_key"
+rdi_key_word:
+  %".44" = getelementptr {i32, i8*}, {i32, i8*}* %".33", i32 0, i32 1
+  %".45" = load i8*, i8** %".44"
+  %".46" = bitcast i8* %".45" to i64*
+  %".47" = load i64, i64* %".46"
+  %".48" = icmp eq i64 %".3", 0
+  br i1 %".48", label %"rdi_int_tag", label %"rdi_float"
+rdi_int_tag:
+  %".54" = getelementptr {i32, i8*}, {i32, i8*}* %".35", i32 0, i32 0
+  %".55" = load i32, i32* %".54"
+  %".56" = icmp eq i32 %".55", 0
+  %".57" = icmp eq i32 %".55", 3
+  %".58" = or i1 %".56", %".57"
+  br i1 %".58", label %"rdi_int", label %"rdi_bad_val"
+rdi_int:
+  %".60" = getelementptr {i32, i8*}, {i32, i8*}* %".35", i32 0, i32 1
+  %".61" = load i8*, i8** %".60"
+  %".62" = bitcast i8* %".61" to i64*
+  %".63" = load i64, i64* %".62"
+  call void @"rawdict_set"(i8* %".1", i64 %".47", i64 %".63")
+  br label %"rdi_step"
+rdi_float:
+  %".50" = call double @"unbox_float"({i32, i8*}* %".35")
+  %".51" = bitcast double %".50" to i64
+  call void @"rawdict_set"(i8* %".1", i64 %".47", i64 %".51")
+  br label %"rdi_step"
+rdi_step:
+  %".66" = add i64 %".28", 1
+  store i64 %".66", i64* %"rdi_i"
+  br label %"rdi_check"
+rdi_done:
+  ret void
+rdi_bad_tag:
+  %".70" = getelementptr [27 x i8], [27 x i8]* @"str.TypeError_3a_20expected_20a_20dict", i32 0, i32 0
+  call void @"silu_panic"(i8* %".70")
+  unreachable
+rdi_bad_key:
+  %".73" = getelementptr [36 x i8], [36 x i8]* @"str.TypeError_3a_20expected_20an_20int_20dict_20key", i32 0, i32 0
+  call void @"silu_panic"(i8* %".73")
+  unreachable
+rdi_bad_val:
+  %".76" = getelementptr [33 x i8], [33 x i8]* @"str.TypeError_3a_20expected_20an_20int_20value", i32 0, i32 0
+  call void @"silu_panic"(i8* %".76")
+  unreachable
+}
+
+@"str.TypeError_3a_20expected_20a_20dict" = constant [27 x i8] c"TypeError: expected a dict\00"
+@"str.TypeError_3a_20expected_20an_20int_20dict_20key" = constant [36 x i8] c"TypeError: expected an int dict key\00"
+define void @"rawdict_replace_from_pydict_str"(i8* %".1", {i32, i8*}* %".2", i64 %".3")
+{
+entry:
+  %".5" = icmp eq {i32, i8*}* %".2", null
+  br i1 %".5", label %"rds_bad_tag", label %"rds_is_dict"
+rds_is_dict:
+  %".7" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 0
+  %".8" = load i32, i32* %".7"
+  %".9" = icmp eq i32 %".8", 5
+  br i1 %".9", label %"rds_ok", label %"rds_bad_tag"
+rds_ok:
+  %".11" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 1
+  %".12" = load i8*, i8** %".11"
+  %".13" = bitcast i8* %".12" to {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}*
+  %".14" = getelementptr {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}, {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}* %".13", i32 0, i32 0
+  %".15" = load i64, i64* %".14"
+  %".16" = getelementptr {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}, {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}* %".13", i32 0, i32 1
+  %".17" = load i64, i64* %".16"
+  %".18" = getelementptr {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}, {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}* %".13", i32 0, i32 2
+  %".19" = load i64, i64* %".18"
+  %".20" = getelementptr {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}, {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}* %".13", i32 0, i32 3
+  %".21" = load i64*, i64** %".20"
+  %".22" = getelementptr {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}, {i64, i64, i64, i64*, [0 x {{i32, i8*}*, {i32, i8*}*}]*}* %".13", i32 0, i32 4
+  %".23" = load [0 x {{i32, i8*}*, {i32, i8*}*}]*, [0 x {{i32, i8*}*, {i32, i8*}*}]** %".22"
+  %".24" = bitcast [0 x {{i32, i8*}*, {i32, i8*}*}]* %".23" to {{i32, i8*}*, {i32, i8*}*}*
+  call void @"rawdict_str_clear"(i8* %".1")
+  %"rds_i" = alloca i64
+  store i64 0, i64* %"rds_i"
+  br label %"rds_check"
+rds_check:
+  %".28" = load i64, i64* %"rds_i"
+  %".29" = icmp slt i64 %".28", %".17"
+  br i1 %".29", label %"rds_body", label %"rds_done"
+rds_body:
+  %".31" = getelementptr {{i32, i8*}*, {i32, i8*}*}, {{i32, i8*}*, {i32, i8*}*}* %".24", i64 %".28"
+  %".32" = getelementptr {{i32, i8*}*, {i32, i8*}*}, {{i32, i8*}*, {i32, i8*}*}* %".31", i32 0, i32 0
+  %".33" = load {i32, i8*}*, {i32, i8*}** %".32"
+  %".34" = getelementptr {{i32, i8*}*, {i32, i8*}*}, {{i32, i8*}*, {i32, i8*}*}* %".31", i32 0, i32 1
+  %".35" = load {i32, i8*}*, {i32, i8*}** %".34"
+  %".36" = icmp eq {i32, i8*}* %".33", null
+  br i1 %".36", label %"rds_step", label %"rds_key"
+rds_key:
+  %".38" = call i8* @"pystr_to_rawstr"({i32, i8*}* %".33")
+  %".39" = icmp eq i64 %".3", 0
+  br i1 %".39", label %"rds_int_tag", label %"rds_kind"
+rds_int_tag:
+  %".51" = getelementptr {i32, i8*}, {i32, i8*}* %".35", i32 0, i32 0
+  %".52" = load i32, i32* %".51"
+  %".53" = icmp eq i32 %".52", 0
+  %".54" = icmp eq i32 %".52", 3
+  %".55" = or i1 %".53", %".54"
+  br i1 %".55", label %"rds_int", label %"rds_bad_val"
+rds_int:
+  %".57" = getelementptr {i32, i8*}, {i32, i8*}* %".35", i32 0, i32 1
+  %".58" = load i8*, i8** %".57"
+  %".59" = bitcast i8* %".58" to i64*
+  %".60" = load i64, i64* %".59"
+  call void @"rawdict_str_set"(i8* %".1", i8* %".38", i64 %".60")
+  br label %"rds_free_key"
+rds_kind:
+  %".41" = icmp eq i64 %".3", 1
+  br i1 %".41", label %"rds_float", label %"rds_str"
+rds_float:
+  %".43" = call double @"unbox_float"({i32, i8*}* %".35")
+  %".44" = bitcast double %".43" to i64
+  call void @"rawdict_str_set"(i8* %".1", i8* %".38", i64 %".44")
+  br label %"rds_free_key"
+rds_str:
+  %".47" = call i8* @"pystr_to_rawstr"({i32, i8*}* %".35")
+  %".48" = ptrtoint i8* %".47" to i64
+  call void @"rawdict_str_set"(i8* %".1", i8* %".38", i64 %".48")
+  br label %"rds_free_key"
+rds_free_key:
+  call void @"rawstr_free"(i8* %".38")
+  br label %"rds_step"
+rds_step:
+  %".65" = add i64 %".28", 1
+  store i64 %".65", i64* %"rds_i"
+  br label %"rds_check"
+rds_done:
+  ret void
+rds_bad_tag:
+  %".69" = getelementptr [27 x i8], [27 x i8]* @"str.TypeError_3a_20expected_20a_20dict", i32 0, i32 0
+  call void @"silu_panic"(i8* %".69")
+  unreachable
+rds_bad_val:
+  %".72" = getelementptr [33 x i8], [33 x i8]* @"str.TypeError_3a_20expected_20an_20int_20value", i32 0, i32 0
+  call void @"silu_panic"(i8* %".72")
+  unreachable
+}
+
 define void @"pyobj_pow_check"({i32, i8*}* %".1", {i32, i8*}* %".2")
 {
 entry:

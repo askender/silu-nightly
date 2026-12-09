@@ -5,6 +5,54 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Converter & runtime: a typed and a dynamic container that cross at a
+call are one object again (`silu/typed_codegen.py`, its self-hosted twin
+regenerated, `silu/typed_call.py` and the Rust oracle
+`reference/rust/src/bin/silu-conv.rs`; the 36 corpus `.ll` files are
+byte-identical in user code). On the compiled planes
+`def g(xs): xs.append(1)` called as `g(a)` with `a: list[int] = []`
+appended to a COPY (`pylist_to_rawlist` copies in, `rawlist_to_pylist`
+copies out) and printed `[]` where CPython prints `[1]`:
+- A callee that only reads the parameter keeps the code it always had.
+- A callee that changes it gets its copy written back INTO the caller's
+  object after the call, in place: `pylist_replace_from_rawlist[_str]`
+  (dynamic -> typed), `rawlist_replace_from_pylist[_f64|_str]` and
+  `rawdict_replace_from_pydict_int|_str` (typed -> dynamic), all in the
+  runtime prefix before `pyobj_pow` (snapshot 516,322 -> 540,946 B).
+- A `list[Class]` takes only instances of its class back: the list
+  copy-back carries the elements' class id and the text of its refusal,
+  and raises `TypeError: expected an instance of <class>` for anything
+  else. An int a callee appended to a `list[C]` used to be stored as an
+  element's word, and the next field read dereferenced it (SIGSEGV on
+  both typed planes).
+- Refused at compile time, naming function, parameter and argument: a
+  callee that gives the copy out of the call, or that reaches the
+  caller's object a second time - to change it, or to read it after the
+  change - through another parameter, a module-level name, an instance
+  field of the same kind or an object the walk cannot place.
+- The second-time rules do not apply to an OWN argument, one nobody else
+  can reach: an expression that built it (a literal, a comprehension, a
+  slice, a concatenation, a builtin's new container), or a name whose
+  every assignment is such an expression and which never gave its object
+  away. So `g(a, b)` with two lists the module built itself compiles when
+  the callee changes both, as does a callee that appends to its parameter
+  and to a module-level typed container or an instance field of the same
+  kind; `g(a, a)`, `g(acc)` when the callee changes `acc`,
+  `b: list[int] = acc; g(b)` and `def h(a: list[int]): g(a)` stay refused.
+- Of several applicable refusals the first is taken in a fixed order
+  (a parameter by position, a module-level name by name, an instance-field
+  kind by kind), so both Python planes and the oracle print the same
+  message.
+- Also fixed on the way: a callee that changed its copy and then read the
+  caller's object through another parameter, a module-level name, a field
+  or an unplaced object answered stale values (the walk logs its events
+  in order and the closure replays them).
+Tests: `tests/test_wave7_alias_call.py` (325). Still open in the Rust
+oracle, older than this work: a parameter that has the name of a
+module-level typed container is answered with the module object for some
+operations and with the copy for others, so calls like `g(xs)` beside
+`xs: list[int]` can lose an update (the Python planes refuse the shape).
+
 Converter: the elements of a `list[Class]` are instances, and class
 records are checked facts (`silu/typed_codegen.py`, `silu/typed_expr.py`,
 `silu/typed_call.py`, `silu/typed_match.py`; 36 corpus `.ll` files

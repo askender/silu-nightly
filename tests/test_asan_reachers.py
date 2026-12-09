@@ -122,12 +122,47 @@ REACHERS = [
      'd = {"a": 1, "b": 2}\nvs = d.values()\nprint(vs)\n'
      "for v in d.values():\n    print(v)\nks = d.keys()\nprint(ks)\n",
      b"", ("list_index", "dict_values_rt")),
-    # a typed list[float] handed to a function that appends to it: the
-    # grown box is converted back into the slot
+    # a typed list[float] handed to a function that only READS it keeps
+    # the length-compare write-back the call always had (a cold branch:
+    # the length never changes) - the only emitter of
+    # pylist_to_rawlist_f64. A function that changes its copy gets the
+    # copy back into the list instead (alias_copy_backs below).
     ("float_list_writeback",
-     "def grow(xs) -> int:\n    xs.append(9.5)\n    return 0\n\n"
-     "lf: list[float] = [1.5, 2.5]\ngrow(lf)\nprint(lf)\n",
+     "def first(xs) -> float:\n    return xs[0]\n\n"
+     "lf: list[float] = [1.5, 2.5]\nprint(first(lf), lf)\n",
      b"", ("pylist_to_rawlist_f64",)),
+    # a container that crosses between the typed and the dynamic world
+    # at a call is a copy; a callee that changes the copy gets it
+    # written back into the caller's object, in place - every copy-back
+    # function, both directions, lists of int / str / float and the
+    # five dict families of the boundary converters
+    ("alias_copy_backs",
+     "def set0(xs: list[int]) -> None:\n    xs[0] = 7\n    xs.append(9)\n\n"
+     "def upstr(xs: list[str]) -> None:\n    xs[0] = 'zed'\n\n"
+     "def chg(xs) -> None:\n    xs[0] = 7\n    xs.append(9)\n\n"
+     "def chgf(xs) -> None:\n    xs[0] = 7.5\n\n"
+     "def chgs(xs) -> None:\n    xs[0] = 'zed'\n    xs.append('see')\n\n"
+     "def chdi(d) -> None:\n    d[1] = 7\n    d[3] = 9\n\n"
+     "def chdif(d) -> None:\n    d[1] = 7.5\n\n"
+     "def chdsi(d) -> None:\n    d['a'] = 7\n    d['c'] = 9\n\n"
+     "def chdsf(d) -> None:\n    d['a'] = 7.5\n\n"
+     "def chdss(d) -> None:\n    d['a'] = 'zed'\n    d['c'] = 'see'\n\n"
+     "ys = [1, 2]\nset0(ys)\nws = []\nws.append('ay')\nws.append('bee')\n"
+    "upstr(ws)\n"
+     "a: list[int] = [1, 2]\nchg(a)\nb: list[float] = [1.5, 2.5]\nchgf(b)\n"
+     "c: list[str] = ['ay', 'bee']\nchgs(c)\n"
+     "di: dict[int, int] = {1: 1, 2: 2}\nchdi(di)\n"
+     "dif: dict[int, float] = {1: 1.5, 2: 2.5}\nchdif(dif)\n"
+     "dsi: dict[str, int] = {'a': 1, 'b': 2}\nchdsi(dsi)\n"
+     "dsf: dict[str, float] = {'a': 1.5, 'b': 2.5}\nchdsf(dsf)\n"
+     "dss: dict[str, str] = {'a': 'ay', 'b': 'bee'}\nchdss(dss)\n"
+     "print(ys, ws, a, b, c)\n"
+     "print(di[1], di[3], dif[1], dsi['a'], dsi['c'], dsf['a'],\n"
+     "      dss['a'], dss['c'])\n",
+     b"", ("pylist_replace_from_rawlist", "pylist_replace_from_rawlist_str",
+           "rawlist_replace_from_pylist", "rawlist_replace_from_pylist_f64",
+           "rawlist_replace_from_pylist_str",
+           "rawdict_replace_from_pydict_int", "rawdict_replace_from_pydict_str")),
     # d[k] = d.get(k, 0) + n: one entry probe instead of get + set
     ("dict_counting_idiom",
      "d: dict[int, int] = {1: 1}\ne: dict[str, int] = {\"a\": 1}\nk = 5\n"

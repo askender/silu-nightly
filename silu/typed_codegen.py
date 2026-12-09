@@ -809,6 +809,123 @@ def _late_module_names(body: Any, fns: Any) -> List[str]:
     return []
 
 
+# ---------------------------------------------------------------- alias calls
+# A typed container (list[int], dict[str, int], ...) and a dynamic one
+# (a PyObject*) are two representations of one Python object. A call that
+# hands one to a parameter of the other representation can only pass a
+# COPY: boxing (rawlist_to_pylist...) copies out, unboxing
+# (pylist_to_rawlist...) copies in. Python passes the object itself, so
+# whatever the callee does to its parameter must reach the caller's
+# object. After such a call the converter copies the callee's copy back
+# INTO the caller's object (the same header, the same box: every alias
+# sees it) - unless the callee only reads the parameter, in which case
+# the emitted code is what it always was. Never compiled: a callee that
+# lets the copy outlive the call, or that may reach the caller's object a
+# second time - to change it again, or to read it once it has changed
+# its copy - through another parameter, a module-level name, an instance
+# field, an object this analysis cannot place: its two views of one
+# object could not be merged, and one of them would answer stale values.
+#
+# The analysis is syntactic and conservative. Per function it records:
+#   mut  - the parameters whose object the function changes in place
+#   esc  - the parameters whose object may outlive the call (returned,
+#          stored in a container or a field, handed to an unknown callee)
+#   fg   - the other objects it changes in place: module-level names
+#          ("g", name), instance fields of a typed container kind
+#          ("k", kind)
+#   fu   - it changes in place an object of unknown provenance
+#   unk  - it has a construct this walk cannot read (a nested function,
+#          a call through a function value): anything may happen in it
+#   hz   - the ordered hazards: (parameter, tag) when the function
+#          touches the object behind `tag` after it has (possibly)
+#          changed the copy of that parameter - a loop body is walked
+#          twice, so a touch before a change in the body is one after it
+#          in the next round
+# A name's provenance is followed statement by statement: ("p", j) the
+# object of parameter j, ("g", name) a module-level name, ("k", kind) a
+# typed field, ("u", None) unknown (a call result, an element of a
+# dynamic container) - or none, which is a fresh literal or a scalar and
+# can be nobody else's object.
+# What a function does to a parameter through its own callees is closed
+# over the call graph to a fixed point (_alias_close replays every
+# function's events in order until nothing changes), so recursion and
+# mutual recursion need no special case.
+#
+# The second-time rules are relaxed for an OWN argument - an object
+# nobody else can reach: an expression that built it, or a name of the
+# scope that is bound only to such expressions and never gave its object
+# away (it is nobody's right-hand side, argument a callee may keep,
+# element, stored value or result). Two own arguments are two objects,
+# and no module-level name or instance field holds an own one. A
+# parameter is never own, and a name that is itself the module-level
+# container the function changes is refused whatever it owns.
+#
+# An element of a typed container is a scalar - nobody's object: reading
+# one after the change is no second reach of the caller's list (a name
+# or a field as the base says what it holds; a call's answer or an
+# element of a dynamic container may hold anything). Of several
+# applicable refusals the call site takes the first in a fixed order (a
+# parameter by position, a module-level name by name, an instance-field
+# kind by kind): the closure reaches the summaries in the order the
+# functions are converted in, and the planes convert in different orders.
+
+# builtins the call compiler knows whose arguments are only read (the
+# dispatch of TypedCallMixin._convert_call; min, max and any read their
+# argument too - the planes do not compile them yet and refuse them by
+# name, which must not be masked by an alias refusal)
+_ALIAS_READ_CALLEES = {
+    "print": True, "len": True, "sum": True, "str": True, "repr": True,
+    "fmt": True, "bool": True, "all": True, "sorted": True, "zip": True,
+    "list": True, "tuple": True, "set": True, "dict": True,
+    "isinstance": True, "require": True, "int": True, "float": True,
+    "ord": True, "chr": True, "range": True, "input": True,
+    "read_stdin": True, "file_exists": True, "read_file": True,
+    "strbuf": True, "json_tag": True, "json_int": True, "json_float": True,
+    "json_bool": True, "json_str": True, "json_list": True,
+    "json_dict": True, "json_free": True, "enumerate": True,
+    "min": True, "max": True, "any": True,
+}
+# builtins whose answer is a NEW container (a copy): nothing the callee
+# does to a copy of it can be observed
+_ALIAS_FRESH_CALLS = {
+    "list": True, "tuple": True, "set": True, "dict": True,
+    "sorted": True, "zip": True,
+}
+# builtin methods that only read their receiver (a method of any other
+# name may change it; so may one of these when a class of the module
+# defines a method of that name)
+_ALIAS_READ_METHODS = {
+    "index": True, "count": True, "get": True, "keys": True,
+    "values": True, "items": True, "copy": True, "len": True,
+    "find": True, "rfind": True, "startswith": True, "endswith": True,
+    "split": True, "strip": True, "replace": True, "join": True,
+    "upper": True, "lower": True, "isdigit": True, "isalpha": True,
+    "isspace": True, "to_str": True, "__getitem__": True,
+}
+# methods that only read their ARGUMENTS (the receiver may change)
+_ALIAS_READ_ARG_METHODS = {
+    "index": True, "count": True, "join": True, "startswith": True,
+    "endswith": True, "find": True, "rfind": True, "remove": True,
+    "extend": True, "update": True, "get": True, "pop": True,
+    "copy": True, "keys": True, "values": True, "items": True,
+    "len": True, "split": True, "strip": True, "replace": True,
+    "upper": True, "lower": True, "isdigit": True, "isalpha": True,
+    "isspace": True, "to_str": True, "__getitem__": True,
+    "__delitem__": True, "discard": True, "push": True,
+}
+# methods that store their ARGUMENT in the receiver
+_ALIAS_STORE_ARG_METHODS = {
+    "append": True, "insert": True, "add": True, "setdefault": True,
+    "update": True, "extend": True, "push": True, "__setitem__": True,
+}
+# methods that answer an element of their receiver
+_ALIAS_ELEM_METHODS = {
+    "get": True, "pop": True, "setdefault": True, "__getitem__": True,
+}
+# methods that answer a new object (a copy of the receiver, or a view)
+_ALIAS_FRESH_METHODS = {"copy": True, "keys": True, "values": True, "items": True}
+
+
 class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCallMixin):
     """LLVM backend with unboxed scalars driven by source annotations."""
 
@@ -995,6 +1112,19 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self._method_class: Dict[str, str] = {}
         # function-reference locals: var name -> mangled function name
         self._funcref_var: Dict[str, str] = {}
+        # alias calls (see the comment above the class): the effect
+        # summaries of the functions walked so far, whether a new one
+        # was walked since the last closure, and the kinds of the
+        # module-level names once the module body is converted (a
+        # function's own scope shadows them for the names it rebinds)
+        self._alias_recs: Dict[str, Dict[str, Any]] = {}
+        self._alias_dirty: bool = False
+        self._module_kinds: Any = None
+        # own names (see the comment above the class): per scope, the
+        # names bound only to objects the scope built and never gave
+        # away; the module's statements, that its table is computed from
+        self._alias_own: Dict[str, Dict[str, bool]] = {}
+        self._alias_module_body: Any = None
         self._enum_ctr_seq = 0
         self._multi_rhs_seq = 0
         # enums (class Color(Enum): RED = 1): name -> {member: int}
@@ -1023,6 +1153,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self._create_delete_dispatch_runtime()
         self._create_copy_dispatch_runtime()
         self._create_raw_list_runtime()
+        # the alias-call copy-backs: after the raw-list runtime they
+        # build on, before pyobj_pow (the end of the Rust const prefix)
+        self._create_alias_sync_runtime()
 
         # void pyobj_pow_check(PyObject* base, PyObject* exp) - the first
         # instruction of pyobj_pow: both operands of ** must be int,
@@ -1776,6 +1909,776 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self._emit_rawdict_str()
         self._emit_rawlist_str_convert()
         self._emit_rawlist_access()
+
+    def _create_alias_sync_runtime(self):
+        """The copy-backs of the alias calls (see the comment above the
+        class): after a call handed a COPY of a container to the callee
+        (_box / _unbox made it), the callee's copy is copied back into
+        the caller's object, in place - the typed list keeps its header
+        {length, capacity, items}, the dynamic one its box - so every
+        name of the container sees the change, as in Python.
+
+        Runs after the raw-list runtime (the raw and the boxed accessors
+        it builds on) and before pyobj_pow: a string global is printed
+        right after the function that creates it, and pyobj_pow is the
+        last function of the Rust oracle's const prefix - a global
+        created later would fall outside the snapshot.
+
+        Every function reads the callee's copy element by element and
+        validates each one the way the unboxers do (a wrong tag panics
+        before its payload is read); the only pointers followed are the
+        two headers and the element arrays they name."""
+        i32 = ir.IntType(32)
+        i64 = ir.IntType(64)
+        i8p = ir.PointerType(ir.IntType(8))
+        pyobj_ptr = ir.PointerType(self.pyobj.pyobj_type)
+        zero32 = ir.const_(i32, 0)
+        one32 = ir.const_(i32, 1)
+        zero64 = ir.const_(i64, 0)
+        one64 = ir.const_(i64, 1)
+        two64 = ir.const_(i64, 2)
+        eight64 = ir.const_(i64, 8)
+        null_box = ir.const_(pyobj_ptr, None)
+        raw_struct_ptr = ir.PointerType(self.raw_list_struct_type)
+        tag3 = ir.const_(i32, 3)
+        tag6 = ir.const_(i32, 6)
+
+        # ---- a dynamic list -> a typed parameter: the typed copy goes
+        # back into the box ----
+
+        # void pylist_replace_from_rawlist(PyObject* dst, i8* src, i64 cid)
+        # src is the typed copy a callee may have changed (pylist_to_rawlist
+        # made it); its elements replace dst's, in the same box, so every
+        # name of the list sees them. cid is 0 for an int list (a word
+        # boxes as an int); otherwise it is the elements' class id: an
+        # element box that already wraps that instance is kept (identity
+        # survives), the others are boxed anew. The box of an element
+        # that is gone is dropped, never freed - the dynamic layer frees
+        # no box. The items array grows like list_append's and the old
+        # one is dropped the same way.
+        self.pylist_replace_from_rawlist = ir.func_(
+            self.module,
+            ir.FunctionType(ir.VoidType(), [pyobj_ptr, i8p, i64], False),
+            'pylist_replace_from_rawlist',
+        )
+        fn = self.pylist_replace_from_rawlist
+        entry = fn.append_basic_block("entry")
+        grow_block = fn.append_basic_block("rlr_grow")
+        init_block = fn.append_basic_block("rlr_init")
+        check_block = fn.append_basic_block("rlr_check")
+        body_block = fn.append_basic_block("rlr_body")
+        int_block = fn.append_basic_block("rlr_int")
+        had_block = fn.append_basic_block("rlr_had")
+        tag_block = fn.append_basic_block("rlr_tag")
+        same_block = fn.append_basic_block("rlr_same")
+        keep_block = fn.append_basic_block("rlr_keep")
+        make_block = fn.append_basic_block("rlr_make")
+        store_block = fn.append_basic_block("rlr_store")
+        done_block = fn.append_basic_block("rlr_done")
+        b = ir.builder_(entry)
+        dst_arg, src_arg, cid_arg = fn.args
+        src_struct = b.bitcast(src_arg, raw_struct_ptr)
+        count = b.load(_struct_gep(b, src_struct, 0))
+        src_items = b.bitcast(
+            b.load(_struct_gep(b, src_struct, 2)), ir.PointerType(i64)
+        )
+        dst_struct = self._load_list_struct(b, dst_arg)
+        old_len = b.load(_struct_gep(b, dst_struct, 0))
+        old_items = b.load(_struct_gep(b, dst_struct, 2))
+        capacity = b.load(_struct_gep(b, dst_struct, 1))
+        b.cbranch(b.icmp_signed(">", count, capacity), grow_block, init_block)
+
+        b.position_at_end(grow_block)
+        doubled = b.mul(capacity, two64)
+        new_capacity = b.select(
+            b.icmp_signed("<", doubled, count), count, doubled
+        )
+        fresh = b.bitcast(
+            b.call(self.malloc, [b.mul(new_capacity, eight64)]),
+            ir.PointerType(pyobj_ptr),
+        )
+        b.store(new_capacity, _struct_gep(b, dst_struct, 1))
+        b.store(fresh, _struct_gep(b, dst_struct, 2))
+        b.branch(init_block)
+
+        # the counter is allocated once, in a block on every path
+        b.position_at_end(init_block)
+        idx_ptr = b.alloca(i64, None, 'rlr_i')
+        b.store(zero64, idx_ptr)
+        b.branch(check_block)
+
+        b.position_at_end(check_block)
+        i_val = b.load(idx_ptr)
+        b.cbranch(b.icmp_signed("<", i_val, count), body_block, done_block)
+
+        b.position_at_end(body_block)
+        word = b.load(b.gep(src_items, [i_val]))
+        b.cbranch(b.icmp_signed("==", cid_arg, zero64), int_block, had_block)
+
+        b.position_at_end(int_block)
+        as_int = b.call(self.create_int, [word])
+        b.branch(store_block)
+
+        # an instance element: old_items[i] is read only for i < old_len
+        # and only when it is an instance box
+        b.position_at_end(had_block)
+        b.cbranch(b.icmp_signed("<", i_val, old_len), tag_block, make_block)
+
+        b.position_at_end(tag_block)
+        old = b.load(b.gep(old_items, [i_val]))
+        is_box = b.icmp_signed("!=", old, null_box)
+        tag_ok = fn.append_basic_block("rlr_tag_ok")
+        b.cbranch(is_box, tag_ok, make_block)
+        b.position_at_end(tag_ok)
+        old_tag = b.load(b.gep(old, [zero32, zero32]))
+        b.cbranch(b.icmp_signed("==", old_tag, tag6), same_block, make_block)
+
+        b.position_at_end(same_block)
+        old_inst = b.call(self.pyobj_instance_ptr, [old])
+        b.cbranch(
+            b.icmp_signed("==", b.ptrtoint(old_inst, i64), word),
+            keep_block, make_block,
+        )
+
+        b.position_at_end(keep_block)
+        b.branch(store_block)
+
+        b.position_at_end(make_block)
+        made = b.call(self.pyobj_make_instance, [cid_arg, b.inttoptr(word, i8p)])
+        b.branch(store_block)
+
+        b.position_at_end(store_block)
+        boxed = b.phi(pyobj_ptr)
+        boxed.add_incoming(as_int, int_block)
+        boxed.add_incoming(old, keep_block)
+        boxed.add_incoming(made, make_block)
+        items = b.load(_struct_gep(b, dst_struct, 2))
+        b.store(boxed, b.gep(items, [i_val]))
+        b.store(b.add(i_val, one64), idx_ptr)
+        b.branch(check_block)
+
+        b.position_at_end(done_block)
+        b.store(count, _struct_gep(b, dst_struct, 0))
+        b.ret_void()
+
+        # void pylist_replace_from_rawlist_str(PyObject* dst, i8* src)
+        # the list[str] twin: every element is a fresh str box (the raw
+        # element stays the typed copy's)
+        self.pylist_replace_from_rawlist_str = ir.func_(
+            self.module,
+            ir.FunctionType(ir.VoidType(), [pyobj_ptr, i8p], False),
+            'pylist_replace_from_rawlist_str',
+        )
+        fn = self.pylist_replace_from_rawlist_str
+        entry = fn.append_basic_block("entry")
+        grow_block = fn.append_basic_block("rls_grow")
+        init_block = fn.append_basic_block("rls_init")
+        check_block = fn.append_basic_block("rls_check")
+        body_block = fn.append_basic_block("rls_body")
+        done_block = fn.append_basic_block("rls_done")
+        b = ir.builder_(entry)
+        dst_arg, src_arg = fn.args
+        src_struct = b.bitcast(src_arg, raw_struct_ptr)
+        count = b.load(_struct_gep(b, src_struct, 0))
+        src_items = b.bitcast(
+            b.load(_struct_gep(b, src_struct, 2)), ir.PointerType(i64)
+        )
+        dst_struct = self._load_list_struct(b, dst_arg)
+        capacity = b.load(_struct_gep(b, dst_struct, 1))
+        b.cbranch(b.icmp_signed(">", count, capacity), grow_block, init_block)
+
+        b.position_at_end(grow_block)
+        doubled = b.mul(capacity, two64)
+        new_capacity = b.select(
+            b.icmp_signed("<", doubled, count), count, doubled
+        )
+        fresh = b.bitcast(
+            b.call(self.malloc, [b.mul(new_capacity, eight64)]),
+            ir.PointerType(pyobj_ptr),
+        )
+        b.store(new_capacity, _struct_gep(b, dst_struct, 1))
+        b.store(fresh, _struct_gep(b, dst_struct, 2))
+        b.branch(init_block)
+
+        b.position_at_end(init_block)
+        idx_ptr = b.alloca(i64, None, 'rls_i')
+        b.store(zero64, idx_ptr)
+        b.branch(check_block)
+
+        b.position_at_end(check_block)
+        i_val = b.load(idx_ptr)
+        b.cbranch(b.icmp_signed("<", i_val, count), body_block, done_block)
+
+        b.position_at_end(body_block)
+        word = b.load(b.gep(src_items, [i_val]))
+        as_str = b.call(self.rawstr_to_pystr, [b.inttoptr(word, i8p)])
+        items = b.load(_struct_gep(b, dst_struct, 2))
+        b.store(as_str, b.gep(items, [i_val]))
+        b.store(b.add(i_val, one64), idx_ptr)
+        b.branch(check_block)
+
+        b.position_at_end(done_block)
+        b.store(count, _struct_gep(b, dst_struct, 0))
+        b.ret_void()
+
+        # ---- a typed container -> a dynamic parameter: the box's
+        # content goes back into the typed object, which keeps its
+        # header ----
+
+        # void rawlist_replace_from_pylist(i8* dst, PyObject* src, i64 cid, i8* msg)
+        # cid is 0 for a list[int] and the class id for a list[Class]:
+        # list[int]: each element of the box is validated and read exactly
+        # as pylist_to_rawlist does (a null box and a wrong tag take the
+        # same error block; an instance box contributes its instance
+        # pointer);
+        # list[Class]: each element must be an instance OF THAT CLASS
+        # (pyobj_instance_cid answers -1 for any other box, the null one
+        # included). A change made to the copy that the typed list cannot
+        # hold is refused here, at the copy-back: the int a callee
+        # appended to a list[C] used to be stored as an element's word,
+        # and the next field read through it dereferenced it (SIGSEGV).
+        # `msg` is the TypeError's text. dst keeps its header; its items
+        # array grows like rawlist_push's, which also drops the old one
+        # without freeing it (a slot address taken before a call may
+        # still point into it).
+        self.rawlist_replace_from_pylist = ir.func_(
+            self.module,
+            ir.FunctionType(ir.VoidType(), [i8p, pyobj_ptr, i64, i8p], False),
+            'rawlist_replace_from_pylist',
+        )
+        fn = self.rawlist_replace_from_pylist
+        entry = fn.append_basic_block("entry")
+        is_list_block = fn.append_basic_block("rpr_is_list")
+        list_ok_block = fn.append_basic_block("rpr_ok")
+        grow_block = fn.append_basic_block("rpr_grow")
+        init_block = fn.append_basic_block("rpr_init")
+        check_block = fn.append_basic_block("rpr_check")
+        body_block = fn.append_basic_block("rpr_body")
+        elem_tag_block = fn.append_basic_block("rpr_tag")
+        elem_data_block = fn.append_basic_block("rpr_data")
+        inst_block = fn.append_basic_block("rpr_inst")
+        inst_word_block = fn.append_basic_block("rpr_inst_word")
+        elem_word_block = fn.append_basic_block("rpr_word")
+        store_block = fn.append_basic_block("rpr_store")
+        done_block = fn.append_basic_block("rpr_done")
+        bad_elem_block = fn.append_basic_block("rpr_bad_elem")
+        bad_tag_block = fn.append_basic_block("rpr_bad_tag")
+        b = ir.builder_(entry)
+        dst_arg, src_arg, cid_arg, msg_arg = fn.args
+        b.cbranch(
+            b.icmp_signed("==", src_arg, null_box),
+            bad_tag_block, is_list_block,
+        )
+        b.position_at_end(is_list_block)
+        box_tag = b.load(b.gep(src_arg, [zero32, zero32]))
+        b.cbranch(
+            b.icmp_signed("==", box_tag, ir.const_(i32, 4)),
+            list_ok_block, bad_tag_block,
+        )
+
+        b.position_at_end(list_ok_block)
+        src_struct = self._load_list_struct(b, src_arg)
+        count = b.load(_struct_gep(b, src_struct, 0))
+        src_items = b.load(_struct_gep(b, src_struct, 2))
+        dst_struct = b.bitcast(dst_arg, raw_struct_ptr)
+        capacity = b.load(_struct_gep(b, dst_struct, 1))
+        b.cbranch(b.icmp_signed(">", count, capacity), grow_block, init_block)
+
+        b.position_at_end(grow_block)
+        doubled = b.mul(capacity, two64)
+        new_capacity = b.select(
+            b.icmp_signed("<", doubled, count), count, doubled
+        )
+        fresh = b.call(self.malloc, [b.mul(new_capacity, eight64)])
+        b.store(new_capacity, _struct_gep(b, dst_struct, 1))
+        b.store(fresh, _struct_gep(b, dst_struct, 2))
+        b.branch(init_block)
+
+        b.position_at_end(init_block)
+        idx_ptr = b.alloca(i64, None, 'rpr_i')
+        b.store(zero64, idx_ptr)
+        b.branch(check_block)
+
+        b.position_at_end(check_block)
+        i_val = b.load(idx_ptr)
+        b.cbranch(b.icmp_signed("<", i_val, count), body_block, done_block)
+
+        b.position_at_end(body_block)
+        elem = b.load(b.gep(src_items, [i_val]))
+        b.cbranch(
+            b.icmp_signed("==", elem, null_box),
+            bad_elem_block, elem_tag_block,
+        )
+
+        b.position_at_end(elem_tag_block)
+        b.cbranch(
+            b.icmp_signed("!=", cid_arg, zero64), inst_block, elem_data_block
+        )
+
+        b.position_at_end(inst_block)
+        elem_cid = b.call(self.pyobj_instance_cid, [elem])
+        b.cbranch(
+            b.icmp_signed("==", elem_cid, cid_arg),
+            inst_word_block, bad_elem_block,
+        )
+
+        b.position_at_end(inst_word_block)
+        inst_word = b.ptrtoint(
+            b.call(self.pyobj_instance_ptr, [elem]), i64
+        )
+        b.branch(store_block)
+
+        b.position_at_end(elem_data_block)
+        elem_tag = b.load(b.gep(elem, [zero32, zero32]))
+        elem_data = b.load(b.gep(elem, [zero32, one32]))
+        elem_ok = b.or_(
+            b.icmp_signed("==", elem_tag, zero32),
+            b.or_(
+                b.icmp_signed("==", elem_tag, tag3),
+                b.icmp_signed("==", elem_tag, tag6),
+            ),
+        )
+        b.cbranch(elem_ok, elem_word_block, bad_elem_block)
+
+        b.position_at_end(elem_word_block)
+        # an instance box (tag 6) wraps a {class_id, instance} cell: its
+        # word is the instance pointer, field 1 (see pylist_to_rawlist)
+        elem_is_inst = b.icmp_signed("==", elem_tag, tag6)
+        word_slot = b.select(
+            elem_is_inst,
+            b.bitcast(
+                b.gep(
+                    b.bitcast(
+                        elem_data, ir.PointerType(ir.LiteralStructType([i64, i8p]))
+                    ),
+                    [zero32, one32],
+                ),
+                ir.PointerType(i64),
+            ),
+            b.bitcast(elem_data, ir.PointerType(i64)),
+        )
+        word = b.load(word_slot)
+        b.branch(store_block)
+
+        b.position_at_end(store_block)
+        stored = b.phi(i64)
+        stored.add_incoming(inst_word, inst_word_block)
+        stored.add_incoming(word, elem_word_block)
+        dst_items = b.bitcast(
+            b.load(_struct_gep(b, dst_struct, 2)), ir.PointerType(i64)
+        )
+        b.store(stored, b.gep(dst_items, [i_val]))
+        b.store(b.add(i_val, one64), idx_ptr)
+        b.branch(check_block)
+
+        b.position_at_end(done_block)
+        b.store(count, _struct_gep(b, dst_struct, 0))
+        b.ret_void()
+
+        b.position_at_end(bad_elem_block)
+        self._emit_panic(b, msg_arg)
+
+        b.position_at_end(bad_tag_block)
+        self._emit_panic(b, self._create_global_string_with_builder(
+            "TypeError: expected a list", b))
+
+        # void rawlist_replace_from_pylist_f64(i8* dst, PyObject* src)
+        # list[float]: unbox_float widens an int or bool element and
+        # refuses anything else, as pylist_to_rawlist_f64 does
+        self.rawlist_replace_from_pylist_f64 = ir.func_(
+            self.module,
+            ir.FunctionType(ir.VoidType(), [i8p, pyobj_ptr], False),
+            'rawlist_replace_from_pylist_f64',
+        )
+        fn = self.rawlist_replace_from_pylist_f64
+        entry = fn.append_basic_block("entry")
+        is_list_block = fn.append_basic_block("rpf_is_list")
+        list_ok_block = fn.append_basic_block("rpf_ok")
+        grow_block = fn.append_basic_block("rpf_grow")
+        init_block = fn.append_basic_block("rpf_init")
+        check_block = fn.append_basic_block("rpf_check")
+        body_block = fn.append_basic_block("rpf_body")
+        done_block = fn.append_basic_block("rpf_done")
+        bad_tag_block = fn.append_basic_block("rpf_bad_tag")
+        b = ir.builder_(entry)
+        dst_arg, src_arg = fn.args
+        b.cbranch(
+            b.icmp_signed("==", src_arg, null_box),
+            bad_tag_block, is_list_block,
+        )
+        b.position_at_end(is_list_block)
+        box_tag = b.load(b.gep(src_arg, [zero32, zero32]))
+        b.cbranch(
+            b.icmp_signed("==", box_tag, ir.const_(i32, 4)),
+            list_ok_block, bad_tag_block,
+        )
+
+        b.position_at_end(list_ok_block)
+        src_struct = self._load_list_struct(b, src_arg)
+        count = b.load(_struct_gep(b, src_struct, 0))
+        src_items = b.load(_struct_gep(b, src_struct, 2))
+        dst_struct = b.bitcast(dst_arg, raw_struct_ptr)
+        capacity = b.load(_struct_gep(b, dst_struct, 1))
+        b.cbranch(b.icmp_signed(">", count, capacity), grow_block, init_block)
+
+        b.position_at_end(grow_block)
+        doubled = b.mul(capacity, two64)
+        new_capacity = b.select(
+            b.icmp_signed("<", doubled, count), count, doubled
+        )
+        fresh = b.call(self.malloc, [b.mul(new_capacity, eight64)])
+        b.store(new_capacity, _struct_gep(b, dst_struct, 1))
+        b.store(fresh, _struct_gep(b, dst_struct, 2))
+        b.branch(init_block)
+
+        b.position_at_end(init_block)
+        idx_ptr = b.alloca(i64, None, 'rpf_i')
+        b.store(zero64, idx_ptr)
+        b.branch(check_block)
+
+        b.position_at_end(check_block)
+        i_val = b.load(idx_ptr)
+        b.cbranch(b.icmp_signed("<", i_val, count), body_block, done_block)
+
+        b.position_at_end(body_block)
+        elem = b.load(b.gep(src_items, [i_val]))
+        bits = b.bitcast(b.call(self.unbox_float, [elem]), i64)
+        dst_items = b.bitcast(
+            b.load(_struct_gep(b, dst_struct, 2)), ir.PointerType(i64)
+        )
+        b.store(bits, b.gep(dst_items, [i_val]))
+        b.store(b.add(i_val, one64), idx_ptr)
+        b.branch(check_block)
+
+        b.position_at_end(done_block)
+        b.store(count, _struct_gep(b, dst_struct, 0))
+        b.ret_void()
+
+        b.position_at_end(bad_tag_block)
+        self._emit_panic(b, self._create_global_string_with_builder(
+            "TypeError: expected a list", b))
+
+        # void rawlist_replace_from_pylist_str(i8* dst, PyObject* src)
+        # list[str]: the list owns a copy of every element and readers
+        # get their own (rawlist_str_push's contract), so the old
+        # elements are released first and each new one is a fresh copy
+        # of its box (pystr_to_rawstr panics on a non-str element).
+        self.rawlist_replace_from_pylist_str = ir.func_(
+            self.module,
+            ir.FunctionType(ir.VoidType(), [i8p, pyobj_ptr], False),
+            'rawlist_replace_from_pylist_str',
+        )
+        fn = self.rawlist_replace_from_pylist_str
+        entry = fn.append_basic_block("entry")
+        is_list_block = fn.append_basic_block("rps_is_list")
+        list_ok_block = fn.append_basic_block("rps_ok")
+        drop_check = fn.append_basic_block("rps_drop_check")
+        drop_body = fn.append_basic_block("rps_drop_body")
+        drop_done = fn.append_basic_block("rps_drop_done")
+        grow_block = fn.append_basic_block("rps_grow")
+        init_block = fn.append_basic_block("rps_init")
+        check_block = fn.append_basic_block("rps_check")
+        body_block = fn.append_basic_block("rps_body")
+        done_block = fn.append_basic_block("rps_done")
+        bad_tag_block = fn.append_basic_block("rps_bad_tag")
+        b = ir.builder_(entry)
+        dst_arg, src_arg = fn.args
+        b.cbranch(
+            b.icmp_signed("==", src_arg, null_box),
+            bad_tag_block, is_list_block,
+        )
+        b.position_at_end(is_list_block)
+        box_tag = b.load(b.gep(src_arg, [zero32, zero32]))
+        b.cbranch(
+            b.icmp_signed("==", box_tag, ir.const_(i32, 4)),
+            list_ok_block, bad_tag_block,
+        )
+
+        b.position_at_end(list_ok_block)
+        src_struct = self._load_list_struct(b, src_arg)
+        count = b.load(_struct_gep(b, src_struct, 0))
+        src_items = b.load(_struct_gep(b, src_struct, 2))
+        dst_struct = b.bitcast(dst_arg, raw_struct_ptr)
+        old_len = b.load(_struct_gep(b, dst_struct, 0))
+        old_items = b.bitcast(
+            b.load(_struct_gep(b, dst_struct, 2)), ir.PointerType(i8p)
+        )
+        capacity = b.load(_struct_gep(b, dst_struct, 1))
+        drop_idx = b.alloca(i64, None, 'rps_d')
+        b.store(zero64, drop_idx)
+        b.branch(drop_check)
+
+        b.position_at_end(drop_check)
+        d_val = b.load(drop_idx)
+        b.cbranch(b.icmp_signed("<", d_val, old_len), drop_body, drop_done)
+
+        b.position_at_end(drop_body)
+        b.call(self.rawstr_free, [b.load(b.gep(old_items, [d_val]))])
+        b.store(b.add(d_val, one64), drop_idx)
+        b.branch(drop_check)
+
+        b.position_at_end(drop_done)
+        b.cbranch(b.icmp_signed(">", count, capacity), grow_block, init_block)
+
+        b.position_at_end(grow_block)
+        doubled = b.mul(capacity, two64)
+        new_capacity = b.select(
+            b.icmp_signed("<", doubled, count), count, doubled
+        )
+        fresh = b.call(self.malloc, [b.mul(new_capacity, eight64)])
+        b.store(new_capacity, _struct_gep(b, dst_struct, 1))
+        b.store(fresh, _struct_gep(b, dst_struct, 2))
+        b.branch(init_block)
+
+        b.position_at_end(init_block)
+        idx_ptr = b.alloca(i64, None, 'rps_i')
+        b.store(zero64, idx_ptr)
+        b.branch(check_block)
+
+        b.position_at_end(check_block)
+        i_val = b.load(idx_ptr)
+        b.cbranch(b.icmp_signed("<", i_val, count), body_block, done_block)
+
+        b.position_at_end(body_block)
+        elem = b.load(b.gep(src_items, [i_val]))
+        raw = b.call(self.pystr_to_rawstr, [elem])
+        dst_items = b.bitcast(
+            b.load(_struct_gep(b, dst_struct, 2)), ir.PointerType(i8p)
+        )
+        b.store(raw, b.gep(dst_items, [i_val]))
+        b.store(b.add(i_val, one64), idx_ptr)
+        b.branch(check_block)
+
+        b.position_at_end(done_block)
+        b.store(count, _struct_gep(b, dst_struct, 0))
+        b.ret_void()
+
+        b.position_at_end(bad_tag_block)
+        self._emit_panic(b, self._create_global_string_with_builder(
+            "TypeError: expected a list", b))
+
+        # ---- typed dicts -> a dynamic parameter: the dynamic copy goes
+        # back into the typed dict, which keeps its header (the table
+        # and the entry arrays are the set functions' to reindex) ----
+
+        dict_entry_type = ir.LiteralStructType([pyobj_ptr, pyobj_ptr])
+        tag5 = ir.const_(i32, 5)
+
+        # void rawdict_replace_from_pydict_int(i8* dst, PyObject* src, i64 as_float)
+        # dict[int, int] (as_float 0) and dict[int, float] (as_float 1):
+        # dst is cleared, then every live entry of the box is set again.
+        # An int or bool key contributes its word, read exactly as
+        # pylist_to_rawlist reads an element; another key tag panics. An
+        # int value is read the same way, a float one through unbox_float
+        # (which widens an int or bool box and refuses anything else).
+        self.rawdict_replace_from_pydict_int = ir.func_(
+            self.module,
+            ir.FunctionType(ir.VoidType(), [i8p, pyobj_ptr, i64], False),
+            'rawdict_replace_from_pydict_int',
+        )
+        fn = self.rawdict_replace_from_pydict_int
+        entry = fn.append_basic_block("entry")
+        is_dict_block = fn.append_basic_block("rdi_is_dict")
+        dict_ok_block = fn.append_basic_block("rdi_ok")
+        check_block = fn.append_basic_block("rdi_check")
+        body_block = fn.append_basic_block("rdi_body")
+        key_tag_block = fn.append_basic_block("rdi_key_tag")
+        key_word_block = fn.append_basic_block("rdi_key_word")
+        val_int_tag_block = fn.append_basic_block("rdi_int_tag")
+        val_int_block = fn.append_basic_block("rdi_int")
+        val_float_block = fn.append_basic_block("rdi_float")
+        step_block = fn.append_basic_block("rdi_step")
+        done_block = fn.append_basic_block("rdi_done")
+        bad_tag_block = fn.append_basic_block("rdi_bad_tag")
+        bad_key_block = fn.append_basic_block("rdi_bad_key")
+        bad_val_block = fn.append_basic_block("rdi_bad_val")
+        b = ir.builder_(entry)
+        dst_arg, src_arg, mode_arg = fn.args
+        b.cbranch(
+            b.icmp_signed("==", src_arg, null_box),
+            bad_tag_block, is_dict_block,
+        )
+        b.position_at_end(is_dict_block)
+        box_tag = b.load(b.gep(src_arg, [zero32, zero32]))
+        b.cbranch(b.icmp_signed("==", box_tag, tag5), dict_ok_block, bad_tag_block)
+
+        b.position_at_end(dict_ok_block)
+        _s, _c, used, _m, _t, entries = self._load_dict_parts(
+            b, src_arg, zero32, one32
+        )
+        entries_typed = b.bitcast(entries, ir.PointerType(dict_entry_type))
+        b.call(self.rawdict_clear, [dst_arg])
+        # the counter is allocated once, in a block on every valid path
+        idx_ptr = b.alloca(i64, None, 'rdi_i')
+        b.store(zero64, idx_ptr)
+        b.branch(check_block)
+
+        b.position_at_end(check_block)
+        i_val = b.load(idx_ptr)
+        b.cbranch(b.icmp_signed("<", i_val, used), body_block, done_block)
+
+        # a deleted entry keeps its slot with a null key
+        b.position_at_end(body_block)
+        entry_ptr = b.gep(entries_typed, [i_val])
+        key = b.load(b.gep(entry_ptr, [zero32, zero32]))
+        val = b.load(b.gep(entry_ptr, [zero32, one32]))
+        b.cbranch(b.icmp_signed("==", key, null_box), step_block, key_tag_block)
+
+        b.position_at_end(key_tag_block)
+        key_tag = b.load(b.gep(key, [zero32, zero32]))
+        b.cbranch(self._tag_is_intish(b, key_tag), key_word_block, bad_key_block)
+
+        b.position_at_end(key_word_block)
+        key_data = b.load(b.gep(key, [zero32, one32]))
+        key_bits = b.load(b.bitcast(key_data, ir.PointerType(i64)))
+        b.cbranch(
+            b.icmp_signed("==", mode_arg, zero64), val_int_tag_block,
+            val_float_block,
+        )
+
+        b.position_at_end(val_float_block)
+        float_bits = b.bitcast(b.call(self.unbox_float, [val]), i64)
+        b.call(self.rawdict_set, [dst_arg, key_bits, float_bits])
+        b.branch(step_block)
+
+        b.position_at_end(val_int_tag_block)
+        val_tag = b.load(b.gep(val, [zero32, zero32]))
+        b.cbranch(self._tag_is_intish(b, val_tag), val_int_block, bad_val_block)
+
+        b.position_at_end(val_int_block)
+        val_data = b.load(b.gep(val, [zero32, one32]))
+        int_bits = b.load(b.bitcast(val_data, ir.PointerType(i64)))
+        b.call(self.rawdict_set, [dst_arg, key_bits, int_bits])
+        b.branch(step_block)
+
+        b.position_at_end(step_block)
+        b.store(b.add(i_val, one64), idx_ptr)
+        b.branch(check_block)
+
+        b.position_at_end(done_block)
+        b.ret_void()
+
+        b.position_at_end(bad_tag_block)
+        self._alias_panic(b, "TypeError: expected a dict")
+        b.position_at_end(bad_key_block)
+        self._alias_panic(b, "TypeError: expected an int dict key")
+        b.position_at_end(bad_val_block)
+        self._alias_panic(b, "TypeError: expected an int value")
+
+        # void rawdict_replace_from_pydict_str(i8* dst, PyObject* src, i64 vmode)
+        # dict[str, int] (vmode 0), dict[str, float] (1) and dict[str, str]
+        # (2): rawdict_str_clear releases the key copies and empties the
+        # table (the str values are dropped the way every clear of a
+        # dict[str, str] drops them), then every live entry of the box is
+        # set again. pystr_to_rawstr panics on a non-str key or value; a
+        # str value is the fresh copy the dict keeps, a key is only
+        # passed to rawdict_str_set (which stores a copy of its own) and
+        # released here.
+        self.rawdict_replace_from_pydict_str = ir.func_(
+            self.module,
+            ir.FunctionType(ir.VoidType(), [i8p, pyobj_ptr, i64], False),
+            'rawdict_replace_from_pydict_str',
+        )
+        fn = self.rawdict_replace_from_pydict_str
+        entry = fn.append_basic_block("entry")
+        is_dict_block = fn.append_basic_block("rds_is_dict")
+        dict_ok_block = fn.append_basic_block("rds_ok")
+        check_block = fn.append_basic_block("rds_check")
+        body_block = fn.append_basic_block("rds_body")
+        key_str_block = fn.append_basic_block("rds_key")
+        val_int_tag_block = fn.append_basic_block("rds_int_tag")
+        val_int_block = fn.append_basic_block("rds_int")
+        val_kind_block = fn.append_basic_block("rds_kind")
+        val_float_block = fn.append_basic_block("rds_float")
+        val_str_block = fn.append_basic_block("rds_str")
+        free_key_block = fn.append_basic_block("rds_free_key")
+        step_block = fn.append_basic_block("rds_step")
+        done_block = fn.append_basic_block("rds_done")
+        bad_tag_block = fn.append_basic_block("rds_bad_tag")
+        bad_val_block = fn.append_basic_block("rds_bad_val")
+        b = ir.builder_(entry)
+        dst_arg, src_arg, mode_arg = fn.args
+        b.cbranch(
+            b.icmp_signed("==", src_arg, null_box),
+            bad_tag_block, is_dict_block,
+        )
+        b.position_at_end(is_dict_block)
+        box_tag = b.load(b.gep(src_arg, [zero32, zero32]))
+        b.cbranch(b.icmp_signed("==", box_tag, tag5), dict_ok_block, bad_tag_block)
+
+        b.position_at_end(dict_ok_block)
+        _s, _c, used, _m, _t, entries = self._load_dict_parts(
+            b, src_arg, zero32, one32
+        )
+        entries_typed = b.bitcast(entries, ir.PointerType(dict_entry_type))
+        b.call(self.rawdict_str_clear, [dst_arg])
+        # the counter is allocated once, in a block on every valid path
+        idx_ptr = b.alloca(i64, None, 'rds_i')
+        b.store(zero64, idx_ptr)
+        b.branch(check_block)
+
+        b.position_at_end(check_block)
+        i_val = b.load(idx_ptr)
+        b.cbranch(b.icmp_signed("<", i_val, used), body_block, done_block)
+
+        # a deleted entry keeps its slot with a null key
+        b.position_at_end(body_block)
+        entry_ptr = b.gep(entries_typed, [i_val])
+        key = b.load(b.gep(entry_ptr, [zero32, zero32]))
+        val = b.load(b.gep(entry_ptr, [zero32, one32]))
+        b.cbranch(b.icmp_signed("==", key, null_box), step_block, key_str_block)
+
+        b.position_at_end(key_str_block)
+        key_raw = b.call(self.pystr_to_rawstr, [key])
+        b.cbranch(
+            b.icmp_signed("==", mode_arg, zero64), val_int_tag_block,
+            val_kind_block,
+        )
+
+        b.position_at_end(val_kind_block)
+        b.cbranch(
+            b.icmp_signed("==", mode_arg, one64), val_float_block, val_str_block
+        )
+
+        b.position_at_end(val_float_block)
+        float_bits = b.bitcast(b.call(self.unbox_float, [val]), i64)
+        b.call(self.rawdict_str_set, [dst_arg, key_raw, float_bits])
+        b.branch(free_key_block)
+
+        b.position_at_end(val_str_block)
+        val_raw = b.call(self.pystr_to_rawstr, [val])
+        b.call(self.rawdict_str_set, [dst_arg, key_raw, b.ptrtoint(val_raw, i64)])
+        b.branch(free_key_block)
+
+        b.position_at_end(val_int_tag_block)
+        val_tag = b.load(b.gep(val, [zero32, zero32]))
+        b.cbranch(self._tag_is_intish(b, val_tag), val_int_block, bad_val_block)
+
+        b.position_at_end(val_int_block)
+        val_data = b.load(b.gep(val, [zero32, one32]))
+        int_bits = b.load(b.bitcast(val_data, ir.PointerType(i64)))
+        b.call(self.rawdict_str_set, [dst_arg, key_raw, int_bits])
+        b.branch(free_key_block)
+
+        b.position_at_end(free_key_block)
+        b.call(self.rawstr_free, [key_raw])
+        b.branch(step_block)
+
+        b.position_at_end(step_block)
+        b.store(b.add(i_val, one64), idx_ptr)
+        b.branch(check_block)
+
+        b.position_at_end(done_block)
+        b.ret_void()
+
+        b.position_at_end(bad_tag_block)
+        self._alias_panic(b, "TypeError: expected a dict")
+        b.position_at_end(bad_val_block)
+        self._alias_panic(b, "TypeError: expected an int value")
+
+    def _alias_panic(self, b, text):
+        """a runtime check of the alias-call copy-backs failed"""
+        self._emit_panic(b, self._create_global_string_with_builder(text, b))
 
     def _emit_rawlist_core(self):
         i64 = ir.IntType(64)
@@ -8725,6 +9628,2048 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         builder.store(fresh, self.variables[name])
         return True
 
+    # ------------------------------------------------------ alias calls
+    # (what a callee does to a container parameter - see the comment
+    # above the class)
+
+    def _alias_rec(self, fname: str) -> Dict[str, Any]:
+        """The effect summary of one function. Its own statements are
+        walked here (no recursion into callees: each call is recorded
+        with the provenance of its arguments); _alias_close adds what
+        the callees do. Memoized: every function is walked once."""
+        rec = self._alias_recs.get(fname)
+        if rec is not None:
+            return rec
+        rec = {
+            "mut": {}, "esc": {}, "fg": {}, "fu": False, "unk": False,
+            "ev": [], "tg": {}, "hz": {},
+        }
+        self._alias_recs[fname] = rec
+        self._alias_dirty = True
+        func_def = self.function_defs.get(fname)
+        if func_def is None or len(func_def) < 4:
+            return rec
+        params = _params_of(func_def[2])
+        local: Dict[str, bool] = {}
+        bound: List[str] = []
+        _locals_of(func_def[3], bound)
+        for name in bound:
+            local[name] = True
+        kinds: List[Any] = []
+        static = self.static_funcs.get(fname)
+        if static is not None:
+            kinds = list(static[0])
+        elif fname in self._dyn_func_kinds:
+            kinds = list(self._dyn_func_kinds[fname])
+        elif fname in self._inferred_sigs:
+            kinds = list(self._inferred_sigs[fname][0])
+        while len(kinds) < len(params):
+            kinds.append(OBJ)
+        info = {
+            "fname": fname,
+            "params": params,
+            "local": local,
+            "kinds": kinds,
+            "anns": func_def[4] if len(func_def) > 4 else (),
+            "cls": self._method_class.get(fname),
+        }
+        src: Dict[str, Any] = {}
+        index = 0
+        while index < len(params):
+            src[params[index]] = [("p", index)]
+            index += 1
+        self._alias_scan(func_def[3], [src, rec, info])
+        return rec
+
+    def _alias_effects(self, fname: str) -> Dict[str, Any]:
+        """The summary with everything the callees add (a fixed point
+        over the functions walked so far)."""
+        rec = self._alias_rec(fname)
+        if self._alias_dirty:
+            self._alias_close()
+        return rec
+
+    def _alias_close(self) -> None:
+        """Propagate effects along the recorded call sites and replay
+        every function's events in order until nothing changes. A callee
+        met here for the first time is walked at once (_alias_rec does
+        not recurse, so a call cycle cannot loop). Optimistic, like every
+        dataflow closure: the sets only grow, and they stop at the least
+        solution - a group of functions that only read what they hand
+        around stays read-only."""
+        changed = True
+        while changed:
+            changed = False
+            self._alias_dirty = False
+            for fname in list(self._alias_recs.keys()):
+                if self._alias_replay(self._alias_recs[fname]):
+                    changed = True
+        self._alias_dirty = False
+
+    def _alias_touch(self, rec: Dict[str, Any], tag: Any, live: dict) -> bool:
+        """the function touches the object behind `tag`: it is one of the
+        objects it touches at all, and one it touches after changing the
+        copy of every parameter in `live`"""
+        changed = False
+        if tag not in rec["tg"]:
+            rec["tg"][tag] = True
+            changed = True
+        for index in live:
+            key = (index, tag)
+            if key not in rec["hz"]:
+                rec["hz"][key] = True
+                changed = True
+        return changed
+
+    def _alias_entry_tags(self, entries: list, index: int) -> list:
+        """everything the argument of parameter `index` refers to"""
+        out: List[Any] = []
+        for passed in entries:
+            if passed[0] == index:
+                for tag in passed[1]:
+                    if tag not in out:
+                        out.append(tag)
+        return out
+
+    def _alias_map_tags(self, tag: Any, entries: list) -> list:
+        """a tag of the callee's, in the caller's terms: the object of its
+        parameter j is what the caller passed for j"""
+        if tag[0] != "p":
+            return [tag]
+        return self._alias_entry_tags(entries, tag[1])
+
+    def _alias_replay(self, rec: Dict[str, Any]) -> bool:
+        """One pass over the function's events, in order. `live` is the
+        set of parameters whose copy has (possibly) been changed so far:
+        whatever is touched after that is a hazard with them. Answers
+        whether anything new was recorded."""
+        changed = False
+        live: Dict[int, bool] = {}
+        for ev in rec["ev"]:
+            kind = ev[0]
+            if kind == "m":
+                for tag in ev[1]:
+                    if tag[0] == "p":
+                        live[tag[1]] = True
+            elif kind == "t":
+                for tag in ev[1]:
+                    if self._alias_touch(rec, tag, live):
+                        changed = True
+                continue
+            else:
+                callee = ev[1]
+                if callee not in self._alias_recs:
+                    # walked below: its callers see it in the next pass
+                    changed = True
+                crec = self._alias_rec(callee)
+                entries = ev[2]
+                # everything the callee touches, it touches here
+                for tag in list(crec["tg"].keys()):
+                    for mapped in self._alias_map_tags(tag, entries):
+                        if self._alias_touch(rec, mapped, live):
+                            changed = True
+                # and what it touches after changing one of the copies it
+                # was given is touched after the caller's own change of
+                # that same object
+                for key in list(crec["hz"].keys()):
+                    for here in self._alias_entry_tags(entries, key[0]):
+                        if here[0] != "p":
+                            continue
+                        for mapped in self._alias_map_tags(key[1], entries):
+                            hz = (here[1], mapped)
+                            if hz not in rec["hz"]:
+                                rec["hz"][hz] = True
+                                changed = True
+                for passed in entries:
+                    index = passed[0]
+                    k_mut = index in crec["mut"]
+                    k_esc = index in crec["esc"]
+                    for tag in passed[1]:
+                        if tag[0] == "p":
+                            if k_mut:
+                                live[tag[1]] = True
+                                if tag[1] not in rec["mut"]:
+                                    rec["mut"][tag[1]] = True
+                                    changed = True
+                            if k_esc and tag[1] not in rec["esc"]:
+                                rec["esc"][tag[1]] = True
+                                changed = True
+                        elif k_mut:
+                            # the callee changes an object this
+                            # function reached some other way
+                            if tag[0] == "u":
+                                if not rec["fu"]:
+                                    rec["fu"] = True
+                                    changed = True
+                            elif tag not in rec["fg"]:
+                                rec["fg"][tag] = True
+                                changed = True
+                # what the callee changes anywhere it runs
+                for tag in crec["fg"]:
+                    if tag not in rec["fg"]:
+                        rec["fg"][tag] = True
+                        changed = True
+                if crec["fu"] and not rec["fu"]:
+                    rec["fu"] = True
+                    changed = True
+                if crec["unk"] and not rec["unk"]:
+                    rec["unk"] = True
+                    changed = True
+        return changed
+
+    def _alias_scan(self, stmts: Any, ctx: list) -> None:
+        """One statement list, in order"""
+        if not isinstance(stmts, (list, tuple)):
+            return
+        for st in stmts:
+            self._alias_stmt(st, ctx)
+
+    def _alias_block(self, stmts: Any, ctx: list) -> None:
+        """A nested statement list. It starts from a copy of the
+        provenances: a name it binds to a new object is that object
+        inside the block only (the other path may still hold the old
+        one), while a new alias it creates is one after the block too."""
+        outer = ctx[0]
+        inner: Dict[str, Any] = {}
+        for name in outer:
+            inner[name] = outer[name]
+        ctx[0] = inner
+        self._alias_scan(stmts, ctx)
+        ctx[0] = outer
+        for name in inner:
+            self._alias_add_tags(name, inner[name], ctx)
+
+    def _alias_add_tags(self, name: str, tags: list, ctx: list) -> None:
+        """union into the current scope (a new list: tag lists are
+        shared between scopes and never written in place)"""
+        if len(tags) == 0:
+            return
+        have = ctx[0].get(name)
+        if have is None:
+            have = []
+        out = list(have)
+        for tag in tags:
+            if tag not in out:
+                out.append(tag)
+        ctx[0][name] = out
+
+    def _alias_set_tags(self, target: Any, tags: list, ctx: list) -> None:
+        """a binding gives its target names exactly these provenances (an
+        empty list is a provenance too: a parameter rebound to a new
+        object is no longer the parameter)"""
+        names: List[str] = []
+        _bound_names(target, names)
+        for name in names:
+            if len(tags) == 0:
+                if name in ctx[2]["params"]:
+                    ctx[0][name] = []
+                elif name in ctx[0]:
+                    del ctx[0][name]
+            else:
+                ctx[0][name] = list(tags)
+
+    def _alias_is_name(self, node: Any) -> bool:
+        return (
+            isinstance(node, (list, tuple))
+            and len(node) >= 2
+            and node[0] == "name"
+            and isinstance(node[1], str)
+        )
+
+    def _alias_tags_of(self, name: str, ctx: list) -> list:
+        """what a name refers to at this point of the body. Looking it up
+        is a touch of that object: it goes into the function's events"""
+        src = ctx[0]
+        tags = src.get(name)
+        if tags is None:
+            info = ctx[2]
+            params = info["params"]
+            if name in params:
+                tags = [("p", params.index(name))]
+            elif name in info["local"]:
+                tags = []
+            else:
+                # never bound here: a module-level name
+                tags = [("g", name)]
+        if len(tags) > 0:
+            ctx[1]["ev"].append(["t", tags])
+        return tags
+
+    def _alias_mutate_tags(self, tags: list, ctx: list) -> None:
+        """the objects behind these provenances are changed in place"""
+        rec = ctx[1]
+        if len(tags) > 0:
+            rec["ev"].append(["m", list(tags)])
+        for tag in tags:
+            if tag[0] == "p":
+                rec["mut"][tag[1]] = True
+            elif tag[0] == "u":
+                rec["fu"] = True
+            else:
+                rec["fg"][tag] = True
+
+    def _alias_stored_tags(self, tags: list, ctx: list) -> None:
+        """the objects behind these provenances are stored somewhere (a
+        container, a field) or handed to a callee that may keep them: a
+        parameter escapes; anything else may be changed through the new
+        alias later, which this walk cannot see"""
+        rec = ctx[1]
+        for tag in tags:
+            if tag[0] == "p":
+                rec["esc"][tag[1]] = True
+            else:
+                self._alias_mutate_tags([tag], ctx)
+
+    def _alias_stored_arg(self, node: Any, ctx: list) -> None:
+        """an expression whose VALUE is kept by someone else"""
+        if self._alias_is_name(node):
+            self._alias_stored_tags(self._alias_tags_of(node[1], ctx), ctx)
+            return
+        self._alias_expr(node, ctx)
+
+    def _alias_unknown_node(self, node: Any, ctx: list) -> None:
+        """a construct this walk cannot read (a nested function, a
+        lambda, try, with): anything may happen in it; every tracked
+        name in it may be kept and changed"""
+        ctx[1]["unk"] = True
+        reads: List[Any] = []
+        _read_nodes(node, reads, [])
+        for read in reads:
+            if isinstance(read, (list, tuple)) and len(read) >= 2:
+                self._alias_stored_tags(self._alias_tags_of(read[1], ctx), ctx)
+
+    def _alias_site(self, callee: str, entries: list, ctx: list) -> None:
+        """a call of a function of this module, at its position of the
+        walk: the closure replays it - what the callee changes, and what
+        it touches after changing a copy it was given"""
+        ctx[1]["ev"].append(["c", callee, entries])
+
+    def _alias_param_class(self, index: int, ctx: list) -> Optional[str]:
+        """the class of a parameter: the method's own class for self,
+        else a class written in the annotation"""
+        info = ctx[2]
+        cls: Optional[str] = None
+        if index == 0:
+            cls = info["cls"]
+        if cls is None:
+            anns = info["anns"]
+            if index < len(anns):
+                ann = anns[index]
+                if (
+                    isinstance(ann, (list, tuple))
+                    and len(ann) >= 2
+                    and ann[0] == "name"
+                    and ann[1] in self._class_layouts
+                ):
+                    cls = ann[1]
+        return cls
+
+    def _alias_field_tags(self, base_tags: list, field: str, ctx: list) -> list:
+        """the provenance of `<base>.field` for each provenance of the
+        base: a typed container field is an object of a known kind, a
+        scalar or instance field cannot be a container, a dynamic field
+        and a base of unknown class are unknown"""
+        out = []
+        for tag in base_tags:
+            if tag[0] != "p":
+                out.append(("u", None))
+                continue
+            kind: Any = None
+            cls = self._alias_param_class(tag[1], ctx)
+            if cls is not None and cls in self._class_layouts:
+                for entry in self._class_layouts[cls]["fields"]:
+                    if entry[0] == field:
+                        kind = entry[1]
+            if kind in (I64, F64, I1, RAWSTR, INSTANCE) or _is_inst(kind):
+                continue
+            if kind is None or kind == OBJ:
+                out.append(("u", None))
+            else:
+                out.append(("k", kind))
+        return out
+
+    def _alias_element_tags(self, base: Any, ctx: list) -> list:
+        """the provenance of an element of `base`: range answers
+        numbers, enumerate / the copy builtins answer the elements of
+        their argument, a builtin view answers its receiver's"""
+        if (
+            isinstance(base, (list, tuple))
+            and len(base) >= 3
+            and base[0] == "call"
+        ):
+            func = base[1]
+            args = base[2]
+            if self._alias_is_name(func):
+                fname = func[1]
+                if fname == "range" and fname not in self.function_defs:
+                    return []
+                if fname in _ALIAS_FRESH_CALLS or fname == "enumerate":
+                    if fname not in self.function_defs and len(args) >= 1:
+                        return self._alias_element_tags(args[0], ctx)
+                return [("u", None)]
+            if (
+                len(func) >= 3
+                and func[0] == "attribute"
+                and func[2] in ("keys", "values", "items", "copy")
+            ):
+                return self._alias_element_tags(func[1], ctx)
+            return [("u", None)]
+        if self._alias_is_name(base):
+            tags = self._alias_tags_of(base[1], ctx)
+        elif (
+            isinstance(base, (list, tuple))
+            and len(base) >= 3
+            and base[0] == "attribute"
+        ):
+            tags = self._alias_field_tags(
+                self._alias_value_tags(base[1], ctx), base[2], ctx
+            )
+        else:
+            return [("u", None)]
+        if len(tags) == 0:
+            # a fresh container holds a tracked object only after a
+            # store, and that store was noted as an escape
+            return []
+        if len(tags) == 1 and tags[0][0] == "p":
+            # an element of a parameter is never the object of another
+            # parameter: a typed container's elements are scalars, and a
+            # dynamic container that reaches a callee as a typed copy
+            # had scalar elements too
+            return []
+        for tag in tags:
+            if not self._alias_typed_container(tag, ctx):
+                return [("u", None)]
+        # an element of a typed container is a scalar: nobody's object
+        return []
+
+    def _alias_typed_container(self, tag: Any, ctx: list) -> bool:
+        """is the object behind `tag` a typed container? Its elements are
+        scalars (a number, a str, an instance), never an object of the
+        program"""
+        if tag[0] == "p":
+            kinds = ctx[2]["kinds"]
+            if tag[1] >= len(kinds):
+                return False
+            kind = kinds[tag[1]]
+            return kind in RAWLIST_KINDS or kind in RAWDICT_KINDS
+        if tag[0] == "k":
+            return True
+        if tag[0] == "g":
+            kind = self._alias_module_kind(tag[1])
+            return kind in RAWLIST_KINDS or kind in RAWDICT_KINDS
+        return False
+
+    def _alias_value_tags(self, node: Any, ctx: list) -> list:
+        """the provenance of the VALUE of an expression (its reads were
+        scanned by the caller): a literal, an operator or a builtin's
+        answer is fresh or a scalar; a name, an element, a field, a
+        user function's result or one of two branches is not"""
+        if not isinstance(node, (list, tuple)) or len(node) == 0:
+            return []
+        if not isinstance(node[0], str):
+            return []
+        tag = node[0]
+        if tag == "name":
+            return self._alias_tags_of(node[1], ctx)
+        if tag == "attribute":
+            return self._alias_field_tags(
+                self._alias_value_tags(node[1], ctx), node[2], ctx
+            )
+        if tag == "subscript":
+            return self._alias_element_tags(node[1], ctx)
+        if tag == "if_expr" and len(node) >= 4:
+            out = self._alias_value_tags(node[2], ctx)
+            for more in self._alias_value_tags(node[3], ctx):
+                if more not in out:
+                    out.append(more)
+            return out
+        if tag == "call":
+            return self._alias_result_tags(node, ctx)
+        return []
+
+    def _alias_result_tags(self, node: Any, ctx: list) -> list:
+        """the provenance of a call's answer. A builtin's answer is
+        fresh; get / pop / setdefault answer an element of the receiver;
+        a user function's answer, a constructor's instance's... and an
+        unknown callee's are unknown"""
+        func = node[1]
+        if self._alias_is_name(func):
+            fname = func[1]
+            if (
+                fname in _ALIAS_READ_CALLEES
+                and fname not in self.function_defs
+                and fname not in ctx[2]["local"]
+            ) or fname in self._c_externs:
+                return []
+            return [("u", None)]
+        if (
+            isinstance(func, (list, tuple))
+            and len(func) >= 3
+            and func[0] == "attribute"
+        ):
+            if func[2] in _ALIAS_ELEM_METHODS:
+                return self._alias_element_tags(func[1], ctx)
+            if func[2] in _ALIAS_FRESH_METHODS:
+                # a copy of the receiver, or a view of it: a new object
+                return []
+            if func[2] in _ALIAS_READ_METHODS and not self._alias_user_method(
+                func[2]
+            ):
+                # a builtin method (no class of the module defines one of
+                # that name) answers a new value or a scalar, never an
+                # object anyone else holds
+                return []
+            recv_tags = self._alias_value_tags(func[1], ctx)
+            if len(recv_tags) == 0:
+                # an object this function made itself, or a scalar
+                return []
+            if self._alias_is_builtin_receiver(recv_tags, ctx):
+                # a method of a str, a number or a typed container is a
+                # builtin one: it answers a new value or a scalar (a
+                # method of a dynamic value or of an instance may answer
+                # an object someone else holds)
+                return []
+        return [("u", None)]
+
+    def _alias_is_builtin_receiver(self, tags: list, ctx: list) -> bool:
+        """is this exactly one parameter of a builtin kind (not a dynamic
+        value, not an instance)?"""
+        if len(tags) != 1 or tags[0][0] != "p":
+            return False
+        kinds = ctx[2]["kinds"]
+        index = tags[0][1]
+        if index >= len(kinds):
+            return False
+        kind = kinds[index]
+        return not (kind is None or kind == OBJ or _is_inst(kind))
+
+    def _alias_bind(self, target: Any, value: Any, ctx: list) -> None:
+        """`target = value`: the value's reads first, then the target
+        refers to what the value refers to"""
+        if self._alias_is_name(value):
+            self._alias_set_tags(target, self._alias_tags_of(value[1], ctx), ctx)
+            return
+        self._alias_expr(value, ctx)
+        self._alias_set_tags(target, self._alias_value_tags(value, ctx), ctx)
+
+    def _alias_mutate_target(self, node: Any, ctx: list) -> None:
+        """the container written by `node[i] = v`, `del node[i]`,
+        `node.mutating_method()`: the object behind a name, a field, or
+        an object this walk cannot place"""
+        if self._alias_is_name(node):
+            self._alias_mutate_tags(self._alias_tags_of(node[1], ctx), ctx)
+            return
+        if (
+            isinstance(node, (list, tuple))
+            and len(node) >= 3
+            and node[0] == "attribute"
+        ):
+            base_tags = self._alias_value_tags(node[1], ctx)
+            self._alias_mutate_tags(
+                self._alias_field_tags(base_tags, node[2], ctx), ctx
+            )
+            if not self._alias_is_name(node[1]):
+                self._alias_expr(node[1], ctx)
+            return
+        if (
+            isinstance(node, (list, tuple))
+            and len(node) >= 3
+            and node[0] == "subscript"
+        ):
+            # xs[i] = v / xs[i] += v changes the container behind the
+            # base; the element it addresses is only read, so is the key
+            self._alias_mutate_tags(
+                self._alias_value_tags(node[1], ctx), ctx
+            )
+            if not self._alias_is_name(node[1]):
+                self._alias_expr(node[1], ctx)
+            self._alias_expr(node[2], ctx)
+            return
+        # a target this walk cannot place (a call's answer, an element):
+        # whatever it changes, it cannot say
+        ctx[1]["unk"] = True
+        self._alias_expr(node, ctx)
+
+    def _alias_aug_rebinds(self, target: Any, ctx: list) -> bool:
+        """does `x += v` store a NEW object in x? So it is for a str, a
+        number, an instance or a dynamic value on every plane (the
+        value is concatenated / added and the result stored); only a
+        typed container extends in place"""
+        if not self._alias_is_name(target):
+            return False
+        tags = self._alias_tags_of(target[1], ctx)
+        if len(tags) == 0:
+            return True
+        if len(tags) != 1:
+            return False
+        kind: Any = None
+        tag = tags[0]
+        if tag[0] == "p":
+            kinds = ctx[2]["kinds"]
+            if tag[1] < len(kinds):
+                kind = kinds[tag[1]]
+        elif tag[0] == "g":
+            kind = self._alias_module_kind(tag[1])
+        elif tag[0] == "k":
+            kind = tag[1]
+        else:
+            return False
+        if kind is None:
+            return False
+        return kind in (OBJ, RAWSTR, BUF, I64, F64, I1) or _is_inst(kind)
+
+    def _alias_comp(self, node: Any, ctx: list) -> None:
+        """a comprehension: its targets are its own (they shadow), its
+        elements and its conditions live inside it"""
+        outer = ctx[0]
+        inner: Dict[str, Any] = {}
+        for name in outer:
+            inner[name] = outer[name]
+        ctx[0] = inner
+        for gen in node[2]:
+            iterable = gen[1]
+            if not self._alias_is_name(iterable):
+                self._alias_expr(iterable, ctx)
+            names: List[str] = []
+            _bound_names(gen[0], names)
+            elem_tags = self._alias_element_tags(iterable, ctx)
+            for name in names:
+                inner[name] = elem_tags
+            for cond in gen[2]:
+                self._alias_expr(cond, ctx)
+        if node[0] == "dict_comp":
+            self._alias_stored_arg(node[1][0], ctx)
+            self._alias_stored_arg(node[1][1], ctx)
+        else:
+            self._alias_stored_arg(node[1], ctx)
+        ctx[0] = outer
+        for name in inner:
+            self._alias_add_tags(name, inner[name], ctx)
+
+    def _alias_pass(self, arg: Any, index: int, entries: list, ctx: list) -> None:
+        """argument `index` of a call to a user function: its reads, and
+        what its value refers to"""
+        if self._alias_is_name(arg):
+            tags = self._alias_tags_of(arg[1], ctx)
+        else:
+            self._alias_expr(arg, ctx)
+            tags = self._alias_value_tags(arg, ctx)
+        entries.append([index, tags])
+
+    def _alias_user_call(
+        self, callee: str, args: Any, kwargs: Any, skip: int, ctx: list
+    ) -> None:
+        """a call of a function defined in the module: one site for the
+        closure. Keyword arguments land on their parameter. `skip` is 1
+        for a method (its self is passed separately)"""
+        params = _params_of(self.function_defs[callee][2])
+        entries: List[Any] = []
+        index = 0
+        while index < len(args):
+            self._alias_pass(args[index], index + skip, entries, ctx)
+            index += 1
+        for pair in kwargs:
+            if not (isinstance(pair, (list, tuple)) and len(pair) >= 2):
+                continue
+            if pair[0] in params:
+                self._alias_pass(pair[1], params.index(pair[0]), entries, ctx)
+            else:
+                self._alias_stored_arg(pair[1], ctx)
+        self._alias_site(callee, entries, ctx)
+
+    def _alias_unknown_call(self, args: Any, kwargs: Any, ctx: list) -> None:
+        """a callee this walk cannot look into (a function value, a
+        method of a receiver whose class is unknown): every tracked
+        argument may be kept and changed, and so may anything else"""
+        ctx[1]["unk"] = True
+        for arg in args:
+            self._alias_stored_arg(arg, ctx)
+        for pair in kwargs:
+            if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                self._alias_stored_arg(pair[1], ctx)
+
+    def _alias_ctor_call(self, args: Any, kwargs: Any, ctx: list) -> None:
+        """a record constructor: the arguments land in the fields of a
+        fresh instance. A parameter stored there is not an escape this
+        walk refuses: a typed field cannot hold a dynamic object, so the
+        copy is the conversion every such field makes, the function
+        changed nothing, and what the program does later to either of the
+        two is the field's own detachment. Anything else an argument
+        refers to may be changed through the instance"""
+        for arg in args:
+            self._alias_ctor_arg(arg, ctx)
+        for pair in kwargs:
+            if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                self._alias_ctor_arg(pair[1], ctx)
+
+    def _alias_ctor_arg(self, node: Any, ctx: list) -> None:
+        if self._alias_is_name(node):
+            for tag in self._alias_tags_of(node[1], ctx):
+                if tag[0] != "p":
+                    self._alias_mutate_tags([tag], ctx)
+            return
+        self._alias_expr(node, ctx)
+
+    def _alias_method(self, func: Any, args: Any, kwargs: Any, ctx: list) -> None:
+        """`recv.m(args)`: a method of a class this walk can name is a
+        user call; otherwise a builtin method (or one of a class it
+        cannot name here), which may change its receiver and keeps an
+        argument unless the method only reads it"""
+        recv = func[1]
+        name = func[2]
+        recv_tags: Any = None
+        if self._alias_is_name(recv):
+            recv_tags = self._alias_tags_of(recv[1], ctx)
+        target: Optional[str] = None
+        if recv_tags is not None and len(recv_tags) == 1 and recv_tags[0][0] == "p":
+            cls = self._alias_param_class(recv_tags[0][1], ctx)
+            if cls is not None and cls in self._class_layouts:
+                target = self._class_layouts[cls]["methods"].get(name)
+        if target is not None and target in self.function_defs:
+            entries: List[Any] = [[0, recv_tags]]
+            index = 0
+            while index < len(args):
+                self._alias_pass(args[index], index + 1, entries, ctx)
+                index += 1
+            params = _params_of(self.function_defs[target][2])
+            for pair in kwargs:
+                if not (isinstance(pair, (list, tuple)) and len(pair) >= 2):
+                    continue
+                if pair[0] in params:
+                    self._alias_pass(pair[1], params.index(pair[0]), entries, ctx)
+                else:
+                    self._alias_stored_arg(pair[1], ctx)
+            self._alias_site(target, entries, ctx)
+            return
+        user_named = self._alias_user_method(name)
+        reads_recv = name in _ALIAS_READ_METHODS and not user_named
+        if recv_tags is not None:
+            if not reads_recv:
+                self._alias_mutate_tags(recv_tags, ctx)
+        elif reads_recv:
+            self._alias_expr(recv, ctx)
+        else:
+            self._alias_mutate_target(recv, ctx)
+        reads_args = name in _ALIAS_READ_ARG_METHODS and not user_named
+        for arg in args:
+            if reads_args:
+                self._alias_expr(arg, ctx)
+            else:
+                self._alias_stored_arg(arg, ctx)
+        for pair in kwargs:
+            if not (isinstance(pair, (list, tuple)) and len(pair) >= 2):
+                continue
+            if reads_args:
+                self._alias_expr(pair[1], ctx)
+            else:
+                self._alias_stored_arg(pair[1], ctx)
+
+    def _alias_user_method(self, name: str) -> bool:
+        """does a class of this module define a method called `name`?
+        Then a call of that name may reach it, whatever the receiver"""
+        for cls in self._class_layouts:
+            if name in self._class_layouts[cls]["methods"]:
+                return True
+        return False
+
+    def _alias_call(self, node: Any, ctx: list) -> None:
+        """a call expression"""
+        func = node[1]
+        args = node[2] if len(node) > 2 else []
+        kwargs = node[3] if len(node) > 3 else []
+        if self._alias_is_name(func):
+            fname = func[1]
+            if fname in self.function_defs and fname not in ctx[2]["local"]:
+                self._alias_user_call(fname, args, kwargs, 0, ctx)
+                return
+            if (
+                fname in _ALIAS_READ_CALLEES
+                and fname not in ctx[2]["local"]
+                and fname not in self._class_layouts
+            ) or fname in self._c_externs:
+                for arg in args:
+                    self._alias_expr(arg, ctx)
+                for pair in kwargs:
+                    if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                        self._alias_expr(pair[1], ctx)
+                return
+            if fname in self._class_layouts:
+                self._alias_ctor_call(args, kwargs, ctx)
+                return
+            self._alias_unknown_call(args, kwargs, ctx)
+            return
+        if (
+            isinstance(func, (list, tuple))
+            and len(func) >= 3
+            and func[0] == "attribute"
+        ):
+            self._alias_method(func, args, kwargs, ctx)
+            return
+        self._alias_expr(func, ctx)
+        self._alias_unknown_call(args, kwargs, ctx)
+
+    def _alias_log_touch(self, tags: list, ctx: list) -> None:
+        """objects read through something that is not a name of their own
+        (a field, an element): touched here, in the walk's order"""
+        if len(tags) > 0:
+            ctx[1]["ev"].append(["t", list(tags)])
+
+    def _alias_expr(self, node: Any, ctx: list) -> None:
+        """an expression evaluated for its value: every tracked name in
+        it is read (touched), unless the node stores the value or passes
+        it on"""
+        if not isinstance(node, (list, tuple)) or len(node) == 0:
+            return
+        if not isinstance(node[0], str):
+            for child in node:
+                self._alias_expr(child, ctx)
+            return
+        tag = node[0]
+        if tag == "name":
+            self._alias_tags_of(node[1], ctx)
+            return
+        if tag in (
+            "const", "const_b", "funcref", "line", "mark_bound",
+            "pass", "break", "continue",
+        ):
+            return
+        if tag == "call":
+            self._alias_call(node, ctx)
+            return
+        if tag in ("list", "tuple", "set"):
+            for elem in node[1]:
+                self._alias_stored_arg(elem, ctx)
+            return
+        if tag == "dict":
+            for pair in node[1]:
+                self._alias_stored_arg(pair[0], ctx)
+                self._alias_stored_arg(pair[1], ctx)
+            return
+        if tag in ("list_comp", "dict_comp", "set_comp"):
+            self._alias_comp(node, ctx)
+            return
+        if tag in (
+            "lambda", "func_def", "yield", "yield_from", "starred",
+            "try", "with", "except",
+        ):
+            self._alias_unknown_node(node, ctx)
+            return
+        if tag == "attribute" and len(node) >= 3:
+            # a field read for its value: an object of a typed field
+            # kind, or one this walk cannot place
+            held: List[Any] = []
+            for vt in self._alias_value_tags(node, ctx):
+                if vt[0] == "u" or vt[0] == "k":
+                    held.append(vt)
+            self._alias_log_touch(held, ctx)
+        elif tag == "subscript" and len(node) >= 3:
+            # an element read for its value. A name or a field as the base
+            # tells what it holds in its own arm below (an element of a
+            # typed container is a scalar, nobody's object); anything
+            # else - a call's answer, an element - may hold anything
+            base = node[1]
+            is_field = (
+                isinstance(base, (list, tuple))
+                and len(base) >= 3
+                and base[0] == "attribute"
+            )
+            held = []
+            if not self._alias_is_name(base) and not is_field:
+                for et in self._alias_element_tags(base, ctx):
+                    if et[0] == "u":
+                        held.append(et)
+            self._alias_log_touch(held, ctx)
+        for child in node[1:]:
+            self._alias_expr(child, ctx)
+
+    def _alias_pattern(self, pattern: Any, ctx: list) -> None:
+        """the expressions inside a match pattern (case c.v:)"""
+        if not isinstance(pattern, (list, tuple)) or len(pattern) == 0:
+            return
+        if not isinstance(pattern[0], str):
+            return
+        tag = pattern[0]
+        if tag == "match_value" and len(pattern) > 1:
+            self._alias_expr(pattern[1], ctx)
+        elif tag == "match_as" and len(pattern) > 1 and pattern[1] is not None:
+            self._alias_pattern(pattern[1], ctx)
+        elif tag in ("match_or", "match_sequence") and len(pattern) > 1:
+            for sub in pattern[1]:
+                self._alias_pattern(sub, ctx)
+        elif tag == "match_mapping" and len(pattern) > 2:
+            for key in pattern[1]:
+                self._alias_expr(key, ctx)
+            for sub in pattern[2]:
+                self._alias_pattern(sub, ctx)
+        elif tag == "match_class" and len(pattern) > 2:
+            self._alias_expr(pattern[1], ctx)
+            for sub in pattern[2]:
+                self._alias_pattern(sub, ctx)
+            if len(pattern) > 4:
+                for sub in pattern[4]:
+                    self._alias_pattern(sub, ctx)
+
+    def _alias_stmt(self, st: Any, ctx: list) -> None:
+        """one statement, in its position of the body"""
+        if not isinstance(st, (list, tuple)) or len(st) == 0:
+            return
+        if not isinstance(st[0], str):
+            for child in st:
+                self._alias_stmt(child, ctx)
+            return
+        op = st[0]
+        if op == "assign":
+            target = st[1]
+            if isinstance(target, str):
+                self._alias_bind(target, st[2], ctx)
+                return
+            if isinstance(target, (list, tuple)) and len(target) >= 3 and target[0] == "attribute":
+                # obj.f = value rebinds the field (no container changes
+                # in place); the value is kept by the instance
+                self._alias_expr(target, ctx)
+                self._alias_stored_arg(st[2], ctx)
+                return
+            self._alias_expr(st, ctx)
+            return
+        if op == "ann_assign":
+            if isinstance(st[1], str) and len(st) >= 3:
+                self._alias_bind(st[1], st[2], ctx)
+            return
+        if op == "aug_assign":
+            if len(st) >= 4:
+                self._alias_expr(st[3], ctx)
+            if len(st) >= 2:
+                if self._alias_aug_rebinds(st[1], ctx):
+                    # x += v stores a NEW object in x: from here on x is
+                    # no more what it was
+                    self._alias_set_tags(st[1], [], ctx)
+                else:
+                    # xs += [x] extends a typed list in place
+                    self._alias_mutate_target(st[1], ctx)
+            return
+        if op == "attribute_aug_assign":
+            if len(st) >= 5:
+                self._alias_expr(st[4], ctx)
+            if len(st) >= 4:
+                self._alias_mutate_target(
+                    ["attribute", st[1], st[2]], ctx
+                )
+            return
+        if op == "subscript_assign":
+            # CPython's order: the value, the container, the key
+            if len(st) >= 4:
+                self._alias_stored_arg(st[3], ctx)
+                self._alias_mutate_target(st[1], ctx)
+                self._alias_expr(st[2], ctx)
+            return
+        if op == "subscript_aug_assign":
+            if len(st) >= 5:
+                self._alias_mutate_target(st[1], ctx)
+                self._alias_expr(st[2], ctx)
+                self._alias_expr(st[4], ctx)
+            return
+        if op == "delete":
+            if len(st) >= 3:
+                self._alias_mutate_target(st[1], ctx)
+                self._alias_expr(st[2], ctx)
+            return
+        if op == "tuple_assign":
+            self._alias_unpack(st[1], st[2], ctx)
+            return
+        if op == "multi_assign":
+            if len(st) >= 2:
+                for sub in st[1]:
+                    self._alias_stmt(sub, ctx)
+            return
+        if op == "if":
+            if len(st) >= 4:
+                self._alias_expr(st[1], ctx)
+                self._alias_block(st[2], ctx)
+                self._alias_block(st[3], ctx)
+            return
+        if op == "while":
+            if len(st) >= 3:
+                # the body twice: a touch before a change in it comes
+                # after that change in the next round
+                self._alias_expr(st[1], ctx)
+                self._alias_block(st[2], ctx)
+                self._alias_expr(st[1], ctx)
+                self._alias_block(st[2], ctx)
+            return
+        if op == "for":
+            if len(st) >= 4:
+                self._alias_for(st, ctx)
+            return
+        if op == "match":
+            if len(st) >= 3:
+                self._alias_match(st, ctx)
+            return
+        if op == "return":
+            if len(st) > 1 and st[1] is not None:
+                self._alias_stored_arg(st[1], ctx)
+            return
+        if op == "raise":
+            # the exception's arguments are printed, nothing keeps them
+            if len(st) > 1 and st[1] is not None:
+                self._alias_raise(st[1], ctx)
+            return
+        if op in (
+            "line", "mark_bound", "pass", "break", "continue",
+            "class_def", "enum_def",
+        ):
+            return
+        if op == "func_def":
+            self._alias_unknown_node(st, ctx)
+            return
+        self._alias_expr(st, ctx)
+
+    def _alias_unpack(self, targets: Any, value: Any, ctx: list) -> None:
+        """a, b = value: a tuple literal hands each target what its
+        element refers to; anything else unpacks into unknown elements"""
+        tags_per: Any = None
+        if (
+            isinstance(value, (list, tuple))
+            and len(value) >= 2
+            and value[0] == "tuple"
+            and len(value[1]) == len(targets)
+        ):
+            tags_per = []
+            for elem in value[1]:
+                if self._alias_is_name(elem):
+                    tags_per.append(self._alias_tags_of(elem[1], ctx))
+                else:
+                    self._alias_expr(elem, ctx)
+                    tags_per.append([("u", None)])
+        else:
+            self._alias_expr(value, ctx)
+        index = 0
+        while index < len(targets):
+            if tags_per is None:
+                self._alias_set_tags(targets[index], [("u", None)], ctx)
+            else:
+                self._alias_set_tags(targets[index], tags_per[index], ctx)
+            index += 1
+
+    def _alias_for(self, st: Any, ctx: list) -> None:
+        """for target in iterable: the target names are the elements
+        inside the body, and after it (the last one)"""
+        iterable = st[2]
+        if not self._alias_is_name(iterable):
+            self._alias_expr(iterable, ctx)
+        names: List[str] = []
+        _bound_names(st[1], names)
+        elem_tags = self._alias_element_tags(iterable, ctx)
+        outer = ctx[0]
+        inner: Dict[str, Any] = {}
+        for name in outer:
+            inner[name] = outer[name]
+        for name in names:
+            inner[name] = elem_tags
+        ctx[0] = inner
+        # the body twice: a touch before a change in it comes after
+        # that change in the next round
+        self._alias_scan(st[3], ctx)
+        self._alias_scan(st[3], ctx)
+        if len(st) > 4:
+            self._alias_scan(st[4], ctx)
+        ctx[0] = outer
+        for name in inner:
+            self._alias_add_tags(name, inner[name], ctx)
+
+    def _alias_whole_capture(self, pattern: Any, name: str) -> bool:
+        """does `case name:` capture the whole subject? (a capture
+        inside a larger pattern binds a part of it)"""
+        return (
+            isinstance(pattern, (list, tuple))
+            and len(pattern) >= 3
+            and pattern[0] == "match_as"
+            and pattern[1] is None
+            and pattern[2] == name
+        )
+
+    def _alias_match(self, st: Any, ctx: list) -> None:
+        """match subject: the patterns' expressions, then each case with
+        its captures (`case y:` binds the subject, a capture inside a
+        larger pattern binds a part of it)"""
+        self._alias_expr(st[1], ctx)
+        subject_tags: Any = None
+        if self._alias_is_name(st[1]):
+            subject_tags = self._alias_tags_of(st[1][1], ctx)
+        for case in st[2]:
+            if not (
+                isinstance(case, (list, tuple))
+                and len(case) >= 4
+                and case[0] == "match_case"
+            ):
+                continue
+            self._alias_pattern(case[1], ctx)
+            captures: List[str] = []
+            _pattern_captures(case[1], captures)
+            outer = ctx[0]
+            inner: Dict[str, Any] = {}
+            for name in outer:
+                inner[name] = outer[name]
+            for name in captures:
+                if subject_tags is None or len(subject_tags) == 0:
+                    inner[name] = []
+                elif self._alias_whole_capture(case[1], name):
+                    inner[name] = list(subject_tags)
+                else:
+                    inner[name] = [("u", None)]
+            ctx[0] = inner
+            if case[2] is not None:
+                self._alias_expr(case[2], ctx)
+            self._alias_scan(case[3], ctx)
+            ctx[0] = outer
+            for name in inner:
+                self._alias_add_tags(name, inner[name], ctx)
+
+    def _alias_raise(self, value: Any, ctx: list) -> None:
+        """raise X(...): X is not a function of the program, its
+        arguments are evaluated (they may call) and printed"""
+        if (
+            isinstance(value, (list, tuple))
+            and len(value) >= 3
+            and value[0] == "call"
+            and self._alias_is_name(value[1])
+            and value[1][1] not in self.function_defs
+        ):
+            for arg in value[2]:
+                if not self._alias_is_name(arg):
+                    self._alias_expr(arg, ctx)
+            return
+        self._alias_expr(value, ctx)
+
+    # ---- the call sites: does this argument need the copy-back? ----
+
+    def _alias_module_kind(self, name: str) -> Any:
+        """the kind of a module-level name (None when it is not one)"""
+        if self._module_kinds is not None:
+            return self._module_kinds.get(name)
+        return self.var_kinds.get(name)
+
+    def _alias_may_alias(self, kind: Any, arg_kind: Any) -> bool:
+        """may an object of `kind` be the very object the argument
+        named? Two names of one dynamic kind can; so can two of one
+        typed family (`b: list[int] = a` shares the header). A boxed
+        copy is never a typed container, nor one typed family another.
+        An unknown kind may be anything."""
+        if arg_kind is None:
+            arg_kind = OBJ
+        # None is not a kind: the name is no module variable at all (an
+        # imported module used as a receiver), or one the module has not
+        # bound when the call runs
+        if kind is None:
+            return False
+        return kind == arg_kind
+
+    def _alias_callee_reads(self, callee: str, index: int) -> bool:
+        """does the function only READ the object of parameter `index`?
+        Then the copy it received is as good as the original. A function
+        that changes something this walk cannot place, or that has a
+        construct it cannot read, may have reached the parameter that
+        way, so it does not count as a reader."""
+        rec = self._alias_effects(callee)
+        return (
+            index not in rec["mut"]
+            and index not in rec["esc"]
+            and not rec["fu"]
+            and not rec["unk"]
+        )
+
+    def _alias_note(
+        self, plans: list, callee: str, index: int, arg_node: Any,
+        arg_tv: Tuple[str, Any], expected: Any, passed: Any,
+    ) -> bool:
+        """A call of the module function `callee` converted its argument
+        `index` into the callee's representation. A container crossing
+        between the typed and the dynamic world is COPIED there (_box,
+        _unbox); the pair (the caller's object, the callee's copy) goes
+        into `plans` for the copy-back after the call - unless the
+        callee only reads the parameter. Answers whether it only reads
+        it (then the emitted code is what it always was)."""
+        kind = arg_tv[0]
+        if expected == OBJ:
+            if not (kind in RAWLIST_KINDS or kind in RAWDICT_KINDS):
+                return True
+        elif expected in RAWLIST_KINDS or expected in RAWDICT_KINDS:
+            if kind == expected or not (kind == OBJ or kind is None):
+                return True
+        else:
+            return True
+        if (
+            not self._alias_is_name(arg_node)
+            and self._alias_arg_is_fresh(arg_node)
+        ):
+            # a container made by the argument expression itself has no
+            # other name: a change made to a copy of it is seen by no one
+            return True
+        if self._alias_callee_reads(callee, index):
+            return True
+        plans.append(
+            [callee, index, arg_node, kind, arg_tv[1], passed, expected]
+        )
+        return False
+
+    def _alias_refuse_value_call(
+        self, arg_tv: Tuple[str, Any], arg_node: Any, callee_name: str
+    ) -> None:
+        """A typed container handed to a FUNCTION VALUE (a callee the
+        converter cannot name) is boxed into a copy, and nothing here
+        can tell whether the callee changes that copy or keeps it: a
+        container the caller still holds is refused. One the argument
+        expression just built has no other name - nothing is lost."""
+        kind = arg_tv[0]
+        if not (kind in RAWLIST_KINDS or kind in RAWDICT_KINDS):
+            return
+        if self._alias_arg_is_fresh(arg_node):
+            return
+        noun = "dict" if kind in RAWDICT_KINDS else "list"
+        if self._alias_is_name(arg_node):
+            arg_desc = "'" + arg_node[1] + "'"
+        else:
+            arg_desc = "this " + noun
+        raise NotImplementedError(
+            "cannot pass " + arg_desc + " (a typed " + noun + ") to the "
+            "function value '" + callee_name + "': the callee is not "
+            "known here and would receive a copy of the " + noun
+            + " - a change it makes would not reach the original. Call "
+            "the function by its name"
+        )
+
+    def _alias_arg_is_fresh(self, node: Any) -> bool:
+        """an argument expression that builds its own container: a
+        literal, a comprehension, an operator's answer (a concatenation,
+        a repetition), or the copy a constructor builtin answers. A name
+        is not fresh, nor is anything loaded out of another object (an
+        element, a field, a user function's answer) - those are the
+        caller's own objects"""
+        if not isinstance(node, (list, tuple)) or len(node) == 0:
+            return False
+        if not isinstance(node[0], str):
+            return False
+        tag = node[0]
+        if tag in (
+            "list", "tuple", "set", "dict", "list_comp", "dict_comp",
+            "set_comp",
+            "+", "-", "*", "/", "//", "%", "**", "|", "&", "^", "<<",
+            ">>", "==", "!=", "<", "<=", ">", ">=", "in", "not in",
+            "is", "is not", "not", "and", "or", "chained_compare", "fmt",
+        ):
+            return True
+        # xs[1:3] is a new list, so is the copy a builtin method answers
+        if tag == "subscript" and len(node) >= 3 and isinstance(node[2], (list, tuple)) \
+                and len(node[2]) >= 1 and node[2][0] == "slice":
+            return True
+        if tag == "call" and len(node) >= 3 and isinstance(node[1], (list, tuple)) \
+                and len(node[1]) >= 3 and node[1][0] == "attribute" \
+                and node[1][2] in ("copy", "keys", "values", "items"):
+            return True
+        if tag == "call" and self._alias_is_name(node[1]):
+            fname = node[1][1]
+            return (
+                fname in _ALIAS_FRESH_CALLS
+                and fname not in self.function_defs
+                and fname not in self._class_layouts
+            )
+        return False
+
+    def _alias_elem_class_id(self, callee: str, index: int) -> Any:
+        """the class id of the elements of a list[Class] parameter, 0
+        for a plain list[int] one"""
+        func_def = self.function_defs[callee]
+        anns = func_def[4] if len(func_def) > 4 else ()
+        if index < len(anns):
+            ann = anns[index]
+            if (
+                isinstance(ann, (list, tuple))
+                and len(ann) >= 3
+                and ann[0] == "subscript"
+                and isinstance(ann[2], (list, tuple))
+                and len(ann[2]) >= 2
+                and ann[2][0] == "name"
+                and ann[2][1] in self._class_ids
+            ):
+                return ir.const_(ir.IntType(64), self._class_ids[ann[2][1]])
+        return ir.const_(ir.IntType(64), 0)
+
+    # ---- own names: an argument nobody else can reach ----
+    # (see the comment above the class). The walk's context is
+    # [state, shadow, foreign, fn_scope]: state keeps the names bound in
+    # the scope classified, those bound to something that came from
+    # elsewhere, and those that gave their object away; shadow the names
+    # of another scope (the scope's parameters; inside a function of the
+    # module, that function's own names); foreign is set inside those
+    # functions; fn_scope says the scope classified is a function's (in
+    # the module's scope a nested function is walked for the module's
+    # names, in a function's it is a construct of its own).
+
+    def _alias_scope_name(self) -> str:
+        """the scope being converted: "main" is the module's own code"""
+        func = self.current_function
+        if func is None:
+            return "main"
+        return func.name
+
+    def _alias_own_table(self, scope: str) -> Dict[str, bool]:
+        """own[name]: in `scope`, `name` is bound only to objects an
+        expression of its own built (a literal, a comprehension, a slice,
+        a concatenation, a builtin's new container) and never gave one to
+        anybody else: it is nobody's right-hand side, argument of a call
+        that may keep it, element of a container, stored value or result.
+        Such a name cannot be the object of any other name, parameter or
+        field of the program. A parameter is never own. The module's
+        table also follows its names through every function of the
+        module, where they are read (and can be handed on) without being
+        rebound. Memoized per scope."""
+        have = self._alias_own.get(scope)
+        if have is not None:
+            return have
+        state: Dict[str, Any] = {"own": {}, "bad": {}, "flow": {}}
+        shadow: Dict[str, bool] = {}
+        stmts: Any = None
+        if scope == "main" or scope not in self.function_defs:
+            stmts = self._alias_module_body
+        else:
+            func_def = self.function_defs[scope]
+            stmts = func_def[3]
+            for name in _params_of(func_def[2]):
+                shadow[name] = True
+        if isinstance(stmts, (list, tuple)):
+            self._alias_own_stmts(
+                stmts, [state, shadow, False, scope in self.function_defs
+                       and scope != "main"],
+            )
+        table: Dict[str, bool] = {}
+        for name in state["own"]:
+            table[name] = (
+                name not in state["bad"] and name not in state["flow"]
+            )
+        self._alias_own[scope] = table
+        return table
+
+    def _alias_arg_is_own(self, node: Any) -> bool:
+        """is the argument an object nobody else can reach? An expression
+        that built it is; a name is when its scope says so; a parameter,
+        an element, a field and a call's answer are not"""
+        if not self._alias_is_name(node):
+            return self._alias_arg_is_fresh(node)
+        name = node[1]
+        scope = self._alias_scope_name()
+        if scope != "main" and scope in self.function_defs:
+            func_def = self.function_defs[scope]
+            if name in _params_of(func_def[2]):
+                return False
+            local: List[str] = []
+            _locals_of(func_def[3], local)
+            if name in local:
+                return self._alias_own_table(scope).get(name, False)
+        return self._alias_own_table("main").get(name, False)
+
+    def _alias_two_objects(self, one: Any, two: Any, one_own: bool) -> bool:
+        """are two arguments of a call two objects? They are when they
+        are not the same name and each of them is own"""
+        if (
+            self._alias_is_name(one)
+            and self._alias_is_name(two)
+            and one[1] == two[1]
+        ):
+            return False
+        if not one_own:
+            return False
+        return self._alias_arg_is_own(two)
+
+    def _alias_is_named(self, node: Any, name: str) -> bool:
+        """is the argument the name `name` itself?"""
+        return self._alias_is_name(node) and node[1] == name
+
+    def _alias_own_stmts(self, stmts: Any, ctx: list) -> None:
+        if not isinstance(stmts, (list, tuple)):
+            return
+        for st in stmts:
+            self._alias_own_stmt(st, ctx)
+
+    def _alias_own_flow(self, name: str, ctx: list) -> None:
+        """the name gave its object away"""
+        if name in ctx[1]:
+            return
+        ctx[0]["flow"][name] = True
+
+    def _alias_own_bound(self, name: str, fresh: bool, ctx: list) -> None:
+        """a binding of `name` in the scope classified: to an object an
+        expression built (fresh), or to one that came from somewhere
+        else. Inside a function of the module's scope a name it does not
+        bind itself cannot be rebound (there is no `global`); should the
+        walk see one, it counts as handed on"""
+        if name in ctx[1]:
+            return
+        state = ctx[0]
+        if ctx[2]:
+            state["flow"][name] = True
+            return
+        state["own"][name] = True
+        if not fresh:
+            state["bad"][name] = True
+
+    def _alias_own_bind(self, name: str, value: Any, ctx: list) -> None:
+        """`name = value`: the value is kept by the name"""
+        self._alias_own_expr(value, ctx, True)
+        self._alias_own_bound(name, self._alias_arg_is_fresh(value), ctx)
+
+    def _alias_own_unknown(self, node: Any, ctx: list) -> None:
+        """a construct this walk does not follow (a nested function, a
+        lambda, try, with): every name of the scope it reads, it may
+        keep"""
+        reads: List[Any] = []
+        _read_nodes(node, reads, [])
+        for read in reads:
+            if (
+                isinstance(read, (list, tuple))
+                and len(read) >= 2
+                and isinstance(read[1], str)
+            ):
+                self._alias_own_flow(read[1], ctx)
+
+    def _alias_own_nested(self, st: Any, ctx: list) -> None:
+        """a function defined in the scope classified. In a function's
+        scope it is a construct of its own (its capture of a name of that
+        scope is refused elsewhere; a read of one here counts as handed
+        on). In the module's scope its own names are its: the walk goes
+        on inside it for the module's names, in foreign mode"""
+        if ctx[3] and not ctx[2]:
+            self._alias_own_unknown(st, ctx)
+            return
+        params = _params_of(st[2]) if len(st) > 2 else []
+        body = st[3] if len(st) > 3 else []
+        shadow: Dict[str, bool] = {}
+        for name in ctx[1]:
+            shadow[name] = True
+        for name in params:
+            shadow[name] = True
+        local: List[str] = []
+        _locals_of(body, local)
+        for name in local:
+            shadow[name] = True
+        self._alias_own_stmts(body, [ctx[0], shadow, True, True])
+
+    def _alias_own_stmt(self, st: Any, ctx: list) -> None:
+        """one statement of the scope classified"""
+        if not isinstance(st, (list, tuple)) or len(st) == 0:
+            return
+        if not isinstance(st[0], str):
+            for child in st:
+                self._alias_own_stmt(child, ctx)
+            return
+        op = st[0]
+        if op == "assign":
+            target = st[1]
+            value = st[2] if len(st) > 2 else None
+            if isinstance(target, str):
+                self._alias_own_bind(target, value, ctx)
+                return
+            if self._alias_is_name(target):
+                self._alias_own_bind(target[1], value, ctx)
+                return
+            # a field or an element is bound: the value is kept by the
+            # object that holds it
+            self._alias_own_expr(target, ctx, False)
+            self._alias_own_expr(value, ctx, True)
+            return
+        if op == "ann_assign":
+            if (
+                isinstance(st[1], str)
+                and len(st) >= 3
+                and st[2] is not None
+            ):
+                self._alias_own_bind(st[1], st[2], ctx)
+            return
+        if op == "aug_assign":
+            # xs += v extends a typed container in place: nothing is
+            # bound, and v is read
+            if len(st) > 3:
+                self._alias_own_expr(st[3], ctx, False)
+            return
+        if op == "subscript_assign":
+            if len(st) >= 4:
+                self._alias_own_expr(st[1], ctx, False)
+                self._alias_own_expr(st[2], ctx, False)
+                self._alias_own_expr(st[3], ctx, True)
+            return
+        if op == "tuple_assign":
+            if len(st) >= 3:
+                self._alias_own_unpack(st[1], st[2], ctx)
+            return
+        if op == "multi_assign":
+            if len(st) >= 2:
+                for sub in st[1]:
+                    self._alias_own_stmt(sub, ctx)
+            return
+        if op == "if":
+            if len(st) >= 4:
+                self._alias_own_expr(st[1], ctx, False)
+                self._alias_own_stmts(st[2], ctx)
+                self._alias_own_stmts(st[3], ctx)
+            return
+        if op == "while":
+            if len(st) >= 3:
+                self._alias_own_expr(st[1], ctx, False)
+                self._alias_own_stmts(st[2], ctx)
+            return
+        if op == "for":
+            if len(st) >= 4:
+                self._alias_own_expr(st[2], ctx, False)
+                names: List[str] = []
+                _bound_names(st[1], names)
+                for name in names:
+                    # the target names are bound to elements of the
+                    # iterable: objects that came from somewhere else
+                    self._alias_own_bound(name, False, ctx)
+                self._alias_own_stmts(st[3], ctx)
+                if len(st) > 4:
+                    self._alias_own_stmts(st[4], ctx)
+            return
+        if op == "match":
+            self._alias_own_match(st, ctx)
+            return
+        if op == "return":
+            if len(st) > 1 and st[1] is not None:
+                self._alias_own_expr(st[1], ctx, True)
+            return
+        if op == "raise":
+            # the exception's arguments are evaluated and printed
+            if len(st) > 1 and st[1] is not None:
+                self._alias_own_raise(st[1], ctx)
+            return
+        if op in ("line", "mark_bound", "pass", "break", "continue", "enum_def"):
+            return
+        if op == "class_def":
+            # the methods of a class of the module's scope are functions
+            # of it (a class inside a function is a construct of its own)
+            if ctx[3] and not ctx[2]:
+                self._alias_own_unknown(st, ctx)
+                return
+            body = st[3] if len(st) > 3 else []
+            if isinstance(body, (list, tuple)):
+                for sub in body:
+                    self._alias_own_stmt(sub, ctx)
+            return
+        if op == "func_def":
+            self._alias_own_nested(st, ctx)
+            return
+        if op in ("delete", "subscript_aug_assign", "attribute_aug_assign"):
+            # an element or a field is changed in place; its base and
+            # the value are read
+            for child in st[1:]:
+                self._alias_own_expr(child, ctx, False)
+            return
+        self._alias_own_expr(st, ctx, False)
+
+    def _alias_own_unpack(self, targets: Any, value: Any, ctx: list) -> None:
+        """a, b = value: a tuple literal of as many elements hands each
+        target what its element refers to; anything else hands it an
+        element of an object that came from somewhere else"""
+        per: Any = None
+        if (
+            isinstance(value, (list, tuple))
+            and len(value) >= 2
+            and value[0] == "tuple"
+            and isinstance(value[1], (list, tuple))
+            and len(value[1]) == len(targets)
+        ):
+            per = value[1]
+            for elem in per:
+                self._alias_own_expr(elem, ctx, True)
+        else:
+            self._alias_own_expr(value, ctx, True)
+        index = 0
+        while index < len(targets):
+            fresh = False
+            if per is not None and not self._alias_is_name(per[index]):
+                fresh = self._alias_arg_is_fresh(per[index])
+            names: List[str] = []
+            _bound_names(targets[index], names)
+            for name in names:
+                self._alias_own_bound(name, fresh, ctx)
+            index += 1
+
+    def _alias_own_match(self, st: Any, ctx: list) -> None:
+        """match subject: the patterns' expressions, then each case with
+        its captures. A capture is bound to the subject or to a part of
+        it; one of the whole subject hands it over"""
+        self._alias_own_expr(st[1], ctx, False)
+        for case in st[2]:
+            if not (
+                isinstance(case, (list, tuple))
+                and len(case) >= 4
+                and case[0] == "match_case"
+            ):
+                continue
+            self._alias_own_pattern(case[1], ctx)
+            captures: List[str] = []
+            _pattern_captures(case[1], captures)
+            for name in captures:
+                self._alias_own_bound(name, False, ctx)
+                if self._alias_is_name(st[1]) and self._alias_whole_capture(
+                    case[1], name
+                ):
+                    self._alias_own_flow(st[1][1], ctx)
+            if case[2] is not None:
+                self._alias_own_expr(case[2], ctx, False)
+            self._alias_own_stmts(case[3], ctx)
+
+    def _alias_own_pattern(self, pattern: Any, ctx: list) -> None:
+        """the expressions inside a match pattern (case c.v:)"""
+        if not isinstance(pattern, (list, tuple)) or len(pattern) == 0:
+            return
+        if not isinstance(pattern[0], str):
+            return
+        tag = pattern[0]
+        if tag == "match_value" and len(pattern) > 1:
+            self._alias_own_expr(pattern[1], ctx, False)
+        elif tag == "match_as" and len(pattern) > 1 and pattern[1] is not None:
+            self._alias_own_pattern(pattern[1], ctx)
+        elif tag in ("match_or", "match_sequence") and len(pattern) > 1:
+            for sub in pattern[1]:
+                self._alias_own_pattern(sub, ctx)
+        elif tag == "match_mapping" and len(pattern) > 2:
+            for key in pattern[1]:
+                self._alias_own_expr(key, ctx, False)
+            for sub in pattern[2]:
+                self._alias_own_pattern(sub, ctx)
+        elif tag == "match_class" and len(pattern) > 2:
+            self._alias_own_expr(pattern[1], ctx, False)
+            for sub in pattern[2]:
+                self._alias_own_pattern(sub, ctx)
+            if len(pattern) > 4:
+                for sub in pattern[4]:
+                    self._alias_own_pattern(sub, ctx)
+
+    def _alias_own_raise(self, value: Any, ctx: list) -> None:
+        """raise X(...): X is not a function of the program, its
+        arguments are evaluated (they may call) and printed"""
+        if (
+            isinstance(value, (list, tuple))
+            and len(value) >= 3
+            and value[0] == "call"
+            and self._alias_is_name(value[1])
+            and value[1][1] not in self.function_defs
+        ):
+            for arg in value[2]:
+                self._alias_own_expr(arg, ctx, False)
+            return
+        self._alias_own_expr(value, ctx, False)
+
+    def _alias_own_expr(self, node: Any, ctx: list, kept: bool) -> None:
+        """an expression, evaluated for a value that somebody keeps
+        (`kept`: a name of the scope hands its object over) or for one
+        that is only used"""
+        if not isinstance(node, (list, tuple)) or len(node) == 0:
+            return
+        if not isinstance(node[0], str):
+            for child in node:
+                self._alias_own_expr(child, ctx, False)
+            return
+        tag = node[0]
+        if tag == "name":
+            if kept:
+                self._alias_own_flow(node[1], ctx)
+            return
+        if tag in (
+            "const", "const_b", "funcref", "line", "mark_bound",
+            "pass", "break", "continue",
+        ):
+            return
+        if tag == "call":
+            self._alias_own_call(node, ctx)
+            return
+        if tag in ("list", "tuple", "set"):
+            for elem in node[1]:
+                self._alias_own_expr(elem, ctx, True)
+            return
+        if tag == "dict":
+            for pair in node[1]:
+                self._alias_own_expr(pair[0], ctx, True)
+                self._alias_own_expr(pair[1], ctx, True)
+            return
+        if tag in ("list_comp", "dict_comp", "set_comp"):
+            self._alias_own_comp(node, ctx)
+            return
+        if tag == "if_expr" and len(node) >= 4:
+            self._alias_own_expr(node[1], ctx, False)
+            self._alias_own_expr(node[2], ctx, kept)
+            self._alias_own_expr(node[3], ctx, kept)
+            return
+        if tag in ("and", "or"):
+            # the value is one of the operands
+            for child in node[1:]:
+                self._alias_own_expr(child, ctx, kept)
+            return
+        if tag in (
+            "lambda", "func_def", "yield", "yield_from", "starred",
+            "try", "with", "except",
+        ):
+            self._alias_own_unknown(node, ctx)
+            return
+        for child in node[1:]:
+            self._alias_own_expr(child, ctx, False)
+
+    def _alias_own_comp(self, node: Any, ctx: list) -> None:
+        """a comprehension: its targets are its own, its element is kept
+        by the container it builds, its iterables and conditions are
+        read"""
+        outer = ctx[1]
+        shadow: Dict[str, bool] = {}
+        for name in outer:
+            shadow[name] = True
+        for gen in node[2]:
+            names: List[str] = []
+            _bound_names(gen[0], names)
+            for name in names:
+                shadow[name] = True
+        ctx[1] = shadow
+        for gen in node[2]:
+            self._alias_own_expr(gen[1], ctx, False)
+            for cond in gen[2]:
+                self._alias_own_expr(cond, ctx, False)
+        if node[0] == "dict_comp":
+            self._alias_own_expr(node[1][0], ctx, True)
+            self._alias_own_expr(node[1][1], ctx, True)
+        else:
+            self._alias_own_expr(node[1], ctx, True)
+        ctx[1] = outer
+
+    def _alias_own_call(self, node: Any, ctx: list) -> None:
+        """a call: an argument is handed to the callee. A function of
+        the module that gives that parameter out of its call keeps it,
+        one that only reads or changes it does not; a builtin the
+        converter knows only reads; a constructor stores its arguments
+        in the fields, and a callee this walk cannot name may keep them"""
+        func = node[1]
+        args = node[2] if len(node) > 2 else []
+        kwargs = node[3] if len(node) > 3 else []
+        shadow = ctx[1]
+        if self._alias_is_name(func):
+            fname = func[1]
+            if fname in self.function_defs and fname not in shadow:
+                rec = self._alias_effects(fname)
+                params = _params_of(self.function_defs[fname][2])
+                index = 0
+                while index < len(args):
+                    self._alias_own_expr(
+                        args[index], ctx, index in rec["esc"]
+                    )
+                    index += 1
+                for pair in kwargs:
+                    if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                        if pair[0] in params:
+                            self._alias_own_expr(
+                                pair[1], ctx,
+                                params.index(pair[0]) in rec["esc"],
+                            )
+                        else:
+                            self._alias_own_expr(pair[1], ctx, True)
+                return
+            reads = (
+                fname in _ALIAS_READ_CALLEES
+                and fname not in shadow
+                and fname not in self._class_layouts
+            ) or fname in self._c_externs
+            for arg in args:
+                self._alias_own_expr(arg, ctx, not reads)
+            for pair in kwargs:
+                if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                    self._alias_own_expr(pair[1], ctx, not reads)
+            return
+        if (
+            isinstance(func, (list, tuple))
+            and len(func) >= 3
+            and func[0] == "attribute"
+        ):
+            # recv.m(args): the receiver is where the method runs (it
+            # stays with its name). A builtin method keeps an argument
+            # unless it only reads its arguments, and one that stores its
+            # argument keeps it even when a class of the module defines a
+            # method of the same name (either may run). A method of a
+            # name no storing builtin has keeps an argument when one of
+            # the module's methods of that name gives that parameter out
+            # of its call. An unknown name may keep everything
+            self._alias_own_expr(func[1], ctx, False)
+            targets: List[str] = []
+            for cls in self._class_layouts:
+                mangled = self._class_layouts[cls]["methods"].get(func[2])
+                if mangled is not None and mangled not in targets:
+                    targets.append(mangled)
+            builtin_reads = func[2] in _ALIAS_READ_ARG_METHODS
+            user_named = len(targets) > 0 and func[2] not in _ALIAS_STORE_ARG_METHODS
+            index = 0
+            while index < len(args):
+                kept = not builtin_reads
+                if builtin_reads or user_named:
+                    kept = False
+                    for target in targets:
+                        if index + 1 in self._alias_effects(target)["esc"]:
+                            kept = True
+                self._alias_own_expr(args[index], ctx, kept)
+                index += 1
+            for pair in kwargs:
+                if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                    self._alias_own_expr(pair[1], ctx, True)
+            return
+        self._alias_own_expr(func, ctx, False)
+        for arg in args:
+            self._alias_own_expr(arg, ctx, True)
+        for pair in kwargs:
+            if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                self._alias_own_expr(pair[1], ctx, True)
+
+    def _alias_changed_params(self, rec: Dict[str, Any], index: int, arg_kinds: list) -> list:
+        """the parameters the call passes, by position, whose object the
+        function changes in place besides that of parameter `index`"""
+        out: List[int] = []
+        other = 0
+        while other < len(arg_kinds):
+            if other != index and other in rec["mut"]:
+                out.append(other)
+            other += 1
+        return out
+
+    def _alias_read_params(self, rec: Dict[str, Any], index: int, arg_kinds: list) -> list:
+        """the parameters the call passes, by position, whose object the
+        function touches after changing its copy of parameter `index`"""
+        out: List[int] = []
+        other = 0
+        while other < len(arg_kinds):
+            if other != index and (index, ("p", other)) in rec["hz"]:
+                out.append(other)
+            other += 1
+        return out
+
+    def _alias_pick_module(self, tags: dict, index: Any, arg_node: Any, own: bool, kind: Any) -> Any:
+        """of the module-level names among `tags` - the other objects the
+        function changes (rec["fg"]), or with a parameter `index` the
+        hazards of that parameter - that may be the object the argument
+        named, the first by name; None when there is none, and never the
+        very name the argument is when it is own (such an argument is
+        nobody else's object). The choice does not depend on the order
+        the closure recorded the tags in, so every plane names the same"""
+        best: Any = None
+        for key in tags:
+            if index is None:
+                tag = key
+            else:
+                if key[0] != index:
+                    continue
+                tag = key[1]
+            if tag[0] != "g":
+                continue
+            if not self._alias_may_alias(self._alias_module_kind(tag[1]), kind):
+                continue
+            # an own argument is nobody else's object - only the very
+            # name the function changes may be the object it names
+            if own and not self._alias_is_named(arg_node, tag[1]):
+                continue
+            if best is None or tag[1] < best[1]:
+                best = tag
+        return best
+
+    def _alias_pick_field(self, tags: dict, index: Any, own: bool, kind: Any) -> Any:
+        """the same for the instance fields of a typed container kind
+        among `tags`: the first by kind; None when there is none, and
+        always for an own argument (no field holds an own object)"""
+        if own:
+            return None
+        best: Any = None
+        for key in tags:
+            if index is None:
+                tag = key
+            else:
+                if key[0] != index:
+                    continue
+                tag = key[1]
+            if tag[0] != "k":
+                continue
+            if not self._alias_may_alias(tag[1], kind):
+                continue
+            if best is None or tag[1] < best[1]:
+                best = tag
+        return best
+
+    def _alias_sync(self, plan: list, arg_kinds: list, arg_nodes: list) -> None:
+        """After the call: the callee's copy goes back into the caller's
+        object, in place. Refused first, in the converter's own words: a
+        callee that gives the copy out of the call, or that may reach the
+        caller's object a second time - to change it again, or to read it
+        once it has changed its copy - through another parameter, a
+        module-level name, an instance field of the same kind, an object
+        this analysis cannot place. Its two views of one object could not
+        be merged, and one of them would answer stale values. An OWN
+        argument (nobody else can reach it) is not that object: the
+        second-time rules pass for it, except when it is the very
+        module-level name the function changes. Of several applicable
+        refusals the first in a fixed order is taken (a parameter by
+        position, a module-level name by name, a field kind by kind):
+        the planes close the call graph in different orders, and must
+        still name the same one."""
+        callee = plan[0]
+        index = plan[1]
+        kind = plan[3]
+        arg_node = plan[2]
+        own = self._alias_arg_is_own(arg_node)
+        rec = self._alias_effects(callee)
+        params = self.function_defs[callee][2]
+        pname = params[index] if index < len(params) else str(index + 1)
+        if self._alias_is_name(arg_node):
+            arg_desc = "the argument '" + arg_node[1] + "'"
+        else:
+            arg_desc = "argument " + str(index + 1)
+        noun = "dict" if kind in RAWDICT_KINDS else "list"
+        head = (
+            "cannot compile the call of '" + callee + "' with " + arg_desc
+            + " (a " + noun + " of another representation inside '"
+            + callee + "', where its parameter '" + pname + "' is a copy): "
+        )
+        if index in rec["esc"]:
+            raise NotImplementedError(
+                head + "the function gives that copy out of the call - it "
+                "is returned or stored - and a copy that outlives the "
+                "call would detach from the original"
+            )
+        if rec["unk"]:
+            raise NotImplementedError(
+                head + "the function has a construct this analysis cannot "
+                "read (a nested function, a call through a function "
+                "value), and that may reach the same " + noun
+            )
+        for other in self._alias_changed_params(rec, index, arg_kinds):
+            if not self._alias_may_alias(arg_kinds[other], kind):
+                continue
+            other_node = (
+                arg_nodes[other] if other < len(arg_nodes) else None
+            )
+            if self._alias_two_objects(arg_node, other_node, own):
+                continue
+            other_name = (
+                params[other] if other < len(params)
+                else "number " + str(other + 1)
+            )
+            raise NotImplementedError(
+                head + "the function changes its parameter '"
+                + other_name + "' in place as well, and that may "
+                "be the same " + noun
+            )
+        tag = self._alias_pick_module(rec["fg"], None, arg_node, own, kind)
+        if tag is not None:
+            raise NotImplementedError(
+                head + "the function changes the module-level name '"
+                + tag[1] + "' in place, and that may be the same " + noun
+            )
+        tag = self._alias_pick_field(rec["fg"], None, own, kind)
+        if tag is not None:
+            raise NotImplementedError(
+                head + "the function changes an instance field of "
+                "kind '" + tag[1] + "' in place, and that may be the "
+                "same " + noun
+            )
+        if rec["fu"] and not own:
+            raise NotImplementedError(
+                head + "the function changes in place a container this "
+                "analysis cannot place (a call result, an element, a "
+                "field of unknown type), and that may be the same " + noun
+            )
+        # the ordered hazards: what the function touches after changing
+        # its copy of this parameter
+        for other in self._alias_read_params(rec, index, arg_kinds):
+            if not self._alias_may_alias(arg_kinds[other], kind):
+                continue
+            other_node = (
+                arg_nodes[other] if other < len(arg_nodes) else None
+            )
+            if self._alias_two_objects(arg_node, other_node, own):
+                continue
+            other_name = (
+                params[other] if other < len(params)
+                else "number " + str(other + 1)
+            )
+            raise NotImplementedError(
+                head + "the function reads its parameter '"
+                + other_name + "' after changing its copy, and "
+                + "that may be the same " + noun
+            )
+        tag = self._alias_pick_module(rec["hz"], index, arg_node, own, kind)
+        if tag is not None:
+            raise NotImplementedError(
+                head + "the function reads the module-level name '"
+                + tag[1] + "' after changing its copy, and that "
+                + "may be the same " + noun
+            )
+        tag = self._alias_pick_field(rec["hz"], index, own, kind)
+        if tag is not None:
+            raise NotImplementedError(
+                head + "the function reads an instance field of "
+                "kind '" + tag[1] + "' after changing its copy, "
+                + "and that may be the same " + noun
+            )
+        if not own and (index, ("u", None)) in rec["hz"]:
+            raise NotImplementedError(
+                head + "the function reads a container this analysis "
+                "cannot place (a call result, an element, a field of "
+                "unknown type) after changing its copy, and that may "
+                + "be the same " + noun
+            )
+        b = self.current_builder
+        source = plan[4]
+        copy = plan[5]
+        expected = plan[6]
+        if kind == OBJ or kind is None:
+            # dynamic -> typed: the typed copy back into the box
+            if expected == RAWLIST_I:
+                b.call(self.pylist_replace_from_rawlist, [
+                    source, copy, self._alias_elem_class_id(callee, index),
+                ])
+            elif expected == RAWLIST_S:
+                b.call(self.pylist_replace_from_rawlist_str, [source, copy])
+            else:
+                raise NotImplementedError(
+                    head + "a " + str(expected)
+                    + " parameter has no copy-back yet"
+                )
+        elif kind == RAWLIST_I:
+            # a list of instances takes instances only: the elements'
+            # class id and the text of the refusal go with the call
+            elem_class = self._list_value_class(source)
+            if elem_class is None:
+                b.call(self.rawlist_replace_from_pylist, [
+                    source, copy, ir.const_(ir.IntType(64), 0),
+                    self._create_global_string("TypeError: expected an int value"),
+                ])
+            else:
+                b.call(self.rawlist_replace_from_pylist, [
+                    source, copy,
+                    ir.const_(ir.IntType(64), self._class_ids[elem_class]),
+                    self._create_global_string(
+                        "TypeError: expected an instance of " + elem_class),
+                ])
+        elif kind == RAWLIST_F:
+            b.call(self.rawlist_replace_from_pylist_f64, [source, copy])
+        elif kind == RAWLIST_S:
+            b.call(self.rawlist_replace_from_pylist_str, [source, copy])
+        elif kind == RAWDICT_II or kind == RAWDICT_IF:
+            b.call(self.rawdict_replace_from_pydict_int, [
+                source, copy,
+                ir.const_(ir.IntType(64), 1 if kind == RAWDICT_IF else 0),
+            ])
+        elif kind in (RAWDICT_SI, RAWDICT_SF, RAWDICT_SS):
+            b.call(self.rawdict_replace_from_pydict_str, [
+                source, copy,
+                ir.const_(ir.IntType(64), {
+                    RAWDICT_SI: 0, RAWDICT_SF: 1, RAWDICT_SS: 2,
+                }[kind]),
+            ])
+        else:
+            raise NotImplementedError(
+                head + "a " + kind + " argument has no copy-back yet"
+            )
+
     def _box(self, tv: Tuple[str, Any]) -> Any:
         """TypedValue -> PyObject* (dynamic world boundary)."""
         kind, value = tv
@@ -13274,8 +16219,12 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     f"{len(args_node)} given"
                 )
             raw_args = [inst_tv[1]]
+            syncs = []
+            # position 0 is the receiver, for the alias check of the rest
+            arg_kinds = [inst_tv[0]]
             for index, arg_node in enumerate(args_node):
                 arg_tv = self._convert_node(arg_node)
+                arg_kinds.append(arg_tv[0])
                 self._refuse_word_arg(arg_node, arg_tv, param_kinds[index + 1])
                 list_arg = self._instance_list_arg(
                     arg_node, arg_tv, self.function_defs.get(mangled), index + 1
@@ -13287,7 +16236,13 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                         self.function_defs.get(mangled), index + 1,
                     )[1]
                 )
+                self._alias_note(
+                    syncs, mangled, index + 1, arg_node, arg_tv,
+                    param_kinds[index + 1], raw_args[-1],
+                )
             call = self.current_builder.call(func, raw_args)
+            for plan in syncs:
+                self._alias_sync(plan, arg_kinds, args_node)
             if ret_kind == INSTANCE:
                 cls = self._call_ret_class.get(mangled)
                 return (_inst_kind(cls) if cls else INSTANCE, call)
@@ -13314,16 +16269,15 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             )
         call_args = [inst_tv[1]]
         writebacks = []
+        syncs = []
+        # position 0 is the receiver, for the alias check of the rest
+        arg_kinds = [inst_tv[0]]
         for index, arg_node in enumerate(args_node):
             expected = callee_kinds[index + 1]
             arg_tv = self._convert_node(arg_node)
+            arg_kinds.append(arg_tv[0])
             if expected == OBJ:
                 boxed = self._box(arg_tv)
-                if arg_tv[0] in RAWLIST_KINDS:
-                    before_len = self.current_builder.call(
-                        self.rawlist_len, [arg_tv[1]]
-                    )
-                    writebacks.append((arg_node, boxed, before_len))
                 call_args.append(boxed)
             elif (
                 expected == RAWSTR
@@ -13344,11 +16298,23 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                         arg_tv, expected, callee_def, index + 1
                     )[1]
                 )
+            # (a copy that the callee may change: see _call_named)
+            reads_only = self._alias_note(
+                syncs, mangled, index + 1, arg_node, arg_tv, expected,
+                call_args[-1],
+            )
+            if reads_only and expected == OBJ and arg_tv[0] in RAWLIST_KINDS:
+                before_len = self.current_builder.call(
+                    self.rawlist_len, [arg_tv[1]]
+                )
+                writebacks.append((arg_node, call_args[-1], before_len))
         result = self.current_builder.call(func, call_args)
         for wb_node, wb_boxed, wb_len in writebacks:
             self._rawlist_writeback(
                 wb_node, wb_boxed, self.current_builder, wb_len
             )
+        for plan in syncs:
+            self._alias_sync(plan, arg_kinds, args_node)
         # a raw-ABI callee returns a raw scalar (dyn-ABI functions
         # return boxes) - labeling a raw i64 as OBJ let _box pass it
         # through unboxed and blow up the consumer
@@ -13887,6 +16853,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         # Silu interpreter the twin's TypeInfo instances str() to their
         # repr, and the text comparison would never match
         self._twin_is_pyobj = self.pyobj.pyobj_type
+        # the module body is converted: its names have their kinds. A
+        # function's scope copy replaces the kinds of the names it
+        # rebinds, so the alias-call analysis reads a module-level
+        # name's kind from this snapshot (see _alias_module_kind)
+        self._module_kinds = dict(self.var_kinds)
         for func_name, func_def in self.function_defs.items():
             if func_name in self.static_funcs:
                 param_kinds, ret_kind, func = self.static_funcs[func_name]
@@ -14280,6 +17251,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
 
         if op == "module":
             body = node[1] if len(node) > 1 else []
+            self._alias_module_body = body
             self._inferred_kinds = self._infer_assign_kinds(
                 body,
                 None,
