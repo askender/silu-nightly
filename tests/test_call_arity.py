@@ -390,15 +390,16 @@ MUST_PANIC = [
      "", "TypeError: must be str, not NoneType",
      "sequence item 1: expected str instance, NoneType found"),
     # the start/end argument is dynamic: checked at run time. None is
-    # accepted (see MATCH_CPYTHON), the rest is CPython's TypeError
+    # accepted (see MATCH_CPYTHON), the rest is CPython's TypeError -
+    # its text exactly (a ", not 'str'" used to be appended)
     ("find_start_is_a_dynamic_str", 'x: object = "b"\nprint("abc".find("a", x))\n',
      "", "TypeError: slice indices must be integers or None or have an "
-     "__index__ method, not 'str'",
+     "__index__ method",
      "slice indices must be integers or None or have an __index__ method"),
     ("find_start_is_a_dynamic_float",
      'x: object = 1.5\nprint("abc".find("c", x))\n',
      "", "TypeError: slice indices must be integers or None or have an "
-     "__index__ method, not 'float'",
+     "__index__ method",
      "slice indices must be integers or None or have an __index__ method"),
 ]
 

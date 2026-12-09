@@ -79,12 +79,6 @@ UNREACHED = {
         "its only caller is the opt-in SILU_CODEGEN=dynamic backend "
         "(silu/silu_ir_to_llvm.py); the typed converter, the flat twin "
         "and the Rust oracle never call it. Dead on every shipping plane.",
-    "pyobj_fn_self":
-        "live in the emitter (the self-first arm of the funcref "
-        "dispatch) but no program reaches the arm: a bound method taken "
-        "as a value falls through to a null box and answers None - "
-        "pinned strict in tests/test_asan_reachers.py. Blocked by that "
-        "bug, not dead.",
 }
 
 

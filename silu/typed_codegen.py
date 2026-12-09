@@ -1464,19 +1464,25 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self.pyobj_identity_eq = fn
 
     def _create_pop_dispatch_runtime(self):
-        """PObj* pyobj_pop_dispatch(PObj* obj, PObj* key, PObj* def) -
-        `pop` with one uniform ABI across containers: a list receiver
-        pops by index (null key = the last element; the default arg is
-        list.pop's no-default domain and is ignored), anything else
-        forwards to dict_pop. The method map's single signature cannot
-        know the receiver's tag at compile time."""
+        """PObj* pyobj_pop_dispatch(PObj* obj, PObj* key, PObj* def,
+        i64 nargs) - `pop` with one uniform ABI across containers; nargs
+        is how many arguments the call supplied. A list receiver pops by
+        index: none given, the last element; one given, it must be an
+        int or a bool (pyobj_int_arg - a None box is the null pointer
+        the ABI pads an omitted argument with, so `xs.pop(None)` used to
+        pop the last element); two, CPython's arity error (a list takes
+        no default). A dict receiver needs its key (pop() with none is
+        CPython's TypeError) and goes to dict_pop, where a None key is
+        an ordinary missing key: KeyError: None. The method map's single
+        signature cannot know the receiver's tag at compile time."""
         pyobj_ptr = ir.PointerType(self.pyobj.pyobj_type)
         i32 = ir.IntType(32)
         i64 = ir.IntType(64)
         fn = ir.func_(
             self.module,
-            ir.FunctionType(pyobj_ptr, [pyobj_ptr, pyobj_ptr, pyobj_ptr],
-                            False),
+            ir.FunctionType(
+                pyobj_ptr, [pyobj_ptr, pyobj_ptr, pyobj_ptr, i64], False
+            ),
             'pyobj_pop_dispatch',
         )
         entry = fn.append_basic_block("entry")
@@ -1485,9 +1491,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         dict_chk = fn.append_basic_block("dict_check")
         bad_blk = fn.append_basic_block("bad_receiver")
         b = ir.builder_(entry)
-        obj_arg, key_arg, def_arg = fn.args
+        obj_arg, key_arg, def_arg, nargs_arg = fn.args
         zero32 = ir.const_(i32, 0)
-        null_obj = ir.const_(pyobj_ptr, None)
         # a None receiver read its tag through the null pointer
         self._require_tag(b, obj_arg, (1 << 4) | (1 << 5), "pop")
         tag = b.load(b.gep(obj_arg, [zero32, zero32]))
@@ -1509,13 +1514,13 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self._emit_panic(b, bad_msg)
 
         b.position_at_end(dict_blk)
-        # dict.pop() with no key is CPython's TypeError. The None the
-        # call site pads in place of the key used to reach dict_pop as
-        # a key and came back as "KeyError: key not found"
+        # dict.pop() with no key is CPython's TypeError. The count, not
+        # the key's null pointer, decides: a None ARGUMENT is the key None
         pop_blk = fn.append_basic_block("dict_pop")
         no_key_blk = fn.append_basic_block("pop_no_key")
         b.cbranch(
-            b.icmp_signed("!=", key_arg, null_obj), pop_blk, no_key_blk
+            b.icmp_signed("==", nargs_arg, ir.const_(i64, 0)),
+            no_key_blk, pop_blk,
         )
         b.position_at_end(no_key_blk)
         no_key_msg = self._create_global_string_with_builder(
@@ -1524,13 +1529,17 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         b.position_at_end(pop_blk)
         b.ret(b.call(self.dict_pop, [obj_arg, key_arg, def_arg]))
 
-        # list: resolve the index (null key -> last), bounds-check,
+        # list: resolve the index (none given -> last), bounds-check,
         # read the element, shift the tail left, shrink
         b.position_at_end(list_blk)
+        two_blk = fn.append_basic_block("pop_two_args")
+        form_blk = fn.append_basic_block("pop_form")
         empty_blk = fn.append_basic_block("pop_empty")
         idx_blk = fn.append_basic_block("pop_idx")
         bounds_blk = fn.append_basic_block("pop_bounds")
         bad_blk = fn.append_basic_block("pop_bad")
+        range_chk_blk = fn.append_basic_block("pop_range_chk")
+        range_blk = fn.append_basic_block("pop_range")
         ok_blk = fn.append_basic_block("pop_ok")
         shift_cond = fn.append_basic_block("pop_shift_cond")
         shift_blk = fn.append_basic_block("pop_shift")
@@ -1540,8 +1549,24 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             ir.PointerType(self.list_struct_type),
         )
         length = b.load(b.gep(struct_ptr, [zero32, zero32]))
+        # the 2-argument pop reaches a list only when a user class
+        # defines its own pop (the builtin fallback arm): a list takes
+        # no default, whatever its value (xs.pop(0, None) popped)
         b.cbranch(
-            b.icmp_signed("==", key_arg, null_obj), idx_blk, bounds_blk
+            b.icmp_signed(">", nargs_arg, ir.const_(i64, 1)),
+            two_blk, form_blk,
+        )
+
+        b.position_at_end(two_blk)
+        two_msg = self._create_global_string_with_builder(
+            "TypeError: " + _arity_error("pop", 0, 1, 2), b
+        )
+        self._emit_panic(b, two_msg)
+
+        b.position_at_end(form_blk)
+        b.cbranch(
+            b.icmp_signed("==", nargs_arg, ir.const_(i64, 0)),
+            idx_blk, bounds_blk,
         )
 
         b.position_at_end(idx_blk)
@@ -1549,7 +1574,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         b.branch(bad_blk)
 
         b.position_at_end(bounds_blk)
-        raw = b.call(self.unbox_int, [key_arg])
+        # the given index is checked before it is read (pyobj_int_arg)
+        b.call(self.pyobj_int_arg, [key_arg])
+        raw = self._load_number_as_i64(b, key_arg)
         adjusted = b.select(
             b.icmp_signed("<", raw, ir.const_(i64, 0)),
             b.add(raw, length),
@@ -1566,14 +1593,24 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             b.icmp_signed(">=", idx, ir.const_(i64, 0)),
             b.icmp_signed("<", idx, length),
         )
+        # CPython's two messages: an empty list has nothing to pop,
+        # a non-empty one refuses the index (`[1].pop(5)` used to say
+        # "pop from empty list")
         empty = b.icmp_signed("==", length, ir.const_(i64, 0))
-        b.cbranch(
-            b.or_(empty, b.not_(in_range)), empty_blk, ok_blk
-        )
+        b.cbranch(empty, empty_blk, range_chk_blk)
 
         b.position_at_end(empty_blk)
         msg = self._create_global_string_with_builder(
             "IndexError: pop from empty list", b
+        )
+        self._emit_panic(b, msg)
+
+        b.position_at_end(range_chk_blk)
+        b.cbranch(in_range, ok_blk, range_blk)
+
+        b.position_at_end(range_blk)
+        msg = self._create_global_string_with_builder(
+            "IndexError: pop index out of range", b
         )
         self._emit_panic(b, msg)
 
@@ -1610,12 +1647,13 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
     def _create_pop_def_dispatch_runtime(self):
         """PObj* pyobj_pop_def_dispatch(PObj* obj, PObj* key, PObj* def) -
         the 2-arg pop domain: dict receivers go to dict_pop_def (a miss
-        ALWAYS returns the default, CPython's 2-arg pop never raises);
-        list receivers ignore the default (list.pop takes no default).
-        Same index machinery as pyobj_pop_dispatch."""
+        ALWAYS returns the default, CPython's 2-arg pop never raises - a
+        None key included). A list receiver takes no default at all, so
+        its arm is CPython's arity error whatever the default is:
+        `xs.pop(0, None)` used to pop xs[0], because a null default read
+        as "no default" (xs.pop(i, d) answered xs[i] before that)."""
         pyobj_ptr = ir.PointerType(self.pyobj.pyobj_type)
         i32 = ir.IntType(32)
-        i64 = ir.IntType(64)
         fn = ir.func_(
             self.module,
             ir.FunctionType(pyobj_ptr, [pyobj_ptr, pyobj_ptr, pyobj_ptr],
@@ -1630,7 +1668,6 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         b = ir.builder_(entry)
         obj_arg, key_arg, def_arg = fn.args
         zero32 = ir.const_(i32, 0)
-        null_obj = ir.const_(pyobj_ptr, None)
         # a None receiver read its tag through the null pointer
         self._require_tag(b, obj_arg, (1 << 4) | (1 << 5), "pop")
         tag = b.load(b.gep(obj_arg, [zero32, zero32]))
@@ -1654,95 +1691,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         b.position_at_end(dict_blk)
         b.ret(b.call(self.dict_pop_def, [obj_arg, key_arg, def_arg]))
 
+        # list.pop(i, default): a list takes no default
         b.position_at_end(list_blk)
-        # list.pop(i, default): a list takes no default. The default
-        # used to be ignored silently (xs.pop(0, 9) answered xs[0])
-        def_blk = fn.append_basic_block("popd_default")
-        list_blk2 = fn.append_basic_block("popd_list")
-        b.cbranch(
-            b.icmp_signed("!=", def_arg, null_obj), def_blk, list_blk2
-        )
-        b.position_at_end(def_blk)
         def_msg = self._create_global_string_with_builder(
             "TypeError: " + _arity_error("pop", 0, 1, 2), b)
         self._emit_panic(b, def_msg)
-        b.position_at_end(list_blk2)
-        empty_blk = fn.append_basic_block("popd_empty")
-        idx_blk = fn.append_basic_block("popd_idx")
-        bounds_blk = fn.append_basic_block("popd_bounds")
-        bad_blk = fn.append_basic_block("popd_bad")
-        ok_blk = fn.append_basic_block("popd_ok")
-        shift_cond = fn.append_basic_block("popd_shift_cond")
-        shift_blk = fn.append_basic_block("popd_shift")
-        done_blk = fn.append_basic_block("popd_done")
-        struct_ptr = b.bitcast(
-            b.load(b.gep(obj_arg, [zero32, ir.const_(i32, 1)])),
-            ir.PointerType(self.list_struct_type),
-        )
-        length = b.load(b.gep(struct_ptr, [zero32, zero32]))
-        b.cbranch(
-            b.icmp_signed("==", key_arg, null_obj), idx_blk, bounds_blk
-        )
-
-        b.position_at_end(idx_blk)
-        last = b.sub(length, ir.const_(i64, 1))
-        b.branch(bad_blk)
-
-        b.position_at_end(bounds_blk)
-        raw = b.call(self.unbox_int, [key_arg])
-        adjusted = b.select(
-            b.icmp_signed("<", raw, ir.const_(i64, 0)),
-            b.add(raw, length),
-            raw,
-        )
-        b.branch(bad_blk)
-
-        b.position_at_end(bad_blk)
-        idx = b.phi(i64)
-        idx.add_incoming(last, idx_blk)
-        idx.add_incoming(adjusted, bounds_blk)
-        in_range = b.and_(
-            b.icmp_signed(">=", idx, ir.const_(i64, 0)),
-            b.icmp_signed("<", idx, length),
-        )
-        empty = b.icmp_signed("==", length, ir.const_(i64, 0))
-        b.cbranch(
-            b.or_(empty, b.not_(in_range)), empty_blk, ok_blk
-        )
-
-        b.position_at_end(empty_blk)
-        msg = self._create_global_string_with_builder(
-            "IndexError: pop from empty list", b
-        )
-        self._emit_panic(b, msg)
-
-        b.position_at_end(ok_blk)
-        items = b.load(b.gep(struct_ptr, [zero32, ir.const_(i32, 2)]))
-        value = b.load(b.gep(items, [idx]))
-        b.store(
-            b.sub(length, ir.const_(i64, 1)), b.gep(struct_ptr, [zero32, zero32])
-        )
-        i_ptr = b.alloca(i64, None, "popd_i")
-        b.store(idx, i_ptr)
-        b.branch(shift_cond)
-
-        b.position_at_end(shift_cond)
-        cur = b.load(i_ptr)
-        b.cbranch(
-            b.icmp_signed("<", cur, b.sub(length, ir.const_(i64, 1))),
-            shift_blk,
-            done_blk,
-        )
-
-        b.position_at_end(shift_blk)
-        cur2 = b.load(i_ptr)
-        moved = b.load(b.gep(items, [b.add(cur2, ir.const_(i64, 1))]))
-        b.store(moved, b.gep(items, [cur2]))
-        b.store(b.add(cur2, ir.const_(i64, 1)), i_ptr)
-        b.branch(shift_cond)
-
-        b.position_at_end(done_blk)
-        b.ret(value)
         self.pyobj_pop_def_dispatch = fn
 
     def _create_delete_dispatch_runtime(self):
@@ -13385,6 +13338,121 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 return self._rawstr_finish(temp, (RAWSTR, joined))
         return self._rawstr_finish(temp, None)
 
+    def _index_argument(self, node: Any, none_value: Any,
+                        raw_ptr: Any) -> Tuple[Any, Any]:
+        """An argument CPython reads by its slice-index rule - the start
+        or end of a str search, a bound of a slice: None is `none_value`
+        (0 for a start, the length for an end), an int or a bool is its
+        value, anything else is CPython's `TypeError: slice indices must
+        be integers or None or have an __index__ method`. A statically
+        known non-index kind is refused here (the int coercion used to
+        truncate a whole float silently: xs[1.0:2] answered xs[1:2]);
+        a dynamic one is read by pyobj_index_arg at run time, the None
+        literal included. Returns (i64 value, box): the box is the
+        PObj* of a dynamic argument and None for everything else.
+        `none_value is None` with a raw_ptr: the None value is that
+        string's code point length (_open_bound), loaded only when the
+        argument is dynamic."""
+        b = self.current_builder
+        tv = self._convert_node(node)
+        self._refuse_non_index_kind(node, tv)
+        if tv[0] == OBJ or tv[0] is None:
+            box = self._box(tv)
+            if none_value is None:
+                none_value = self._open_bound(none_value, raw_ptr)
+            # checked at run time (pyobj_index_arg): the plain unbox
+            # read the payload of any box
+            return b.call(self.pyobj_index_arg, [box, none_value]), box
+        return self._coerce(tv, I64)[1], None
+
+    def _refuse_non_index_kind(self, node: Any, tv: Any) -> None:
+        """A statically known argument that is no slice index - a str
+        constant or slot, a float, a typed list or dict - is refused with
+        CPython's text. The int coercion used to truncate a whole float
+        silently (`xs[1.0:2]` answered `xs[1:2]`, `xs[::1.0]` `xs[::1]`)
+        and `s.find("a", "b")` answered -1."""
+        const_str = self._is_str_const_node(node)
+        if const_str or tv[0] in (RAWSTR, RAWCHAR_VIEW, BUF, F64) \
+                or tv[0] in RAWLIST_KINDS or tv[0] in RAWDICT_KINDS:
+            raise TypeError(
+                "slice indices must be integers or None or have an "
+                "__index__ method")
+
+    def _step_is_one(self, step_node: Any) -> bool:
+        """True iff a slice's step is the step 1 by its node alone:
+        omitted, the None literal (CPython reads None as the step 1 -
+        `xs[::None]` is `xs[::1]`) or the int literal 1 (the bool True
+        is that int). Only an int: `1.0 == 1` in Python, and a float
+        step is CPython's TypeError."""
+        return (
+            step_node is None
+            or self._is_none_node(step_node)
+            or (
+                isinstance(step_node, (list, tuple))
+                and len(step_node) >= 2
+                and step_node[0] == "const"
+                and (
+                    step_node[1] is True
+                    or (
+                        isinstance(step_node[1], int)
+                        and not isinstance(step_node[1], bool)
+                        and step_node[1] == 1
+                    )
+                )
+            )
+        )
+
+    def _slice_step(self, step_node: Any) -> Any:
+        """The i64 step of a slice. None is the step 1, as in CPython -
+        the literal (`xs[::None]` is `xs[::1]`) and a None box read at
+        run time alike: a dynamic step is an index argument whose None
+        value is 1 (_index_argument -> pyobj_index_arg). A statically
+        known non-index kind is refused there (`xs[::1.0]` used to
+        answer `xs[::1]`)."""
+        if self._step_is_one(step_node):
+            return ir.const_(ir.IntType(64), 1)
+        return self._index_argument(
+            step_node, ir.const_(ir.IntType(64), 1), None
+        )[0]
+
+    def _slice_bound(self, bound_node: Any, open_value: Any,
+                     open_flag: Any, raw_ptr: Any) -> Tuple[Any, Any]:
+        """(i64 value, i1 given) for the lower or the upper bound of a
+        slice. CPython reads None as "this end is open" - the literal
+        (`xs[None:2]` is `xs[:2]`) and a None box read at run time
+        (`xs[n::-1]` starts at the last element) alike. The value an
+        open end takes depends on the step's sign, so the boxed slice
+        helpers take the flags and resolve it themselves: open_value and
+        open_flag are what an omitted bound passes (a const 0 and a
+        false flag). rawstr_slice takes no flag: the open lower bound is
+        the const 0 passed in and the open upper one the string's code
+        point length - `open_value is None` with a raw_ptr asks for it,
+        loaded only when used (a slice with two int bounds emits no
+        length load). An int bound is the plain value, as before; a
+        typed float bound is refused (_index_argument). The int coercion
+        that used to read the bounds refused None itself: `TypeError:
+        expected an int value`."""
+        b = self.current_builder
+        if bound_node is None or self._is_none_node(bound_node):
+            return self._open_bound(open_value, raw_ptr), open_flag
+        value, box = self._index_argument(bound_node, open_value, raw_ptr)
+        if box is None:
+            return value, ir.const_(ir.IntType(1), True)
+        return value, b.icmp_signed(
+            "!=", box, ir.const_(ir.PointerType(self.pyobj.pyobj_type), None)
+        )
+
+    def _open_bound(self, open_value: Any, raw_ptr: Any) -> Any:
+        """The value of an open slice bound: the one given, or - asked
+        for by a None with a rawstr pointer - that string's length in
+        code points (the upper bound `s[1:None]` of rawstr_slice)."""
+        if open_value is not None:
+            return open_value
+        s_struct = self.current_builder.bitcast(
+            raw_ptr, ir.PointerType(self.rawstr_struct_type)
+        )
+        return _rawstr_load_cp(self.current_builder, s_struct)
+
     def _clamp_cp_byte(self, node: Any, s_struct: Any, data: Any,
                        cplen: Any, none_cp: Any) -> Any:
         """One start/end argument -> a byte offset. Negatives count
@@ -13393,24 +13461,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         (0 for a start, cp_len for an end). A method, not a nested
         def: the flat twin rejects closure captures."""
         b = self.current_builder
-        tv = self._convert_node(node)
-        const_str = (
-            isinstance(node, list) and len(node) >= 2
-            and node[0] == "const" and isinstance(node[1], str)
-        )
-        if const_str or tv[0] in (RAWSTR, RAWCHAR_VIEW, BUF, F64) \
-                or tv[0] in RAWLIST_KINDS or tv[0] in RAWDICT_KINDS:
-            # CPython: "slice indices must be integers or None or have
-            # an __index__ method" (s.find("a", "b") answered -1)
-            raise TypeError(
-                "slice indices must be integers or None or have an "
-                "__index__ method")
-        if tv[0] == OBJ:
-            # checked at run time (pyobj_index_arg): the plain unbox
-            # read the payload of any box
-            v = b.call(self.pyobj_index_arg, [tv[1], none_cp])
-        else:
-            v = self._coerce(tv, I64)[1]
+        v, _ = self._index_argument(node, none_cp, None)
         neg = b.icmp_signed("<", v, ir.const_(ir.IntType(64), 0))
         v = b.select(neg, b.add(v, cplen), v)
         v = b.select(
@@ -13502,22 +13553,16 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             and key_node[2][0] == "slice"
             and key_node[2][1] is not None
             and key_node[2][2] is not None
-            and (
-                key_node[2][3] is None
-                or (
-                    isinstance(key_node[2][3], list)
-                    and key_node[2][3][:2] == ["const", 1]
-                )
-            )
+            and self._step_is_one(key_node[2][3])
         ):
             base_tv = self._convert_node(key_node[1])
             if base_tv[0] == RAWSTR:
-                lo = self._coerce(
-                    self._convert_node(key_node[2][1]), I64
-                )[1]
-                hi = self._coerce(
-                    self._convert_node(key_node[2][2]), I64
-                )[1]
+                # None is an open end here too (_slice_bound); the open
+                # upper one is the string's own code point length
+                lo, _ = self._slice_bound(
+                    key_node[2][1], ir.const_(ir.IntType(64), 0), None, None)
+                hi, _ = self._slice_bound(
+                    key_node[2][2], None, None, base_tv[1])
                 parts = self.current_builder.call(
                     self.rawstr_slice_parts, [base_tv[1], lo, hi]
                 )
@@ -13582,6 +13627,80 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         coerced = self._coerce(key_tv, RAWSTR)
         return coerced[1], coerced[1]
 
+    def _is_str_const_node(self, node: Any) -> bool:
+        """True iff the IR node is a string constant: a str box by
+        construction wherever it is boxed."""
+        return (
+            isinstance(node, (list, tuple))
+            and len(node) >= 2
+            and node[0] == "const"
+            and isinstance(node[1], str)
+        )
+
+    def _none_key_branch(self, key_node: Any, key_tv: Tuple[str, Any],
+                         on_none: Any):
+        """A None key reaches a typed dict's operation only as a dynamic
+        box (a null pointer): emit `key == null ? dk_none : dk_have`,
+        position at dk_have and answer (dk_none, dk_have). None when the
+        key cannot be the None box - on_none is None (the operation has
+        no None answer of its own), the key has a typed kind, or the
+        node is a string constant (a str box by construction). The null
+        test comes BEFORE the key's tag word is read:
+        _rawstr_key_view_tv trapped on a null box (d.pop(n) with n = None
+        died on a signal)."""
+        if on_none is None:
+            return None
+        if not (key_tv[0] == OBJ or key_tv[0] is None):
+            return None
+        if self._is_str_const_node(key_node):
+            return None
+        b = self.current_builder
+        func = self.current_function
+        have_blk = func.append_basic_block("dk_have")
+        none_blk = func.append_basic_block("dk_none")
+        b.cbranch(
+            b.icmp_signed("==", key_tv[1], self._pyobj_null),
+            none_blk, have_blk,
+        )
+        b.position_at_end(have_blk)
+        return (none_blk, have_blk)
+
+    def _none_key_answer(self, branch: Any, on_none: Any, result: Any,
+                         tail_args: tuple, insert_msg: str) -> Any:
+        """Close a typed-dict key operation over the None-key branch of
+        _none_key_branch (the builder sits after the call). on_none says
+        what a None key means for the operation, as CPython decides it:
+        "raise" - the key must be present: KeyError: None; "insert" -
+        the operation would store the key, which a typed dict cannot:
+        the refusal is insert_msg, the one a key of the wrong kind gets;
+        ("answer", value) - an absent key answers `value` (the
+        operation's own default)."""
+        if branch is None:
+            return result
+        none_blk, _have_blk = branch
+        b = self.current_builder
+        merge = self.current_function.append_basic_block("dk_merge")
+        have_end = b.block
+        b.branch(merge)
+        b.position_at_end(none_blk)
+        answers = isinstance(on_none, tuple)
+        if answers:
+            # ("answer", value): the None key is an absent key
+            b.branch(merge)
+        elif on_none == "raise":
+            msg = self._create_global_string_with_builder("KeyError: None", b)
+            self._emit_panic(b, msg)
+        else:
+            msg = self._create_global_string_with_builder(insert_msg, b)
+            self._emit_panic(b, msg)
+        b.position_at_end(merge)
+        if answers:
+            phi = b.phi(result.type)
+            phi.add_incoming(result, have_end)
+            phi.add_incoming(on_none[1], none_blk)
+            return phi
+        return result
+
     def _rawdict_key_call(
         self,
         kind: str,
@@ -13590,49 +13709,65 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         int_fn: Any,
         str_fn: Any,
         tail_args: tuple,
+        on_none: Any,
     ):
         """Call a rawdict key operation; a coerced key temporary is
-        freed right after the call."""
-        if kind in RAWDICT_STR_KINDS:
+        freed right after the call. on_none: what a None key means for
+        the operation (_none_key_answer)."""
+        if kind in RAWDICT_STR_KINDS and self._is_bounded_str_slice(key_node):
+            # d[s[lo:hi]]: a view of the base's bytes - a str, never None
             key, temp = self._rawstr_key_view_node(key_node)
-        else:
-            key = self._coerce(self._convert_node(key_node), I64)[1]
-            temp = None
-        result = self.current_builder.call(
-            _rawdict_call_fn(kind, int_fn, str_fn),
-            [dict_ptr, key] + list(tail_args),
+            result = self.current_builder.call(
+                _rawdict_call_fn(kind, int_fn, str_fn),
+                [dict_ptr, key] + list(tail_args),
+            )
+            if temp is not None:
+                self.current_builder.call(self.rawstr_free, [temp])
+            return result
+        return self._rawdict_key_call_tv(
+            kind, dict_ptr, key_node, self._convert_node(key_node),
+            int_fn, str_fn, tail_args, on_none,
         )
-        if temp is not None:
-            self.current_builder.call(self.rawstr_free, [temp])
-        return result
 
     def _rawdict_key_call_tv(
         self,
         kind: str,
         dict_ptr: Any,
+        key_node: Any,
         key_tv: Tuple[str, Any],
         int_fn: Any,
         str_fn: Any,
         tail_args: tuple,
+        on_none: Any,
     ):
         """Like _rawdict_key_call but for an already-evaluated key
         (the caller converted it to share with sibling branches)."""
+        # a statically known list, dict or set is no key of a typed
+        # dict: CPython's TypeError, refused before the operation's own
+        # tag check can say "expected str key"
+        self._refuse_unhashable_item(kind, key_node, key_tv)
+        branch = self._none_key_branch(key_node, key_tv, on_none)
         if kind in RAWDICT_STR_KINDS:
             key, temp = self._rawstr_key_view_tv(key_tv)
+            insert_msg = "TypeError: expected str key"
         else:
             key = self._coerce(key_tv, I64)[1]
             temp = None
+            insert_msg = "TypeError: expected an int value"
         result = self.current_builder.call(
             _rawdict_call_fn(kind, int_fn, str_fn),
             [dict_ptr, key] + list(tail_args),
         )
         if temp is not None:
             self.current_builder.call(self.rawstr_free, [temp])
-        return result
+        return self._none_key_answer(
+            branch, on_none, result, tail_args, insert_msg
+        )
 
     def _is_bounded_str_slice(self, item_node: Any) -> bool:
-        """`s[lo:hi]` (no step, or step 1) on a str-typed name: a key
-        that can be a view of the base's bytes instead of a slice."""
+        """`s[lo:hi]` (a step that is the step 1, _step_is_one) on a
+        str-typed name: a key that can be a view of the base's bytes
+        instead of a slice."""
         if not (
             isinstance(item_node, list)
             and len(item_node) >= 3
@@ -13646,14 +13781,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             and item_node[2][0] == "slice"
             and item_node[2][1] is not None
             and item_node[2][2] is not None
-            and (
-                item_node[2][3] is None
-                or (
-                    isinstance(item_node[2][3], list)
-                    and len(item_node[2][3]) >= 2
-                    and item_node[2][3][:2] == ["const", 1]
-                )
-            )
+            and self._step_is_one(item_node[2][3])
         ):
             return False
         return True
@@ -13699,6 +13827,48 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         if self._is_none_node(key_node):
             raise TypeError("None cannot be used as str")
 
+    def _unhashable_literal(self, node: Any) -> Optional[str]:
+        """'list' / 'dict' / 'set' when the IR node is a literal or a
+        comprehension of an unhashable container (a tuple literal is
+        hashable: its elements are checked at run time)."""
+        if (
+            not isinstance(node, list)
+            or len(node) < 1
+            or not isinstance(node[0], str)
+        ):
+            return None
+        for tag, name in (
+            ("list", "list"), ("dict", "dict"), ("set", "set"),
+            ("list_comp", "list"), ("dict_comp", "dict"),
+            ("set_comp", "set"),
+        ):
+            if node[0] == tag:
+                return name
+        return None
+
+    def _refuse_unhashable_item(
+        self, container_kind: str, item_node: Any, item_tv: Any,
+    ) -> None:
+        """A statically known list, dict or set as a key of a typed dict
+        - the needle of a membership test, the key of any typed-dict
+        operation (_rawdict_key_call_tv): a literal, a comprehension, or
+        a value of a raw list / dict kind. CPython raises TypeError
+        before it looks anything up. The rawdict probes answered a
+        constant False here (and `not in` a constant True); the
+        operations' tag check said "expected str key". The run-time
+        half of this rule is pyobj_hash_key, the first instruction of
+        dict_find_probe: a dynamic needle against a dynamic dict. A list
+        or a str container compares by equality and takes any needle."""
+        if container_kind not in RAWDICT_KINDS or item_tv is None:
+            return
+        name = self._unhashable_literal(item_node)
+        if name is None and item_tv[0] in RAWLIST_KINDS:
+            name = "list"
+        if name is None and item_tv[0] in RAWDICT_KINDS:
+            name = "dict"
+        if name is not None:
+            raise TypeError("unhashable type: '" + name + "'")
+
     def _typed_contains(self, op: str, item_node: Any, container_node: Any):
         """item in container: native scans for raw containers, boxed
         pyobj_contains for everything else. Result is always i1.
@@ -13731,6 +13901,13 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self._refuse_none_node(
             container_node, "argument of type 'NoneType' is not iterable"
         )
+        # a list or a dict is no key of a typed dict (the dynamic dict
+        # checks the same rule inside dict_find_probe)
+        self._refuse_unhashable_item(container_tv[0], item_node, item_tv)
+        # the run-time half of that rule for a typed dict: a dynamic
+        # needle is validated by pyobj_hash_key, unless its node is a
+        # string constant (a str box by construction)
+        hashable = not self._is_str_const_node(item_node)
         if view is not None and container_tv[0] not in RAWDICT_STR_KINDS:
             raise NotImplementedError(
                 "slice key on kind '" + str(container_tv[0]) + "'"
@@ -13751,15 +13928,17 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 self.current_builder.call(self.rawstr_free, [needle_temp])
         elif container_tv[0] in RAWDICT_STR_KINDS:
             result = self._contains_str_slot(
-                container_tv[1], item_tv, self.rawdict_str_has, True
+                container_tv[1], item_tv, self.rawdict_str_has, True,
+                hashable,
             )
         elif container_tv[0] in RAWDICT_KINDS:
             result = self._contains_int_slot(
-                container_tv[1], item_tv, self.rawdict_has
+                container_tv[1], item_tv, self.rawdict_has, hashable
             )
         elif container_tv[0] == RAWLIST_S:
             result = self._contains_str_slot(
-                container_tv[1], item_tv, self.rawlist_str_contains, False
+                container_tv[1], item_tv, self.rawlist_str_contains, False,
+                False,
             )
         elif (
             container_tv[0] in RAWLIST_KINDS
@@ -13771,7 +13950,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 )
             else:
                 result = self._contains_int_slot(
-                    container_tv[1], item_tv, self.rawlist_contains_bits
+                    container_tv[1], item_tv, self.rawlist_contains_bits,
+                    False,
                 )
         elif container_tv[0] in RAWLIST_KINDS:
             elem_kind = RAWLIST_KINDS[container_tv[0]]
@@ -13798,18 +13978,21 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         return (I1, result)
 
     def _contains_str_slot(
-        self, ptr: Any, item_tv: Tuple[str, Any], probe_fn: Any, as_view: bool
+        self, ptr: Any, item_tv: Tuple[str, Any], probe_fn: Any, as_view: bool,
+        hashable: bool,
     ) -> Any:
         """i1: a str item against a str-keyed raw dict (as_view: a view
         of the box's bytes) or a list[str] (an unboxed copy, freed
         after the probe). A str slot or char view is borrowed (a
         materialized one is a temporary, freed after the probe); a
         dynamic item answers False unless it is a str box; any other
-        static kind is False, as CPython's `1 in ["a"]`."""
+        static kind is False, as CPython's `1 in ["a"]`. hashable: the
+        container is a dict, so a dynamic item is looked up by hash
+        (see _contains_obj_str)."""
         kind = item_tv[0]
         if kind == OBJ or kind is None:
             return self._contains_obj_str(
-                ptr, item_tv[1], probe_fn, as_view
+                ptr, item_tv[1], probe_fn, as_view, hashable
             )
         if kind == BUF:
             # a strbuf crosses the way it always did (or is refused)
@@ -13844,12 +14027,15 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         return self._rawstr_stack_view(chars, wide_len)
 
     def _contains_obj_str(
-        self, ptr: Any, obj: Any, probe_fn: Any, as_view: bool
+        self, ptr: Any, obj: Any, probe_fn: Any, as_view: bool, hashable: bool
     ) -> Any:
         """i1: a dynamic item against a str-keyed raw dict or a
         list[str]. Null (None) and any non-str tag answer False - the
         key view dereferenced the null, the unboxing died on a
-        TypeError."""
+        TypeError. hashable: the container is a dict, whose needle must
+        be hashable - pyobj_hash_key is CPython's `TypeError:
+        unhashable type: 'list'` where a list, dict or set box answered
+        False (and `not in` True)."""
         b = self.current_builder
         func = self.current_function
         pred = b.block
@@ -13862,6 +14048,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         b.cbranch(b.icmp_signed("!=", obj, null_obj), nn_block, merge_block)
 
         b.position_at_end(nn_block)
+        if hashable:
+            b.call(self.pyobj_hash_key, [obj])
         tag = b.load(b.gep(obj, [zero32, zero32]))
         is_str = b.icmp_signed("==", tag, ir.const_(i32, 2))
         b.cbranch(is_str, str_block, merge_block)
@@ -13929,12 +14117,16 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             result.add_incoming(entry[0], entry[1])
         return result
 
-    def _contains_obj_int(self, ptr: Any, obj: Any, probe_fn: Any) -> Any:
+    def _contains_obj_int(
+        self, ptr: Any, obj: Any, probe_fn: Any, hashable: bool
+    ) -> Any:
         """i1: a dynamic item against an int-element raw list or an
         int-keyed raw dict, by its tag: int and bool (0, 3) probe as
         i64, float (1) probes when it is an exact int, anything else -
         a null (None) included - is False. The unboxings only run
-        behind their own tag check (they answer a TypeError)."""
+        behind their own tag check (they answer a TypeError). hashable:
+        the container is a dict, whose needle must be hashable
+        (pyobj_hash_key, as _contains_obj_str)."""
         b = self.current_builder
         func = self.current_function
         pred = b.block
@@ -13951,6 +14143,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         b.cbranch(b.icmp_signed("!=", obj, null_obj), nn_block, merge_block)
 
         b.position_at_end(nn_block)
+        if hashable:
+            b.call(self.pyobj_hash_key, [obj])
         tag = b.load(b.gep(obj, [zero32, zero32]))
         intish = b.or_(
             b.icmp_signed("==", tag, ir.const_(i32, 0)),
@@ -13976,14 +14170,15 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         )
 
     def _contains_int_slot(
-        self, ptr: Any, item_tv: Tuple[str, Any], probe_fn: Any
+        self, ptr: Any, item_tv: Tuple[str, Any], probe_fn: Any, hashable: bool
     ) -> Any:
         """i1: the item against an int-element raw list or an int-keyed
         raw dict. An int or bool probes as i64, a float probes when it
         is an exact int, a dynamic item by its tag, any other static
         kind (a str, a container, an instance) is False - CPython's
         `"a" in [1, 2]`; it used to be a coercion error, and a float
-        a TypeError or an OverflowError."""
+        a TypeError or an OverflowError. hashable: the container is a
+        dict (see _contains_obj_int)."""
         kind = item_tv[0]
         if kind == I64 or kind == I1:
             return self.current_builder.call(
@@ -13999,7 +14194,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 merge_block, [],
             )
         if kind == OBJ or kind is None:
-            return self._contains_obj_int(ptr, item_tv[1], probe_fn)
+            return self._contains_obj_int(ptr, item_tv[1], probe_fn, hashable)
         return ir.const_(ir.IntType(1), 0)
 
     def _contains_float_slot(
@@ -15660,7 +15855,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     "arguments is not supported on this value", b)
                 self._emit_panic(b, msg)
             elif self._method_in_arity(method_name, args_node):
-                arg_vals = self._box_method_args(args_node, arg_count)
+                arg_vals = self._method_shim_args(
+                    shim_func, args_node, arg_count)
                 result = self._call_method_shim(
                     shim_func, fallback[1], arg_vals, method_name)
             else:
@@ -16012,11 +16208,12 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             key_tv = self._convert_node(pair_node[0])
             val_tv = self._eval_to_kind(pair_node[1], JSON)
             self._rawdict_key_call_tv(
-                RAWDICT_SJ, raw_ptr, key_tv,
+                RAWDICT_SJ, raw_ptr, pair_node[0], key_tv,
                 self.rawdict_set, self.rawdict_str_set,
                 (self.current_builder.ptrtoint(
                     val_tv[1], ir.IntType(64)
                 ),),
+                "insert",
             )
         return (
             JSON,
@@ -16117,9 +16314,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     )
                 self._rawdict_key_call_tv(
                     kind, raw_ptr,
-                    key_tv,
+                    pair_node[0], key_tv,
                     self.rawdict_set, self.rawdict_str_set,
                     (val_bits,),
+                    "insert",
                 )
             return (kind, raw_ptr)
         # None into a pointer-kind slot (instance/container): the null
@@ -17992,11 +18190,13 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 raise NotImplementedError("Delete of Name not supported")
             obj_tv = self._convert_node(node[1])
             if obj_tv[0] in RAWDICT_KINDS:
+                self._refuse_none_str_key(obj_tv[0], node[2])
                 self._rawdict_key_call(
                     obj_tv[0], obj_tv[1],
                     node[2],
                     self.rawdict_del, self.rawdict_str_del,
                     (),
+                    "raise",
                 )
                 return (OBJ, null_obj)
             if obj_tv[0] in RAWLIST_KINDS:
@@ -18895,9 +19095,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     )
                 self._rawdict_key_call_tv(
                     annotation_kind, raw_ptr,
-                    key_tv,
+                    pair_node[0], key_tv,
                     self.rawdict_set, self.rawdict_str_set,
                     (val_bits,),
+                    "insert",
                 )
             self._declare_var(target, annotation_kind)
             self.current_builder.store(raw_ptr, self.variables[target])
@@ -19251,9 +19452,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 self._refuse_none_str_key(obj_tv[0], target_node[2])
                 value_kind = RAWDICT_KINDS[obj_tv[0]]
                 current_bits = self._rawdict_key_call_tv(
-                    obj_tv[0], obj_tv[1], key_tv,
+                    obj_tv[0], obj_tv[1], target_node[2], key_tv,
                     self.rawdict_get, self.rawdict_str_get,
                 (),
+                "raise",
                 )
                 if value_kind == F64:
                     current_tv = (
@@ -19296,9 +19498,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                         coerced[1], ir.IntType(64)
                     )
                 self._rawdict_key_call_tv(
-                    obj_tv[0], obj_tv[1], key_tv,
+                    obj_tv[0], obj_tv[1], target_node[2], key_tv,
                     self.rawdict_set, self.rawdict_str_set,
                     (stored_bits,),
+                    "insert",
                 )
                 return coerced
             self._refuse_none_node(
@@ -19433,6 +19636,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     obj_tv[0], obj_tv[1], node[2],
                     self.rawdict_get, self.rawdict_str_get,
                 (),
+                "raise",
                 )
                 value_kind = RAWDICT_KINDS[obj_tv[0]]
                 if value_kind == F64:
@@ -19464,29 +19668,13 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     node[2][1], node[2][2], node[2][3],
                 )
                 i64t = ir.IntType(64)
-                has_lo = ir.const_(ir.IntType(1), lower_node is not None)
-                has_hi = ir.const_(ir.IntType(1), upper_node is not None)
-                lo = (
-                    ir.const_(i64t, 0)
-                    if lower_node is None
-                    else self._coerce(
-                        self._convert_node(lower_node), I64
-                    )[1]
-                )
-                hi = (
-                    ir.const_(i64t, 0)
-                    if upper_node is None
-                    else self._coerce(
-                        self._convert_node(upper_node), I64
-                    )[1]
-                )
-                step = (
-                    ir.const_(i64t, 1)
-                    if step_node is None
-                    else self._coerce(
-                        self._convert_node(step_node), I64
-                    )[1]
-                )
+                # None is an open end (a literal or a None box): the
+                # helper's flags tell it, as for an omitted bound
+                lo, has_lo = self._slice_bound(
+                    lower_node, ir.const_(i64t, 0), ir.const_(ir.IntType(1), False), None)
+                hi, has_hi = self._slice_bound(
+                    upper_node, ir.const_(i64t, 0), ir.const_(ir.IntType(1), False), None)
+                step = self._slice_step(step_node)
                 # bounds first, as in CPython; then the None literal
                 # is not sliceable (pyobj_slice_any read a null box)
                 self._refuse_none_node(
@@ -19513,33 +19701,12 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     _sl = node[2]
                     _i64t = ir.IntType(64)
                     _lo_n, _hi_n, _st_n = _sl[1], _sl[2], _sl[3]
-                    _has_lo = ir.const_(
-                        ir.IntType(1), _lo_n is not None
-                    )
-                    _has_hi = ir.const_(
-                        ir.IntType(1), _hi_n is not None
-                    )
-                    _lo = (
-                        ir.const_(_i64t, 0)
-                        if _lo_n is None
-                        else self._coerce(
-                            self._convert_node(_lo_n), I64
-                        )[1]
-                    )
-                    _hi = (
-                        ir.const_(_i64t, 0)
-                        if _hi_n is None
-                        else self._coerce(
-                            self._convert_node(_hi_n), I64
-                        )[1]
-                    )
-                    _st = (
-                        ir.const_(_i64t, 1)
-                        if _st_n is None
-                        else self._coerce(
-                            self._convert_node(_st_n), I64
-                        )[1]
-                    )
+                    # None is an open end here too (_slice_bound)
+                    _lo, _has_lo = self._slice_bound(
+                        _lo_n, ir.const_(_i64t, 0), ir.const_(ir.IntType(1), False), None)
+                    _hi, _has_hi = self._slice_bound(
+                        _hi_n, ir.const_(_i64t, 0), ir.const_(ir.IntType(1), False), None)
+                    _st = self._slice_step(_st_n)
                     return (
                         OBJ,
                         self.current_builder.call(
@@ -19610,50 +19777,28 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                         key_node[2],
                         key_node[3],
                     )
-                    if step_node is not None:
-                        is_one = (
-                            isinstance(step_node, list)
-                            and len(step_node) >= 2
-                            and step_node[0] == "const"
-                            and step_node[1] == 1
+                    if not self._step_is_one(step_node):
+                        # stepped str slices: box the string and use
+                        # the PyObject slice helper (it owns both step
+                        # directions and the bounds defaults; a None
+                        # bound is an open end). A None step is the step
+                        # 1 (_step_is_one): the unstepped path below
+                        i64t = ir.IntType(64)
+                        lo, has_lo = self._slice_bound(
+                            lower_node, ir.const_(i64t, 0),
+                            ir.const_(ir.IntType(1), False), None)
+                        hi, has_hi = self._slice_bound(
+                            upper_node, ir.const_(i64t, 0),
+                            ir.const_(ir.IntType(1), False), None)
+                        step = self._slice_step(step_node)
+                        boxed = self._box(obj_tv)
+                        return (
+                            OBJ,
+                            self.current_builder.call(
+                                self.pyobj_str_slice,
+                                [boxed, lo, hi, step, has_lo, has_hi],
+                            ),
                         )
-                        if not is_one:
-                            # stepped str slices: box the string and
-                            # use the PyObject slice helper (it owns
-                            # both step directions and the bounds
-                            # defaults)
-                            i64t = ir.IntType(64)
-                            has_lo = ir.const_(
-                                ir.IntType(1), lower_node is not None
-                            )
-                            has_hi = ir.const_(
-                                ir.IntType(1), upper_node is not None
-                            )
-                            lo = (
-                                ir.const_(i64t, 0)
-                                if lower_node is None
-                                else self._coerce(
-                                    self._convert_node(lower_node), I64
-                                )[1]
-                            )
-                            hi = (
-                                ir.const_(i64t, 0)
-                                if upper_node is None
-                                else self._coerce(
-                                    self._convert_node(upper_node), I64
-                                )[1]
-                            )
-                            step = self._coerce(
-                                self._convert_node(step_node), I64
-                            )[1]
-                            boxed = self._box(obj_tv)
-                            return (
-                                OBJ,
-                                self.current_builder.call(
-                                    self.pyobj_str_slice,
-                                    [boxed, lo, hi, step, has_lo, has_hi],
-                                ),
-                            )
                     struct_ptr = self.current_builder.bitcast(
                         obj_tv[1],
                         ir.PointerType(self.rawstr_struct_type),
@@ -19667,20 +19812,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                             ],
                         )
                     )
-                    lo = (
-                        ir.const_(ir.IntType(64), 0)
-                        if lower_node is None
-                        else self._coerce(
-                            self._convert_node(lower_node), I64
-                        )[1]
-                    )
-                    hi = (
-                        str_len
-                        if upper_node is None
-                        else self._coerce(
-                            self._convert_node(upper_node), I64
-                        )[1]
-                    )
+                    # an open bound is the string's own length here
+                    # (the const 0 below for the lower one)
+                    lo, _ = self._slice_bound(
+                        lower_node, ir.const_(ir.IntType(64), 0), None, None)
+                    hi, _ = self._slice_bound(upper_node, str_len, None, None)
                     _sl = self.current_builder.call(
                         self.rawstr_slice, [obj_tv[1], lo, hi]
                     )
@@ -19756,15 +19892,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 and sl[0] == "slice"
                 and sl[1] is not None
                 and sl[2] is not None
+                and self._step_is_one(sl[3])
             ):
                 return False
-            if sl[3] is not None:
-                if not (
-                    isinstance(sl[3], (list, tuple))
-                    and len(sl[3]) >= 2
-                    and sl[3][:2] == ["const", 1]
-                ):
-                    return False
             if not self._pure_assign_operand(sl[1]):
                 return False
             return self._pure_assign_operand(sl[2])
@@ -19874,6 +20004,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     obj_tv[0], obj_tv[1], node[2],
                     self.rawdict_int_entry, self.rawdict_str_entry,
                     (default_bits,),
+                    "insert",
                 )
                 slot_i64 = self.current_builder.bitcast(
                     slot, ir.PointerType(ir.IntType(64))
@@ -19995,6 +20126,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     obj_tv[0], obj_tv[1], node[2],
                     self.rawdict_set, self.rawdict_str_set,
                     (val_bits,),
+                    "insert",
                 )
                 return (OBJ, null_obj)
             obj = self._box(obj_tv)

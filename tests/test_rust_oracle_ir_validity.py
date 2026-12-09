@@ -443,6 +443,48 @@ ACCEPT_CPYTHON_CASES = [
         y = xs
         print(len(y), y[1])
     """),
+    # wave 7: a None step is the step 1 (py's _step_is_one), in every
+    # shape the oracle already took with the step 1
+    ("wave7_none_step_str_slice", True, """\
+        s = "abcde"
+        print(s[1:4:None], s[1:4:1])
+    """),
+    ("wave7_none_step_key_view", True, """\
+        dna = "abcdef"
+        d: dict[str, int] = {"bcd": 1}
+        print(d[dna[1:4:None]], d[dna[1:4:1]])
+    """),
+    ("wave7_none_step_get_key", True, """\
+        dna = "abcdef"
+        d: dict[str, int] = {"bcd": 1}
+        print(d.get(dna[1:4:None], -1))
+    """),
+    ("wave7_none_step_counting_idiom", True, """\
+        dna = "abcdef"
+        d: dict[str, int] = {"bcd": 1}
+        d[dna[1:4:None]] = d.get(dna[1:4:None], 0) + 1
+        print(d.get("bcd", -1))
+    """),
+    # ... and the key view is the UNSTEPPED slice: a step that is not
+    # the step 1 goes the general way. The view used to ignore it
+    # (`d[dna[1:4:2]]` read the key dna[1:4] and printed 1)
+    ("wave7_key_view_honours_the_step", False, """\
+        dna = "abcdef"
+        d: dict[str, int] = {"bcd": 1, "bd": 7}
+        print(d[dna[1:4:2]], d[dna[1:4]])
+    """),
+    ("wave7_key_view_dynamic_step", False, """\
+        dna = "abcdef"
+        d: dict[str, int] = {"bcd": 1, "bd": 7}
+        n = 2
+        print(d[dna[1:4:n]])
+    """),
+    ("wave7_key_view_dynamic_none_step", False, """\
+        dna = "abcdef"
+        d: dict[str, int] = {"bcd": 1}
+        n = None
+        print(d[dna[1:4:n]])
+    """),
 ]
 
 
@@ -542,6 +584,29 @@ ACCEPT_INTERP_CASES = [
                 case _:
                     return 0
         print(f(P("abcd")))
+    """),
+    # wave 7: a slice of a str field with a step is the stepped slice
+    # (the step used to be ignored: len(self.src[1:4:2]) answered 3);
+    # a None step is the step 1. (No byte parity here: the reference
+    # boxes `t`, the oracle keeps it a str slot - a divergence this
+    # shape has with or without the step.)
+    ("wave7_stepped_field_slice", False, """\
+        class P:
+            src: str
+            def part(self) -> str:
+                return self.src[1:4:2]
+        p = P("abcdef")
+        t = p.part()
+        print(len(t))
+    """),
+    ("wave7_none_step_field_slice", False, """\
+        class P:
+            src: str
+            def part(self) -> str:
+                return self.src[1:4:None]
+        p = P("abcdef")
+        t = p.part()
+        print(len(t))
     """),
 ]
 
@@ -886,6 +951,58 @@ REFUSE_CASES = [
         d: dict[str, int] = {"a": 1}
         d[None] = 2
         print(len(d))
+    """),
+    # wave 7: a statically known list, dict or set is no needle for a
+    # typed dict's membership test - py's _refuse_unhashable_item. The
+    # rawdict probes answered a constant False (and `not in` a True)
+    ("wave7_list_literal_needle", "unhashable type: 'list'", """\
+        d: dict[str, int] = {"a": 1}
+        print([1] in d)
+    """),
+    ("wave7_dict_literal_needle", "unhashable type: 'dict'", """\
+        d: dict[int, int] = {1: 1}
+        print({} in d)
+    """),
+    ("wave7_list_comprehension_needle", "unhashable type: 'list'", """\
+        d: dict[str, int] = {"a": 1}
+        print([x for x in [1]] in d)
+    """),
+    ("wave7_typed_list_needle", "unhashable type: 'list'", """\
+        d: dict[str, int] = {"a": 1}
+        xs: list[int] = [1]
+        print(xs in d)
+    """),
+    ("wave7_typed_dict_needle", "unhashable type: 'dict'", """\
+        d: dict[int, int] = {1: 1}
+        e: dict[int, int] = {1: 1}
+        print(e in d)
+    """),
+    ("wave7_not_in_literal_needle", "unhashable type: 'list'", """\
+        d: dict[str, int] = {"a": 1}
+        print([1] not in d)
+    """),
+    # ... and no key of a typed dict's operation either (py's
+    # _refuse_unhashable_item at _rawdict_key_call_tv and the 1-arg get
+    # arm): the tag check said "expected str key" at run time
+    ("wave7_typed_pop_list_key", "unhashable type: 'list'", """\
+        d: dict[str, int] = {"a": 1}
+        print(d.pop([1]))
+    """),
+    ("wave7_typed_get_list_key", "unhashable type: 'list'", """\
+        d: dict[str, int] = {"a": 1}
+        print(d.get([1]))
+    """),
+    ("wave7_typed_sub_list_key", "unhashable type: 'list'", """\
+        d: dict[str, int] = {"a": 1}
+        print(d[[1]])
+    """),
+    ("wave7_typed_store_list_key", "unhashable type: 'list'", """\
+        d: dict[str, int] = {"a": 1}
+        d[[1]] = 2
+    """),
+    ("wave7_typed_count_list_key", "unhashable type: 'list'", """\
+        d: dict[str, int] = {"a": 1}
+        d[[1]] = d.get([1], 0) + 1
     """),
 ]
 

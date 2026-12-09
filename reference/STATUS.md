@@ -4,11 +4,11 @@
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
 > **换客户端第一站 = §四 顶部（2026-12-10，夜间第 6 轮已收口、第 7 轮进行中）**：
-> 已全部推 `nightly main`（33 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
-> `ll` 36/36×2、前缀快照 `const_prefix.ll` 540,946 B / `tagged_prefix.ll` 8,881 B、探针电池
+> 已全部推 `nightly main`（36 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> `ll` 36/36×2、前缀快照 `const_prefix.ll` 551,968 B / `tagged_prefix.ll` 8,881 B、探针电池
 > 445×6=2,670 格零发现，35 `parity` / 7 `panicmsg` 基线。GitHub CI：`d39b995`、`9832a35`、
 > `5b633ce` 绿（最后一个在单 runner 上跑了 64 分钟）；其间与 `05fd45d` 的红见下面"CI 更正"；
-> `b7467d3` 起 fast 层分两片并行，更新的结论以
+> `b7467d3` 起 fast 层分两片并行（`a5cd43c` 的 shard 2 24 分钟绿；分片后的全部结论以
 > `gh run list -R askender/silu-nightly --limit 3` 为准）：
 > - 第 1–4 波（18 笔，`4af99fe..7aab417`）已全部推 `nightly main` 且 CI 绿。
 > - 第 5 波已落地（6 笔，`483100a..e788398`）：①`wave5-typed-slots`（`483100a`）；
@@ -29,8 +29,8 @@
 >
 > **第 7 轮进行中（主会话先用真 CPython 六平面复核，探针在 `/tmp/wave7_repro/`、`/tmp/wave7_inst/`，
 > 六平面跑法 `/tmp/wave7_repro/planes.py <仓库根> <scratch> [--only=...] 探针名...`）**：
-> ①**typed ↔ dynamic 容器交接静默破坏引用语义——调用边界已落地**（`wave7-alias-call`，§四
->   首条；`docs/semantics.md §3` 承诺"`b = a` 共享同一对象，函数参数传入的也是引用"）。24 个
+> ①**typed ↔ dynamic 容器交接静默破坏引用语义——调用边界已落地**（`wave7-alias-call`，§四；
+>   `docs/semantics.md §3` 承诺"`b = a` 共享同一对象，函数参数传入的也是引用"）。24 个
 >   形状在 pybuild/siluc1 全部静默答错（Rust 神谕对"动态列表 → typed 形参"同错，其余响亮 bail），
 >   解释器、ir2c（24/24）、wasm（23/24）都对：动态列表传 `list[int]` 形参后被调方原地改——
 >   `ys = [1, 2]; g(ys)` 仍打印 `[1, 2]`（应 `[7, 2]`）；typed 列表/dict 传未注解形参——原地元素写
@@ -43,8 +43,9 @@
 >   影响 `a`；`_add_kind_candidate` 只允许未注解名字推断成 `I64/F64/I1/RAWSTR/RAWLIST_S/JSON`，
 >   `list[int]`/dict 一律装箱）；动态 `xs += [9]` 在每个 Silu 平面（含参考解释器）都是重绑定；
 >   ir2c 的"动态列表 → typed 形参 + append"仍答 `[]`（ir2c 吃前端 IR，独立于转换器的别名分析）。
->   **神谕的"动态形参/局部量与模块级 typed 容器同名"已由整函数拒绝堵住**（原先下标读/写、`get`
->   都答成模块对象；见 §四 alias-call 条），根治（每个容器派发先问函数自己的动态槽）待做。
+>   **神谕的"动态形参/局部量与模块级 typed 容器同名"已由神谕的整函数拒绝堵住**（`ee95000`：只拒
+>   把该名字当容器用的函数；原先下标读/写、`get` 都答成模块对象；见 §四 alias-call 条），根治
+>   （每个容器派发先问函数自己的动态槽）待做，根治后撤掉拒绝。
 > ②**装箱算术失真——已落地**（`85551f1`，§四）：装箱 pow 按 tag 分派、整数对走
 >   `int_pow_checked`（与 typed 路径共用 `_emit_int_pow_loop`）；两个 bool 盒的 `& | ^` 答 bool；
 >   动态一元负号溢出检查。
@@ -55,11 +56,13 @@
 >   `xl.pop() < 1` 比地址；解箱进类槽只查 tag 不查类（真 ASan 堆越界读）。现在实例字按 SSA 名
 >   登记种类、二元/移位/位/幂/增强/负号按节点拒绝、值进入 `list[C]` 与类槽处检查种类与类、
 >   类记录跟随每种绑定形式；Rust 神谕对实例操作数形状一律 bail。
-> ④**实参种类**：`[1] in d` 静默答 False（应 `TypeError: unhashable type`）；
->   `xs.pop(None)` 静默弹末元素、`xs.insert(None, 9)` 崩、`d.pop(None)` 打印空；`dict(1)` 答 `{}`；
->   `xs[None:2]` 报 TypeError（应开区间端点）；动态名字上的函数值相等判假（`f = mk; g = f; f == g`
->   答 False）。**子代理 `wave7-args` 已交付**（386 项新测试，工作树待落地）；None 步长按
->   CPython 即步长 1（简报原先的前提有误）。
+> ④**实参边界的五个静默错答案——已落地**（`wave7-args`，§四首条）：`[1] in d` 答 False（应
+>   `TypeError: unhashable type`）；`xs.pop(None)` 弹末元素、`xs.insert(None, 9)` 崩、`d.pop(None)`
+>   打印空；`dict(1)` 答 `{}`；`xs[None:2]` 报 TypeError（应开区间端点）、`xs[1.0:2]` 静默当
+>   `xs[1:2]`；动态名字上的函数值相等判假（`f = mk; g = f; f == g` 答 False）。None 步长按
+>   CPython 即步长 1（简报原先的前提有误）。**余项**见 §四首条的"仍开着"（动态 dict 存 None 键
+>   但打印 `{}`；直接名字上的函数值相等编译期拒绝；`pop`/`dict` 的元数文案；`d |= None` 死于信号；
+>   神谕 `k: object = {}` 留裸 dict）。
 > **CI 更正（2026-12-09）**：`483100a`/`b35534c`/`e788398`/`85551f1` 的 "cancelled" 不是被更新的
 >   推送取代，而是 fast 作业撞 45 分钟上限——第 3–7 波给 fast 层加了约 2,300 个双平面测试
 >   （2,369 → 6,119），`05fd45d` 把上限调到 75 分钟；`05fd45d` 随后在 Linux 上红在一条主机相关
@@ -1837,6 +1840,54 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **实参边界的五个静默错答案（2026-12-10，夜间第 7 轮 `wave7-args`；36 语料 `.ll` 用户代码
+  逐字节不变；前缀 540,946 → 551,968 B）**：
+  ①**不可哈希的针**：`print([1, 2] in {"a": 1})` 答 False（`not in` 答 True）——动态 dict 探针哈希的
+  是盒的 payload 字（列表的长度），typed dict 的探针对任何非 str 针答常量 False。`pyobj_hash_key`
+  （`dict_find_probe`、`pyobj_contains` 的 set 分支、`pyobj_set_discard` 的首条指令）对 list/dict/set
+  盒答 CPython 的 `TypeError: unhashable type: 'list'`（tuple 递归查元素）；typed dict 对动态针在
+  `mbr_nn` 块同样检查，静态已知的针（字面量、推导式、typed list/dict 名）编译期拒绝——与其它
+  typed-dict 操作的键同规矩；str 常量针不多发指令（语料钉住的站点字节不变）。
+  ②**None 下标**：`xs.pop(None)` 弹末元素（None 盒是统一 ABI 给缺省实参补的空指针）、
+  `xs.insert(None, 9)` 读空盒崩。pop 派发知道调用给了几个实参；`pyobj_int_arg`（`list_insert`
+  接收者门之后、pop 下标路径的首条指令）对非 int/bool 答 `'<type>' object cannot be interpreted
+  as an integer`。`dict.pop(None)` 答 `KeyError: None`（动态 dict 与经动态键的 typed dict）；typed
+  dict 的 `get`/两参 `pop` 对 None 键答默认值；str 键 typed dict 的 None 字面量键仍是既有的编译期
+  拒绝。动态列表的 pop 的 IndexError 文案同 CPython（`[1].pop(5)` 原说 "pop from empty list"）。
+  ③**`dict(x)`**：`dict_update` 跳过空来源、把任何盒当 dict 读 → `{}`；现在校验来源（dict 或成对
+  可迭代），答 CPython 的 `'<type>' object is not iterable` /
+  `cannot convert dictionary update sequence element #N to a sequence` /
+  `dictionary update sequence element #N has length L; 2 is required`；`dict(None)` 编译期拒绝。
+  `d.update(x)` 走同一条路，update 派发也知道实参个数（`update(None)` 原是静默空操作），set 接收者
+  先校验来源再迭代。
+  ④切片 None 边界与 None 步长：`_slice_bound` → `_index_argument` →
+  `pyobj_index_arg(box, none_value)`，带 `i1 given` 标志；**None 步长即步长 1**
+  （CPython 对 `xs[::None]` 答 `[1, 2, 3]`）：`_step_is_one` 一处判定
+  "省略 / None 字面量 / 整数字面量 1"，用于 `_slice_step`、typed str 快路、
+  dict 键视图、成员视图、计数惯用法五个站点；动态步长经同一条规则读取，None
+  值为 1（原来 `xs[::None]`、`xs[::n]` 都是 `TypeError: expected an int
+  value`）。float/str 的边界与步长由 `_refuse_non_index_kind` 编译期拒绝
+  （`xs[1.0:2]` 曾答 `xs[1:2]`；三个视图站点的旧门把字面量 `1.0` 读成 1，
+  `d[s[0:2:1.0]]` 曾静默取到值——**判"是否为 1"必须限定 int，Python 里
+  `1.0 == 1`**）。
+  ⑤**动态名字上的函数值相等**：`f = mk; g = f; f == g` 答 False——`pyobj_deep_eq` 对两个 tag-7
+  盒落到 false；`pyobj_fn_eq` 按两个盒子指向的函数（及绑定接收者）是否同一作答。
+  **Rust 神谕镜像**：步长（`slice_step_is_one` 同一判定）；dict 键视图与 str 字段切片此前忽略步长
+  （`d[dna[1:4:2]]` 按 `dna[1:4]` 取键答 1、`self.src[1:4:2]` 答 `self.src[1:4]`），已修；
+  `tests/test_rust_oracle_ir_validity.py` +9 个被接受形状。
+  **门禁**：`tests/test_wave7_args.py`（454 项 / 281 程序，两个 typed 平面、CPython 现场期望值、
+  真 ASan、结构断言）；`tests/test_runtime_reachability.py` 去掉 `pyobj_fn_self` 的白名单项。
+  **仍开着（探针时发现，没有断言它们对）**：动态 dict 存得进 None 键（`d[None] = 2`：`None in d`
+  真、`len(d)` 为 1）却把自己打印成 `{}`，`d.update([[None, 2]])` 静默丢这一对；typed dict 存
+  None 键（`d[n] = 5`、`setdefault(n, 5)`、计数惯用法）是响亮拒绝 `TypeError: expected str key`
+  （CPython 存得进）；直接名字上的两个函数值相等编译期拒绝（`cannot coerce func:a to i64`）；
+  `pop`/`dict` 的元数文案与 CPython 不同；`d |= None` 死于信号（None 操作数策略是用户保留项）；
+  神谕 `k: object = {}` 留裸 dict（`{} in d` 答 False）；其它 None 实参文案不同（`del xs[None]`、
+  `chr(None)`、`int("5", None)` 说 `expected an int value`；`xs.index(2, None)` 被拒
+  `must be str, not int`）。
+  **教训**：⑩简报里的"CPython 语义"前提也要先跑一遍真 CPython（我把"`xs[::None]` 是 TypeError"
+  写进了简报，实际是步长 1）；⑪第一版 `_step_is_one` 用 `step_node[1] == 1` 判，把 `xs[::1.0]`
+  又静默放过去——自己的测试文件当场抓到（`slice_float_step`）。
 - [x] **typed ↔ 动态容器跨调用交接（2026-12-09，夜间第 7 轮 `wave7-alias-call`；36 语料 `.ll`
   用户代码逐字节不变）**：`def g(xs): xs.append(1)` 以 `g(a)`（`a: list[int] = []`）调用时，
   被调方改的是副本、调用方打印 `[]`（三个编译平面同错的家族：元素写全部丢失、只有 append

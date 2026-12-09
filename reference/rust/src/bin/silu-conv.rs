@@ -1307,6 +1307,9 @@ fn conv_aug_assign(b: &mut FnB, st: &Val,
             b.line(format!("  %\"{}\" = load i8*, i8** {}", l, dct_slot(&n)));
             let kv = dict_key_convert(b, &st.get(1).get(2), key_str,
                 false, slot_ref, slot_ref, &fs);
+            // a None key is CPython's KeyError (d[n] += 1 with n = None
+            // trapped on the null box)
+            none_key_guard(b, &kv, "KeyError: None");
             let karg1 = dict_key_view(b, &kv, key_str);
             let g = b.nx();
             if key_str {
@@ -4251,10 +4254,18 @@ fn conv_subscript_assign(b: &mut FnB, st: &Val) {
             let dl = b.nx();
             b.line(format!("  %\"{}\" = load i8*, i8** {}", dl, dct_slot(&obj)));
             let fs = F_SLOTS.with(|f| f.borrow().clone());
-            let kr = if let Some((bname, sl)) = as_slice_sub(&st.get(2)) {
+            // the view is the unstepped slice (slice_step_is_one), as
+            // the subscript read's
+            let slice_sub = as_slice_sub(&st.get(2))
+                .filter(|(_, sl)| slice_step_is_one(sl));
+            let kr = if let Some((bname, sl)) = slice_sub {
                 emit_slice_view(b, &bname, &sl)
             } else {
+                // a statically known list, dict or set is no key (py's
+                // _refuse_unhashable_item)
+                refuse_unhashable_needle(&st.get(2));
                 let kv = eval_mod(b, &st.get(2), &fs);
+                none_key_guard(b, &kv, "TypeError: expected str key");
                 to_raw(b, kv)
             };
             let gargs = val.get(1).get(2).items();
@@ -4289,6 +4300,9 @@ fn conv_subscript_assign(b: &mut FnB, st: &Val) {
             if st.get(2).head() == "const" && matches!(st.get(2).get(1), Val::Null) {
                 bail("None cannot be used as str");
             }
+            // ... and neither is a statically known list, dict or set
+            // (py's _refuse_unhashable_item)
+            refuse_unhashable_needle(&st.get(2));
             let l = b.nx();
             b.line(format!("  %\"{}\" = load i8*, i8** {}", l, dct_slot(&obj)));
             let vbits = dict_store_value_bits(b, &st.get(3), vv, &dct_val_ty(&obj));
@@ -4298,7 +4312,10 @@ fn conv_subscript_assign(b: &mut FnB, st: &Val) {
                     Typed::Str(r) | Typed::Inst(r) => r,
                     Typed::PStr(_) | Typed::Pyo(_) => {
                         // pystr-domain key: the Python twin validates the
-                        // tag and borrows the view (dict store evidence)
+                        // tag and borrows the view (dict store evidence).
+                        // A None key cannot be stored: the refusal a key
+                        // of the wrong kind gets
+                        none_key_guard(b, &kv, "TypeError: expected str key");
                         let py = to_pyobj(b, kv);
                         emit_pyobj_key_view(b, &py)
                     }
@@ -4365,17 +4382,21 @@ fn conv_subscript_assign(b: &mut FnB, st: &Val) {
             dl, py_slot(&obj)));
         let kv = eval_mod(b, &key_node, &fs);
         if seq_recv { check_seq_key_typed(&kv, "sequence"); }
+        // a typed str rides as a rawstr; every other key - and the
+        // value - is boxed by its expression (to_pyobj_expr: an empty
+        // dict literal, a typed list or dict, an instance)
         let ps = match kv {
-            Typed::Str(r) | Typed::Inst(r) => {
+            Typed::Str(r) | Typed::Inst(r)
+                if !is_empty_dict_literal(&key_node) => {
                 let ps = b.nx();
                 b.line(format!(
                     "  %\"{}\" = call {{i32, i8*}}* @\"rawstr_to_pystr\"(i8* {})",
                     ps, r));
                 format!("%\"{}\"", ps)
             }
-            other => to_pyobj(b, other),
+            other => to_pyobj_expr(b, &key_node, other),
         };
-        let pv = to_pyobj(b, vv);
+        let pv = to_pyobj_expr(b, &st.get(3), vv);
         b.silent();
         b.line(format!(
             "  call void @\"pyobj_subscript_set\"({{i32, i8*}}* %\"{}\", {{i32, i8*}}* {}, {{i32, i8*}}* {})",
@@ -4475,7 +4496,9 @@ fn emit_membership(b: &mut FnB, e: &Val, iv: Typed, dv: Typed) -> String {
         // the item boxed as a string of its block (`c in [c]`: SIGSEGV)
         refuse_instance_operand(&e.get(1), "membership item");
         let d = to_pyobj(b, dv);
-        let item_box = to_pyobj(b, iv);
+        // boxed by its expression: an empty dict literal `{}` is a dict
+        // box, not the rawstr to_pyobj made of it (answered False)
+        let item_box = to_pyobj_expr(b, &item, iv);
         let c = b.nx();
         b.line(format!(
             "  %\"{}\" = call i1 @\"pyobj_contains\"({{i32, i8*}}* {}, {{i32, i8*}}* {})",
@@ -4494,13 +4517,13 @@ fn emit_membership(b: &mut FnB, e: &Val, iv: Typed, dv: Typed) -> String {
             };
             let elem = lst_elem_ty(&cn);
             if elem == "str" {
-                return emit_str_membership(b, &item, iv, &d, "rawlist_str_contains", false);
+                return emit_str_membership(b, &item, iv, &d, "rawlist_str_contains", false, false);
             }
             if elem == "float" {
                 return emit_float_membership(b, iv, &d);
             }
             if elem == "int" {
-                return emit_int_membership(b, iv, &d, "rawlist_contains_bits");
+                return emit_int_membership(b, iv, &d, "rawlist_contains_bits", false);
             }
             // any other element kind (Json): the bit pattern of the
             // coerced item, the shape this arm always had
@@ -4534,7 +4557,11 @@ fn emit_membership(b: &mut FnB, e: &Val, iv: Typed, dv: Typed) -> String {
                 Typed::Inst(r) | Typed::Str(r) => r.clone(),
                 _ => bail("dict membership container"),
             };
-            return emit_int_membership(b, iv, &d, "rawdict_has");
+            // a typed dict's needle must be hashable (py's
+            // _refuse_unhashable_item / pyobj_hash_key)
+            refuse_unhashable_needle(&item);
+            let hashable = !is_str_const_node(&item);
+            return emit_int_membership(b, iv, &d, "rawdict_has", hashable);
         }
     }
     if !is_str_dict_expr(&cont) {
@@ -4546,7 +4573,47 @@ fn emit_membership(b: &mut FnB, e: &Val, iv: Typed, dv: Typed) -> String {
         _ => bail(&format!("membership container in {}: {:?}",
             CUR_FN.with(|f| f.borrow().clone()), e)),
     };
-    emit_str_membership(b, &item, iv, &d, "rawdict_str_has", true)
+    // a typed dict's needle must be hashable (py's
+    // _refuse_unhashable_item / pyobj_hash_key)
+    refuse_unhashable_needle(&item);
+    let hashable = !is_str_const_node(&item);
+    emit_str_membership(b, &item, iv, &d, "rawdict_str_has", true, hashable)
+}
+
+// py's _is_str_const_node: the IR node is a string constant, a str box
+// by construction wherever it is boxed
+fn is_str_const_node(node: &Val) -> bool {
+    node.head() == "const" && matches!(node.get(1), Val::Str(_))
+}
+
+// py's _refuse_unhashable_item: a statically known list, dict or set is
+// no needle for a typed dict's membership test - CPython raises
+// TypeError before it looks anything up; the rawdict probes answered a
+// constant False here (and `not in` a constant True). A tuple literal
+// is hashable (its elements are checked at run time). The run-time half
+// of the rule is pyobj_hash_key, the first instruction of the mbr_nn
+// block
+fn refuse_unhashable_needle(item: &Val) {
+    let name = match item.head() {
+        "list" | "list_comp" => "list",
+        "dict" | "dict_comp" => "dict",
+        "set" | "set_comp" => "set",
+        "name" => {
+            let n = item.get(1).str_of();
+            let is_list =
+                LST_SLOTS.with(|t| t.borrow().iter().any(|f| f == &n))
+                || FN_L.with(|t| t.borrow().iter().any(|(k, _)| k == &n));
+            if is_list {
+                "list"
+            } else if DCT_SLOTS.with(|t| t.borrow().iter().any(|f| f == &n)) {
+                "dict"
+            } else {
+                return;
+            }
+        }
+        _ => return,
+    };
+    bail(&format!("unhashable type: '{}'", name));
 }
 
 // the container is a str-keyed raw dict by its declaration: a dict
@@ -4643,9 +4710,11 @@ fn emit_int_probe(b: &mut FnB, d: &str, probe: &str, k: &str) -> String {
 // box's bytes) or a list[str] (an unboxed copy, freed after the
 // probe). A raw str is borrowed; a dynamic item answers False unless
 // it is a str box (Null included); an int, a float or a bool is False
-// (CPython's `1 in ["a"]`); another typed value is not a key
+// (CPython's `1 in ["a"]`); another typed value is not a key.
+// hashable: the container is a typed dict, whose dynamic needle must be
+// hashable (pyobj_hash_key, py's _contains_obj_str)
 fn emit_str_membership(b: &mut FnB, item: &Val, iv: Typed, d: &str,
-                       probe: &str, as_view: bool) -> String {
+                       probe: &str, as_view: bool, hashable: bool) -> String {
     let py = match &iv {
         Typed::Pyo(r) | Typed::PStr(r) => r.clone(),
         // the None literal rides as "null": a dynamic value (py's OBJ
@@ -4681,6 +4750,14 @@ fn emit_str_membership(b: &mut FnB, item: &Val, iv: Typed, d: &str,
     b.line(format!(
         "  br i1 %\"{}\", label %\"{}\", label %\"{}\"", nn, nn_lbl, merge_lbl));
     b.pos(nn_b);
+    if hashable {
+        // a list, a dict or a set box is CPython's TypeError (the None
+        // literal never reaches this block: its null test went to the
+        // merge above)
+        b.silent();
+        b.line(format!(
+            "  call void @\"pyobj_hash_key\"({{i32, i8*}}* {})", py));
+    }
     let gp = b.nx();
     b.line(format!(
         "  %\"{}\" = getelementptr {{i32, i8*}}, {{i32, i8*}}* {}, i32 0, i32 0",
@@ -4786,8 +4863,10 @@ fn emit_float_exact(b: &mut FnB, value: &str, d: &str, probe: &str,
 // dict, by its tag: int and bool (0, 3) probe as i64, float (1) probes
 // when it is an exact int, anything else - a null (None) included -
 // is False. The unboxings only run behind their own tag check (they
-// answer a TypeError).
-fn emit_obj_int_membership(b: &mut FnB, obj: &str, d: &str, probe: &str) -> String {
+// answer a TypeError). hashable: the container is a typed dict (py's
+// _contains_obj_int).
+fn emit_obj_int_membership(b: &mut FnB, obj: &str, d: &str, probe: &str,
+                            hashable: bool) -> String {
     let pred = b.blocks[b.cur].0.clone();
     let nn_lbl = b.uniq_label("mbr_nn");
     let nn_b = b.add_block(&nn_lbl);
@@ -4810,6 +4889,12 @@ fn emit_obj_int_membership(b: &mut FnB, obj: &str, d: &str, probe: &str) -> Stri
     b.line(format!(
         "  br i1 %\"{}\", label %\"{}\", label %\"{}\"", nn, nn_lbl, merge_lbl));
     b.pos(nn_b);
+    if hashable {
+        // a list, a dict or a set box is CPython's TypeError
+        b.silent();
+        b.line(format!(
+            "  call void @\"pyobj_hash_key\"({{i32, i8*}}* {})", obj));
+    }
     let gp = b.nx();
     b.line(format!(
         "  %\"{}\" = getelementptr {{i32, i8*}}, {{i32, i8*}}* {}, i32 0, i32 0",
@@ -4860,7 +4945,8 @@ fn emit_obj_int_membership(b: &mut FnB, obj: &str, d: &str, probe: &str) -> Stri
 // An int or a bool probes as i64, a float when it is an exact int, a
 // dynamic item by its tag, anything else typed is False (CPython's
 // `"a" in [1, 2]`; a coercion error before)
-fn emit_int_membership(b: &mut FnB, iv: Typed, d: &str, probe: &str) -> String {
+fn emit_int_membership(b: &mut FnB, iv: Typed, d: &str, probe: &str,
+                        hashable: bool) -> String {
     match &iv {
         Typed::I64(r) => emit_int_probe(b, d, probe, r),
         Typed::Bool(r) => {
@@ -4878,10 +4964,10 @@ fn emit_int_membership(b: &mut FnB, iv: Typed, d: &str, probe: &str) -> String {
             let merge_b = b.add_block(&merge_lbl);
             emit_float_exact(b, r, d, probe, trunc_b, probe_b, merge_b, &[])
         }
-        Typed::Pyo(r) | Typed::PStr(r) => emit_obj_int_membership(b, r, d, probe),
+        Typed::Pyo(r) | Typed::PStr(r) => emit_obj_int_membership(b, r, d, probe, hashable),
         // the None literal rides as "null": a dynamic value (py's OBJ
         // null constant), whose probe answers False
-        Typed::Inst(r) if r == "null" => emit_obj_int_membership(b, r, d, probe),
+        Typed::Inst(r) if r == "null" => emit_obj_int_membership(b, r, d, probe, hashable),
         _ => "0".to_string(),
     }
 }
@@ -4990,9 +5076,8 @@ fn pure_assign_operand(v: &Val) -> bool {
                 || sl.get(1).head() == "" || sl.get(2).head() == "" {
                 return false;
             }
-            let step = sl.get(3);
-            if step.head() != ""
-                && !(step.head() == "const" && matches!(step.get(1), Val::Int(1))) {
+            // the step must be the step 1 (py's _step_is_one)
+            if !slice_step_is_one(&sl) {
                 return false;
             }
             pure_assign_operand(&sl.get(1)) && pure_assign_operand(&sl.get(2))
@@ -8924,6 +9009,31 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                 b.line(format!("  %\"{}\" = load i8*, i8** %\"{}\"", sp, bc));
                 let idxe = &e.get(2);
                 if idxe.head() == "slice" {
+                    if !slice_step_is_one(idxe) {
+                        // a stepped field slice (self.src[1:4:2]): the
+                        // field is boxed and sliced through
+                        // pyobj_str_slice, as the reference's stepped
+                        // path does. The step used to be ignored:
+                        // self.src[1:4:2] answered self.src[1:4]
+                        let sitems = idxe.items();
+                        let ps = b.nx();
+                        b.line(format!(
+                            "  %\"{}\" = call {{i32, i8*}}* @\"rawstr_to_pystr\"(i8* %\"{}\")",
+                            ps, sp));
+                        let sv = eval_expr(b, &idxe.get(1), slot_i, slot_f, fslots);
+                        let Typed::I64(sr) = sv else { bail("field slice start") };
+                        let ev = eval_expr(b, &idxe.get(2), slot_i, slot_f, fslots);
+                        let Typed::I64(er) = ev else { bail("field slice end") };
+                        let tr = slice_step_value(b, &sitems[3], slot_i, slot_f, fslots);
+                        let pv = b.nx();
+                        b.line(format!(
+                            "  %\"{}\" = call {{i32, i8*}}* @\"pyobj_str_slice\"({{i32, i8*}}* %\"{}\", i64 {}, i64 {}, i64 {}, i1 true, i1 true)",
+                            pv, ps, sr, er, tr));
+                        // the box, as the reference's typed-str stepped
+                        // path answers it (an OBJ value: a `-> str`
+                        // return converts it with pystr_to_rawstr)
+                        return Typed::Pyo(format!("%\"{}\"", pv));
+                    }
                     // dead len read (str header field3), then start/end
                     let sc2 = b.nx();
                     b.line(format!(
@@ -9028,12 +9138,24 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                     // a bare slice key (`d[0:2]`) has no str base at all.
                     // The dict's own name used to stand in for it: the
                     // dict pointer was read as a string header (a SEGV
-                    // at run time; CPython raises TypeError)
-                    let kr = if let Some((bname, sl)) = as_slice_sub(&e.get(2)) {
+                    // at run time; CPython raises TypeError). The view is
+                    // the UNSTEPPED slice: a step that is not the step 1
+                    // is a key the general path converts (the step used
+                    // to be ignored: d[dna[1:4:2]] read the key dna[1:4]
+                    // and answered a value where CPython raises KeyError)
+                    let slice_sub = as_slice_sub(&e.get(2))
+                        .filter(|(_, sl)| slice_step_is_one(sl));
+                    let kr = if let Some((bname, sl)) = slice_sub {
                         if bname.is_empty() { bail("slice key on a dict"); }
                         emit_slice_view(b, &bname, &sl)
                     } else {
+                        // a statically known list, dict or set is no key
+                        // (py's _refuse_unhashable_item)
+                        refuse_unhashable_needle(&e.get(2));
                         let kv = eval_expr(b, &e.get(2), slot_i, slot_f, fslots);
+                        // a None key is CPython's KeyError (the null box
+                        // was read as a string header)
+                        none_key_guard(b, &kv, "KeyError: None");
                         to_raw(b, kv)
                     };
                     let c = b.nx();
@@ -9083,13 +9205,10 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                 // stepped slice (s[1:5:2]): rawstr_slice is step-1
                 // only - the reference boxes through pyobj_str_slice
                 // (utf8_probe z: to_pystr, str_slice(step), to_rawstr,
-                // NO dead len read on this path)
+                // NO dead len read on this path). A None step is the
+                // step 1 (slice_step_is_one): the unstepped path
                 let sitems = e.get(2).items();
-                let step_is_one = sitems.len() <= 3
-                    || matches!(sitems[3], Val::Null)
-                    || (sitems[3].head() == "const"
-                        && matches!(sitems[3].get(1), Val::Int(1)));
-                if !step_is_one {
+                if !slice_step_is_one(&e.get(2)) {
                     let l = b.nx();
                     let slot0s = if is_local_s(&n) {
                         format!("%\"{}\"", n)
@@ -9106,8 +9225,7 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                     let Typed::I64(sr) = sv else { bail("slice start") };
                     let ev = eval_expr(b, &e.get(2).get(2), slot_i, slot_f, fslots);
                     let Typed::I64(er) = ev else { bail("slice end") };
-                    let tv = eval_expr(b, &sitems[3], slot_i, slot_f, fslots);
-                    let Typed::I64(tr) = tv else { bail("slice step") };
+                    let tr = slice_step_value(b, &sitems[3], slot_i, slot_f, fslots);
                     let pv = b.nx();
                     b.line(format!(
                         "  %\"{}\" = call {{i32, i8*}}* @\"pyobj_str_slice\"({{i32, i8*}}* %\"{}\", i64 {}, i64 {}, i64 {}, i1 true, i1 true)",
@@ -10002,17 +10120,36 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                         } else {
                             String::new()
                         };
-                        let karg = dict_key_view(b, &kv, key_str);
-                        let c = b.nx();
-                        if key_str {
-                            b.line(format!(
-                                "  %\"{}\" = call i64 @\"{}\"(i8* %\"{}\", i8* {}{})",
-                                c, kn, l, karg, tail));
+                        // a None key (py's _none_key_answer): pop(k)
+                        // needs its key - KeyError: None; pop(k, def)
+                        // answers the default; setdefault would store it
+                        // - the refusal a key of the wrong kind gets
+                        let the_call = |b: &mut FnB| -> String {
+                            let karg = dict_key_view(b, &kv, key_str);
+                            let c = b.nx();
+                            if key_str {
+                                b.line(format!(
+                                    "  %\"{}\" = call i64 @\"{}\"(i8* %\"{}\", i8* {}{})",
+                                    c, kn, l, karg, tail));
+                            } else {
+                                b.line(format!(
+                                    "  %\"{}\" = call i64 @\"{}\"(i8* %\"{}\", i64 {}{})",
+                                    c, kn, l, karg, tail));
+                            }
+                            c
+                        };
+                        let c = if args.len() == 2 && mname != "setdefault" {
+                            none_key_default(b, &kv,
+                                tail.trim_start_matches(", i64 "), &the_call)
                         } else {
-                            b.line(format!(
-                                "  %\"{}\" = call i64 @\"{}\"(i8* %\"{}\", i64 {}{})",
-                                c, kn, l, karg, tail));
-                        }
+                            none_key_guard(b, &kv, if mname == "setdefault" {
+                                "TypeError: expected str key"
+                            } else {
+                                "KeyError: None"
+                            });
+                            the_call(b)
+                        };
+                        let c = c.as_str();
                         return match val_ty.as_str() {
                             "str" => {
                                 // the popped bits are the rawstr pointer:
@@ -11227,6 +11364,18 @@ fn to_pyobj_expr(b: &mut FnB, e: &Val, v: Typed) -> String {
     if let Typed::Pyo(r) | Typed::PStr(r) = v {
         return r;
     }
+    // an empty dict literal is an empty dict box (py: create_dict).
+    // eval_expr answers it as a raw dict (Typed::Inst), which to_pyobj
+    // boxes as a rawstr: `d[{}] = 2` printed {'': 2}, `[{}]` printed
+    // [''], `f({})` printed an empty line, `{} in d` answered False
+    if is_empty_dict_literal(e) {
+        if let Typed::Inst(_) = v {
+            let c = b.nx();
+            b.line(format!(
+                "  %\"{}\" = call {{i32, i8*}}* @\"create_dict\"()", c));
+            return format!("%\"{}\"", c);
+        }
+    }
     if raw_str_list_expr(e) {
         let r = match v {
             Typed::Inst(r) | Typed::Str(r) => r,
@@ -11288,6 +11437,11 @@ fn to_pyobj_expr(b: &mut FnB, e: &Val, v: Typed) -> String {
             CUR_FN.with(|f| f.borrow().clone())));
     }
     to_pyobj(b, v)
+}
+
+// the IR node of an empty dict literal (`{}`)
+fn is_empty_dict_literal(e: &Val) -> bool {
+    e.head() == "dict" && e.get(1).items().is_empty()
 }
 
 fn to_pyobj(b: &mut FnB, t: Typed) -> String {
@@ -12794,12 +12948,16 @@ fn dict_value_bits(b: &mut FnB, node: &Val, val_ty: &str, msg: &str,
 // py key conversion for the rawdict method family: const str keys build
 // their pystr here (gep + create_str); everything else rides the
 // dispatcher's own eval (checked view materializes later, after the
-// default's convert+coerce - the py statement order)
+// default's convert+coerce - the py statement order). A statically
+// known list, dict or set is no key of a typed dict (py's
+// _refuse_unhashable_item at the key entry, _rawdict_key_call_tv): the
+// tag check used to say "expected str key" at run time
 fn dict_key_convert(b: &mut FnB, node: &Val, key_str: bool,
                     use_mod: bool,
                     slot_i: &dyn Fn(&str) -> String,
                     slot_f: &dyn Fn(&str) -> String,
                     fslots: &[String]) -> Typed {
+    refuse_unhashable_needle(node);
     if key_str && node.head() == "const"
         && matches!(node.get(1), Val::Str(_)) {
         let text = node.get(1).str_of();
@@ -12837,6 +12995,98 @@ fn dict_key_convert(b: &mut FnB, node: &Val, key_str: bool,
         }
         kv
     }
+}
+
+// py's _none_key_branch / _none_key_answer for a typed-dict operation
+// with no None answer of its own. A dynamic key (a Pyo box) can be a
+// None box at run time; its tag word was read anyway (a trap: `d.pop(n)`
+// with n = None, `d[n] = 5`). The guard branches on the null box: the
+// dk_none block panics with `msg` (KeyError: None for a read whose key
+// must be present, CPython's text; the wrong-kind refusal for an
+// operation that would store the key), dk_have continues - the builder
+// is left there. Nothing is emitted for a key that cannot be None (a
+// const str key's create_str box, a typed str).
+fn none_key_guard(b: &mut FnB, kv: &Typed, msg: &str) {
+    let py = match kv {
+        Typed::Pyo(r) => r.clone(),
+        _ => return,
+    };
+    let none_lbl = b.uniq_label("dk_none");
+    let have_lbl = b.uniq_label("dk_have");
+    let c = b.nx();
+    b.line(format!(
+        "  %\"{}\" = icmp eq {{i32, i8*}}* {}, null", c, py));
+    b.silent();
+    b.line(format!(
+        "  br i1 %\"{}\", label %\"{}\", label %\"{}\"", c, none_lbl, have_lbl));
+    let nb = b.add_block(&none_lbl);
+    b.emit_panic_body(nb, msg);
+    let hb = b.add_block(&have_lbl);
+    b.pos(hb);
+}
+
+// py's _none_key_branch for an operation whose None key is simply an
+// absent key: the null test is emitted and the builder left in dk_have;
+// answers the dk_none block, which the caller sends where an absent key
+// goes (None when the key cannot be None)
+fn none_key_branch(b: &mut FnB, kv: &Typed) -> Option<usize> {
+    let py = match kv {
+        Typed::Pyo(r) => r.clone(),
+        _ => return None,
+    };
+    let none_lbl = b.uniq_label("dk_none");
+    let have_lbl = b.uniq_label("dk_have");
+    let c = b.nx();
+    b.line(format!(
+        "  %\"{}\" = icmp eq {{i32, i8*}}* {}, null", c, py));
+    b.silent();
+    b.line(format!(
+        "  br i1 %\"{}\", label %\"{}\", label %\"{}\"", c, none_lbl, have_lbl));
+    let nb = b.add_block(&none_lbl);
+    let hb = b.add_block(&have_lbl);
+    b.pos(hb);
+    Some(nb)
+}
+
+// py's ("answer", default): the None key of a get(k, def) / pop(k, def)
+// is an absent key - the operation answers its default. `tail` is the
+// default's i64 operand without the argument list's leading ", i64 "
+// (converted before the key view, py's order); `call` emits the
+// operation itself in the dk_have block and answers its value ref.
+// Returns the value ref: a phi over the two paths, or the call's own
+// answer when the key cannot be None.
+fn none_key_default(b: &mut FnB, kv: &Typed, tail: &str,
+                    call: &dyn Fn(&mut FnB) -> String) -> String {
+    if let Typed::Pyo(py) = kv {
+        let none_lbl = b.uniq_label("dk_none");
+        let have_lbl = b.uniq_label("dk_have");
+        let merge_lbl = b.uniq_label("dk_merge");
+        let c = b.nx();
+        b.line(format!(
+            "  %\"{}\" = icmp eq {{i32, i8*}}* {}, null", c, py));
+        b.silent();
+        b.line(format!(
+            "  br i1 %\"{}\", label %\"{}\", label %\"{}\"", c, none_lbl, have_lbl));
+        let nb = b.add_block(&none_lbl);
+        let hb = b.add_block(&have_lbl);
+        b.pos(hb);
+        let hit = call(b);
+        // the call ends wherever the key view left the builder (its own
+        // tag-check block), not in dk_have itself
+        let end_lbl = b.blocks[b.cur].0.clone();
+        b.silent();
+        b.line(format!("  br label %\"{}\"", merge_lbl));
+        // the None path makes no call: straight to the merge
+        b.blocks[nb].1.push(format!("  br label %\"{}\"", merge_lbl));
+        let mb = b.add_block(&merge_lbl);
+        b.pos(mb);
+        let phi = b.nx();
+        b.line(format!(
+            "  %\"{}\" = phi  i64 [{}, %\"{}\"], [%\"{}\", %\"{}\"]",
+            phi, tail, none_lbl, hit, end_lbl));
+        return phi;
+    }
+    call(b)
 }
 
 // the key view shared by both dispatchers' 2-arg arms: raw str rides
@@ -12940,6 +13190,9 @@ fn emit_dict_literal_entry(b: &mut FnB, pair: &Val, c: &str, key_str: bool,
             _ => bail("dict literal value"),
         }
     };
+    // a None key cannot be stored in a typed dict: the refusal a key
+    // of the wrong kind gets (py's "insert")
+    none_key_guard(b, &kv, "TypeError: expected str key");
     let karg = dict_key_view(b, &kv, key_str);
     b.silent();
     if key_str {
@@ -13108,6 +13361,37 @@ fn as_slice_sub(v: &Val) -> Option<(String, Val)> {
     } else if v.head() == "slice" {
         Some((String::new(), v.clone())) // base decided by caller
     } else { None }
+}
+
+// py's _step_is_one: a slice's step is the step 1 by its node alone -
+// omitted, the None literal (a None step is the step 1 in CPython:
+// `xs[::None]` is `xs[::1]`) or the int literal 1. Such a slice IS the
+// unstepped one (rawstr_slice, the key view); any other step has to be
+// honoured - a path that cannot, bails or takes its general form.
+fn slice_step_is_one(sl: &Val) -> bool {
+    let items = sl.items();
+    items.len() <= 3
+        || matches!(items[3], Val::Null)
+        || (items[3].head() == "const"
+            && matches!(items[3].get(1), Val::Int(1) | Val::Bool(true) | Val::Null))
+}
+
+// The i64 step of a stepped slice, for pyobj_str_slice: an int, or a
+// dynamic box read by the slice-index rule at run time (py's
+// _index_argument -> pyobj_index_arg: a None box is the step 1, a
+// non-index kind is CPython's TypeError).
+fn slice_step_value(b: &mut FnB, step: &Val, slot_i: &dyn Fn(&str) -> String,
+                    slot_f: &dyn Fn(&str) -> String, fslots: &[String]) -> String {
+    match eval_expr(b, step, slot_i, slot_f, fslots) {
+        Typed::I64(t) => t,
+        Typed::Pyo(p) | Typed::PStr(p) => {
+            let r = b.nx();
+            b.line(format!(
+                "  %\"{}\" = call i64 @\"pyobj_index_arg\"({{i32, i8*}}* {}, i64 1)", r, p));
+            format!("%\"{}\"", r)
+        }
+        _ => bail("slice step"),
+    }
 }
 
 // the slot of a str NAME the way a name read resolves it: a
@@ -13776,6 +14060,12 @@ fn eval_mod(b: &mut FnB, e: &Val, fslots: &[String]) -> Typed {
                     "dict.get(key) without a default on a dict with {} keys",
                     dct_key_ty(&d)));
             }
+            // a statically known list, dict or set is no key (py's
+            // _refuse_unhashable_item at this get arm too)
+            refuse_unhashable_needle(&args[0]);
+            // a None key is an absent key: its dk_none block goes to
+            // the miss (py's _none_key_branch, "miss")
+            let mut none_b: Option<usize> = None;
             let karg = if args[0].head() == "const"
                 && matches!(args[0].get(1), Val::Str(_)) {
                 emit_const_key_view(b, &args[0].get(1).str_of())
@@ -13784,6 +14074,7 @@ fn eval_mod(b: &mut FnB, e: &Val, fslots: &[String]) -> Typed {
                 match &kv {
                     Typed::Str(r) => r.clone(),
                     Typed::PStr(_) | Typed::Pyo(_) => {
+                        none_b = none_key_branch(b, &kv);
                         let py = to_pyobj(b, kv);
                         emit_pyobj_key_view(b, &py)
                     }
@@ -13834,6 +14125,10 @@ fn eval_mod(b: &mut FnB, e: &Val, fslots: &[String]) -> Typed {
             b.pos(mb);
             b.silent();
             b.line(format!("  br label %\"{}\"", mg_lbl));
+            if let Some(nb) = none_b {
+                // the None key never reaches the probe
+                b.blocks[nb].1.push(format!("  br label %\"{}\"", miss_lbl));
+            }
             let mg = b.add_block(&mg_lbl);
             b.pos(mg);
             let phi = b.nx();
@@ -13865,13 +14160,17 @@ fn eval_mod(b: &mut FnB, e: &Val, fslots: &[String]) -> Typed {
             true, &n_at, &n_at, &fs);
         let tail = dict_value_bits(b, &args[1], &val_ty, "get default",
             true, &n_at, &n_at, &fs);
-        let karg = dict_key_view(b, &kv, key_str);
-        let c = b.nx();
-        let gfn = if key_str { "rawdict_str_get_or" } else { "rawdict_get_or" };
-        let arg_ty = if key_str { "i8*" } else { "i64" };
-        b.line(format!(
-            "  %\"{}\" = call i64 @\"{}\"(i8* %\"{}\", {} {}{})",
-            c, gfn, dl, arg_ty, karg, tail));
+        // a None key is an absent key: the default (py's ("answer", ...))
+        let c = none_key_default(b, &kv, tail.trim_start_matches(", i64 "), &|b: &mut FnB| {
+            let karg = dict_key_view(b, &kv, key_str);
+            let c = b.nx();
+            let gfn = if key_str { "rawdict_str_get_or" } else { "rawdict_get_or" };
+            let arg_ty = if key_str { "i8*" } else { "i64" };
+            b.line(format!(
+                "  %\"{}\" = call i64 @\"{}\"(i8* %\"{}\", {} {}{})",
+                c, gfn, dl, arg_ty, karg, tail));
+            c
+        });
         if val_ty == "str" {
             let r = b.nx();
             b.line(format!(

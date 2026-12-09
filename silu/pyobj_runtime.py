@@ -2919,11 +2919,81 @@ class PyobjRuntimeMixin:
 
         )
 
+        # i1 pyobj_fn_eq(PObj* a, PObj* b) - two tag-7 function boxes
+        # are equal iff they denote the same function: the same table
+        # index and the same bound receiver. pyobj_fnref allocates a
+        # FRESH box at every crossing, so two names for one function
+        # (`f = mk; g = f`) held two boxes, and the tag-7 pair fell
+        # through to the mixed-type answer of pyobj_eq / pyobj_deep_eq:
+        # `f == g` printed False and `f != f` printed True. The receiver
+        # is compared the way pyobj_identity_eq compares instances (every
+        # crossing wraps an instance in a fresh tag-6 cell); a null
+        # receiver - a plain function - is only itself.
+        self.pyobj_fn_eq = ir.func_(
+            self.module,
+            ir.FunctionType(ir.IntType(1), [pyobj_ptr, pyobj_ptr], False),
+            'pyobj_fn_eq',
+        )
+        fe_entry = self.pyobj_fn_eq.append_basic_block("fn_eq_entry")
+        fe_same_idx = self.pyobj_fn_eq.append_basic_block("fn_eq_idx_ok")
+        fe_merge = self.pyobj_fn_eq.append_basic_block("fn_eq_merge")
+        fe_null = self.pyobj_fn_eq.append_basic_block("fn_eq_recv_null")
+        fe_tags = self.pyobj_fn_eq.append_basic_block("fn_eq_recv_tags")
+        fe_inst = self.pyobj_fn_eq.append_basic_block("fn_eq_recv_inst")
+        jb = ir.builder_(fe_entry)
+        fe_a, fe_b = self.pyobj_fn_eq.args
+        jb.cbranch(
+            jb.icmp_signed(
+                "==",
+                jb.call(self.pyobj_fn_index, [fe_a]),
+                jb.call(self.pyobj_fn_index, [fe_b]),
+            ),
+            fe_same_idx, fe_merge,
+        )
+        jb.position_at_end(fe_same_idx)
+        recv_a = jb.call(self.pyobj_fn_self, [fe_a])
+        recv_b = jb.call(self.pyobj_fn_self, [fe_b])
+        # pointer equality answers every pair without two instance cells
+        ptr_eq = jb.icmp_signed("==", recv_a, recv_b)
+        either_null = jb.or_(
+            jb.icmp_signed("==", recv_a, ir.const_(pyobj_ptr, None)),
+            jb.icmp_signed("==", recv_b, ir.const_(pyobj_ptr, None)),
+        )
+        # null operands carry no tag to load
+        jb.cbranch(either_null, fe_null, fe_tags)
+        jb.position_at_end(fe_null)
+        jb.branch(fe_merge)
+        jb.position_at_end(fe_tags)
+        tag_a = jb.load(jb.gep(recv_a, [zero32, zero32]))
+        tag_b = jb.load(jb.gep(recv_b, [zero32, zero32]))
+        jb.cbranch(
+            jb.and_(
+                jb.icmp_signed("==", tag_a, ir.const_(i32, 6)),
+                jb.icmp_signed("==", tag_b, ir.const_(i32, 6)),
+            ),
+            fe_inst, fe_merge,
+        )
+        jb.position_at_end(fe_inst)
+        inst_eq = jb.icmp_signed(
+            "==",
+            jb.call(self.pyobj_instance_ptr, [recv_a]),
+            jb.call(self.pyobj_instance_ptr, [recv_b]),
+        )
+        jb.branch(fe_merge)
+        jb.position_at_end(fe_merge)
+        fe_phi = jb.phi(ir.IntType(1))
+        fe_phi.add_incoming(ir.const_(ir.IntType(1), 0), fe_entry)
+        fe_phi.add_incoming(ptr_eq, fe_null)
+        fe_phi.add_incoming(ptr_eq, fe_tags)
+        fe_phi.add_incoming(inst_eq, fe_inst)
+        jb.ret(fe_phi)
+
         # i1 pyobj_deep_eq(PyObject* a, PyObject* b) - structural equality
         # numeric: value compare (int/bool/float mix); str: memcmp;
         # list: recursive pairwise compare; dict: pyobj_dict_eq (the
         # tag-5 pair used to fall through to `false`, so no two dicts
-        # were ever equal - not even d == d)
+        # were ever equal - not even d == d); function boxes:
+        # pyobj_fn_eq
         self.pyobj_deep_eq = ir.func_(
             self.module,
             ir.FunctionType(ir.IntType(1), [pyobj_ptr, pyobj_ptr], False), 'pyobj_deep_eq',
@@ -3032,10 +3102,20 @@ class PyobjRuntimeMixin:
         builder.cbranch(is_inst_tag, inst_body_block, dict_gate_block)
 
         builder.position_at_end(dict_gate_block)
-        builder.cbranch(is_dict_tag, dict_eq_block, false_block)
+        # a tag-7 pair is the same function or another one (pyobj_fn_eq)
+        is_fn_tag = builder.icmp_signed("==", tag_a, ir.const_(i32, 7))
+        fn_gate_block = self.pyobj_deep_eq.append_basic_block("fn_gate")
+        builder.cbranch(is_dict_tag, dict_eq_block, fn_gate_block)
 
         builder.position_at_end(dict_eq_block)
         builder.ret(builder.call(self.pyobj_dict_eq, [arg_a, arg_b]))
+
+        builder.position_at_end(fn_gate_block)
+        fn_eq_block = self.pyobj_deep_eq.append_basic_block("fn_eq")
+        builder.cbranch(is_fn_tag, fn_eq_block, false_block)
+
+        builder.position_at_end(fn_eq_block)
+        builder.ret(builder.call(self.pyobj_fn_eq, [arg_a, arg_b]))
 
         builder.position_at_end(inst_body_block)
         builder.ret(
@@ -3260,6 +3340,9 @@ class PyobjRuntimeMixin:
         builder = ir.builder_(self.list_insert.append_basic_block("entry"))
         list_arg, index_arg, item_arg = self.list_insert.args
         self._require_tag(builder, list_arg, 1 << 4, "insert")
+        # the index is checked before it is read: a None, a str or a
+        # float box was read as an int (see pyobj_int_arg)
+        builder.call(self.pyobj_int_arg, [index_arg])
         struct_ptr, length, items = self._list_parts(
             builder, self.list_insert, list_arg, "ins"
         )
@@ -3779,10 +3862,84 @@ class PyobjRuntimeMixin:
         builder.position_at_end(zero_case)
         builder.ret(zero64)
 
+        # void pyobj_hash_key(PObj* key) - the key of a hash lookup must
+        # be hashable, as CPython's hash() must: a list, a dict or a set
+        # is `TypeError: unhashable type: '<type>'`, a tuple needs every
+        # element hashable, anything else passes - None (a null box)
+        # included. The null test comes before the tag word is read and
+        # pyobj_panic_fmt names a null box too: nothing reads through
+        # one. (Only the KEY: a None RECEIVER stays with the shims' own
+        # gate.) Before this check pyobj_hash answered such a key's
+        # LENGTH (the payload read as an int), so the probe simply never
+        # matched: `[1, 2] in {"a": 1}` printed False and d[[1]] = 2
+        # stored a key no lookup could ever name.
+        self.pyobj_hash_key = ir.func_(
+            self.module,
+            ir.FunctionType(ir.VoidType(), [pyobj_ptr], False), 'pyobj_hash_key',
+        )
+        hk_entry = self.pyobj_hash_key.append_basic_block("hk_entry")
+        hk_have = self.pyobj_hash_key.append_basic_block("hk_have")
+        hk_tuple_chk = self.pyobj_hash_key.append_basic_block("hk_tuple_chk")
+        hk_tuple = self.pyobj_hash_key.append_basic_block("hk_tuple")
+        hk_cond = self.pyobj_hash_key.append_basic_block("hk_cond")
+        hk_body = self.pyobj_hash_key.append_basic_block("hk_body")
+        hk_bad = self.pyobj_hash_key.append_basic_block("hk_bad")
+        hk_ok = self.pyobj_hash_key.append_basic_block("hk_ok")
+        vb = ir.builder_(hk_entry)
+        key_arg = self.pyobj_hash_key.args[0]
+        vb.cbranch(vb.icmp_signed("!=", key_arg, pyobj_null), hk_have, hk_ok)
+        vb.position_at_end(hk_have)
+        key_tag = vb.load(vb.gep(key_arg, [zero32, zero32]))
+        is_unhashable = vb.or_(
+            vb.or_(
+                vb.icmp_signed("==", key_tag, ir.const_(i32, 4)),
+                vb.icmp_signed("==", key_tag, ir.const_(i32, 5)),
+            ),
+            vb.icmp_signed("==", key_tag, ir.const_(i32, 8)),
+        )
+        vb.cbranch(is_unhashable, hk_bad, hk_tuple_chk)
+        vb.position_at_end(hk_tuple_chk)
+        vb.cbranch(
+            vb.icmp_signed("==", key_tag, ir.const_(i32, 9)), hk_tuple, hk_ok
+        )
+        # a tuple is hashable when each of its elements is
+        vb.position_at_end(hk_tuple)
+        tuple_struct = self._load_list_struct(vb, key_arg)
+        tuple_len = vb.load(vb.gep(tuple_struct, [zero32, zero32]))
+        tuple_items = vb.load(
+            vb.gep(tuple_struct, [zero32, ir.const_(i32, 2)])
+        )
+        hk_idx = vb.alloca(i64, None, 'hk_i')
+        vb.store(zero64, hk_idx)
+        vb.branch(hk_cond)
+        vb.position_at_end(hk_cond)
+        hk_i = vb.load(hk_idx)
+        vb.cbranch(
+            vb.icmp_signed("<", hk_i, tuple_len), hk_body, hk_ok
+        )
+        vb.position_at_end(hk_body)
+        hk_elem = vb.load(vb.gep(tuple_items, [hk_i]))
+        vb.call(self.pyobj_hash_key, [hk_elem])
+        vb.store(vb.add(hk_i, one64), hk_idx)
+        vb.branch(hk_cond)
+        vb.position_at_end(hk_bad)
+        vb.call(self.pyobj_panic_fmt, [
+            key_arg,
+            self._create_global_string_with_builder(
+                "TypeError: unhashable type: '%s'", vb),
+            self._create_global_string_with_builder("", vb),
+        ])
+        vb.unreachable()
+        vb.position_at_end(hk_ok)
+        vb.ret_void()
+
         # i64 dict_find_probe(PyObject* d, PyObject* key, i64* out_slot)
         # Returns the entry index of the match, or -1 when the key is
         # absent; out_slot receives the match slot (hit) or the slot to
-        # insert into (miss, reusing the first tombstone seen).
+        # insert into (miss, reusing the first tombstone seen). The key
+        # is validated first (pyobj_hash_key): every dynamic dict
+        # operation - `in`, get, pop, setdefault, d[k], insertion and
+        # update - goes through this one probe.
         self.dict_find_probe = ir.func_(
             self.module,
             ir.FunctionType(i64, [pyobj_ptr, pyobj_ptr, ir.PointerType(i64)], False), 'dict_find_probe',
@@ -3797,6 +3954,7 @@ class PyobjRuntimeMixin:
         probe_step = self.dict_find_probe.append_basic_block("probe_step")
         builder = ir.builder_(entry)
         dict_arg, key_arg, out_slot_arg = self.dict_find_probe.args
+        builder.call(self.pyobj_hash_key, [key_arg])
         _, _, _, mask, itable, entries = self._load_dict_parts(builder, dict_arg, zero32, one32)
         hash_val = builder.call(self.pyobj_hash, [key_arg])
         slot_ptr = builder.alloca(i64, None, 'probe_slot')
@@ -4178,10 +4336,18 @@ class PyobjRuntimeMixin:
         builder.cbranch(has_def, defret_block, keyerr_block)
 
         builder.position_at_end(keyerr_block)
-        err_msg = self._create_global_string_with_builder(
-            "KeyError: key not found", builder
+        # a None key is named in CPython's message (KeyError: None); the
+        # other keys keep the generic text. None used to be refused as
+        # "no key" before this function was reached
+        none_key = builder.icmp_signed("==", key_arg, pyobj_null)
+        key_msg = builder.select(
+            none_key,
+            self._create_global_string_with_builder("KeyError: None", builder),
+            self._create_global_string_with_builder(
+                "KeyError: key not found", builder
+            ),
         )
-        self._emit_panic(builder, err_msg)
+        self._emit_panic(builder, key_msg)
 
         builder.position_at_end(defret_block)
         builder.ret(def_arg)
@@ -4267,13 +4433,22 @@ class PyobjRuntimeMixin:
         builder.cbranch(is_str, str_case, list_check_block)
 
         builder.position_at_end(list_check_block)
+        is_set = builder.icmp_signed("==", container_tag, ir.const_(i32, 8))
         is_list = builder.or_(
-            builder.or_(
-                builder.icmp_signed("==", container_tag, ir.const_(i32, 4)),
-                builder.icmp_signed("==", container_tag, ir.const_(i32, 8)),
-            ),
+            builder.icmp_signed("==", container_tag, ir.const_(i32, 4)),
             builder.icmp_signed("==", container_tag, ir.const_(i32, 9)),
         )
+        # a set (tag 8) shares the list struct but looks its member up by
+        # hash: the needle must be hashable (`[1] in {1, 2}` printed
+        # False); a list or a needle compares by equality and takes any
+        # needle
+        set_case = self.pyobj_contains.append_basic_block("set_case")
+        list_gate = self.pyobj_contains.append_basic_block("list_gate")
+        builder.cbranch(is_set, set_case, list_gate)
+        builder.position_at_end(set_case)
+        builder.call(self.pyobj_hash_key, [item_arg])
+        builder.branch(list_case)
+        builder.position_at_end(list_gate)
         builder.cbranch(is_list, list_case, type_error)
 
         builder.position_at_end(dict_case)
@@ -4394,6 +4569,9 @@ class PyobjRuntimeMixin:
         b = ir.builder_(sd_entry)
         sd_set, sd_item = self.pyobj_set_discard.args
         self._require_tag(b, sd_set, 1 << 8, "discard")
+        # the value is looked up by hash: CPython's TypeError for an
+        # unhashable one (discard silently answered nothing)
+        b.call(self.pyobj_hash_key, [sd_item])
         sd_struct = self._load_list_struct(b, sd_set)
         sd_len = b.load(b.gep(sd_struct, [zero32, zero32]))
         b.branch(sd_loop)
@@ -4877,33 +5055,86 @@ class PyobjRuntimeMixin:
         pyobj_null = ir.const_(pyobj_ptr, None)
 
 
-        # void dict_update(PyObject* dst, PyObject* src)
-        # src may be a dict (copy live entries) or a list of [k, v] pairs
+        # void dict_update(PyObject* dst, PyObject* src) - the one
+        # source walk behind dict(x), dict(x, k=v), d.update(x) and
+        # d.copy(). src is a dict (its live entries are copied) or an
+        # iterable of pairs - list, tuple, set or str - whose every
+        # element must be a sequence of length 2. Anything else is
+        # CPython's own error, raised BEFORE the read it names
+        # (pyobj_panic_fmt names the box's type; a null box is NoneType):
+        #   TypeError: '<type>' object is not iterable
+        #   TypeError: cannot convert dictionary update sequence element
+        #              #N to a sequence
+        #   ValueError: dictionary update sequence element #N has length
+        #               L; 2 is required
+        # The function used to read ANY box as a dict or a list struct
+        # and any element as a two-item list: dict(1) printed {} (an
+        # int box's payload read as an empty dict), dict(None),
+        # dict("ab") and dict([1, 2]) died on a signal, and a one-item
+        # pair read past the end of its items array.
         self.dict_update = ir.func_(
             self.module,
             ir.FunctionType(ir.VoidType(), [pyobj_ptr, pyobj_ptr], False), 'dict_update',
 
         )
         entry = self.dict_update.append_basic_block("entry")
-        src_tag_check = self.dict_update.append_basic_block("upd_src_check")
+        have_src = self.dict_update.append_basic_block("upd_have_src")
         src_is_list = self.dict_update.append_basic_block("upd_src_list")
+        pair_loop_check = self.dict_update.append_basic_block("upd_pair_check")
+        pair_loop_body = self.dict_update.append_basic_block("upd_pair_body")
+        pair_have = self.dict_update.append_basic_block("upd_pair_have")
+        pair_str_chk = self.dict_update.append_basic_block("upd_pair_str_chk")
+        pair_is_seq_blk = self.dict_update.append_basic_block("upd_pair_is_seq")
+        pair_is_str_blk = self.dict_update.append_basic_block("upd_pair_is_str")
+        pair_two = self.dict_update.append_basic_block("upd_pair_two")
+        pair_str_two = self.dict_update.append_basic_block("upd_pair_str_two")
+        pair_len_bad = self.dict_update.append_basic_block("upd_pair_len_bad")
+        pair_bad = self.dict_update.append_basic_block("upd_pair_bad")
+        pair_loop_step = self.dict_update.append_basic_block("upd_pair_step")
+        pair_loop_done = self.dict_update.append_basic_block("upd_pair_done")
+        src_tag_check = self.dict_update.append_basic_block("upd_src_check")
+        src_is_str = self.dict_update.append_basic_block("upd_src_str")
+        str_len_bad = self.dict_update.append_basic_block("upd_str_len_bad")
+        dict_src = self.dict_update.append_basic_block("upd_dict_src")
+        not_iterable = self.dict_update.append_basic_block("upd_not_iterable")
         loop_check = self.dict_update.append_basic_block("upd_check")
         loop_body = self.dict_update.append_basic_block("upd_body")
         loop_step = self.dict_update.append_basic_block("upd_step")
         loop_done = self.dict_update.append_basic_block("upd_done")
-        pair_loop_check = self.dict_update.append_basic_block("upd_pair_check")
-        pair_loop_body = self.dict_update.append_basic_block("upd_pair_body")
-        pair_loop_done = self.dict_update.append_basic_block("upd_pair_done")
         builder = ir.builder_(entry)
         dst_arg, src_arg = self.dict_update.args
-        src_tag = builder.load(builder.gep(src_arg, [zero32, zero32]))
-        is_list_src = builder.or_(
-            builder.icmp_signed("==", src_tag, ir.const_(i32, 4)),
-            builder.icmp_signed("==", src_tag, ir.const_(i32, 9)),
+        # the null test comes before the tag word is read
+        builder.cbranch(
+            builder.icmp_signed("==", src_arg, pyobj_null),
+            not_iterable, have_src,
         )
+
+        builder.position_at_end(have_src)
+        src_tag = builder.load(builder.gep(src_arg, [zero32, zero32]))
+        # lists, tuples and sets share the list struct: iterables of pairs
+        is_list_src = builder.or_(
+            builder.or_(
+                builder.icmp_signed("==", src_tag, ir.const_(i32, 4)),
+                builder.icmp_signed("==", src_tag, ir.const_(i32, 9)),
+            ),
+            builder.icmp_signed("==", src_tag, ir.const_(i32, 8)),
+        )
+        is_dict_src = builder.icmp_signed("==", src_tag, ir.const_(i32, 5))
         builder.cbranch(is_list_src, src_is_list, src_tag_check)
 
-        # list source: each item is a [key, value] pair
+        builder.position_at_end(src_tag_check)
+        builder.cbranch(is_dict_src, dict_src, src_is_str)
+
+        builder.position_at_end(not_iterable)
+        builder.call(self.pyobj_panic_fmt, [
+            src_arg,
+            self._create_global_string_with_builder(
+                "TypeError: '%s' object is not iterable", builder),
+            self._create_global_string_with_builder("", builder),
+        ])
+        builder.unreachable()
+
+        # list / tuple / set source: each element is a [key, value] pair
         builder.position_at_end(src_is_list)
         list_struct_ptr = self._load_list_struct(builder, src_arg)
         pair_count = builder.load(builder.gep(list_struct_ptr, [zero32, zero32]))
@@ -4919,46 +5150,181 @@ class PyobjRuntimeMixin:
         pair_more = builder.icmp_signed("<", pair_i, pair_count)
         builder.cbranch(pair_more, pair_loop_body, pair_loop_done)
 
+        # every element must be a list, a tuple or a str (of two code
+        # points); the tag word is read only once the box is known
+        # to be there
         builder.position_at_end(pair_loop_body)
         pair_obj = builder.load(builder.gep(pair_items, [pair_i]))
+        builder.cbranch(
+            builder.icmp_signed("==", pair_obj, pyobj_null),
+            pair_bad, pair_have,
+        )
+
+        builder.position_at_end(pair_have)
+        pair_tag = builder.load(builder.gep(pair_obj, [zero32, zero32]))
+        pair_is_seq = builder.or_(
+            builder.icmp_signed("==", pair_tag, ir.const_(i32, 4)),
+            builder.icmp_signed("==", pair_tag, ir.const_(i32, 9)),
+        )
+        builder.cbranch(pair_is_seq, pair_is_seq_blk, pair_str_chk)
+
+        builder.position_at_end(pair_str_chk)
+        pair_is_str = builder.icmp_signed("==", pair_tag, ir.const_(i32, 2))
+        builder.cbranch(pair_is_str, pair_is_str_blk, pair_bad)
+
+        # a two-item list or tuple: its first two elements are the pair
+        builder.position_at_end(pair_is_seq_blk)
         pair_struct = self._load_list_struct(builder, pair_obj)
+        seq_len = builder.load(builder.gep(pair_struct, [zero32, zero32]))
+        builder.cbranch(
+            builder.icmp_signed("==", seq_len, ir.const_(i64, 2)),
+            pair_two, pair_len_bad,
+        )
+
+        builder.position_at_end(pair_two)
         pair_elems = builder.load(
             builder.gep(pair_struct, [zero32, ir.const_(i32, 2)])
         )
         pair_key = builder.load(builder.gep(pair_elems, [zero64]))
         pair_value = builder.load(builder.gep(pair_elems, [one64]))
         builder.call(self.dict_set, [dst_arg, pair_key, pair_value])
+        builder.branch(pair_loop_step)
+
+        # a str element: its length is a count of code points, and two
+        # of them are the key and the value (CPython: dict(["ab"]) is
+        # {'a': 'b'})
+        builder.position_at_end(pair_is_str_blk)
+        str_struct = builder.bitcast(
+            builder.load(builder.gep(pair_obj, [zero32, one32])),
+            ir.PointerType(self.pyobj.string_type),
+        )
+        str_bytes = builder.sext(
+            builder.load(builder.gep(str_struct, [zero32, zero32])), i64
+        )
+        str_chars = builder.load(builder.gep(str_struct, [zero32, one32]))
+        cp_info = builder.call(self.pystr_cp_entry, [str_chars, str_bytes])
+        cp_offs = builder.bitcast(
+            builder.extract_value(cp_info, 0), ir.PointerType(i64)
+        )
+        str_cps = builder.extract_value(cp_info, 1)
+        builder.cbranch(
+            builder.icmp_signed("==", str_cps, ir.const_(i64, 2)),
+            pair_str_two, pair_len_bad,
+        )
+
+        builder.position_at_end(pair_str_two)
+        off0 = builder.load(builder.gep(cp_offs, [zero64]))
+        off1 = builder.load(builder.gep(cp_offs, [one64]))
+        str_key = builder.call(self.create_str, [
+            builder.gep(str_chars, [off0]),
+            builder.trunc(builder.sub(off1, off0), i32),
+        ])
+        str_val = builder.call(self.create_str, [
+            builder.gep(str_chars, [off1]),
+            builder.trunc(builder.sub(str_bytes, off1), i32),
+        ])
+        builder.call(self.dict_set, [dst_arg, str_key, str_val])
+        builder.branch(pair_loop_step)
+
+        # the length error names the element and its length: one block
+        # for the sequence and the str arm (the length is a phi)
+        builder.position_at_end(pair_len_bad)
+        bad_len = builder.phi(i64)
+        bad_len.add_incoming(seq_len, pair_is_seq_blk)
+        bad_len.add_incoming(str_cps, pair_is_str_blk)
+        len_buf = builder.call(self.malloc, [ir.const_(i64, 192)])
+        builder.call(self.snprintf, [
+            len_buf, ir.const_(i64, 192),
+            self._create_global_string_with_builder(
+                "ValueError: dictionary update sequence element #%lld "
+                "has length %lld; 2 is required", builder),
+            pair_i, bad_len,
+        ])
+        self._emit_panic(builder, len_buf)
+
+        # an element that is no sequence at all
+        builder.position_at_end(pair_bad)
+        seq_buf = builder.call(self.malloc, [ir.const_(i64, 192)])
+        builder.call(self.snprintf, [
+            seq_buf, ir.const_(i64, 192),
+            self._create_global_string_with_builder(
+                "TypeError: cannot convert dictionary update sequence "
+                "element #%lld to a sequence", builder),
+            pair_i,
+        ])
+        self._emit_panic(builder, seq_buf)
+
+        builder.position_at_end(pair_loop_step)
         builder.store(builder.add(pair_i, one64), pair_idx)
         builder.branch(pair_loop_check)
 
         builder.position_at_end(pair_loop_done)
         builder.ret_void()
 
-        # PObj* pyobj_update_dispatch(PObj* dst, PObj* src) - .update()
-        # with one ABI: a set receiver (tag 4) absorbs src's elements
-        # idempotently (set.update); anything else forwards to
-        # dict_update. Routing a set to dict_update used to write dict
-        # fields into the list struct, corrupting it silently.
+        # a str SOURCE is an iterable of one-code-point strings, so its
+        # first element already has length 1 - CPython's ValueError (an
+        # empty str adds nothing)
+        str_src = self.dict_update.append_basic_block("upd_str_src")
+        builder.position_at_end(src_is_str)
+        builder.cbranch(
+            builder.icmp_signed("==", src_tag, ir.const_(i32, 2)),
+            str_src, not_iterable,
+        )
+        builder.position_at_end(str_src)
+        src_struct = builder.bitcast(
+            builder.load(builder.gep(src_arg, [zero32, one32])),
+            ir.PointerType(self.pyobj.string_type),
+        )
+        src_bytes = builder.sext(
+            builder.load(builder.gep(src_struct, [zero32, zero32])), i64
+        )
+        src_chars = builder.load(builder.gep(src_struct, [zero32, one32]))
+        src_info = builder.call(self.pystr_cp_entry, [src_chars, src_bytes])
+        src_cps = builder.extract_value(src_info, 1)
+        builder.cbranch(
+            builder.icmp_signed("==", src_cps, zero64), loop_done, str_len_bad
+        )
+
+        builder.position_at_end(str_len_bad)
+        str_buf = builder.call(self.malloc, [ir.const_(i64, 192)])
+        builder.call(self.snprintf, [
+            str_buf, ir.const_(i64, 192),
+            self._create_global_string_with_builder(
+                "ValueError: dictionary update sequence element #%lld "
+                "has length %lld; 2 is required", builder),
+            zero64, one64,
+        ])
+        self._emit_panic(builder, str_buf)
+
+        # PObj* pyobj_update_dispatch(PObj* dst, PObj* src, i64 nargs) -
+        # .update() with one ABI: a set receiver (tag 4) absorbs src's
+        # elements idempotently (set.update); anything else forwards to
+        # dict_update, which validates its source itself. Routing a set to
+        # dict_update used to write dict fields into the list struct,
+        # corrupting it silently. nargs is how many arguments the call
+        # supplied.
         self.pyobj_update_dispatch = ir.func_(
             self.module,
-            ir.FunctionType(pyobj_ptr, [pyobj_ptr, pyobj_ptr], False),
+            ir.FunctionType(pyobj_ptr, [pyobj_ptr, pyobj_ptr, i64], False),
             'pyobj_update_dispatch',
         )
         ud_entry = self.pyobj_update_dispatch.append_basic_block("entry")
         ud_set = self.pyobj_update_dispatch.append_basic_block("ud_set")
         ud_dict = self.pyobj_update_dispatch.append_basic_block("ud_dict")
         b = ir.builder_(ud_entry)
-        ud_dst, ud_src = self.pyobj_update_dispatch.args
+        ud_dst, ud_src, ud_nargs = self.pyobj_update_dispatch.args
         # a dict or a set receiver only (the tag test below still reads
         # a list as a set - the gate keeps lists out of it)
         self._require_tag(b, ud_dst, (1 << 5) | (1 << 8), "update")
-        # update() with no argument is CPython's no-op: the call site
-        # passes None for the argument the program left out
+        # update() with no argument is CPython's no-op. The COUNT
+        # decides, not the argument's null pointer: a None box is the
+        # null pointer the uniform ABI pads an omitted argument with, so
+        # `d.update(None)` - which CPython refuses - used to do nothing
         ud_noop = self.pyobj_update_dispatch.append_basic_block("ud_noop")
         ud_have = self.pyobj_update_dispatch.append_basic_block("ud_have_src")
+        ud_null = ir.const_(pyobj_ptr, None)
         b.cbranch(
-            b.icmp_signed("!=", ud_src, ir.const_(pyobj_ptr, None)),
-            ud_have, ud_noop)
+            b.icmp_signed("==", ud_nargs, ir.const_(i64, 0)), ud_noop, ud_have)
         b.position_at_end(ud_noop)
         b.ret(ud_dst)
         b.position_at_end(ud_have)
@@ -4974,6 +5340,40 @@ class PyobjRuntimeMixin:
         b.call(self.dict_update, [ud_dst, ud_src])
         b.ret(ud_dst)
         b.position_at_end(ud_set)
+        # the source must be iterable, and it is checked before anything
+        # reads it: None (a null box - pyobj_iter_keys read the tag word
+        # through it) and an int, a float, a bool or an instance are
+        # `TypeError: '<type>' object is not iterable`, CPython's text.
+        # A str, a list, a tuple, a set or a dict iterates.
+        ud_src_tag = self.pyobj_update_dispatch.append_basic_block("ud_src_tag")
+        ud_iter = self.pyobj_update_dispatch.append_basic_block("ud_iter")
+        ud_bad = self.pyobj_update_dispatch.append_basic_block("ud_not_iterable")
+        b.cbranch(b.icmp_signed("!=", ud_src, ud_null), ud_src_tag, ud_bad)
+        b.position_at_end(ud_src_tag)
+        src_tag = b.load(b.gep(ud_src, [zero32, zero32]))
+        src_iterable = b.or_(
+            b.or_(
+                b.or_(
+                    b.icmp_signed("==", src_tag, ir.const_(i32, 2)),
+                    b.icmp_signed("==", src_tag, ir.const_(i32, 4)),
+                ),
+                b.or_(
+                    b.icmp_signed("==", src_tag, ir.const_(i32, 5)),
+                    b.icmp_signed("==", src_tag, ir.const_(i32, 8)),
+                ),
+            ),
+            b.icmp_signed("==", src_tag, ir.const_(i32, 9)),
+        )
+        b.cbranch(src_iterable, ud_iter, ud_bad)
+        b.position_at_end(ud_bad)
+        b.call(self.pyobj_panic_fmt, [
+            ud_src,
+            self._create_global_string_with_builder(
+                "TypeError: '%s' object is not iterable", b),
+            self._create_global_string_with_builder("", b),
+        ])
+        b.unreachable()
+        b.position_at_end(ud_iter)
         ud_keys = b.call(self.pyobj_iter_keys, [ud_src])
         ud_total = b.call(self.list_length, [ud_keys])
         ud_i = b.alloca(ir.IntType(64), None, "ud_i")
@@ -4999,7 +5399,7 @@ class PyobjRuntimeMixin:
         b.ret(ud_dst)
 
         # dict source: copy all live entries
-        builder.position_at_end(src_tag_check)
+        builder.position_at_end(dict_src)
         _, _, src_used, _, _, src_entries = self._load_dict_parts(builder, src_arg, zero32, one32)
         upd_idx = builder.alloca(i64, None, 'upd_i')
         builder.store(zero64, upd_idx)
@@ -6474,7 +6874,27 @@ class PyobjRuntimeMixin:
         builder.cbranch(both_set, set_op_block, dict_gate_block)
 
         builder.position_at_end(dict_gate_block)
-        builder.cbranch(both_dict, dict_op_block, error_block)
+        # tag-7 pairs: equal iff they denote the same function
+        # (pyobj_fn_eq); CPython raises on ordering them
+        both_fn = builder.and_(
+            builder.icmp_signed("==", left_tag, ir.const_(i32, 7)),
+            builder.icmp_signed("==", right_tag, ir.const_(i32, 7)),
+        )
+        fn_gate_block = func.append_basic_block("fn_gate")
+        fn_op_block = func.append_basic_block("fn_op")
+        builder.cbranch(both_dict, dict_op_block, fn_gate_block)
+
+        builder.position_at_end(fn_gate_block)
+        builder.cbranch(both_fn, fn_op_block, error_block)
+
+        builder.position_at_end(fn_op_block)
+        if pred in ("==", "!="):
+            fn_eq = builder.call(self.pyobj_fn_eq, [left, right])
+            if pred == "!=":
+                fn_eq = builder.not_(fn_eq)
+            builder.ret(builder.call(self.create_bool, [fn_eq]))
+        else:
+            builder.branch(error_block)
 
         builder.position_at_end(dict_op_block)
         if pred in ("==", "!="):
@@ -7080,14 +7500,56 @@ class PyobjRuntimeMixin:
         payload = b.load(b.gep(obj, [zero32, ir.const_(i32, 1)]))
         b.ret(b.load(b.bitcast(payload, ir.PointerType(i64))))
         b.position_at_end(ia_bad)
+        # CPython's text, with no type appended (PyEval_SliceIndex) -
+        # the slice bounds of _slice_bound take this path too
         b.call(self.pyobj_panic_fmt, [
             obj,
             self._create_global_string_with_builder(
                 "TypeError: slice indices must be integers or None or "
-                "have an __index__ method, not '%s'", b),
+                "have an __index__ method", b),
             self._create_global_string_with_builder("", b),
         ])
         b.unreachable()
+
+        # void pyobj_int_arg(PObj* idx) - an INDEX argument (list.insert,
+        # list.pop) must be an int or a bool box: anything else, a null
+        # box (None) included, is CPython's
+        # `TypeError: '<type>' object cannot be interpreted as an integer`.
+        # The first instruction of the shims that take one. list_insert
+        # read the payload of ANY box as the index ("a" and 1.0 inserted
+        # at the end, None died reading the null box); the pop dispatch
+        # took a None for "no argument" and popped the last element. The
+        # null test comes before the tag word is read, and
+        # pyobj_type_name knows a null box too: nothing reads through
+        # one. (Only the ARGUMENT: a None RECEIVER stays with the shims'
+        # own gate.)
+        self.pyobj_int_arg = ir.func_(
+            self.module, ir.FunctionType(ir.VoidType(), [pyobj_ptr], False),
+            'pyobj_int_arg',
+        )
+        fn = self.pyobj_int_arg
+        b = ir.builder_(fn.append_basic_block("entry"))
+        obj = fn.args[0]
+        ia2_have = fn.append_basic_block("int_arg_have")
+        ia2_bad = fn.append_basic_block("int_arg_bad")
+        ia2_ok = fn.append_basic_block("int_arg_ok")
+        b.cbranch(b.icmp_signed("!=", obj, null_obj), ia2_have, ia2_bad)
+        b.position_at_end(ia2_have)
+        tag = b.load(b.gep(obj, [zero32, zero32]))
+        is_int = b.icmp_signed("==", tag, ir.const_(i32, 0))
+        is_bool = b.icmp_signed("==", tag, ir.const_(i32, 3))
+        b.cbranch(b.or_(is_int, is_bool), ia2_ok, ia2_bad)
+        b.position_at_end(ia2_bad)
+        b.call(self.pyobj_panic_fmt, [
+            obj,
+            self._create_global_string_with_builder(
+                "TypeError: '%s' object cannot be interpreted as an integer",
+                b),
+            self._create_global_string_with_builder("", b),
+        ])
+        b.unreachable()
+        b.position_at_end(ia2_ok)
+        b.ret_void()
 
     def _str_arg(self, builder, arg):
         """First instruction of a str shim for each of its str

@@ -346,38 +346,57 @@ class TypedCallMixin:
             value_kind = RAWDICT_KINDS[raw_kind]
 
             if method_name == "pop" and args_node:
+                # the None literal is never a str key (the rule the
+                # subscript already applies); the str-key view trapped
+                # on the null box
+                self._refuse_none_str_key(raw_kind, args_node[0])
                 key_tv = self._convert_node(args_node[0])
                 if len(args_node) == 1:
-                    # pop(k): rawdict_del panics KeyError when missing
+                    # pop(k): an absent key is CPython's KeyError - the
+                    # rawdict_del panic, or KeyError: None for a None key
                     bits = self._rawdict_key_call_tv(
-                        raw_kind, raw_obj_tv[1], key_tv,
+                        raw_kind, raw_obj_tv[1], args_node[0], key_tv,
                         self.rawdict_del, self.rawdict_str_del,
-                    (),
+                        (),
+                        "raise",
                     )
                 elif len(args_node) == 2:
+                    # pop(k, default): an absent key - a None key too -
+                    # answers the default
+                    default_bits = self._dict_value_bits(args_node[1], value_kind)
                     bits = self._rawdict_key_call_tv(
-                        raw_kind, raw_obj_tv[1], key_tv,
+                        raw_kind, raw_obj_tv[1], args_node[0], key_tv,
                         self.rawdict_pop_or, self.rawdict_str_pop_or,
-                        (self._dict_value_bits(args_node[1], value_kind),),
+                        (default_bits,),
+                        ("answer", default_bits),
                     )
                 else:
                     bits = None
                 if bits is not None:
                     return self._dict_bits_to_value(bits, value_kind)
             if method_name == "get" and args_node:
+                self._refuse_none_str_key(raw_kind, args_node[0])
                 key_tv = self._convert_node(args_node[0])
                 if len(args_node) == 2:
+                    default_bits = self._dict_value_bits(args_node[1], value_kind)
                     bits = self._rawdict_key_call_tv(
-                        raw_kind, raw_obj_tv[1], key_tv,
+                        raw_kind, raw_obj_tv[1], args_node[0], key_tv,
                         self.rawdict_get_or, self.rawdict_str_get_or,
-                        (self._dict_value_bits(args_node[1], value_kind),),
+                        (default_bits,),
+                        ("answer", default_bits),
                     )
                     return self._dict_result(bits, value_kind, True)
                 if len(args_node) == 1:
                     # get(k): value when present, None (null)
                     # otherwise. Materialize the key once: the view
                     # helper may branch (tag check), which would
-                    # break the hit/miss phi if done per call
+                    # break the hit/miss phi if done per call. A None
+                    # key is absent: its branch goes straight to the miss
+                    self._refuse_unhashable_item(
+                        raw_kind, args_node[0], key_tv)
+                    none_branch = self._none_key_branch(
+                        args_node[0], key_tv, "miss"
+                    )
                     if raw_kind in RAWDICT_STR_KINDS:
                         key_ptr, key_temp = self._rawstr_key_view_tv(key_tv)
                     else:
@@ -422,6 +441,10 @@ class TypedCallMixin:
                             self.rawstr_free, [key_temp]
                         )
                     self.current_builder.branch(merge_block)
+                    if none_branch is not None:
+                        # the None key never reaches the probe
+                        self.current_builder.position_at_end(none_branch[0])
+                        self.current_builder.branch(miss_block)
                     self.current_builder.position_at_end(merge_block)
                     result = self.current_builder.phi(
                         ir.PointerType(self.pyobj.pyobj_type)
@@ -435,11 +458,15 @@ class TypedCallMixin:
                     )
                     return (OBJ, result)
             if method_name == "setdefault" and len(args_node) == 2:
+                # a None key can never be stored in a typed dict: refused
+                # the way a key of the wrong kind is (the view trapped on it)
+                self._refuse_none_str_key(raw_kind, args_node[0])
                 key_tv = self._convert_node(args_node[0])
                 bits = self._rawdict_key_call_tv(
-                    raw_kind, raw_obj_tv[1], key_tv,
+                    raw_kind, raw_obj_tv[1], args_node[0], key_tv,
                     self.rawdict_setdefault, self.rawdict_str_setdefault,
                     (self._dict_value_bits(args_node[1], value_kind),),
+                    "insert",
                 )
                 return self._dict_result(bits, value_kind, True)
             if method_name == "clear" and not args_node:
@@ -611,7 +638,7 @@ class TypedCallMixin:
                 # on a miss; the 1-arg pop panics KeyError there
                 func = (self.pyobj_pop_def_dispatch
                         if len(args_node) >= 2 else func)
-            arg_vals = self._box_method_args(args_node, arg_count)
+            arg_vals = self._method_shim_args(func, args_node, arg_count)
             if all(arg_vals):
                 return (OBJ, self._call_method_shim(
                     func, obj, arg_vals, method_name))
@@ -646,6 +673,18 @@ class TypedCallMixin:
             arg_vals.append(
                 ir.const_(ir.PointerType(self.pyobj.pyobj_type), None)
             )
+        return arg_vals
+
+    def _method_shim_args(self, shim_func, args_node: list, arg_count: int) -> list:
+        """The arguments of a method-map call (_box_method_args), with
+        what the uniform PObj* ABI cannot carry: the pop and the update
+        dispatch are told how many arguments the call supplied. A None
+        box is the null pointer an omitted argument is padded with, so
+        only the count tells `pop()` from `pop(None)` and `update()`
+        from `update(None)`."""
+        arg_vals = self._box_method_args(args_node, arg_count)
+        if shim_func.name in ("pyobj_pop_dispatch", "pyobj_update_dispatch"):
+            arg_vals.append(ir.const_(ir.IntType(64), len(args_node)))
         return arg_vals
 
     def _call_method_shim(self, shim_func, obj, arg_vals: list,
@@ -1336,8 +1375,14 @@ class TypedCallMixin:
         if func_name == "dict":
             dict_obj = self.current_builder.call(self.create_dict, [])
             for arg_node in args_node:
+                # the None literal boxed to a null constant and the
+                # `is not None` below skipped it: dict(None) printed {}
+                self._refuse_none_node(
+                    arg_node, "'NoneType' object is not iterable")
                 boxed = self._box(self._convert_node(arg_node))
                 if boxed is not None:
+                    # the source is validated inside dict_update: a
+                    # dict, or an iterable of pairs
                     self.current_builder.call(self.dict_update, [dict_obj, boxed])
             for kw_name, kw_value_node in node[3] if len(node) > 3 else []:
                 key = self._convert_node(["const", kw_name])

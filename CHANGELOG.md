@@ -5,6 +5,53 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Converter & runtime: five silent wrong answers at builtin and method
+argument boundaries (`silu/typed_codegen.py`, `silu/typed_call.py`,
+`silu/pyobj_runtime.py` and the Rust oracle
+`reference/rust/src/bin/silu-conv.rs`; the 36 corpus `.ll` files are
+byte-identical in user code; snapshot 540,946 -> 551,968 B):
+- `print([1, 2] in {"a": 1})` printed False (and `not in` True): the
+  dynamic dict probe hashed the box's payload word (a list's length).
+  `pyobj_hash_key` raises CPython's `TypeError: unhashable type: 'list'`
+  for a list, dict or set needle, recursively through a tuple's elements
+  - the first instruction of `dict_find_probe`, of the set case of `in`
+  and of `set.discard`. A typed dict checks a dynamic needle the same
+  way; a statically known one is refused at compile time with the same
+  text. A str-constant needle of a typed dict emits nothing extra.
+- `xs.pop(None)` printed the last element (the None box is the null
+  pointer the uniform ABI pads an omitted argument with) and
+  `xs.insert(None, 9)` died reading it: `pyobj_int_arg` raises
+  `TypeError: '<type>' object cannot be interpreted as an integer`.
+  `dict.pop(None)` answers `KeyError: None`. The pop and update
+  dispatches are told how many arguments the call supplied, so
+  `d.update(None)` on a dict or a set is a TypeError instead of a silent
+  no-op. The pop of a dynamic list names its IndexError as CPython does
+  (`[1].pop(5)` said "pop from empty list").
+- `dict(1)` printed `{}`: `dict_update` validates its source (a mapping,
+  or an iterable of pairs) with CPython's texts; `dict(None)` is refused
+  at compile time.
+- None as a slice bound means an open end on typed and dynamic lists and
+  strings, with and without a step, and a None step means step 1
+  (`xs[::None]`, and `xs[::n]` with `n = None`: both used to raise
+  `TypeError: expected an int value`); a float or str bound or step is
+  refused at compile time with CPython's text (`xs[1.0:2]` used to answer
+  `xs[1:2]`, and `d[s[0:2:1.0]]` used to read the `1.0` as `1`); a
+  dynamic step of another kind raises CPython's TypeError at run time.
+- `f = mk; g = f; print(f == g, f != g)` printed `False True` for a
+  function held by dynamic names: `pyobj_fn_eq` answers the identity of
+  the function the two boxes denote (and of the bound receiver).
+The Rust oracle mirrors the step rule and no longer ignores a slice's
+step in a dict-key view or a str-field slice (`d[dna[1:4:2]]` read the
+key `dna[1:4]`; `self.src[1:4:2]` answered `self.src[1:4]`). New gate
+`tests/test_wave7_args.py`: 454 tests over 281 programs, both typed
+planes, expected values from CPython at test time, real ASan,
+structural assertions. Found while probing and still open (none is
+asserted as right): a dynamic dict stores a None key but prints itself
+as `{}`; two function values compared through their direct names are a
+compile-time refusal (`cannot coerce func:a to i64`); the arity messages
+of `pop` / `dict` are worded differently from CPython's; in the Rust
+oracle `k: object = {}` keeps the raw dict.
+
 Converter & runtime: a typed and a dynamic container that cross at a
 call are one object again (`silu/typed_codegen.py`, its self-hosted twin
 regenerated, `silu/typed_call.py` and the Rust oracle
