@@ -67,19 +67,24 @@ jobs:
         # The files of the layer, in name order, alternate between the
         # two shards (odd lines to shard 1, even lines to shard 2), so
         # neither runner walks the whole list. Each shard stops at its
-        # own first failure (-x).
+        # own first failure (-x). The slow layer is taken out of the
+        # list here, not with --ignore: a file named on the command
+        # line is collected whatever --ignore says (the first run of
+        # this job collected test_asan_compiler.py, and its sanitizer
+        # builds ended the runner).
         run: |
-          slow="test_selfhost_fixed_point.py test_pipeline_fixed_point.py \
+          slow=" test_selfhost_fixed_point.py test_pipeline_fixed_point.py \
           test_si_converter_native_parity.py test_frontend_parity_corpus.py \
           test_siluc_driver.py test_selfhost_m1.py test_selfhost_m2.py \
           test_selfhost_m3.py test_selfhost_m4.py test_asan_compiler.py \
           test_asan_reachers.py test_asan_panics.py test_asan_battery.py \
-          test_asan_ir2c.py test_runtime_reachability.py"
-          args=""
-          for f in $slow; do args="$args --ignore=tests/$f"; done
-          files=$(ls tests/test_*.py | awk -v s="${{ matrix.shard }}" \
-            'NR % 2 == s % 2')
-          pytest $files -q -x $args
+          test_asan_ir2c.py test_runtime_reachability.py "
+          files=""
+          for f in $(ls tests/test_*.py | awk -v s="${{ matrix.shard }}" \
+            'NR % 2 == s % 2'); do
+            case "$slow" in *" ${f##*/}"*) ;; *) files="$files $f" ;; esac
+          done
+          pytest $files -q -x
 
   gates:
     # The slow layer: the byte-identity self-hosting gates. Requires
