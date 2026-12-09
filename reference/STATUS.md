@@ -42,8 +42,9 @@
 >   **仍开着（①的余项）**：赋值别名 `a: list[int] = …; b = a` 得到的仍是装箱拷贝（`b[0] = 9` 不
 >   影响 `a`；`_add_kind_candidate` 只允许未注解名字推断成 `I64/F64/I1/RAWSTR/RAWLIST_S/JSON`，
 >   `list[int]`/dict 一律装箱）；动态 `xs += [9]` 在每个 Silu 平面（含参考解释器）都是重绑定；
->   Rust 神谕"形参与模块级 typed 容器同名"丢更新（Python 平面已拒绝）；ir2c 的
->   "动态列表 → typed 形参 + append"仍答 `[]`（ir2c 吃前端 IR，独立于转换器的别名分析）。
+>   ir2c 的"动态列表 → typed 形参 + append"仍答 `[]`（ir2c 吃前端 IR，独立于转换器的别名分析）。
+>   **神谕的"动态形参/局部量与模块级 typed 容器同名"已由整函数拒绝堵住**（原先下标读/写、`get`
+>   都答成模块对象；见 §四 alias-call 条），根治（每个容器派发先问函数自己的动态槽）待做。
 > ②**装箱算术失真——已落地**（`85551f1`，§四）：装箱 pow 按 tag 分派、整数对走
 >   `int_pow_checked`（与 typed 路径共用 `_emit_int_pow_loop`）；两个 bool 盒的 `& | ^` 答 bool；
 >   动态一元负号溢出检查。
@@ -1852,11 +1853,23 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   拒绝文案，其余元素 `TypeError: expected an instance of C`。**顺带修掉的静默错答案**：被调方
   改完副本再经另一形参/模块名/字段读到调用方对象——事件按序重放（循环体走两遍）。
   `min`/`max`/`any` 进只读表（本版尚无平面编译它们，仍是它们自己的拒绝）。Rust 神谕同规则；
-  函数摘要在首次使用时才走。测试 `tests/test_wave7_alias_call.py` 325 项。
-  **仍开着**：①神谕对"形参与模块级 typed 容器同名"的形状（部分操作落到模块对象、部分落到
-  副本）——`def g(xs): xs[0] = 5` 配模块级 `xs: list[int]` 再 `g(xs)` 丢更新，Python 平面已拒绝；
-  ②赋值别名 `b = a`（`a: list[int]`）仍是装箱拷贝（`_add_kind_candidate` 不让未注解名字推断成
-  typed 容器）、动态 `xs += [9]` 在每个 Silu 平面（含参考解释器）都是重绑定；③ir2c 独立于
+  函数摘要在首次使用时才走。测试 `tests/test_wave7_alias_call.py` 355 项。
+  **神谕的"动态名字与模块级 typed 容器同名"（后续提交，24 个探针 `/tmp/wave7_alias_rev/sn*.si`）**：
+  神谕在函数里对**动态形参或动态局部量**、名字恰是模块级 typed list/dict 的，容器派发（下标读/写、
+  `get`、`pop`…）先问模块注册表——`def g(d): print(d["a"])` 配模块级 `d: dict[str, int]`、
+  `g({"a": 5})` 打印 `1`（应 `5`）；`def g(xs): xs[0] = 5` 配 `xs: list[int]`、`g(xs)` 丢写；
+  函数内 `xs = [5, 6]` 也读成模块列表；只读、动态实参、间接调用全都错。现在 `convert_func` 出口
+  对照入口快照：函数体里有名字被**当容器用**（下标读/写/`del`、方法调用的接收者，
+  `container_names`）且它是函数的动态名字（`FN_PY`）、又是模块级 typed list/dict——整函数拒绝
+  （exit 3）。第一版是"同名即拒"，把语义门禁的钉
+  `local_shadows_global_str_list_with_list`（`ws = [1, 2]; return len(ws)`，神谕本来就对）也拒了，
+  探针电池 NEW 一格——**收窄到出错的派发形状**。typed 形参/局部量同名不受影响（名字读先问
+  `has_fn_slot`，sn6–sn10 正确）。顺带：`alias_emit_t2d` 里"实参就是那个名字 → 跳过写回"的特例
+  删掉后，同名的 typed→动态调用（`g(xs)`，被调方 `xs[0] = 5`）靠正常写回就对了。Python 两个平面
+  这些形状本来就对（10 个形状进 `MATCH_CPYTHON`）。**根治待做**：每个容器派发先问函数自己的
+  动态槽再问模块注册表（2026-12-05 那次只修了名字读），根治后撤掉这条拒绝。
+  **仍开着**：①赋值别名 `b = a`（`a: list[int]`）仍是装箱拷贝（`_add_kind_candidate` 不让未注解名字推断成
+  typed 容器）、动态 `xs += [9]` 在每个 Silu 平面（含参考解释器）都是重绑定；②ir2c 独立于
   转换器的别名分析，"动态列表 → typed 形参 + append"仍答 `[]`（探针 `b_d2t`）；D→T 的 dict 与
   `list[float]` 形参仍拒绝（`cannot unbox into rawdict_si`）。
   **教训**：⑦拒绝规则放宽前先给每个"必须拒绝"的形状留探针，改完重跑全部探针集（own 判定里

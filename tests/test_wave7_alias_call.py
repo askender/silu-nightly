@@ -583,6 +583,40 @@ ASAN_CASES = [
      "a: list[int] = [0]\nb: list[int] = [9]\ng(a, b)\nprint(a, b)\n"),
 ]
 
+# a dynamic parameter or local under the name of a module-level typed
+# container (the Rust oracle refuses such a function - see the oracle
+# tests below): the Python planes scope the name to the function, as
+# CPython does
+SHADOWING_SOURCE = [
+    ("shadow_list_store_own_name",
+     "def g(xs):\n    xs[0] = 7\n\nxs: list[int] = [1, 2]\ng(xs)\nprint(xs[0])\n"),
+    ("shadow_list_append_own_name",
+     "def g(xs):\n    xs.append(9)\n\nxs: list[int] = [1, 2]\ng(xs)\n"
+     "print(len(xs), xs[0], xs[2])\n"),
+    ("shadow_list_store_another_name",
+     "def g(xs):\n    xs[0] = 7\n\nxs: list[int] = [1, 2]\ne: list[int] = [1, 2]\n"
+     "g(e)\nprint(xs[0], e[0])\n"),
+    ("shadow_list_store_dynamic_argument",
+     "def g(xs):\n    xs[0] = 5\n\nxs: list[int] = [1, 2]\ne = [1, 2]\ng(e)\n"
+     "print(e[0], xs[0])\n"),
+    ("shadow_dict_store_own_name",
+     'def g(d):\n    d["a"] = 7\n\nd: dict[str, int] = {"a": 1, "b": 2}\ng(d)\n'
+     'print(d["a"], d["b"])\n'),
+    ("shadow_dict_store_dynamic_argument",
+     'def g(d):\n    d["a"] = 7\n\nd: dict[str, int] = {"a": 1}\ne = {"a": 1}\n'
+     'g(e)\nprint(e["a"], d["a"])\n'),
+    ("shadow_dict_read_dynamic_argument",
+     'def g(d):\n    print(d["a"])\n\nd: dict[str, int] = {"a": 1}\ng({"a": 5})\n'),
+    ("shadow_list_read_dynamic_argument",
+     "def g(xs):\n    print(xs[0])\n\nxs: list[int] = [1, 2]\ng([5, 6])\n"),
+    ("shadow_dynamic_local",
+     "xs: list[int] = [1, 2]\n\ndef g():\n    xs = [5, 6]\n    print(xs[0])\n\ng()\n"),
+    ("shadow_declared_after_the_function",
+     "def g():\n    xs = [5, 6]\n    print(xs[0])\n\nxs: list[int] = [1, 2]\ng()\n"),
+]
+
+MATCH_CPYTHON = MATCH_CPYTHON + SHADOWING_SOURCE
+
 # a callee that puts a value of another kind into its copy: the
 # copy-back validates every element the way the unboxers do (Silu's
 # typed answer - CPython has no typed lists; the texts are the ones the
@@ -1045,29 +1079,36 @@ def test_the_rust_oracle_agrees_on_the_bytes_it_can_emit(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# The Rust oracle and a parameter named like a module-level container
+# The Rust oracle and a dynamic name that shadows a module-level container
 # ---------------------------------------------------------------------------
-# Inside a function the oracle answers a parameter that has the name of a
-# module-level typed container with the MODULE object wherever its
-# typed-container dispatch asks the module registries first (a subscript
-# store on a dict, a list's pop): `def g(d): d["a"] = 7` beside a
-# module-level `d: dict[str, int]` changes THAT dict, never the copy the
-# call handed it. So, for a typed container handed to such a parameter:
-#   - the argument being that very name, the module object IS the object
-#     passed and the function already changed it - the call keeps the
-#     bytes it always had (a copy-back would overwrite that work with the
-#     stale copy);
-#   - any other argument is one the function cannot reach: refused.
-ORACLE_SHADOWED_PARAMETER = [
-    ("list",
-     "def g(xs):\n    xs[0] = 7\n\n"
-     "xs: list[int] = [1, 2]\ne: list[int] = [1, 2]\ng(e)\nprint(xs[0], e[0])\n",
-     "a list of another representation"),
-    ("dict",
-     "def g(d):\n    d[\"a\"] = 7\n\n"
-     "d: dict[str, int] = {\"a\": 1}\ne: dict[str, int] = {\"a\": 1}\ng(e)\n"
-     "print(d[\"a\"], e[\"a\"])\n",
-     "a dict of another representation"),
+# Inside a function the oracle answers a DYNAMIC parameter or local that
+# has the name of a module-level typed list or dict with the MODULE
+# object wherever a container dispatch asks the module registries first
+# (a subscript read or store, get, pop, ...), and with the function's own
+# value everywhere else: `def g(d): print(d["a"])` beside a module-level
+# `d: dict[str, int]`, called as `g({"a": 5})`, printed `1` for `5`;
+# `def g(xs): xs[0] = 5` beside `xs: list[int]`, called as `g(xs)`, lost
+# the store. The Python planes compile these and answer what CPython
+# answers; the oracle refuses the whole function (the root fix is open:
+# every container dispatch asking the function's own dynamic slot before
+# the module registry). A TYPED parameter of that name is right on the
+# oracle as well: its name reads ask the function's own slot first.
+
+# the same names on a TYPED parameter: right on the oracle as well; and
+# a dynamic local of that name the function never uses as a container
+# (the semantics gate's `local_shadows_global_str_list_with_list`)
+ORACLE_TYPED_PARAMETER_OK = [
+    ("dynamic_local_len_only",
+     'ws = ["a"]\ndef f() -> int:\n    ws = [1, 2]\n    return len(ws)\n'
+     'print(f(), len(ws))\n'),
+    ("typed_param_pop_and_store",
+     "def g(xs: list[int]):\n    xs.pop()\n    xs[0] = 7\n\n"
+     "xs: list[int] = [1, 2, 3]\ng(xs)\nprint(len(xs), xs[0])\n"),
+    ("typed_param_store",
+     "def g(xs: list[int]):\n    xs[0] = 7\n\nxs: list[int] = [1, 2]\ng(xs)\nprint(xs[0])\n"),
+    ("typed_param_append",
+     "def g(xs: list[int]):\n    xs.append(9)\n\nxs: list[int] = [1, 2]\ng(xs)\n"
+     "print(len(xs), xs[2])\n"),
 ]
 
 
@@ -1078,13 +1119,13 @@ def _oracle():
     return rust if os.path.exists(rust) else None
 
 
-@pytest.mark.parametrize("kind,src,fragment", ORACLE_SHADOWED_PARAMETER,
-                         ids=[c[0] for c in ORACLE_SHADOWED_PARAMETER])
-def test_the_oracle_refuses_a_change_it_could_not_deliver(
-        tmp_path, kind, src, fragment):
-    """The argument is another container than the module object the
-    oracle would change for the parameter: exit 3, no bytes, the reason
-    named - never a change that lands on the wrong object."""
+@pytest.mark.parametrize("cid,src", SHADOWING_SOURCE,
+                         ids=[c[0] for c in SHADOWING_SOURCE])
+def test_the_oracle_refuses_a_function_that_shadows_a_module_container(
+        tmp_path, cid, src):
+    """Exit 3, no bytes, the function and the name in the reason - never
+    a read or a change that lands on the module object (the Python planes
+    compile the program: see test_values_match_cpython)."""
     rust = _oracle()
     if rust is None:
         pytest.skip("silu-conv is not built")
@@ -1092,27 +1133,25 @@ def test_the_oracle_refuses_a_change_it_could_not_deliver(
     path.write_text(src, encoding="utf-8")
     r = subprocess.run([rust, str(path)], capture_output=True, text=True,
                        cwd=REPO, timeout=600)
-    assert r.returncode == 3, (r.returncode, r.stderr[-400:])
+    assert r.returncode == 3, (r.returncode, r.stderr[-400:], r.stdout[:200])
     assert r.stdout == ""
-    assert ("cannot compile the call of 'g' with the argument 'e' ("
-            + fragment + " inside 'g'): its parameter ") in r.stderr, (
-        r.stderr[-600:])
-    assert "is also the name of a module-level container" in r.stderr
-    assert "the change would not reach 'e'" in r.stderr
+    assert "cannot convert the function 'g': its dynamic parameter or local '" \
+        in r.stderr, r.stderr[-600:]
+    assert "is also the name of a module-level typed container" in r.stderr
 
 
-def test_the_oracle_still_answers_the_call_of_the_very_name(
-        tmp_path, asan_control):
-    """The argument IS the module-level container the oracle answers for
-    the parameter: the function already changed the object passed, and
-    the program prints what CPython prints. (The same call with a list
-    the oracle changes on the copy it was handed and does not write back
-    - a wrong answer older than this work, deliberately not pinned.)"""
+@pytest.mark.parametrize("cid,src", ORACLE_TYPED_PARAMETER_OK,
+                         ids=[c[0] for c in ORACLE_TYPED_PARAMETER_OK])
+def test_the_oracle_still_converts_a_typed_parameter_of_that_name(
+        tmp_path, asan_control, cid, src):
+    """A typed parameter (or a dynamic local the function never uses as
+    a container) that has the name of a module-level typed container is
+    the function's own value; the oracle's name reads ask the function's
+    slot first, so the program prints what CPython prints,
+    sanitizer-clean."""
     rust = _oracle()
     if rust is None:
         pytest.skip("silu-conv is not built")
-    src = ('def g(d):\n    d["a"] = 7\n\n'
-           'd: dict[str, int] = {"a": 1, "b": 2}\ng(d)\nprint(d["a"], d["b"])\n')
     path = tmp_path / "p.si"
     path.write_text(src, encoding="utf-8")
     r = subprocess.run([rust, str(path)], capture_output=True, text=True,

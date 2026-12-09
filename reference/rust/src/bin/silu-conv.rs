@@ -1683,6 +1683,31 @@ fn is_declared(name: &str) -> bool {
         .any(|g| g.contains(&format!("@\"{}\"", name))))
 }
 
+// The names a tree uses as a container: the base of a subscript (a
+// read, a store, an augmented store, a del) and the receiver of a method
+// call.
+fn container_names(node: &Val, out: &mut Vec<String>) {
+    let items = a_kids(node);
+    if items.is_empty() { return; }
+    match node.head() {
+        "subscript" | "subscript_assign" | "subscript_aug_assign" => {
+            let base = a_at(node, 1);
+            if a_name(base) { a_push(out, a_at(base, 1).str_of()); }
+        }
+        // `del d[k]`: base, key (a bare `del x` has no key)
+        "delete" if items.len() >= 3 => {
+            let base = a_at(node, 1);
+            if a_name(base) { a_push(out, a_at(base, 1).str_of()); }
+        }
+        "call" if a_at(node, 1).head() == "attribute" => {
+            let recv = a_at(a_at(node, 1), 1);
+            if a_name(recv) { a_push(out, a_at(recv, 1).str_of()); }
+        }
+        _ => {}
+    }
+    for child in items { container_names(child, out); }
+}
+
 /// The function being converted lists `name` in one of its own
 /// registries: the name is local, and no module registry may answer for
 /// it (a function-local int under a module-level float of the same name
@@ -7690,6 +7715,32 @@ fn convert_func(fd: &Val) -> String {
     DYN_FOR_TARGETS.with(|t| *t.borrow_mut() = Vec::new());
     FN_COMP_DEAD.with(|f| *f.borrow_mut() = Vec::new());
     FN_PY_KIND.with(|f| *f.borrow_mut() = Vec::new());
+    // A dynamic parameter or local under the name of a module-level
+    // typed list or dict, USED AS A CONTAINER (a subscript read, store or
+    // del, a method call on it): this converter answers that name with
+    // the MODULE object in those dispatches and with the function's own
+    // value everywhere else. `def g(d): print(d["a"])` beside a
+    // module-level `d: dict[str, int]`, called as `g({"a": 5})`, printed
+    // `1` for `5`; `def g(xs): xs[0] = 5` beside `xs: list[int]`, called
+    // as `g(xs)`, lost the store. Such a function is refused as a whole,
+    // whatever it is called with. (A typed parameter or local of that
+    // name is right: the name reads ask the function's own slot first -
+    // has_fn_slot. The root fix is for every container dispatch to ask
+    // the function's own dynamic slot before the module registry.)
+    {
+        let mut used: Vec<String> = Vec::new();
+        for st in &body { container_names(st, &mut used); }
+        let shadowed: Vec<String> = used.iter()
+            .filter(|n| FN_PY.with(|f| f.borrow().iter().any(|x| x == *n))
+                && (saved_names.lists.iter().any(|x| x == *n)
+                    || saved_names.dicts.iter().any(|x| x == *n)))
+            .cloned().collect();
+        if !shadowed.is_empty() {
+            bail(&format!(
+                "cannot convert the function '{}': its dynamic parameter or local '{}' is also the name of a module-level typed container, and the function uses it as a container - this converter would answer some of those uses with the module object",
+                name, shadowed.join(", ")));
+        }
+    }
     restore_module_names(saved_names);
 
     // allocas: LOCALS reversed first, then PARAMS reversed (spectral)
@@ -15984,44 +16035,6 @@ fn alias_emit_backs(b: &mut FnB, fname: &str,
     }
 }
 
-// A name that is both a parameter of `fname` and a module-level typed
-// container of family `fam` (answers that parameter's name). Inside the
-// function this converter answers it with the MODULE object wherever a
-// dispatch of that family consults the module registry before the
-// function's own slots (a subscript store on a dict, a list's pop):
-// `def g(d): d["k"] = 1` beside a module-level `d: dict[str, int]`
-// changes that dict and never the copy it was handed.
-fn alias_param_shadows_module(fname: &str, index: usize, fam: &str) -> Option<String> {
-    let (_, params, _) = alias_fn(fname)?;
-    let p = params.get(index)?;
-    let m = alias_modules();
-    let named = if fam.starts_with("rawdict_") {
-        m.dicts.iter().any(|n| n == p)
-    } else {
-        m.lists.iter().any(|n| n == p)
-    };
-    if named { Some(p.clone()) } else { None }
-}
-
-// What a call of `fname` does about such a parameter, once the analysis
-// says the function changes its copy in place (otherwise there is nothing
-// to bring back and the call keeps the bytes it always had):
-//   - the argument is that very name: the module object IS the object
-//     passed and the function already changed it - a copy-back would
-//     overwrite its work with the stale copy, so the call keeps the bytes
-//     it always had;
-//   - any other argument is one the function cannot reach: the change
-//     lands on the module object - refused, never answered.
-// `arg` is the argument's name, `fam` its typed family.
-fn alias_shadowed_call(fname: &str, index: usize, arg: &str, fam: &str) {
-    let Some(p) = alias_param_shadows_module(fname, index, fam) else { return; };
-    if &p == arg { return; }
-    let noun = if fam.starts_with("rawdict_") { "dict" } else { "list" };
-    bail(&format!(
-        "cannot compile the call of '{}' with the argument '{}' (a {} of another representation inside '{}'): its parameter '{}' is also the name of a module-level container, which this converter answers for that parameter - the change would not reach '{}'",
-        fname, arg, noun, fname, p, arg));
-}
-
 // typed -> dynamic, after the call: the dynamic copy goes back into the
 // caller's typed list or dict, in place (`t2d`: parameter, argument,
 // family, typed object, boxed copy)
@@ -16029,16 +16042,6 @@ fn alias_emit_t2d(b: &mut FnB, fname: &str,
     t2d: &[(usize, String, String, String, String)],
     fams: &[Option<String>], args: &[Val], skip: usize) {
     for (index, arg, fam, typed, boxed) in t2d {
-        if alias_param_shadows_module(fname, *index, fam).is_some() {
-            let mutates = alias_fn(fname)
-                .map(|(_, _, rec)| rec.mutp.contains(index))
-                .unwrap_or(false);
-            if !mutates { continue; }
-            alias_shadowed_call(fname, *index, arg, fam);
-            // the argument is that very name (alias_shadowed_call
-            // refused every other): the function already changed it
-            continue;
-        }
         if !alias_needs_back(fname, *index, arg, args, skip, fams, fam) {
             continue;
         }

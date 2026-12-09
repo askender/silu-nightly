@@ -47,11 +47,26 @@ copies out) and printed `[]` where CPython prints `[1]`:
   caller's object through another parameter, a module-level name, a field
   or an unplaced object answered stale values (the walk logs its events
   in order and the closure replays them).
-Tests: `tests/test_wave7_alias_call.py` (325). Still open in the Rust
-oracle, older than this work: a parameter that has the name of a
-module-level typed container is answered with the module object for some
-operations and with the copy for others, so calls like `g(xs)` beside
-`xs: list[int]` can lose an update (the Python planes refuse the shape).
+Tests: `tests/test_wave7_alias_call.py` (356).
+The Rust oracle refuses a function that has a DYNAMIC parameter or
+local under the name of a module-level typed list or dict and uses it
+as a container - a subscript read, store or del, a method call (`cannot
+convert the function 'g': its dynamic parameter or local 'xs' is also
+the name of a module-level typed container, and the function uses it
+as a container`) - wrong answers older than this work: its container
+dispatches asked the module registries before the function's own value
+for such a name, so `def g(d): print(d["a"])`
+beside a module-level `d: dict[str, int]`, called as `g({"a": 5})`,
+printed `1` for `5`; `def g(xs): xs[0] = 5` beside `xs: list[int]`,
+called as `g(xs)`, lost the store; a dynamic local of that name
+(`xs = [5, 6]` in the function) read the module list too. The Python
+planes compile these and answer what CPython answers (10 shapes, both
+planes). A TYPED parameter or local of that name was and is right on
+the oracle (its name reads ask the function's own slot first), and so
+is a dynamic local of that name the function never uses as a container
+(`ws = [1, 2]; return len(ws)`). The root fix - every container
+dispatch asking the function's own dynamic slot before the module
+registry - is open; the refusal goes with it.
 
 Converter: the elements of a `list[Class]` are instances, and class
 records are checked facts (`silu/typed_codegen.py`, `silu/typed_expr.py`,
