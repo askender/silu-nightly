@@ -3,13 +3,13 @@
 > 交接快照：当前状态、未决事项、调查现场、关键教训。
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
-> **换客户端第一站 = §四 顶部（2026-12-10，夜间第 6 轮已收口、第 7 轮进行中）**：
+> **换客户端第一站 = §四 顶部（2026-12-10，夜间第 7 轮已收口、第 8 轮进行中）**：
 > 已全部推 `nightly main`（36 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
 > `ll` 36/36×2、前缀快照 `const_prefix.ll` 551,968 B / `tagged_prefix.ll` 8,881 B、探针电池
 > 445×6=2,670 格零发现，35 `parity` / 7 `panicmsg` 基线。GitHub CI：`d39b995`、`9832a35`、
 > `5b633ce` 绿（最后一个在单 runner 上跑了 64 分钟）；其间与 `05fd45d` 的红见下面"CI 更正"；
-> `b7467d3` 起 fast 层分两片并行（`a5cd43c` 的 shard 2 24 分钟绿；分片后的全部结论以
-> `gh run list -R askender/silu-nightly --limit 3` 为准）：
+> `b7467d3` 起 fast 层分两片并行，`a5cd43c` 两片都绿（shard 1 约 30 分钟、shard 2 约 24 分钟，
+> 单 runner 时 64 分钟）；更新的结论以 `gh run list -R askender/silu-nightly --limit 3` 为准）：
 > - 第 1–4 波（18 笔，`4af99fe..7aab417`）已全部推 `nightly main` 且 CI 绿。
 > - 第 5 波已落地（6 笔，`483100a..e788398`）：①`wave5-typed-slots`（`483100a`）；
 >   ②`wave5-comp-scope` + `wave5-rust-oracle` 双实现同提交（`b35534c`，基线 -3、`parity 37→35`）；
@@ -27,8 +27,9 @@
 >   `1ae186f`/`8d037c5` 的红只来自这一条）；⑤函数值相等（`mk == mk`）——动态名字上的函数值相等
 >   判假，归第 7 轮 `wave7-args`。
 >
-> **第 7 轮进行中（主会话先用真 CPython 六平面复核，探针在 `/tmp/wave7_repro/`、`/tmp/wave7_inst/`，
-> 六平面跑法 `/tmp/wave7_repro/planes.py <仓库根> <scratch> [--only=...] 探针名...`）**：
+> **第 7 轮已收口（四项全部落地：`ac0dc89` alias-call、`85551f1` boxed-arith、`5b633ce`
+> inst-elem、`6d8d964` args；主会话用真 CPython 六平面复核，探针在 `/tmp/wave7_repro/`、
+> `/tmp/wave7_inst/`，六平面跑法 `/tmp/wave7_repro/planes.py <仓库根> <scratch> [--only=...] 探针名...`）**：
 > ①**typed ↔ dynamic 容器交接静默破坏引用语义——调用边界已落地**（`wave7-alias-call`，§四；
 >   `docs/semantics.md §3` 承诺"`b = a` 共享同一对象，函数参数传入的也是引用"）。24 个
 >   形状在 pybuild/siluc1 全部静默答错（Rust 神谕对"动态列表 → typed 形参"同错，其余响亮 bail），
@@ -41,8 +42,9 @@
 >   REJECT 15（12 条是设计内的别名拒绝，其余是既有拒绝），0 DIFF / 0 CRASH。
 >   **仍开着（①的余项）**：赋值别名 `a: list[int] = …; b = a` 得到的仍是装箱拷贝（`b[0] = 9` 不
 >   影响 `a`；`_add_kind_candidate` 只允许未注解名字推断成 `I64/F64/I1/RAWSTR/RAWLIST_S/JSON`，
->   `list[int]`/dict 一律装箱）；动态 `xs += [9]` 在每个 Silu 平面（含参考解释器）都是重绑定；
->   ir2c 的"动态列表 → typed 形参 + append"仍答 `[]`（ir2c 吃前端 IR，独立于转换器的别名分析）。
+>   `list[int]`/dict 一律装箱）——**第 8 轮 `wave8-alias-assign` 在修**；动态 `xs += [9]` 在每个
+>   Silu 平面（含参考解释器）都是重绑定（语言既定，不动）；ir2c 的"动态列表 → typed 形参 +
+>   append"仍答 `[]`——**第 8 轮 `wave8-ir2c-handoff` 在修**。
 >   **神谕的"动态形参/局部量与模块级 typed 容器同名"已由神谕的整函数拒绝堵住**（`ee95000`：只拒
 >   把该名字当容器用的函数；原先下标读/写、`get` 都答成模块对象；见 §四 alias-call 条），根治
 >   （每个容器派发先问函数自己的动态槽）待做，根治后撤掉拒绝。
@@ -78,13 +80,22 @@
 >   值时打印 `<unknown object>`；`list[T]` 与 `list[int]` 共用 `rawlist_i64` 解箱器无法区分；
 >   wasm：动态 ABI 函数里对 typed 列表 `pop`/`insert` 陷阱、`x: object` 的 `**` 陷阱、`xl[0] + 1`
 >   （`list[C]`）答 1049。
-> **新线索（2026-12-10，六平面复核时发现，未分派）**：①**wasm 后端不隐式调用 `main()`**——只有
->   模块级语句执行：`def main(): print(1); return 0` 在 wasm 上输出为空、rc=0（原生与解释器打印
->   `1`）；模块级写了 `main()` 时 wasm 调一次、原生两次。规范程序形状在 wasm 平面**静默答空**
->   （`selfhost/wasm_backend.si`；`wasm/examples/` 全是没有 `main` 的脚本式程序，所以门禁没照到；
->   修前先跑 `tools/wasm_gates.sh` 留参考，修后 `wasm/test_run.mjs` 的 `INTERP_LOUD`/示例要补
->   `main` 形状）。②ir2c：动态列表传 `list[int]` 形参、被调方 `append`，调用方仍答 `[]`
->   （探针 `/tmp/wave7_alias_rev/base/b_d2t.si`；ir2c 吃前端 IR，独立于转换器的别名分析）。
+> **第 8 轮进行中（2026-12-10 01:20 派出三个子代理，各自工作树 `/Users/askender/aix1/silu-wt/wave8-*`，
+> 基线 `6d8d964`，交付前不落地；`tools/wasm_gates.sh` 固定 /tmp 文件名，同一时刻只能一棵树跑）**：
+> ①**wasm 后端不隐式调用 `main()`**（`wave8-wasm-main`）——只有模块级语句执行：
+>   `def main(): print(1); return 0` 在 wasm 上输出为空、rc=0（原生与解释器打印 `1`）；模块级写了
+>   `main()` 时 wasm 调一次、原生两次（`a, b, b`）。规范程序形状在 wasm 平面**静默答空**
+>   （`selfhost/wasm_backend.si`；`wasm/examples/` 全是没有 `main` 的脚本式程序，所以门禁没照到）。
+>   参考语义（解释器实测，探针 `/tmp/wave7_alias_rev/wt/w1–w14.si`）：模块级语句按序执行，然后
+>   无参调用 `main`，int 返回值即退出码（`return 3` → rc=3）；无 return / 返回非 int → 0；
+>   `def main(n)` → `Runtime Error: main() missing 1 required argument(s): n`、rc=1。
+> ②**ir2c 的动态列表 → typed 形参**（`wave8-ir2c-handoff`）：被调方 `append`，调用方仍答 `[]`
+>   （探针 `/tmp/wave7_alias_rev/base/b_d2t.si`；`b_d2t_set`、typed→动态、dict、str 列表都对；
+>   ir2c 吃前端 IR，独立于转换器的别名分析）。
+> ③**赋值别名**（`wave8-alias-assign`）：见 ①的余项；要求语料 `.ll` 用户代码逐字节不变，
+>   做不到就只让"经它被改过的名字"取 typed 容器种类。
+> ④**未分派**：神谕容器派发的根治（先问函数自己的动态槽再问模块注册表，根治后撤 `ee95000` 的
+>   拒绝；验收探针 `/tmp/wave7_alias_rev/sn1–sn26.si`）；args 的余项（见 §四 args 条"仍开着"）。
 > **操作数矩阵已基本清空**（主树 `8d037c5`：动态 2,360 / typed 2,783 程序，`/tmp/wave7_repro/
 > kind_matrix2.py`、`typed_matrix.py`，`KM_PLANES=interp,pybuild`）：除 None 操作数外的剩余项
 > 全部归入上面的 ④ 与"其余线索"。
