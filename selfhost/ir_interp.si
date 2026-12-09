@@ -11,8 +11,13 @@ from __future__ import annotations
 # Anything OUTSIDE the subset fails LOUDLY: a two-pass pre-check walks
 # the whole tree (pass A collects func_def names, pass B validates)
 # and the program prints "ir_interp bail: <reason>" and exits 3 before
-# producing any output - never a silent 0, never a hang.  Containers/
-# floats/strs/classes live in the wasm backend gate.
+# producing any output - never a silent 0, never a hang.  A program that
+# defines main() is outside the subset too: Silu calls main() after the
+# module code and its int answer is the exit code (native planes, the
+# wasm backend); this interpreter runs module statements only, so it
+# refuses such a program instead of printing an output main() is
+# missing from.  Containers/floats/strs/classes live in the wasm
+# backend gate.
 # Usage: python -m silu ir prog.py --output prog.ir.json
 #        silu build ir_interp.si && ./ir_interp < prog.ir.json
 
@@ -671,6 +676,16 @@ def main() -> int:
     # pass A: collect user func names, pass B: validate the subset
     check_block(body, 0)
     check_block(body, 1)
+    if fn_known("main") == 1:
+        # the program's entry: Silu calls main() with no arguments
+        # after the module code, and its int answer is the exit code.
+        # This interpreter runs the module statements only - going on
+        # would print an output main() is missing from - so the program
+        # is refused before anything is printed, whatever else in it is
+        # outside the subset (a nested def named main is hoisted and
+        # renamed, so only the module's own definition is "main")
+        print("ir_interp bail: the entry main() is outside this interpreter's subset: it runs the module statements only, never main()")
+        return 3
     if len(ERRS) > 0:
         print("ir_interp bail: " + ERRS[0])
         return 3

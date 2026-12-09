@@ -4,12 +4,13 @@
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
 > **换客户端第一站 = §四 顶部（2026-12-10，夜间第 7 轮已收口、第 8 轮进行中）**：
-> 已全部推 `nightly main`（36 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> 已全部推 `nightly main`（38 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
 > `ll` 36/36×2、前缀快照 `const_prefix.ll` 551,968 B / `tagged_prefix.ll` 8,881 B、探针电池
 > 445×6=2,670 格零发现，35 `parity` / 7 `panicmsg` 基线。GitHub CI：`d39b995`、`9832a35`、
 > `5b633ce` 绿（最后一个在单 runner 上跑了 64 分钟）；其间与 `05fd45d` 的红见下面"CI 更正"；
-> `b7467d3` 起 fast 层分两片并行，`a5cd43c` 两片都绿（shard 1 约 30 分钟、shard 2 约 24 分钟，
-> 单 runner 时 64 分钟）；更新的结论以 `gh run list -R askender/silu-nightly --limit 3` 为准）：
+> `b7467d3` 起 fast 层分两片并行，`a5cd43c`、`ee95000`（33 + 25 分钟）、`6d8d964`（36 + 24）、
+> `6afcadb`（36 + 36）两片都绿（单 runner 时 64 分钟）；更新的结论以
+> `gh run list -R askender/silu-nightly --limit 3` 为准）：
 > - 第 1–4 波（18 笔，`4af99fe..7aab417`）已全部推 `nightly main` 且 CI 绿。
 > - 第 5 波已落地（6 笔，`483100a..e788398`）：①`wave5-typed-slots`（`483100a`）；
 >   ②`wave5-comp-scope` + `wave5-rust-oracle` 双实现同提交（`b35534c`，基线 -3、`parity 37→35`）；
@@ -80,22 +81,42 @@
 >   值时打印 `<unknown object>`；`list[T]` 与 `list[int]` 共用 `rawlist_i64` 解箱器无法区分；
 >   wasm：动态 ABI 函数里对 typed 列表 `pop`/`insert` 陷阱、`x: object` 的 `**` 陷阱、`xl[0] + 1`
 >   （`list[C]`）答 1049。
-> **第 8 轮进行中（2026-12-10 01:20 派出三个子代理，各自工作树 `/Users/askender/aix1/silu-wt/wave8-*`，
-> 基线 `6d8d964`，交付前不落地；`tools/wasm_gates.sh` 固定 /tmp 文件名，同一时刻只能一棵树跑）**：
-> ①**wasm 后端不隐式调用 `main()`**（`wave8-wasm-main`）——只有模块级语句执行：
->   `def main(): print(1); return 0` 在 wasm 上输出为空、rc=0（原生与解释器打印 `1`）；模块级写了
->   `main()` 时 wasm 调一次、原生两次（`a, b, b`）。规范程序形状在 wasm 平面**静默答空**
->   （`selfhost/wasm_backend.si`；`wasm/examples/` 全是没有 `main` 的脚本式程序，所以门禁没照到）。
->   参考语义（解释器实测，探针 `/tmp/wave7_alias_rev/wt/w1–w14.si`）：模块级语句按序执行，然后
->   无参调用 `main`，int 返回值即退出码（`return 3` → rc=3）；无 return / 返回非 int → 0；
->   `def main(n)` → `Runtime Error: main() missing 1 required argument(s): n`、rc=1。
-> ②**ir2c 的动态列表 → typed 形参**（`wave8-ir2c-handoff`）：被调方 `append`，调用方仍答 `[]`
+> **第 8 轮进行中（2026-12-10 01:20 起派出，各自工作树 `/Users/askender/aix1/silu-wt/wave8-*`，
+> 交付前不落地；`tools/wasm_gates.sh` 固定 /tmp 文件名，同一时刻只能一棵树跑）**：
+> ①**已落地：wasm 后端的程序入口**（`wave8-wasm-main`，§四首条）——原来只有模块级语句执行：
+>   `def main(): print(1); return 0` 在 wasm 上输出为空、rc=0（原生与解释器打印 `1`）。规范程序形状在
+>   wasm 平面**静默答空**（`wasm/examples/` 全是没有 `main` 的脚本式程序，所以门禁没照到）。
+>   入口语义（解释器实测，探针 `/tmp/wave7_alias_rev/wt/w1–w14.si`）：模块级语句按序执行，然后
+>   无参调用 `main`，返回值决定退出码（见 ⑤）；`def main(n)` → `Runtime Error: main() missing 1
+>   required argument(s): n`、rc=1。主会话复核：25 个"返回值 → 退出码"形状里 wasm 与解释器
+>   逐项一致 20 个（含动态 int 的真值），5 个是设计内的 bool 拒绝；w1–w14 一致 11 个，
+>   w12（`def main(n)`）是编译期响亮拒绝。
+> ②**ir2c 的动态列表 → typed 形参**（`wave8-ir2c-handoff`，在修）：被调方 `append`，调用方仍答 `[]`
 >   （探针 `/tmp/wave7_alias_rev/base/b_d2t.si`；`b_d2t_set`、typed→动态、dict、str 列表都对；
 >   ir2c 吃前端 IR，独立于转换器的别名分析）。
-> ③**赋值别名**（`wave8-alias-assign`）：见 ①的余项；要求语料 `.ll` 用户代码逐字节不变，
->   做不到就只让"经它被改过的名字"取 typed 容器种类。
-> ④**未分派**：神谕容器派发的根治（先问函数自己的动态槽再问模块注册表，根治后撤 `ee95000` 的
->   拒绝；验收探针 `/tmp/wave7_alias_rev/sn1–sn26.si`）；args 的余项（见 §四 args 条"仍开着"）。
+> ③**赋值别名**（`wave8-alias-assign`，在修）：见第 7 轮 ①的余项；要求语料 `.ll` 用户代码逐字节
+>   不变，做不到就只让"经它被改过的名字"取 typed 容器种类。
+> ④**神谕容器派发的根治**（`wave8-oracle-root`，02:10 派出，在修）：函数体内每处按名字查模块级
+>   typed 注册表的派发先问函数自己的槽（`_forget_module_bindings` 的同一条规则），根治后撤
+>   `ee95000` 的整函数拒绝（验收探针 `/tmp/wave7_alias_rev/sn1–sn26.si`；神谕与 siluc1 逐字节
+>   一致，电池 parity 基线只许缩短）。它顺带查出**Python 平面自己的静默错答案**（主会话已复核）：
+>   `_infer_function_signatures` 对函数体内调用点的实参按**模块级**种类解析——调用方的动态形参与
+>   模块级 str/float/int 名字同名时，被调方的未注解形参被钉成模块的种类：
+>   `def f(x): return len(x)` + `s: str = "ab"` + `def g(s): return f(s)` + `print(g([1, 2]))`：
+>   CPython/解释器/神谕/ir2c/wasm 打印 `2`，pybuild/siluc1 运行期 `TypeError: expected str`、rc=1
+>   （`v: float = 1.5` 的同形是合法程序被错拒 `object of type 'float' has no len()`）。同一代理修
+>   （只动 `_infer_function_signatures` / `_resolve_kind`，避开 alias-assign 的改动面）。
+> ⑤**程序入口的退出码**（`wave8-exit-code`，02:50 派出，在修）：typed 三平面上未注解 / `-> object`
+>   的 main 返回**装箱值**（未注解函数调用、`len()`、模块全局、`x + 1`）与 `-> bool` 返回 True
+>   一律退出 0——解释器与 ir2c 给真值（`return fib(7)` → 13；`return True` → 1）。根因：入口发射
+>   只认 i32/i64（`silu/silu_ir_to_llvm.py` 的 `convert` 末尾、神谕 `walk_module`），其余 `ret i32 0`。
+>   探针 `/tmp/wave8_main_repro/shapes/s1–s25.si`。顺带：`def main(n)` 在 pybuild 上是内部异常文本
+>   `list index out of range`；模块变量叫 `main` 而没有 def 时合法程序被拒 `Error building: main`。
+>   落地后 wasm 后端撤掉"main 返回 bool"的拒绝（参照平面届时一致）。
+> ⑥**语法构造族矩阵差分扫描**（`wave8-sweep`，只读，02:10 派出）：记录类 / match / 推导式 / 异常 /
+>   f-string / str 方法族 / 数值 / 内建 / 作用域 / 容器 / 元组 / import / 执行序等 17 族，
+>   1,500–2,500 个程序，interpret / pybuild / siluc / siluc1 / ir2c 对拍真 CPython，只出经复核的
+>   发现清单（`/tmp/wave8_sweep/REPORT.md`），不改仓库文件。
 > **操作数矩阵已基本清空**（主树 `8d037c5`：动态 2,360 / typed 2,783 程序，`/tmp/wave7_repro/
 > kind_matrix2.py`、`typed_matrix.py`，`KM_PLANES=interp,pybuild`）：除 None 操作数外的剩余项
 > 全部归入上面的 ④ 与"其余线索"。
@@ -1850,6 +1871,55 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 的 `alloca` 不会自动提升到入口块，名为 entry 的块必须第一个创建。
 
 ## 四、其余 TODO（优先级序）
+
+- [x] **wasm 后端的程序入口：模块代码之后调用 main()（2026-12-10，夜间第 8 轮 `wave8-wasm-main`；
+  已落地；没有 main 的模块 WAT 逐字节不变）**：
+  `$silu_main` 过去只跑模块级语句——`def main(): print(1); return 3` 在 wasm 平面什么都不打印、
+  退出 0（解释器与 native：打印 `1`、退出 3）。给定 9 个探针（w1/w5/w7/w9/w10/w11/w12/w13/w14）
+  的 wasm 列全是"少一段输出 / 退出 0"，根因只有一个：后端把 `emit_toplevel` 的语句装进
+  `$silu_main`（没有 result），宿主拿入口返回值当退出码，而入口什么都不返回；
+  `wasm/examples/` 全是没有 main 的脚本，三个门禁都没覆盖到。**修法**（`selfhost/wasm_backend.si`
+  的 `emit_entry`，在 `main()` 里紧跟 `emit_toplevel`）：模块语句之后发射 `(call $main)`；
+  kind "i" → `(i64.and … 255)`（进程退出码 = 低 8 位：`-1` → 255、`256` → 0），其它 kind →
+  `(drop (call $main)) (i64.const 0)`；`$silu_main` 仅在模块定义了 main 时带 `(result i64)`
+  （示例 30 + 基准 25 个程序前后 `cmp` 逐字节相同）。模块自己调用 main 就跑两次（w5：`1\n1\n`）。
+  **编译期拒绝**（`wasm_backend refuse: …`，exit 3，不出 WAT）：①main 带形参（w12/m18）；
+  ②main 返回 bool——**参照平面不一致**（`return True`：解释器与 C 后端退出 1，pybuild / siluc1 /
+  Rust 神谕退出 0；m04/m05/m16/f8），不猜；③模块级再次绑定名字 main（m22/g12；native 也是构建
+  失败）；④main 定义在模块级控制流语句体内（m14/f6/g11——后端只把顶层 def 登记成函数，原来
+  静默跳过）；⑤程序里有类而 main 的返回值不是"构造上必为 int"（整数字面量、`len()`、其算术）——
+  **记录是 i64 槽里的指针，与 int 同为 kind "i"，第一版把记录地址的低 8 位当成了退出码**
+  （h01/h02，追加探针时才看到；探针输出恰好是 0，是因为记录是该模块的第一笔堆分配，地址
+  1024 = 堆起点，低字节为 0——数据段再长一点就是别的数）。
+  **树解释器**（`selfhost/ir_interp.si`，ll 语料成员）：只跑模块语句，对定义了 main 的程序原来
+  静默跳过 main、退出 0；现在在任何输出之前
+  `ir_interp bail: the entry main() is outside this interpreter's subset: …`（exit 3，
+  优先于其它子集违规上报）。
+  **门禁**：新示例 `main_entry.si`（模块代码在前、显式 + 隐式两次调用、无 return）/
+  `main_exit_code.si`（`-> int`，退出 3）/ `main_str_answer.si`（`-> str`，退出 0），各带空
+  `.interp` sidecar（参照 = `silu interpret`——CPython 不调用 main）；`test_backend.mjs` 对带
+  `.interp` 的示例**连退出码一起比**（其余示例仍须退出 0），另加 7 条拒绝探针与 9 条入口探针
+  （参照是解释器）；三个示例进 `test_run.mjs` 的 `INTERP_LOUD`。wasm 层八步全绿：run 4/33 +
+  29 loud、L2 33/33 + 14/14 trap + 17/17 refuse + 13/13 loud + 9/9 entry、corpus 16/16、
+  wat2wasm 58/58、compile 31/31；`tools/gates.sh --no-pytest` 全绿（ir 37/37×2、ll 36/36×2、
+  电池 445×6 零发现）；`test_selfhost_m2/m4`、`test_frontend_parity_corpus`、
+  `test_llvmlite_text`、`test_si_converter_native_parity` 152 passed。
+  **仍开着（探针时发现，没有断言它们对）**：⑴typed 平面（pybuild / siluc1 / Rust 神谕）上未注解
+  的 main 返回函数调用、`len()` 或模块全局时退出码恒 0（`return fib(7)`、`return len(xs)`、
+  `return x`：函数返回值装箱，入口只认 i32/i64；解释器与 C 后端给的是真值；局部名字与字面量
+  是对的）——wasm 平面按题设语义给真值；**第 8 轮 `wave8-exit-code` 在修**（见文件头 ⑤）；
+  ⑵程序里有类时，main 返回名字或函数调用即使确实是 int
+  也被第 ⑤条拒绝（后端没有能区分 int 与记录指针的类型分析）；⑶没有 def 的 `main = lambda: 3` /
+  `main = helper` 在 wasm 平面仍是既有的 trap / 汇编器报错（响亮，但不是点名拒绝）；
+  ⑷`-> object` 的 main 两路分别返回 int 与 None（h05）：wasm trap、native 0、解释器 7；
+  ⑸模块级先调用后定义（m11）：native 与 wasm 都跑（`11\n11\n`），解释器 NameError——既有分歧。
+  **合入须知**：`wasm/web/index.html`（示例下拉）随本次一起提交；`wasm/web/BUILD_INFO.txt`
+  **没有动**——它在 main 上就已经与本地构建对不上（未改动的树上 `siluc1.wasm` 提交值
+  3,111,381 B、本地构建 4,805,616 B），本次只让 `backend.wasm` +19,940 B、`interp.wasm`
+  +423 B，要不要重戳由集成时决定（门禁跑完会把它还原）。`AGENTS.md` 没有改。
+  **教训**：⑴"函数种类是 i"不等于"值是 int"——这个后端的类型函数对认不出的东西一律答 "i"，
+  把 i64 当退出码、指针、下标用之前先问它从哪来；⑵探针的输出恰好是 0 不等于对（记录地址 1024
+  的低字节为 0），换一个数据段大小就错；⑶参照平面自己不一致的形状（bool 返回值）不猜，点名拒绝。
 
 - [x] **实参边界的五个静默错答案（2026-12-10，夜间第 7 轮 `wave7-args`；36 语料 `.ll` 用户代码
   逐字节不变；前缀 540,946 → 551,968 B）**：

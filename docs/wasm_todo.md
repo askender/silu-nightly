@@ -276,6 +276,26 @@ dict[str|int, int|float|str]（哈希索引、插入序、get/default）、非�
    经 interpret 平面跑时消息仍打印但 rc=0；改 cli.py 语义是独立小项
    （需查 pytest 期望值爆炸半径）。test_run 的 native interp 构建加了
    mtime-newer 重建（existsSync 缓存教训的门禁侧防线）。
+11. ✅ ~~wasm 后端的程序入口~~（2026-12-10 关闭，`wave8-wasm-main`）：
+   `$silu_main` 过去只跑模块级语句——`def main(): print(1); return 3` 在
+   wasm 平面什么都不打印、退出 0（解释器与 native 打印 `1`、退出 3）；
+   wasm/examples 全是没有 main 的脚本，所以没有门禁覆盖。现在模块代码之后
+   调用 `main()`（模块自己也调用就跑两次），int 返回值是进程退出码（低
+   8 位：`-1` → 255、`256` → 0），其它返回值退出 0；没有 main 的模块
+   WAT 逐字节不变（示例 + 基准 55 个程序比对过）。**编译期拒绝**
+   （`wasm_backend refuse: …`，exit 3，不出 WAT）：main 带形参；main
+   返回 bool（解释器与 C 后端对 True 退出 1，typed 平面与 Rust 神谕退出
+   0——参照平面不一致）；模块级再次绑定名字 main；main 定义在模块级
+   控制流语句体内；程序里有类而 main 的返回值不是"构造上必为 int"
+   （整数字面量、`len()`、其算术）——记录是指针，与 int 同为 kind "i"，
+   第一版曾把记录地址的低 8 位当退出码。树解释器 ir_interp 只跑模块
+   语句，定义了 main 的程序现在响亮 bail（原来静默跳过 main、退出 0）。
+   新示例 `main_entry.si` / `main_exit_code.si` / `main_str_answer.si`
+   带 `.interp` sidecar：参照是 `silu interpret`，输出与**退出码**都比；
+   test_backend 另有 7 条拒绝探针与 9 条入口探针。**仍开着**：typed
+   平面（pybuild/siluc1）上未注解的 main 返回函数调用、`len()` 或模块
+   全局时退出码恒 0（返回值装箱，入口只认 i32/i64；`return fib(7)`、
+   `return len(xs)`、`return x` 实测，解释器与 C 后端给的是真值）。
 
 ## 六、边界（不做什么，wasm_plan §6 重申）
 

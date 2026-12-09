@@ -3,6 +3,11 @@
 //
 //   node wasm/test_backend.mjs [file.si ...]
 //
+// An example with a <name>.interp sidecar is compared with the silu
+// reference interpreter instead, on its exit code as well as its
+// output (record classes; the implicit main() call, whose int answer
+// is the process exit code). Inline probe lists at the bottom: must-
+// trap, must-refuse, loud-trap and entry probes.
 // Prereqs: wasm/artifacts/{fe.wasm}, /tmp/wasm_backend_native (built
 // via `silu build selfhost/wasm_backend.si`), wat2wasm on PATH.
 
@@ -17,6 +22,31 @@ const BACKEND = process.env.WASM_BACKEND || "/tmp/wasm_backend_native";
 const REPO = new URL("..", import.meta.url).pathname;
 const dec = new TextDecoder();
 const enc = new TextEncoder();
+
+// the silu reference interpreter on one .si file: its stdout and its
+// exit code (there, as on the native planes and on wasm, main()'s int
+// answer after the module code is the process exit code)
+function interpreterRef(path, stdinBytes) {
+  const PY = process.env.PY312 || "python3";
+  const ref = spawnSync(PY, ["-m", "silu", "interpret", path],
+    { input: Buffer.from(stdinBytes), maxBuffer: 1 << 26, timeout: 300000 });
+  if (ref.error || ref.status === null) {
+    throw new Error("the reference interpreter did not run: " + (ref.error ? ref.error.message : ref.signal));
+  }
+  return { out: ref.stdout.toString(), code: ref.status };
+}
+
+// one inline source through fe -> backend -> wat2wasm -> the host
+async function wasmRun(src, stdinBytes = new Uint8Array()) {
+  const json = execFileSync(REPO + "silu_fe", { input: src, maxBuffer: 1 << 26 });
+  const wat = execFileSync(BACKEND, { input: json, maxBuffer: 1 << 26 });
+  const watPath = "/tmp/l2_prog.wat";
+  const wasmPath = "/tmp/l2_prog.wasm";
+  writeFileSync(watPath, wat);
+  execFileSync("wat2wasm", [watPath, "-o", wasmPath]);
+  const { done } = await runWasm({ wasmBytes: new Uint8Array(readFileSync(wasmPath)), stdin: stdinBytes });
+  return done;
+}
 
 const argv = process.argv.slice(2);
 const files = argv.length
@@ -47,21 +77,22 @@ for (const f of files) {
     // execute
     const { done } = await runWasm({ wasmBytes: new Uint8Array(readFileSync(wasmPath)), stdin: stdinBytes });
     const r = await done;
-    if (r.exitCode !== 0) throw new Error("program exit " + r.exitCode + " " + dec.decode(r.stderr).slice(0, 100));
     const out = dec.decode(r.stdout);
     // reference plane: bare CPython for the common subset; examples
     // with a <name>.interp sidecar use the silu reference interpreter
     // instead (record classes / match narrowing are silu semantics -
     // CPython has no auto-constructor and test_match_class.py pins
-    // those constructs on the interpreter planes)
+    // those constructs on the interpreter planes; and CPython never
+    // calls main() after the module code). Such an example is compared
+    // on its EXIT CODE too; every other example must exit 0.
     let expected;
+    let expectedCode = 0;
     if (existsSync(REPO + f.replace(/\.si$/, ".interp"))) {
-      const PY = process.env.PY312 || "python3";
-      expected = execFileSync(PY, ["-m", "silu", "interpret", REPO + f],
-        { input: Buffer.from(stdinBytes), maxBuffer: 1 << 26, timeout: 300000 }).toString();
+      ({ out: expected, code: expectedCode } = interpreterRef(REPO + f, stdinBytes));
     } else {
       expected = execFileSync("python3", [REPO + f], { input: Buffer.from(stdinBytes), maxBuffer: 1 << 26, timeout: 120 }).toString();
     }
+    if (r.exitCode !== expectedCode) throw new Error("exit code: wasm " + r.exitCode + ", reference " + expectedCode + " " + dec.decode(r.stderr).slice(0, 100));
     if (out === expected) {
       pass++;
       console.log(`PASS ${f} (${JSON.stringify(out.slice(0, 40))})`);
@@ -137,6 +168,14 @@ const REFUSE_PROBES = [
   ["fn_ann_param_for", "def f(q: list[int]):\n    for q in [1, 2]:\n        pass\n    return q\nprint(f([1]))\n", "for-loop target 'q' is an annotated list[int] slot"],
   ["mod_reann_str", 'a = 1\na: str = "x"\nprint(a)\n', "module variable 'a' is annotated str here and already has kind int"],
   ["mod_reann_float", "a = 1\na: float = 2\nprint(a)\n", "module variable 'a' is annotated float here and already has kind int"],
+  // the entry: a main() the backend cannot call exactly
+  ["main_takes_args", "def main(n):\n    print(n)\n    return 0\n", "main() takes 1 argument(s); the program entry calls it with none"],
+  ["main_annotated_arg", "def main(n: int) -> int:\n    return n\n", "main() takes 1 argument(s); the program entry calls it with none"],
+  ["main_answers_bool", "def main():\n    return True\n", "main() answers a bool"],
+  ["main_answers_comparison", "def main():\n    return 1 < 2\n", "main() answers a bool"],
+  ["main_rebound", "def main():\n    print(1)\n    return 0\n\nmain = 5\n", "the name main is bound again at module level"],
+  ["main_in_if", "c = 1\nif c:\n    def main():\n        return 0\n", "main is defined inside a control-flow statement at module level"],
+  ["main_answers_record", "class Rec:\n    x: int\n\ndef main():\n    return Rec(1)\n", "cannot tell from a record pointer"],
 ];
 
 // Loud-trap probes for unsupported dynamic shapes: CPython succeeds, but
@@ -226,7 +265,46 @@ for (const [name, src] of loudList) {
   }
 }
 
-console.log(`--- L2 backend gate: ${pass}/${files.length} match CPython${trapList.length ? ` + ${trapPass}/${trapList.length} trap + ${refusePass}/${refuseList.length} refuse + ${loudPass}/${loudList.length} loud` : ""} ---`);
+// Entry probes: after the module code main() runs with no arguments and
+// its int answer is the exit code - the low 8 bits the OS reports
+// (`return -1` is 255, `return 256` is 0); anything else it answers
+// exits 0, and a module that calls main() itself runs it twice. The
+// reference is the silu interpreter on the same source: stdout and exit
+// code must both match (the backend used to print nothing of main()
+// and exit 0).
+const ENTRY_PROBES = [
+  ["main_only", "def main():\n    print(1)\n    return 3\n"],
+  ["main_after_module_code", 'print("a")\n\ndef main():\n    print("b")\n    return 0\n'],
+  ["main_called_twice", "def main():\n    print(1)\n    return 0\n\nmain()\n"],
+  ["main_no_return", "def main():\n    print(1)\n"],
+  ["main_returns_minus_one", "def main():\n    return -1\n"],
+  ["main_returns_256", "def main():\n    return 256\n"],
+  ["main_answers_str", 'def main():\n    print("s")\n    return "x"\n'],
+  ["main_answers_float", "def main():\n    print(1.5)\n    return 1.5\n"],
+  ["main_answers_none", "def main():\n    print(None)\n    return None\n"],
+];
+
+let entryPass = 0;
+const entryList = argv.length ? [] : ENTRY_PROBES;
+for (const [name, src] of entryList) {
+  try {
+    const path = "/tmp/l2_entry_" + name + ".si";
+    writeFileSync(path, src);
+    const ref = interpreterRef(path, new Uint8Array());
+    const r = await wasmRun(src);
+    const out = dec.decode(r.stdout);
+    if (r.exitCode !== ref.code || out !== ref.out) {
+      throw new Error(`wasm ${JSON.stringify(out.slice(0, 40))} exit ${r.exitCode} - interpreter ${JSON.stringify(ref.out.slice(0, 40))} exit ${ref.code}`);
+    }
+    entryPass++;
+    console.log(`ENTRY ${name} (exit ${r.exitCode}, out=${JSON.stringify(out.slice(0, 30))})`);
+  } catch (e) {
+    failures.push("entry:" + name);
+    console.log(`FAIL entry:${name}: ${String(e.message).slice(0, 140)}`);
+  }
+}
+
+console.log(`--- L2 gate: ${pass}/${files.length} match${trapList.length ? ` + ${trapPass}/${trapList.length} trap + ${refusePass}/${refuseList.length} refuse + ${loudPass}/${loudList.length} loud + ${entryPass}/${entryList.length} entry` : ""} ---`);
 if (failures.length) {
   console.log("failures:", failures.join(", "));
   process.exit(1);

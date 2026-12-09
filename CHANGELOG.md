@@ -52,6 +52,50 @@ compile-time refusal (`cannot coerce func:a to i64`); the arity messages
 of `pop` / `dict` are worded differently from CPython's; in the Rust
 oracle `k: object = {}` keeps the raw dict.
 
+The wasm backend (`selfhost/wasm_backend.si`) runs the program's entry.
+After the module's statements `$silu_main` calls `main()` with no
+arguments, as the native planes do, and its int answer is the process
+exit code - the low 8 bits the OS reports, so `return -1` exits 255
+and `return 256` exits 0. Anything else main answers (no return
+statement, None, a float, a str, a container) exits 0, and a module
+that calls `main()` itself runs it twice. The backend used to run the
+module statements only: `def main(): print(1); return 3` printed
+nothing and exited 0 where the interpreter and a native build print
+`1` and exit 3, and no gate noticed - every `wasm/examples/*.si` was
+a script without main. A module without main still emits byte-identical
+WAT (the 30 examples and 25 benchmarks, compared before and after). A
+main the backend cannot call exactly is a compile-time refusal
+(`wasm_backend refuse: <reason> (line N)`, exit 3, no WAT): one that
+takes parameters; one that answers a bool (the reference planes
+disagree: the interpreter and the C backend exit 1 for `True`, the
+typed planes exit 0); one whose name the module binds again at module
+level; one defined inside a control-flow statement at module level
+(only a top-level definition becomes a function there); and, when the
+program defines a class, one whose answer is not an int by
+construction (an int literal, `len()`, arithmetic over them) - a
+record is an opaque pointer in an i64 slot with the same kind as an
+int, and a first version of this change answered a record's address
+as the exit code. The tree interpreter `selfhost/ir_interp.si` runs
+module statements only; it used to skip `main()` in silence and exit
+0, and now refuses a program that defines `main()` before any output
+(`ir_interp bail: the entry main() is outside this interpreter's
+subset ...`). Three examples with a `.interp` sidecar joined
+`wasm/examples/`: `main_entry.si` (module code first, an explicit and
+the implicit call, no return statement), `main_exit_code.si` (an
+annotated int answer, exits 3) and `main_str_answer.si` (a str answer,
+exits 0). `wasm/test_backend.mjs` compares an example that has a
+`.interp` sidecar with the silu reference interpreter on its exit code
+as well as its output (every other example still has to exit 0), and
+gained 7 refusal probes and 9 entry probes whose reference is the
+interpreter (`return -1` is 255, `return 256` is 0, str / float / None
+answers exit 0); the three examples are `INTERP_LOUD` in
+`wasm/test_run.mjs`. Found while probing and still open: on the typed
+planes (pybuild, siluc1) an unannotated main whose answer is a call, a
+`len()` or a module global exits 0 whatever the value (`return
+fib(7)`, `return len(xs)`, `return x`: the function's answer is boxed
+and the entry reads only an i32 / i64 one), where the interpreter and
+the C backend exit with the value.
+
 Converter & runtime: a typed and a dynamic container that cross at a
 call are one object again (`silu/typed_codegen.py`, its self-hosted twin
 regenerated, `silu/typed_call.py` and the Rust oracle

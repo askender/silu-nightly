@@ -57,7 +57,14 @@ const INTERP_LOUD = new Set(["wasm/examples/floats.si", "wasm/examples/lists.si"
   "wasm/examples/truth_chains.si", "wasm/examples/str_slices.si",
   "wasm/examples/tuple_print.si", "wasm/examples/for_str.si",
   "wasm/examples/dict_shapes.si", "wasm/examples/none_values.si",
-  "wasm/examples/late_globals.si", "wasm/examples/for_reuse_kinds.si"]);
+  "wasm/examples/late_globals.si", "wasm/examples/for_reuse_kinds.si",
+  // the program entry: Silu calls main() after the module code. The
+  // int-only ir_interp runs the module statements only, so it refuses
+  // a program that defines main() (it used to skip main() in silence,
+  // exit 0). These are pinned against the reference interpreter, exit
+  // code included, by the L2 backend gate (their .interp sidecars)
+  "wasm/examples/main_entry.si", "wasm/examples/main_exit_code.si",
+  "wasm/examples/main_str_answer.si"]);
 
 const argv = process.argv.slice(2);
 const files = argv.length

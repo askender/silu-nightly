@@ -1,0 +1,10 @@
+# The program entry: the module code runs first, then main() is called
+# with no arguments (as on the native planes). A module that calls
+# main() itself runs it once more, and a main() without a return
+# statement exits 0.
+print("module code")
+
+def main():
+    print("main()")
+
+main()

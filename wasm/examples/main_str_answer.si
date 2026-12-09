@@ -1,0 +1,5 @@
+# A main() that answers something other than an int (a str here) still
+# runs, and the process exits 0: only an int answer is an exit code.
+def main() -> str:
+    print("a str answer is not an exit code")
+    return "done"

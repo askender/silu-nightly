@@ -4,7 +4,9 @@
 # default-on in wabt >= 1.0.38) -> the program runs under any wasm64
 # host (the playground's silu_host shim; print goes through the write
 # import, floats through fmt_double repr).
-# Differential targets: wasm/examples/*.si vs CPython.
+# Differential targets: wasm/examples/*.si vs CPython (vs the silu
+# reference interpreter for an example with a .interp sidecar: record
+# classes, and the implicit main() call that CPython never makes).
 # Semantics mirrored from CPython:
 # - ints are i64 locals, floats f64, a list a (len,cap,data) struct
 # - strs: every str value is a 16-byte little-endian prefix [blen]
@@ -100,7 +102,8 @@
 #   parameters) when the loop binds another kind (a certainly-empty
 #   literal loop binds nothing; inside a function int/bool share one
 #   slot); (2) a module-level ann_assign naming a module variable that
-#   already has a different registered kind (one wasm global, one shape).
+#   already has a different registered kind (one wasm global, one shape);
+#   (3) a main() this backend cannot call exactly - see THE ENTRY below.
 # - a module variable rebound (without annotation) to another kind traps
 #   (one wasm global, one shape); .append on a known non-list receiver,
 #   arithmetic on a str or container operand, x / 0, an int power with a
@@ -118,6 +121,25 @@
 # through br_table, record narrowing), class_def (fields only).
 # Module-level variables become wasm globals (global.get/set): functions
 # read them, and same-name assignments inside a function stay local.
+# THE ENTRY ($silu_main): the module's statements run in order, then -
+# as on the native planes - main() is called with no arguments when the
+# module's top level defines it (a module that calls main() itself runs
+# it once more). Its int answer is the process exit code, the low 8
+# bits the OS reports (`return -1` exits 255, `return 256` exits 0);
+# anything else it answers (no return, None, a float, a str, a
+# container) exits 0. $silu_main answers that code as its i64 result;
+# a module without main answers nothing, as before. main() is refused
+# with the program when it cannot be called exactly: it takes
+# parameters; it answers a bool (the reference planes disagree: the
+# interpreter and the C backend exit 1 for True, the typed planes 0);
+# the module binds the name main again at module level (or main is
+# defined inside a control-flow statement there, where only a top-level
+# definition becomes a function); or, with a class in the program, it
+# answers something that is not an int by construction (int literal,
+# len(), arithmetic over them) - a record is an opaque pointer in an
+# i64 slot, the same kind "i" as an int. A construct inside main's body
+# this backend cannot lower traps where it runs, as it does in any
+# other function.
 # LOUD traps (unreachable) where they run - never a silent zero: any
 # statement or expression not listed here (del, assert, raise, with,
 # try, comprehensions, f-strings, lambdas, ternaries, chained
@@ -5610,6 +5632,146 @@ def emit_fn(g: Gen, fn: Fn) -> int:
     return 0
 
 
+def nested_main_def(stmts: JValue, top: int) -> int:
+    # does a control-flow statement's body at module level define main?
+    # Only a definition on the module's top level becomes a function
+    # here; one written inside an if / while / for / match body is
+    # never emitted as one, and the entry must not be skipped in
+    # silence. top = 1 for the module's own statement list, where a
+    # definition is the entry itself; every block nested in it is
+    # walked with top = 0. A found definition leaves its source line
+    # (the `line` statement the front end puts before it) in LINE
+    i: int = 0
+    while i < len(stmts.arr):
+        s: JValue = elem(stmts, i)
+        t0: str = tag(s)
+        if t0 == "func_def" and top == 0 and elem_str(s, 1) == "main":
+            if i > 0 and tag(elem(stmts, i - 1)) == "line":
+                LINE[0] = elem(elem(stmts, i - 1), 1).n
+            return 1
+        if t0 == "if":
+            if nested_main_def(elem(s, 2), 0) == 1 or nested_main_def(elem(s, 3), 0) == 1:
+                return 1
+        elif t0 == "while":
+            if nested_main_def(elem(s, 2), 0) == 1 or nested_main_def(stmt_list(s, 3), 0) == 1:
+                return 1
+        elif t0 == "for":
+            if nested_main_def(elem(s, 3), 0) == 1 or nested_main_def(stmt_list(s, 4), 0) == 1:
+                return 1
+        elif t0 == "match":
+            cases: JValue = elem(s, 2)
+            ci: int = 0
+            while ci < len(cases.arr):
+                if nested_main_def(elem(elem(cases, ci), 3), 0) == 1:
+                    return 1
+                ci += 1
+        i += 1
+    return 0
+
+
+def int_by_syntax(node: JValue) -> int:
+    # is this expression an int by construction, whatever the names
+    # hold at run time? An int literal, len(x), or int arithmetic over
+    # such (a bare `return` answers None, which is not a value here)
+    t: str = tag(node)
+    if t == "const":
+        if elem(node, 1).kind == JKind.NUM:
+            return 1
+        return 0
+    if t == "call" and tag(elem(node, 1)) == "name" and elem(elem(node, 1), 1).s == "len":
+        return 1
+    if t == "+" or t == "-" or t == "*" or t == "//" or t == "%" or t == "**":
+        if int_by_syntax(elem(node, 1)) == 0:
+            return 0
+        if len(node.arr) > 2 and int_by_syntax(elem(node, 2)) == 0:
+            return 0
+        return 1
+    return 0
+
+
+def returns_int_by_syntax(stmts: JValue) -> int:
+    # does every `return <value>` in this body (control flow included)
+    # answer an int by construction?
+    i: int = 0
+    while i < len(stmts.arr):
+        s: JValue = elem(stmts, i)
+        tg: str = tag(s)
+        if tg == "return":
+            if len(s.arr) > 1 and elem(s, 1).kind == JKind.ARR:
+                if int_by_syntax(elem(s, 1)) == 0:
+                    return 0
+        elif tg == "if":
+            if returns_int_by_syntax(elem(s, 2)) == 0 or returns_int_by_syntax(elem(s, 3)) == 0:
+                return 0
+        elif tg == "while":
+            if returns_int_by_syntax(elem(s, 2)) == 0 or returns_int_by_syntax(stmt_list(s, 3)) == 0:
+                return 0
+        elif tg == "for":
+            if returns_int_by_syntax(elem(s, 3)) == 0 or returns_int_by_syntax(stmt_list(s, 4)) == 0:
+                return 0
+        elif tg == "match":
+            cases: JValue = elem(s, 2)
+            ci: int = 0
+            while ci < len(cases.arr):
+                if returns_int_by_syntax(elem(elem(cases, ci), 3)) == 0:
+                    return 0
+                ci += 1
+        i += 1
+    return 1
+
+
+def emit_entry(sub: Gen, stmts: JValue) -> int:
+    # The program's entry, as on the native planes: after the module
+    # code main() runs with no arguments (a module that calls main()
+    # itself runs it once more). Its int answer is the process exit
+    # code - the low 8 bits the OS reports, so `return -1` exits 255
+    # and `return 256` exits 0 - and anything else it answers (None, a
+    # float, a str, a container) exits 0. A main this backend cannot
+    # call exactly refuses the program here, before any WAT is printed:
+    # the entry is never skipped in silence. Answers 1 when $silu_main
+    # ends with that exit code (it then has a result; a module without
+    # main answers nothing, as it always did)
+    if nested_main_def(stmts, 1) == 1:
+        refuse(sub, "main is defined inside a control-flow statement at module level; only a definition on the module's top level is emitted as a function")
+        return 0
+    mi: int = fn_lookup("main")
+    if mi < 0:
+        return 0
+    # the source line of the definition: the `line` statement before it
+    i: int = 0
+    while i < len(stmts.arr):
+        if tag(elem(stmts, i)) == "func_def" and elem_str(elem(stmts, i), 1) == "main":
+            if i > 0 and tag(elem(stmts, i - 1)) == "line":
+                LINE[0] = elem(elem(stmts, i - 1), 1).n
+        i += 1
+    np: int = len(FUNCS[mi].params.arr)
+    if np > 0:
+        # the interpreter answers `main() missing N required
+        # argument(s)` and the typed planes refuse the build: there is
+        # no value to pass
+        refuse(sub, "main() takes " + str(np) + " argument(s); the program entry calls it with none")
+    if "main" in GNAMES:
+        # the module binds the name again after (or without) its def:
+        # which object it names once the module code has run - the
+        # function, another function, an int - is not tracked here
+        refuse(sub, "the name main is bound again at module level; which object it names after the module code is not tracked here")
+    if FUNCS[mi].rtype == "b":
+        # the reference planes disagree: the interpreter and the C
+        # backend exit 1 for True, the typed planes 0
+        refuse(sub, "main() answers a bool; the reference planes disagree on the exit code (the interpreter exits 1 for True, the typed planes 0)")
+    if FUNCS[mi].rtype == "i":
+        if len(CNAMES) > 0 and returns_int_by_syntax(FUNCS[mi].body) == 0:
+            # "i" is also the kind of a record, an opaque pointer in an
+            # i64 slot: with a class in the program only an answer that
+            # is an int by construction is known not to be one
+            refuse(sub, "main() answers a value this backend cannot tell from a record pointer: the program defines a class, so the exit code is taken only from an int literal, len() or arithmetic over them")
+        sub.emit("(i64.and (call $main) (i64.const 255))")
+    else:
+        sub.emit("(drop (call $main))")
+        sub.emit("(i64.const 0)")
+    return 1
+
+
 RT_HEAD = '''(module
 (import "silu_host" "write" (func $write (param i32 i64 i64)))
 (import "silu_host" "fmt_double" (func $fmt_double (param i64 i64 f64 i32 i32) (result i64)))
@@ -6814,7 +6976,13 @@ def main() -> int:
         emit_fn(body, FUNCS[i])
         i += 1
     sub: Gen = emit_toplevel(ar, stmts)
-    body.emit("(func $silu_main (export \"silu_main\")" + sub.decls())
+    # the entry: main() after the module code. $silu_main answers its
+    # exit code when the module defines main (a result i64); otherwise
+    # it answers nothing, as before
+    eres: str = ""
+    if emit_entry(sub, stmts) == 1:
+        eres = " (result i64)"
+    body.emit("(func $silu_main (export \"silu_main\")" + eres + sub.decls())
     body.out = body.out + sub.out
     body.emit(")")
     # assemble: head + heap (past all data) + data segs + funcs + close

@@ -95,6 +95,9 @@ const EXAMPLES = {
   "inferred_params.si": "wasm/examples/inferred_params.si",
   "late_globals.si": "wasm/examples/late_globals.si",
   "lists.si": "wasm/examples/lists.si",
+  "main_entry.si": "wasm/examples/main_entry.si",
+  "main_exit_code.si": "wasm/examples/main_exit_code.si",
+  "main_str_answer.si": "wasm/examples/main_str_answer.si",
   "nested_fn.si": "wasm/examples/nested_fn.si",
   "none_values.si": "wasm/examples/none_values.si",
   "range_loops.si": "wasm/examples/range_loops.si",
@@ -649,6 +652,38 @@ while i < 6:
     squares.append(i * i)
     i += 1
 print(squares)`,
+  "main_entry.si": `# The program entry: the module code runs first, then main() is called
+# with no arguments (as on the native planes). A module that calls
+# main() itself runs it once more, and a main() without a return
+# statement exits 0.
+print("module code")
+
+def main():
+    print("main()")
+
+main()`,
+  "main_exit_code.si": `# main()'s int answer is the process exit code: this program prints two
+# lines and exits with status 3. Only the low 8 bits reach the OS, so a
+# return of -1 exits 255 and a return of 256 exits 0.
+def status(word: str) -> int:
+    if word == "ok":
+        return 0
+    return 3
+
+def main() -> int:
+    print("counting")
+    total: int = 0
+    k: int = 0
+    while k < 5:
+        total += k
+        k += 1
+    print(total)
+    return status("failed")`,
+  "main_str_answer.si": `# A main() that answers something other than an int (a str here) still
+# runs, and the process exits 0: only an int answer is an exit code.
+def main() -> str:
+    print("a str answer is not an exit code")
+    return "done"`,
   "nested_fn.si": `# Capture-free nested functions (hoisted to module scope as
 # outer__name). True closures are out of scope by design - the FE hoist
 # pass rejects captures loudly ("pass it as a parameter"). This pins the

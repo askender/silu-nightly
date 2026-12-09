@@ -1,0 +1,17 @@
+# main()'s int answer is the process exit code: this program prints two
+# lines and exits with status 3. Only the low 8 bits reach the OS, so a
+# return of -1 exits 255 and a return of 256 exits 0.
+def status(word: str) -> int:
+    if word == "ok":
+        return 0
+    return 3
+
+def main() -> int:
+    print("counting")
+    total: int = 0
+    k: int = 0
+    while k < 5:
+        total += k
+        k += 1
+    print(total)
+    return status("failed")
