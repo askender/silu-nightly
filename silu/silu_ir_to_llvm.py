@@ -139,6 +139,7 @@ class SiluToLLVMConverter(PyobjRuntimeMixin):
         # created lazily by whichever runtime builder runs first
         self.realloc = None
         self.pyobj_repr_value = None
+        self.pyobj_repr_dquote = None
         # sum-type runtime emitted on first use (RFC S1/S2)
         self.tagged_emitted = False
         # Initialize LLVM (llvmlite >= 0.44 initializes automatically and

@@ -4,8 +4,8 @@
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
 > **换客户端第一站 = §四 顶部（2026-12-10，夜间第 7 轮已收口、第 8 轮进行中）**：
-> 已全部推 `nightly main`（40 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
-> `ll` 36/36×2、前缀快照 `const_prefix.ll` 550,730 B / `tagged_prefix.ll` 8,881 B、探针电池
+> 已全部推 `nightly main`（41 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> `ll` 36/36×2、前缀快照 `const_prefix.ll` 556,554 B / `tagged_prefix.ll` 8,881 B、探针电池
 > 445×6=2,670 格零发现，35 `parity` / 7 `panicmsg` 基线。GitHub CI：`d39b995`、`9832a35`、
 > `5b633ce` 绿（最后一个在单 runner 上跑了 64 分钟）；其间与 `05fd45d` 的红见下面"CI 更正"；
 > `b7467d3` 起 fast 层分两片并行，`a5cd43c`、`ee95000`（33 + 25 分钟）、`6d8d964`（36 + 24）、
@@ -118,8 +118,8 @@
 > ⑥**语法构造族矩阵差分扫描已出报告**（`wave8-sweep`，只读）：17 族 1,740 个程序 + 两轮跟进
 >   530 个，interpret / pybuild / siluc / siluc1 / ir2c 对拍真 CPython，**36 条经单独重跑复核的
 >   发现**（4 个崩溃根因、9 条与 `docs/python_differences.md` 现有文字相反、2 条参考解释器自己的
->   错答案），复现 `/tmp/wave8_sweep/repro/`、报告 `/tmp/wave8_sweep/REPORT.md`。首个落地见 §四首条
->   （循环里覆盖 dict 的值）；其余按根因排队，等在飞的四个代理交付后再派（同文件冲突）：
+>   错答案），复现 `/tmp/wave8_sweep/repro/`、报告 `/tmp/wave8_sweep/REPORT.md`。已落地两条，见 §四
+>   首两条（打印容器里的字符串按 repr 输出；循环里覆盖 dict 的值）；其余按根因排队，等在飞的四个代理交付后再派（同文件冲突）：
 >   **崩溃**：C1 函数名被赋值重绑定后调用（siluc/siluc1 SIGBUS）、C2 用户函数叫 `sum`（三个 .ll
 >   平面段错误：调用点按内建名分派）、C3 内建 `sum` 重绑定后调用、C4 模块变量叫 `main`（SIGBUS；
 >   已并入 ⑤）；**静默错答案**：S1 `print(list[str])` 不转义、S2 模块级条件函数定义"最后一个 def
@@ -1887,6 +1887,32 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **打印容器里的字符串按 repr 输出——已落地（2026-12-10，夜间第 8 轮；只动 `silu/pyobj_runtime.py`
+  （外加 `silu/silu_ir_to_llvm.py` 的 `__init__` 一行惰性属性），前缀 550,730 → 556,554 B，语料用户代码
+  字节不变）**：`print(["it's", "a\nb"])` 在 pybuild / siluc1 上打印 `['it's', 'a` + 真换行 + `b']`
+  （CPython `["it's", 'a\nb']`）；构造族扫描（文件头 ⑥）的 S1。12 个形状里 11 个错：typed `list[str]`、
+  动态列表、`object` 注解、dict 的键与值、元组、集合、嵌套——`repr(xs)`/`str(xs)`/f-string 是对的。
+  **根因**：取值路径 `pyobj_repr_value` 的字符串分支选引号（`pyobj_repr_dquote`）+ 转义
+  （`rawstr_repr_escape`）；打印容器元素的 `pyobj_repr_print` 自己有一个字符串分支——只是
+  `printf("'%.*s'")`，是前者的一份退化副本。**修法**：转义字节分类的循环只写一份
+  （`_emit_repr_body_walk`），由 `_repr_out` 决定输出到 rawstr 累加器（`rawstr_repr_escape`）还是
+  stdout（新 `pyobj_repr_print_body`）；`pyobj_repr_print` 用同一个 `pyobj_repr_dquote` 选引号；两段
+  转义之间的原样字节成段输出（原来逐字节）。不依赖 rawstr 的基础转换器（可选动态后端）也因此得到
+  正确的 repr。证据：`/tmp/wave8_s1/` 12 个探针 pybuild = siluc1 = CPython 12/12（神谕对它接受的
+  7 个一致）；`/tmp/wave8_print_repr/matrix.py` 24 种字符串 × 15 个程序对拍 CPython，去掉不换行
+  空格后 0 差异。新钉 `tests/test_wave8_print_repr.py`（48 项 + 2 项 strict xfail）；同一文件在旧
+  运行时上 36 项红。
+  **仍开着**：⑴非 ASCII 的不可打印字符（U+00A0 等）CPython 的 repr 转义成 `\xa0`，Silu 原样输出——
+  取值路径同样，缺 Unicode 类别表（与 `upper()/lower()` 只映射 ASCII 同一类裁决项），已钉 strict
+  xfail；⑵顶层 `print(s)` 遇到字符串里的 NUL 字节截断输出（`print_str` 用 `printf("%.*s")`，遇 NUL
+  即停；CPython 原样写出）——前缀没有 `fwrite`/`stdout` 声明，修它要加外部符号并连带跑 wasm 层；
+  ⑶wasm 后端自己的打印实现有同类问题：12 个探针里 6 个不对（`object` 注解的列表、元组、混合列表、
+  typed 形参、嵌套、集合）。
+  **教训**：⑭同一种文本的"取值"与"打印"是两个发射点时，让它们共用同一份字节分类，而不是各写一份；
+  ⑮写进转换器的代码不能有捕获外层变量的嵌套 def（"输出汇"闭包第一版就撞上了：`nested function …
+  captures enclosing variable(s) ['i32']`），用"方法 + 参数"代替闭包；⑯改了转换器源之后先
+  `ensure_siluc()` 再 `silu build selfhost/silu_conv_main.si`——否则编的是磁盘上陈旧的压平孪生，
+  报的错指向已经不存在的函数。
 - [x] **C 后端（ir2c）：动态列表交给 typed list 形参，改的是调用方的列表
   （2026-12-10，夜间第 8 轮 `wave8-ir2c-handoff`；25 个基准的 C 逐字节不变、
   探针电池 ir2c 平面 0 静默错答案、基线不增不减）**：`def g(ys: list[int]):

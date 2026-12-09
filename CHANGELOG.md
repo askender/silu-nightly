@@ -5,6 +5,31 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Runtime: a string inside a printed container is printed as its repr
+(`silu/pyobj_runtime.py`; runtime snapshot 550,730 -> 556,554 B, the
+corpus `.ll` files byte-identical in user code). `print(["it's",
+"a\nb"])` printed `['it's', 'a` + a real newline + `b']` on both
+converter planes - the element went out between two single quotes as it
+stood - where CPython prints `["it's", 'a\nb']`. Every container was
+affected (a typed `list[str]`, a dynamic list, the keys and values of a
+dict, a tuple, a set, nested ones), while `repr(xs)`, `str(xs)` and
+`f"{xs}"` were right: they build the repr as a value through
+`pyobj_repr_value`, whose string case picks the wrap quote and escapes
+the body, and the printer of a container's elements (`pyobj_repr_print`)
+had a string case of its own. The escape walk is now one emitter for
+both sinks (`_emit_repr_body_walk`): appended to a rawstr accumulator
+for `rawstr_repr_escape`, written to stdout by the new
+`pyobj_repr_print_body`; `pyobj_repr_print` picks the wrap quote with
+the same `pyobj_repr_dquote`. The plain bytes between two escapes go
+out as one piece (they used to go one byte at a time). Found by a
+2,270-program construct sweep against CPython; the reference interpreter
+and the C backend were right. Still a boundary, the same on the repr()
+path: a non-ASCII character CPython's repr escapes as not printable
+(U+00A0) goes out as it stands - the runtime has no Unicode category
+tables (pinned as a strict xfail). `tests/test_wave8_print_repr.py`
+(48 tests: 24 strings in 17 container shapes on both converter planes,
+the runtime's shape on both planes, real ASan; 36 of them are red on
+the previous runtime).
 C backend (`selfhost/ir2c.si`): a dynamic list handed to a typed list
 parameter is the caller's list again. `def g(ys: list[int]): ys.append(1)`
 called as `g(a)` with `a = []` printed `[]` where CPython prints `[1]`

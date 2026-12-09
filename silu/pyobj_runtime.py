@@ -1329,18 +1329,226 @@ class PyobjRuntimeMixin:
             b.ret(parts[1])
         return fn
 
+    def _emit_repr_body_walk(self, fn, data, length, dbl, acc, to_stdout):
+        """The escaped body of a string's repr, into the function `fn`:
+        `\\`, `\\n`, `\\r`, `\\t` and the wrap quote when it is ' as
+        their two-byte named escapes, every other C0 byte and DEL as the
+        four-byte `\\xXX`, anything else as it stands. The plain bytes
+        between two escapes go out as one piece, through _repr_out: to
+        the rawstr accumulator `acc`, or to stdout when `to_stdout`."""
+        i32 = ir.IntType(32)
+        i64 = ir.IntType(64)
+        i8 = ir.IntType(8)
+        i8p = ir.PointerType(i8)
+        zero32 = ir.const_(i32, 0)
+        one32 = ir.const_(i32, 1)
+        zero64 = ir.const_(i64, 0)
+        one64 = ir.const_(i64, 1)
+        entry = fn.append_basic_block("esc_entry")
+        cond = fn.append_basic_block("esc_cond")
+        body = fn.append_basic_block("esc_body")
+        pre_named = fn.append_basic_block("esc_pre_named")
+        flush_named = fn.append_basic_block("esc_flush_named")
+        named = fn.append_basic_block("esc_named")
+        hex_chk = fn.append_basic_block("esc_hex_chk")
+        pre_hex = fn.append_basic_block("esc_pre_hex")
+        flush_hex = fn.append_basic_block("esc_flush_hex")
+        hex_blk = fn.append_basic_block("esc_hex")
+        plain = fn.append_basic_block("esc_plain")
+        adv = fn.append_basic_block("esc_adv")
+        done = fn.append_basic_block("esc_done")
+        flush_tail = fn.append_basic_block("esc_flush_tail")
+        leave = fn.append_basic_block("esc_leave")
+        b = ir.builder_(entry)
+        hexes = self._create_global_string_with_builder("0123456789abcdef", b)
+        esc_i = b.alloca(i64, None, 'esc_i')
+        # the first byte of the plain run that is still to go out
+        esc_run = b.alloca(i64, None, 'esc_run')
+        esc_buf = b.bitcast(b.alloca(ir.ArrayType(i8, 4), None, 'esc_buf'), i8p)
+        b.store(zero64, esc_i)
+        b.store(zero64, esc_run)
+        b.branch(cond)
+
+        b.position_at_end(cond)
+        esc_i_v = b.load(esc_i)
+        b.cbranch(b.icmp_signed("<", esc_i_v, length), body, done)
+
+        b.position_at_end(body)
+        byte_v = b.load(b.gep(data, [esc_i_v]))
+        b0x5c = b.icmp_signed("==", byte_v, ir.const_(i8, 0x5C))
+        b0x0a = b.icmp_signed("==", byte_v, ir.const_(i8, 0x0A))
+        b0x0d = b.icmp_signed("==", byte_v, ir.const_(i8, 0x0D))
+        b0x09 = b.icmp_signed("==", byte_v, ir.const_(i8, 0x09))
+        b_quote = b.and_(b.icmp_signed("==", byte_v, ir.const_(i8, 0x27)),
+                         b.not_(dbl))
+        is_named = b.or_(
+            b.or_(b0x5c, b.or_(b0x0a, b.or_(b0x0d, b0x09))),
+            b_quote,
+        )
+        b.cbranch(is_named, pre_named, hex_chk)
+
+        # the plain run that ends at this escape goes out first
+        b.position_at_end(pre_named)
+        b.cbranch(b.icmp_signed("<", b.load(esc_run), esc_i_v),
+                  flush_named, named)
+
+        b.position_at_end(flush_named)
+        run = b.load(esc_run)
+        self._repr_out(b, acc, to_stdout, b.gep(data, [run]),
+                       b.sub(esc_i_v, run))
+        b.branch(named)
+
+        b.position_at_end(named)
+        c2 = b.select(b0x5c, ir.const_(i8, 0x5C),
+                      b.select(b0x0a, ir.const_(i8, 0x6E),
+                               b.select(b0x0d, ir.const_(i8, 0x72),
+                                        b.select(b0x09, ir.const_(i8, 0x74),
+                                                 ir.const_(i8, 0x27)))))
+        b.store(ir.const_(i8, 0x5C), b.gep(esc_buf, [zero32]))
+        b.store(c2, b.gep(esc_buf, [one32]))
+        self._repr_out(b, acc, to_stdout, esc_buf, ir.const_(i64, 2))
+        b.store(b.add(esc_i_v, one64), esc_run)
+        b.branch(adv)
+
+        b.position_at_end(hex_chk)
+        is_cntrl = b.icmp_unsigned("<", byte_v, ir.const_(i8, 0x20))
+        is_del = b.icmp_signed("==", byte_v, ir.const_(i8, 0x7F))
+        b.cbranch(b.or_(is_cntrl, is_del), pre_hex, plain)
+
+        b.position_at_end(pre_hex)
+        b.cbranch(b.icmp_signed("<", b.load(esc_run), esc_i_v),
+                  flush_hex, hex_blk)
+
+        b.position_at_end(flush_hex)
+        run = b.load(esc_run)
+        self._repr_out(b, acc, to_stdout, b.gep(data, [run]),
+                       b.sub(esc_i_v, run))
+        b.branch(hex_blk)
+
+        b.position_at_end(hex_blk)
+        hi_n = b.lshr(byte_v, ir.const_(i8, 4))
+        lo_n = b.and_(byte_v, ir.const_(i8, 0x0F))
+        b.store(ir.const_(i8, 0x5C), b.gep(esc_buf, [zero32]))
+        b.store(ir.const_(i8, 0x78), b.gep(esc_buf, [one32]))
+        b.store(b.load(b.gep(hexes, [b.zext(hi_n, i32)])),
+                b.gep(esc_buf, [ir.const_(i32, 2)]))
+        b.store(b.load(b.gep(hexes, [b.zext(lo_n, i32)])),
+                b.gep(esc_buf, [ir.const_(i32, 3)]))
+        self._repr_out(b, acc, to_stdout, esc_buf, ir.const_(i64, 4))
+        b.store(b.add(esc_i_v, one64), esc_run)
+        b.branch(adv)
+
+        b.position_at_end(plain)
+        b.branch(adv)
+
+        b.position_at_end(adv)
+        b.store(b.add(esc_i_v, one64), esc_i)
+        b.branch(cond)
+
+        # the plain run that ends the string
+        b.position_at_end(done)
+        b.cbranch(b.icmp_signed("<", b.load(esc_run), length),
+                  flush_tail, leave)
+
+        b.position_at_end(flush_tail)
+        run = b.load(esc_run)
+        self._repr_out(b, acc, to_stdout, b.gep(data, [run]),
+                       b.sub(length, run))
+        b.branch(leave)
+
+        b.position_at_end(leave)
+        b.ret_void()
+
+    def _repr_out(self, b, acc, to_stdout, buf, n):
+        """One piece of a repr body: appended to the rawstr accumulator
+        `acc`, or written to stdout (a buffer is not NUL-terminated:
+        print by length)."""
+        if to_stdout:
+            fmt = self._create_global_string_with_builder("%.*s", b)
+            b.call(self.printf, [fmt, b.trunc(n, ir.IntType(32)), buf])
+        else:
+            b.call(self.rawstr_append, [acc, buf, n])
+
+    def _create_repr_quote_runtime(self):
+        """The two halves of a string's repr that repr() as a value and
+        the printer of a container's string elements share:
+          i1 pyobj_repr_dquote(i8* data, i64 len) - the wrap quote is "
+              only when the body carries ' and no "
+          void pyobj_repr_print_body(i8* data, i64 len, i1 dbl) - the
+              escaped body, written to stdout
+        Created by whichever runtime builder runs first."""
+        i64 = ir.IntType(64)
+        i8 = ir.IntType(8)
+        i8p = ir.PointerType(i8)
+        zero64 = ir.const_(i64, 0)
+        one64 = ir.const_(i64, 1)
+        if self.pyobj_repr_dquote is not None:
+            return
+
+        self.pyobj_repr_dquote = ir.func_(
+            self.module,
+            ir.FunctionType(ir.IntType(1), [i8p, i64], False),
+            'pyobj_repr_dquote',
+        )
+        dq = self.pyobj_repr_dquote
+        dq_entry = dq.append_basic_block("dq_entry")
+        dq_cond = dq.append_basic_block("dq_cond")
+        dq_body = dq.append_basic_block("dq_body")
+        dq_step = dq.append_basic_block("dq_step")
+        dq_done = dq.append_basic_block("dq_done")
+        db = ir.builder_(dq_entry)
+        dq_data, dq_len = dq.args
+        dq_i = db.alloca(i64, None, 'dq_i')
+        dq_s = db.alloca(ir.IntType(1), None, 'dq_has_s')
+        dq_d = db.alloca(ir.IntType(1), None, 'dq_has_d')
+        db.store(zero64, dq_i)
+        db.store(ir.const_(ir.IntType(1), 0), dq_s)
+        db.store(ir.const_(ir.IntType(1), 0), dq_d)
+        db.branch(dq_cond)
+
+        db.position_at_end(dq_cond)
+        dq_i_v = db.load(dq_i)
+        db.cbranch(db.icmp_signed("<", dq_i_v, dq_len), dq_body, dq_done)
+
+        db.position_at_end(dq_body)
+        dq_b = db.load(db.gep(dq_data, [dq_i_v]))
+        dq_is_s = db.icmp_signed("==", dq_b, ir.const_(i8, 0x27))
+        dq_is_d = db.icmp_signed("==", dq_b, ir.const_(i8, 0x22))
+        db.store(db.or_(db.load(dq_s), dq_is_s), dq_s)
+        db.store(db.or_(db.load(dq_d), dq_is_d), dq_d)
+        db.branch(dq_step)
+
+        db.position_at_end(dq_step)
+        db.store(db.add(db.load(dq_i), one64), dq_i)
+        db.branch(dq_cond)
+
+        db.position_at_end(dq_done)
+        db.ret(db.and_(db.load(dq_s), db.not_(db.load(dq_d))))
+
+        self.pyobj_repr_print_body = ir.func_(
+            self.module,
+            ir.FunctionType(ir.VoidType(), [i8p, i64, ir.IntType(1)], False),
+            'pyobj_repr_print_body',
+        )
+        body = self.pyobj_repr_print_body
+        body_data, body_len, body_dbl = body.args
+        self._emit_repr_body_walk(body, body_data, body_len, body_dbl,
+                                  None, True)
+
     def _create_pyobj_print(self):
         """Create PyObject print function."""
         self._create_instance_runtime()
         self._create_fnref_runtime()
         self._create_float_repr_runtime()
+        self._create_repr_quote_runtime()
 
         print_ty = ir.FunctionType(
             ir.VoidType(), [ir.PointerType(self.pyobj.pyobj_type)], False
         )
         self.pyobj_print = ir.func_(self.module, print_ty, 'pyobj_print')
 
-        # void pyobj_repr_print(PyObject* obj) - repr-style: strings quoted
+        # void pyobj_repr_print(PyObject* obj) - repr-style: a string as
+        # its repr (the element of a printed list / tuple / dict / set)
         self.pyobj_repr_print = ir.func_(
             self.module, print_ty, 'pyobj_repr_print'
         )
@@ -1379,10 +1587,25 @@ class PyobjRuntimeMixin:
         r_data = repr_builder.load(repr_builder.gep(repr_obj, [zero32r, one32r]))
         r_struct = repr_builder.bitcast(r_data, ir.PointerType(self.pyobj.string_type))
         r_chars = repr_builder.load(repr_builder.gep(r_struct, [zero32r, one32r]))
-        # string buffers are not NUL-terminated; print by length
-        r_len = repr_builder.load(repr_builder.gep(r_struct, [zero32r, zero32r]))
-        quoted_fmt = self._create_global_string_with_builder("'%.*s'", repr_builder)
-        repr_builder.call(self.printf, [quoted_fmt, r_len, r_chars])
+        r_len = repr_builder.zext(
+            repr_builder.load(repr_builder.gep(r_struct, [zero32r, zero32r])),
+            ir.IntType(64),
+        )
+        # a string's repr is the text repr() hands back as a value: the
+        # wrap quote pyobj_repr_dquote picks and the same escaped body.
+        # (It used to go out between two single quotes as it stood:
+        # `print(["it's", "a\nb"])` printed `['it's', 'a` + a real
+        # newline + `b']`, where repr(xs) and f"{xs}" were right.)
+        r_dbl = repr_builder.call(self.pyobj_repr_dquote, [r_chars, r_len])
+        r_quote = repr_builder.alloca(ir.IntType(8), None, 'repr_quote')
+        r_open = repr_builder.select(r_dbl, ir.const_(ir.IntType(8), 0x22),
+                                     ir.const_(ir.IntType(8), 0x27))
+        repr_builder.store(r_open, r_quote)
+        r_fmt = self._create_global_string_with_builder("%.*s", repr_builder)
+        repr_builder.call(self.printf, [r_fmt, one32r, r_quote])
+        repr_builder.call(self.pyobj_repr_print_body, [r_chars, r_len, r_dbl])
+        repr_builder.store(r_open, r_quote)
+        repr_builder.call(self.printf, [r_fmt, one32r, r_quote])
         repr_builder.ret_void()
 
         repr_builder.position_at_end(repr_other)
@@ -1813,146 +2036,21 @@ class PyobjRuntimeMixin:
         def _append_lit(b, acc, text):
             self._repr_append_lit(b, acc, text)
 
-        # i1 pyobj_repr_dquote(i8* data, i64 len) - wrap the body in
-        # double quotes only when it carries ' and no "
-        self.pyobj_repr_dquote = ir.func_(
-            self.module,
-            ir.FunctionType(ir.IntType(1), [i8p, i64], False),
-            'pyobj_repr_dquote',
-        )
-        dq = self.pyobj_repr_dquote
-        dq_entry = dq.append_basic_block("dq_entry")
-        dq_cond = dq.append_basic_block("dq_cond")
-        dq_body = dq.append_basic_block("dq_body")
-        dq_step = dq.append_basic_block("dq_step")
-        dq_done = dq.append_basic_block("dq_done")
-        db = ir.builder_(dq_entry)
-        dq_data, dq_len = dq.args
-        dq_i = db.alloca(i64, None, 'dq_i')
-        dq_s = db.alloca(ir.IntType(1), None, 'dq_has_s')
-        dq_d = db.alloca(ir.IntType(1), None, 'dq_has_d')
-        db.store(zero64, dq_i)
-        db.store(ir.const_(ir.IntType(1), 0), dq_s)
-        db.store(ir.const_(ir.IntType(1), 0), dq_d)
-        db.branch(dq_cond)
-
-        db.position_at_end(dq_cond)
-        dq_i_v = db.load(dq_i)
-        dq_more = db.icmp_signed("<", dq_i_v, dq_len)
-        db.cbranch(dq_more, dq_body, dq_done)
-
-        db.position_at_end(dq_body)
-        dq_b = db.load(db.gep(dq_data, [dq_i_v]))
-        dq_is_s = db.icmp_signed("==", dq_b, ir.const_(i8, 0x27))
-        dq_is_d = db.icmp_signed("==", dq_b, ir.const_(i8, 0x22))
-        dq_has_s = db.load(dq_s)
-        db.store(db.or_(dq_has_s, dq_is_s), dq_s)
-        dq_has_d = db.load(dq_d)
-        db.store(db.or_(dq_has_d, dq_is_d), dq_d)
-        db.branch(dq_step)
-
-        db.position_at_end(dq_step)
-        db.store(db.add(db.load(dq_i), one64), dq_i)
-        db.branch(dq_cond)
-
-        db.position_at_end(dq_done)
-        has_s = db.load(dq_s)
-        has_d = db.load(dq_d)
-        db.ret(db.and_(has_s, db.not_(has_d)))
+        # the quote choice and the escaped body are the ones the printer
+        # of a container's string elements uses (pyobj_repr_print)
+        self._create_repr_quote_runtime()
 
         # void pyobj_repr_escape(i8* acc, i8* data, i64 len, i1 dbl) -
-        # the quoted-body walk: named escapes for the specials, \xXX
-        # for other C0/DEL, the wrap quote escaped when it is '
+        # the quoted-body walk, appended to a rawstr accumulator
         self.rawstr_repr_escape = ir.func_(
             self.module,
             ir.FunctionType(ir.VoidType(), [i8p, i8p, i64, ir.IntType(1)],
                             False),
             'rawstr_repr_escape',
         )
-        esc = self.rawstr_repr_escape
-        esc_entry = esc.append_basic_block("esc_entry")
-        esc_cond = esc.append_basic_block("esc_cond")
-        esc_body = esc.append_basic_block("esc_body")
-        esc_named = esc.append_basic_block("esc_named")
-        esc_hex_chk = esc.append_basic_block("esc_hex_chk")
-        esc_hex = esc.append_basic_block("esc_hex")
-        esc_plain = esc.append_basic_block("esc_plain")
-        esc_adv = esc.append_basic_block("esc_adv")
-        esc_done = esc.append_basic_block("esc_done")
-        eb = ir.builder_(esc_entry)
-        esc_acc, esc_data, esc_len, esc_dbl = esc.args
-        hexes = self._create_global_string_with_builder("0123456789abcdef",
-                                                        eb)
-        esc_i = eb.alloca(i64, None, 'esc_i')
-        esc_buf = eb.bitcast(
-            eb.alloca(ir.ArrayType(i8, 4), None, 'esc_buf'), i8p
-        )
-        eb.store(zero64, esc_i)
-        eb.branch(esc_cond)
-
-        eb.position_at_end(esc_cond)
-        esc_i_v = eb.load(esc_i)
-        esc_more = eb.icmp_signed("<", esc_i_v, esc_len)
-        eb.cbranch(esc_more, esc_body, esc_done)
-
-        eb.position_at_end(esc_body)
-        byte_v = eb.load(eb.gep(esc_data, [esc_i_v]))
-        b0x5c = eb.icmp_signed("==", byte_v, ir.const_(i8, 0x5C))
-        b0x0a = eb.icmp_signed("==", byte_v, ir.const_(i8, 0x0A))
-        b0x0d = eb.icmp_signed("==", byte_v, ir.const_(i8, 0x0D))
-        b0x09 = eb.icmp_signed("==", byte_v, ir.const_(i8, 0x09))
-        b_quote = eb.and_(eb.icmp_signed("==", byte_v, ir.const_(i8, 0x27)),
-                          eb.not_(esc_dbl))
-        is_named = eb.or_(
-            eb.or_(b0x5c, eb.or_(b0x0a, eb.or_(b0x0d, b0x09))),
-            b_quote,
-        )
-        eb.cbranch(is_named, esc_named, esc_hex_chk)
-
-        eb.position_at_end(esc_hex_chk)
-        is_cntrl = eb.icmp_unsigned(
-            "<", byte_v, ir.const_(i8, 0x20)
-        )
-        is_del = eb.icmp_signed("==", byte_v, ir.const_(i8, 0x7F))
-        eb.cbranch(eb.or_(is_cntrl, is_del), esc_hex, esc_plain)
-
-        eb.position_at_end(esc_named)
-        c2 = eb.select(b0x5c, ir.const_(i8, 0x5C),
-                       eb.select(b0x0a, ir.const_(i8, 0x6E),
-                                 eb.select(b0x0d, ir.const_(i8, 0x72),
-                                           eb.select(b0x09, ir.const_(i8, 0x74),
-                                                     ir.const_(i8, 0x27)))))
-        eb.store(ir.const_(i8, 0x5C),
-                 eb.gep(esc_buf, [zero32]))
-        eb.store(c2, eb.gep(esc_buf, [one32]))
-        eb.call(self.rawstr_append, [esc_acc, esc_buf, ir.const_(i64, 2)])
-        eb.branch(esc_adv)
-
-        eb.position_at_end(esc_hex)
-        hi_n = eb.lshr(byte_v, ir.const_(i8, 4))
-        lo_n = eb.and_(byte_v, ir.const_(i8, 0x0F))
-        eb.store(ir.const_(i8, 0x5C),
-                 eb.gep(esc_buf, [zero32]))
-        eb.store(ir.const_(i8, 0x78),
-                 eb.gep(esc_buf, [one32]))
-        eb.store(eb.load(eb.gep(hexes, [eb.zext(hi_n, i32)])),
-                 eb.gep(esc_buf, [ir.const_(i32, 2)]))
-        eb.store(eb.load(eb.gep(hexes, [eb.zext(lo_n, i32)])),
-                 eb.gep(esc_buf, [ir.const_(i32, 3)]))
-        eb.call(self.rawstr_append, [esc_acc, esc_buf, ir.const_(i64, 4)])
-        eb.branch(esc_adv)
-
-        eb.position_at_end(esc_plain)
-        eb.call(self.rawstr_append, [esc_acc,
-               eb.gep(esc_data, [esc_i_v]), one64])
-        eb.branch(esc_adv)
-
-        eb.position_at_end(esc_adv)
-        eb.store(eb.add(eb.load(esc_i), one64), esc_i)
-        eb.branch(esc_cond)
-
-        eb.position_at_end(esc_done)
-        eb.ret_void()
+        esc_acc, esc_data, esc_len, esc_dbl = self.rawstr_repr_escape.args
+        self._emit_repr_body_walk(self.rawstr_repr_escape, esc_data, esc_len,
+                                  esc_dbl, esc_acc, False)
 
         # void pyobj_repr_append(i8* acc, PyObject* obj) - the recursive
         # repr writer over every box tag

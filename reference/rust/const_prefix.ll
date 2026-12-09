@@ -1494,6 +1494,166 @@ fix_mid:
 }
 
 @"str._25._2ae" = constant [5 x i8] c"%.*e\00"
+define i1 @"pyobj_repr_dquote"(i8* %".1", i64 %".2")
+{
+dq_entry:
+  %"dq_i" = alloca i64
+  %"dq_has_s" = alloca i1
+  %"dq_has_d" = alloca i1
+  store i64 0, i64* %"dq_i"
+  store i1 0, i1* %"dq_has_s"
+  store i1 0, i1* %"dq_has_d"
+  br label %"dq_cond"
+dq_cond:
+  %".8" = load i64, i64* %"dq_i"
+  %".9" = icmp slt i64 %".8", %".2"
+  br i1 %".9", label %"dq_body", label %"dq_done"
+dq_body:
+  %".11" = getelementptr i8, i8* %".1", i64 %".8"
+  %".12" = load i8, i8* %".11"
+  %".13" = icmp eq i8 %".12", 39
+  %".14" = icmp eq i8 %".12", 34
+  %".15" = load i1, i1* %"dq_has_s"
+  %".16" = or i1 %".15", %".13"
+  store i1 %".16", i1* %"dq_has_s"
+  %".18" = load i1, i1* %"dq_has_d"
+  %".19" = or i1 %".18", %".14"
+  store i1 %".19", i1* %"dq_has_d"
+  br label %"dq_step"
+dq_step:
+  %".22" = load i64, i64* %"dq_i"
+  %".23" = add i64 %".22", 1
+  store i64 %".23", i64* %"dq_i"
+  br label %"dq_cond"
+dq_done:
+  %".26" = load i1, i1* %"dq_has_s"
+  %".27" = load i1, i1* %"dq_has_d"
+  %".28" = xor i1 %".27", -1
+  %".29" = and i1 %".26", %".28"
+  ret i1 %".29"
+}
+
+define void @"pyobj_repr_print_body"(i8* %".1", i64 %".2", i1 %".3")
+{
+esc_entry:
+  %".5" = getelementptr [17 x i8], [17 x i8]* @"str.0123456789abcdef", i32 0, i32 0
+  %"esc_i" = alloca i64
+  %"esc_run" = alloca i64
+  %"esc_buf" = alloca [4 x i8]
+  %".6" = bitcast [4 x i8]* %"esc_buf" to i8*
+  store i64 0, i64* %"esc_i"
+  store i64 0, i64* %"esc_run"
+  br label %"esc_cond"
+esc_cond:
+  %".10" = load i64, i64* %"esc_i"
+  %".11" = icmp slt i64 %".10", %".2"
+  br i1 %".11", label %"esc_body", label %"esc_done"
+esc_body:
+  %".13" = getelementptr i8, i8* %".1", i64 %".10"
+  %".14" = load i8, i8* %".13"
+  %".15" = icmp eq i8 %".14", 92
+  %".16" = icmp eq i8 %".14", 10
+  %".17" = icmp eq i8 %".14", 13
+  %".18" = icmp eq i8 %".14", 9
+  %".19" = icmp eq i8 %".14", 39
+  %".20" = xor i1 %".3", -1
+  %".21" = and i1 %".19", %".20"
+  %".22" = or i1 %".17", %".18"
+  %".23" = or i1 %".16", %".22"
+  %".24" = or i1 %".15", %".23"
+  %".25" = or i1 %".24", %".21"
+  br i1 %".25", label %"esc_pre_named", label %"esc_hex_chk"
+esc_pre_named:
+  %".27" = load i64, i64* %"esc_run"
+  %".28" = icmp slt i64 %".27", %".10"
+  br i1 %".28", label %"esc_flush_named", label %"esc_named"
+esc_flush_named:
+  %".30" = load i64, i64* %"esc_run"
+  %".31" = getelementptr i8, i8* %".1", i64 %".30"
+  %".32" = sub i64 %".10", %".30"
+  %".33" = getelementptr [5 x i8], [5 x i8]* @"str._25._2as", i32 0, i32 0
+  %".34" = trunc i64 %".32" to i32
+  %".35" = call i32 (i8*, ...) @"printf"(i8* %".33", i32 %".34", i8* %".31")
+  br label %"esc_named"
+esc_named:
+  %".37" = select  i1 %".18", i8 116, i8 39
+  %".38" = select  i1 %".17", i8 114, i8 %".37"
+  %".39" = select  i1 %".16", i8 110, i8 %".38"
+  %".40" = select  i1 %".15", i8 92, i8 %".39"
+  %".41" = getelementptr i8, i8* %".6", i32 0
+  store i8 92, i8* %".41"
+  %".43" = getelementptr i8, i8* %".6", i32 1
+  store i8 %".40", i8* %".43"
+  %".45" = getelementptr [5 x i8], [5 x i8]* @"str._25._2as", i32 0, i32 0
+  %".46" = trunc i64 2 to i32
+  %".47" = call i32 (i8*, ...) @"printf"(i8* %".45", i32 %".46", i8* %".6")
+  %".48" = add i64 %".10", 1
+  store i64 %".48", i64* %"esc_run"
+  br label %"esc_adv"
+esc_hex_chk:
+  %".51" = icmp ult i8 %".14", 32
+  %".52" = icmp eq i8 %".14", 127
+  %".53" = or i1 %".51", %".52"
+  br i1 %".53", label %"esc_pre_hex", label %"esc_plain"
+esc_pre_hex:
+  %".55" = load i64, i64* %"esc_run"
+  %".56" = icmp slt i64 %".55", %".10"
+  br i1 %".56", label %"esc_flush_hex", label %"esc_hex"
+esc_flush_hex:
+  %".58" = load i64, i64* %"esc_run"
+  %".59" = getelementptr i8, i8* %".1", i64 %".58"
+  %".60" = sub i64 %".10", %".58"
+  %".61" = getelementptr [5 x i8], [5 x i8]* @"str._25._2as", i32 0, i32 0
+  %".62" = trunc i64 %".60" to i32
+  %".63" = call i32 (i8*, ...) @"printf"(i8* %".61", i32 %".62", i8* %".59")
+  br label %"esc_hex"
+esc_hex:
+  %".65" = lshr i8 %".14", 4
+  %".66" = and i8 %".14", 15
+  %".67" = getelementptr i8, i8* %".6", i32 0
+  store i8 92, i8* %".67"
+  %".69" = getelementptr i8, i8* %".6", i32 1
+  store i8 120, i8* %".69"
+  %".71" = zext i8 %".65" to i32
+  %".72" = getelementptr i8, i8* %".5", i32 %".71"
+  %".73" = load i8, i8* %".72"
+  %".74" = getelementptr i8, i8* %".6", i32 2
+  store i8 %".73", i8* %".74"
+  %".76" = zext i8 %".66" to i32
+  %".77" = getelementptr i8, i8* %".5", i32 %".76"
+  %".78" = load i8, i8* %".77"
+  %".79" = getelementptr i8, i8* %".6", i32 3
+  store i8 %".78", i8* %".79"
+  %".81" = getelementptr [5 x i8], [5 x i8]* @"str._25._2as", i32 0, i32 0
+  %".82" = trunc i64 4 to i32
+  %".83" = call i32 (i8*, ...) @"printf"(i8* %".81", i32 %".82", i8* %".6")
+  %".84" = add i64 %".10", 1
+  store i64 %".84", i64* %"esc_run"
+  br label %"esc_adv"
+esc_plain:
+  br label %"esc_adv"
+esc_adv:
+  %".88" = add i64 %".10", 1
+  store i64 %".88", i64* %"esc_i"
+  br label %"esc_cond"
+esc_done:
+  %".91" = load i64, i64* %"esc_run"
+  %".92" = icmp slt i64 %".91", %".2"
+  br i1 %".92", label %"esc_flush_tail", label %"esc_leave"
+esc_flush_tail:
+  %".94" = load i64, i64* %"esc_run"
+  %".95" = getelementptr i8, i8* %".1", i64 %".94"
+  %".96" = sub i64 %".2", %".94"
+  %".97" = getelementptr [5 x i8], [5 x i8]* @"str._25._2as", i32 0, i32 0
+  %".98" = trunc i64 %".96" to i32
+  %".99" = call i32 (i8*, ...) @"printf"(i8* %".97", i32 %".98", i8* %".95")
+  br label %"esc_leave"
+esc_leave:
+  ret void
+}
+
+@"str.0123456789abcdef" = constant [17 x i8] c"0123456789abcdef\00"
+@"str._25._2as" = constant [5 x i8] c"%.*s\00"
 define void @"pyobj_print"({i32, i8*}* %".1")
 {
 entry:
@@ -1747,19 +1907,26 @@ repr_str:
   %".13" = load i8*, i8** %".12"
   %".14" = getelementptr {i32, i8*}, {i32, i8*}* %".11", i32 0, i32 0
   %".15" = load i32, i32* %".14"
-  %".16" = getelementptr [7 x i8], [7 x i8]* @"str._27_25._2as_27", i32 0, i32 0
-  %".17" = call i32 (i8*, ...) @"printf"(i8* %".16", i32 %".15", i8* %".13")
+  %".16" = zext i32 %".15" to i64
+  %".17" = call i1 @"pyobj_repr_dquote"(i8* %".13", i64 %".16")
+  %"repr_quote" = alloca i8
+  %".18" = select  i1 %".17", i8 34, i8 39
+  store i8 %".18", i8* %"repr_quote"
+  %".20" = getelementptr [5 x i8], [5 x i8]* @"str._25._2as", i32 0, i32 0
+  %".21" = call i32 (i8*, ...) @"printf"(i8* %".20", i32 1, i8* %"repr_quote")
+  call void @"pyobj_repr_print_body"(i8* %".13", i64 %".16", i1 %".17")
+  store i8 %".18", i8* %"repr_quote"
+  %".24" = call i32 (i8*, ...) @"printf"(i8* %".20", i32 1, i8* %"repr_quote")
   ret void
 repr_other:
   call void @"pyobj_print"({i32, i8*}* %".1")
   ret void
 repr_null:
-  %".21" = getelementptr [5 x i8], [5 x i8]* @"str.None", i32 0, i32 0
-  %".22" = call i32 (i8*, ...) @"printf"(i8* %".21")
+  %".28" = getelementptr [5 x i8], [5 x i8]* @"str.None", i32 0, i32 0
+  %".29" = call i32 (i8*, ...) @"printf"(i8* %".28")
   ret void
 }
 
-@"str._27_25._2as_27" = constant [7 x i8] c"'%.*s'\00"
 @"str.None" = constant [5 x i8] c"None\00"
 @"str._5b" = constant [2 x i8] c"[\00"
 @"str._2c_20" = constant [3 x i8] c", \00"
@@ -1774,7 +1941,6 @@ repr_null:
 @"str.True" = constant [5 x i8] c"True\00"
 @"str.False" = constant [6 x i8] c"False\00"
 @"str._25ld" = constant [4 x i8] c"%ld\00"
-@"str._25._2as" = constant [5 x i8] c"%.*s\00"
 @"str._3cunknown_20object_3e" = constant [17 x i8] c"<unknown object>\00"
 define i8* @"pyobj_type_name"({i32, i8*}* %".1")
 {
@@ -10870,122 +11036,115 @@ rp_lfin:
   ret i8* %".52"
 }
 
-define i1 @"pyobj_repr_dquote"(i8* %".1", i64 %".2")
-{
-dq_entry:
-  %"dq_i" = alloca i64
-  %"dq_has_s" = alloca i1
-  %"dq_has_d" = alloca i1
-  store i64 0, i64* %"dq_i"
-  store i1 0, i1* %"dq_has_s"
-  store i1 0, i1* %"dq_has_d"
-  br label %"dq_cond"
-dq_cond:
-  %".8" = load i64, i64* %"dq_i"
-  %".9" = icmp slt i64 %".8", %".2"
-  br i1 %".9", label %"dq_body", label %"dq_done"
-dq_body:
-  %".11" = getelementptr i8, i8* %".1", i64 %".8"
-  %".12" = load i8, i8* %".11"
-  %".13" = icmp eq i8 %".12", 39
-  %".14" = icmp eq i8 %".12", 34
-  %".15" = load i1, i1* %"dq_has_s"
-  %".16" = or i1 %".15", %".13"
-  store i1 %".16", i1* %"dq_has_s"
-  %".18" = load i1, i1* %"dq_has_d"
-  %".19" = or i1 %".18", %".14"
-  store i1 %".19", i1* %"dq_has_d"
-  br label %"dq_step"
-dq_step:
-  %".22" = load i64, i64* %"dq_i"
-  %".23" = add i64 %".22", 1
-  store i64 %".23", i64* %"dq_i"
-  br label %"dq_cond"
-dq_done:
-  %".26" = load i1, i1* %"dq_has_s"
-  %".27" = load i1, i1* %"dq_has_d"
-  %".28" = xor i1 %".27", -1
-  %".29" = and i1 %".26", %".28"
-  ret i1 %".29"
-}
-
 define void @"rawstr_repr_escape"(i8* %".1", i8* %".2", i64 %".3", i1 %".4")
 {
 esc_entry:
   %".6" = getelementptr [17 x i8], [17 x i8]* @"str.0123456789abcdef", i32 0, i32 0
   %"esc_i" = alloca i64
+  %"esc_run" = alloca i64
   %"esc_buf" = alloca [4 x i8]
   %".7" = bitcast [4 x i8]* %"esc_buf" to i8*
   store i64 0, i64* %"esc_i"
+  store i64 0, i64* %"esc_run"
   br label %"esc_cond"
 esc_cond:
-  %".10" = load i64, i64* %"esc_i"
-  %".11" = icmp slt i64 %".10", %".3"
-  br i1 %".11", label %"esc_body", label %"esc_done"
+  %".11" = load i64, i64* %"esc_i"
+  %".12" = icmp slt i64 %".11", %".3"
+  br i1 %".12", label %"esc_body", label %"esc_done"
 esc_body:
-  %".13" = getelementptr i8, i8* %".2", i64 %".10"
-  %".14" = load i8, i8* %".13"
-  %".15" = icmp eq i8 %".14", 92
-  %".16" = icmp eq i8 %".14", 10
-  %".17" = icmp eq i8 %".14", 13
-  %".18" = icmp eq i8 %".14", 9
-  %".19" = icmp eq i8 %".14", 39
-  %".20" = xor i1 %".4", -1
-  %".21" = and i1 %".19", %".20"
-  %".22" = or i1 %".17", %".18"
-  %".23" = or i1 %".16", %".22"
-  %".24" = or i1 %".15", %".23"
-  %".25" = or i1 %".24", %".21"
-  br i1 %".25", label %"esc_named", label %"esc_hex_chk"
+  %".14" = getelementptr i8, i8* %".2", i64 %".11"
+  %".15" = load i8, i8* %".14"
+  %".16" = icmp eq i8 %".15", 92
+  %".17" = icmp eq i8 %".15", 10
+  %".18" = icmp eq i8 %".15", 13
+  %".19" = icmp eq i8 %".15", 9
+  %".20" = icmp eq i8 %".15", 39
+  %".21" = xor i1 %".4", -1
+  %".22" = and i1 %".20", %".21"
+  %".23" = or i1 %".18", %".19"
+  %".24" = or i1 %".17", %".23"
+  %".25" = or i1 %".16", %".24"
+  %".26" = or i1 %".25", %".22"
+  br i1 %".26", label %"esc_pre_named", label %"esc_hex_chk"
+esc_pre_named:
+  %".28" = load i64, i64* %"esc_run"
+  %".29" = icmp slt i64 %".28", %".11"
+  br i1 %".29", label %"esc_flush_named", label %"esc_named"
+esc_flush_named:
+  %".31" = load i64, i64* %"esc_run"
+  %".32" = getelementptr i8, i8* %".2", i64 %".31"
+  %".33" = sub i64 %".11", %".31"
+  %".34" = call i8* @"rawstr_append"(i8* %".1", i8* %".32", i64 %".33")
+  br label %"esc_named"
 esc_named:
-  %".31" = select  i1 %".18", i8 116, i8 39
-  %".32" = select  i1 %".17", i8 114, i8 %".31"
-  %".33" = select  i1 %".16", i8 110, i8 %".32"
-  %".34" = select  i1 %".15", i8 92, i8 %".33"
-  %".35" = getelementptr i8, i8* %".7", i32 0
-  store i8 92, i8* %".35"
-  %".37" = getelementptr i8, i8* %".7", i32 1
-  store i8 %".34", i8* %".37"
-  %".39" = call i8* @"rawstr_append"(i8* %".1", i8* %".7", i64 2)
+  %".36" = select  i1 %".19", i8 116, i8 39
+  %".37" = select  i1 %".18", i8 114, i8 %".36"
+  %".38" = select  i1 %".17", i8 110, i8 %".37"
+  %".39" = select  i1 %".16", i8 92, i8 %".38"
+  %".40" = getelementptr i8, i8* %".7", i32 0
+  store i8 92, i8* %".40"
+  %".42" = getelementptr i8, i8* %".7", i32 1
+  store i8 %".39", i8* %".42"
+  %".44" = call i8* @"rawstr_append"(i8* %".1", i8* %".7", i64 2)
+  %".45" = add i64 %".11", 1
+  store i64 %".45", i64* %"esc_run"
   br label %"esc_adv"
 esc_hex_chk:
-  %".27" = icmp ult i8 %".14", 32
-  %".28" = icmp eq i8 %".14", 127
-  %".29" = or i1 %".27", %".28"
-  br i1 %".29", label %"esc_hex", label %"esc_plain"
+  %".48" = icmp ult i8 %".15", 32
+  %".49" = icmp eq i8 %".15", 127
+  %".50" = or i1 %".48", %".49"
+  br i1 %".50", label %"esc_pre_hex", label %"esc_plain"
+esc_pre_hex:
+  %".52" = load i64, i64* %"esc_run"
+  %".53" = icmp slt i64 %".52", %".11"
+  br i1 %".53", label %"esc_flush_hex", label %"esc_hex"
+esc_flush_hex:
+  %".55" = load i64, i64* %"esc_run"
+  %".56" = getelementptr i8, i8* %".2", i64 %".55"
+  %".57" = sub i64 %".11", %".55"
+  %".58" = call i8* @"rawstr_append"(i8* %".1", i8* %".56", i64 %".57")
+  br label %"esc_hex"
 esc_hex:
-  %".41" = lshr i8 %".14", 4
-  %".42" = and i8 %".14", 15
-  %".43" = getelementptr i8, i8* %".7", i32 0
-  store i8 92, i8* %".43"
-  %".45" = getelementptr i8, i8* %".7", i32 1
-  store i8 120, i8* %".45"
-  %".47" = zext i8 %".41" to i32
-  %".48" = getelementptr i8, i8* %".6", i32 %".47"
-  %".49" = load i8, i8* %".48"
-  %".50" = getelementptr i8, i8* %".7", i32 2
-  store i8 %".49", i8* %".50"
-  %".52" = zext i8 %".42" to i32
-  %".53" = getelementptr i8, i8* %".6", i32 %".52"
-  %".54" = load i8, i8* %".53"
-  %".55" = getelementptr i8, i8* %".7", i32 3
-  store i8 %".54", i8* %".55"
-  %".57" = call i8* @"rawstr_append"(i8* %".1", i8* %".7", i64 4)
+  %".60" = lshr i8 %".15", 4
+  %".61" = and i8 %".15", 15
+  %".62" = getelementptr i8, i8* %".7", i32 0
+  store i8 92, i8* %".62"
+  %".64" = getelementptr i8, i8* %".7", i32 1
+  store i8 120, i8* %".64"
+  %".66" = zext i8 %".60" to i32
+  %".67" = getelementptr i8, i8* %".6", i32 %".66"
+  %".68" = load i8, i8* %".67"
+  %".69" = getelementptr i8, i8* %".7", i32 2
+  store i8 %".68", i8* %".69"
+  %".71" = zext i8 %".61" to i32
+  %".72" = getelementptr i8, i8* %".6", i32 %".71"
+  %".73" = load i8, i8* %".72"
+  %".74" = getelementptr i8, i8* %".7", i32 3
+  store i8 %".73", i8* %".74"
+  %".76" = call i8* @"rawstr_append"(i8* %".1", i8* %".7", i64 4)
+  %".77" = add i64 %".11", 1
+  store i64 %".77", i64* %"esc_run"
   br label %"esc_adv"
 esc_plain:
-  %".59" = getelementptr i8, i8* %".2", i64 %".10"
-  %".60" = call i8* @"rawstr_append"(i8* %".1", i8* %".59", i64 1)
   br label %"esc_adv"
 esc_adv:
-  %".62" = load i64, i64* %"esc_i"
-  %".63" = add i64 %".62", 1
-  store i64 %".63", i64* %"esc_i"
+  %".81" = add i64 %".11", 1
+  store i64 %".81", i64* %"esc_i"
   br label %"esc_cond"
 esc_done:
+  %".84" = load i64, i64* %"esc_run"
+  %".85" = icmp slt i64 %".84", %".3"
+  br i1 %".85", label %"esc_flush_tail", label %"esc_leave"
+esc_flush_tail:
+  %".87" = load i64, i64* %"esc_run"
+  %".88" = getelementptr i8, i8* %".2", i64 %".87"
+  %".89" = sub i64 %".3", %".87"
+  %".90" = call i8* @"rawstr_append"(i8* %".1", i8* %".88", i64 %".89")
+  br label %"esc_leave"
+esc_leave:
   ret void
 }
 
-@"str.0123456789abcdef" = constant [17 x i8] c"0123456789abcdef\00"
 define void @"pyobj_repr_append"(i8* %".1", {i32, i8*}* %".2")
 {
 ra_entry:
