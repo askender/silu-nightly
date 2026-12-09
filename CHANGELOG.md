@@ -5,6 +5,53 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+C backend (`selfhost/ir2c.si`): a dynamic list handed to a typed list
+parameter is the caller's list again. `def g(ys: list[int]): ys.append(1)`
+called as `g(a)` with `a = []` printed `[]` where CPython prints `[1]`
+(wave 7 fixed the typed planes and left this to ir2c's own analysis).
+The call unboxed the list into a fresh typed copy - the C was
+`fn_g(obj_as_list_int(v_a))` - so the callee changed the copy and nothing
+went back: 74 silent wrong answers in a 94-probe family, on every element
+kind and wherever the call stood (in a function, through an untyped
+parameter, in a loop, by keyword, as an operand, through a forwarding or a
+recursive callee).
+- A callee that only reads the parameter keeps the code it always had.
+- After a call of a callee that changes it, the copy is written back INTO
+  the caller's box (`plist_writeback_int/bool/float/str`): the same List,
+  so a second name for the list and a container holding it see the
+  change. A slot keeps its element box while it holds that slot's value.
+  What a function does to each of its typed container parameters is read
+  from its body (reads it / changes it in place / lets the copy outlive
+  the call or uses it in a form the walk cannot read), following the
+  names bound to the parameter, closed to a fixed point over forwarded
+  calls.
+- Refused by name at compile time - correct Python, and each refusal is
+  asserted: a callee that lets its copy outlive the call (returns it,
+  stores it in a field, hands it to a function that keeps it), where
+  Python has one list; and a callee that changes it although it may meet
+  the caller's list a second time - through a module variable, an
+  instance field, another dynamic parameter, or a function it calls that
+  reads one. Between two views of one object the order of the changes
+  could not be kept. Whether a function can meet one is found by
+  converting every body once more in discovery mode and noting each
+  dynamic value it evaluates.
+- Checked at run time, because which lists are the same is not known at
+  compile time: one dynamic list for two typed list parameters of a call
+  that changes one of them stops before the call, and so does a box that
+  only wraps a list owned elsewhere - a JSON node's element array
+  (`pjv`) or the List of a typed value (`plist_wrap`; both mark the box).
+  Without that stop the write-back stored boxes among typed slots (a
+  SEGV under ASan).
+The family goes from 74 wrong answers to 2, and from 14 matching to 71:
+of the 74, 57 are right, 12 are refused by name and 4 stop at run time.
+(One program that was answered right is refused as well: a callee that
+rebinds its parameter in a branch and returns it.) The 25
+benchmarks' C is byte-identical; converting them is about 5% slower
+(one more discovery pass per function body). The battery's ir2c plane
+keeps 0 silent wrong answers, and no battery baseline entry is gained or
+lost.
+`tests/test_ir2c_semantics.py` adds 8 programs, 2 record-class programs,
+8 compile-time refusals and 2 run-time refusals (72 -> 92 tests).
 Runtime: overwriting the value of an existing key of a dynamic dict no
 longer rehashes the table (`silu/pyobj_runtime.py`, `dict_set`; the
 runtime snapshot 551,968 -> 550,730 B, the corpus `.ll` files

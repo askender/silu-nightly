@@ -827,7 +827,9 @@ MOD_LATE: list[str] = []
 MOD_ROOT: list[JValue] = []
 # the dynamic-value (PObj) family of the runtime: a program whose code
 # mentions none of these gets the family stripped from its prelude
-OBJ_FNS: list[str] = ["PObj", "pmake(", "pint(", "pfloat(", "pbool(", "pstr(", "plist(", "ptuple(", "pnil(", "pget(", "p_slice(", "p_iadd(", "p_add(", "p_mul(", "p_cmp(", "p_index(", "plen(", "p_is(", "p_truthy(", "pstr_of(", "prepr_str(", "p_eq(", "p_eq_str(", "p_in_list(", "pset(", "pappend(", "p_insert(", "p_extend(", "p_pop(", "plist_strs(", "plist_ints(", "plist_bools(", "plist_floats(", "obj_to_", "obj_as_", "p_sub(", "p_tdiv(", "p_fdiv(", "p_mod(", "p_neg(", "p_pos(", "ipow_dyn(", "p_type_name(", "pinst(", "p_is_inst(", "obj_as_inst("]
+OBJ_FNS: list[str] = ["PObj", "pmake(", "pint(", "pfloat(", "pbool(", "pstr(", "plist(", "ptuple(", "pnil(", "pget(", "p_slice(", "p_iadd(", "p_add(", "p_mul(", "p_cmp(", "p_index(", "plen(", "p_is(", "p_truthy(", "pstr_of(", "prepr_str(", "p_eq(", "p_eq_str(", "p_in_list(", "pset(", "pappend(", "p_insert(", "p_extend(", "p_pop(", "plist_strs(", "plist_ints(", "plist_bools(", "plist_floats(", "obj_to_", "obj_as_", "p_sub(", "p_tdiv(", "p_fdiv(", "p_mod(", "p_neg(", "p_pos(", "ipow_dyn(", "p_type_name(", "pinst(", "p_is_inst(", "obj_as_inst(", "list_put(", "silu_same_list("]
+# (the last two belong to the write-back of an unboxed dynamic list: the
+# generated code names silu_same_list only next to an obj_as_list_* call)
 
 
 def aug_binop(op: str) -> str:
@@ -973,6 +975,15 @@ class Gen:
     # build the next dict literal with boxed values (promoted from a
     # typed dict that later received a value of another kind)
     force_dict_val_obj: bool
+    # ---- discovery of the functions that stay in the typed world while
+    # they run (discover_sealing); filled while `sealing` is on ----
+    # this function evaluated a value that may be, or hold, a dynamic list
+    seal_dyn: bool
+    # ... one it read through a module variable
+    seal_free: bool
+    # the user functions it called
+    seal_calls: list[str]
+    sealing: bool
 
     def emit(self, line: str) -> int:
         pad: str = "    "
@@ -1086,7 +1097,9 @@ class Gen:
         if a.ty == "list:float":
             return "plist_floats(" + a.text + ")"
         if a.ty.startswith("list:") and find_class(a.ty[5:]) is None:
-            return "plist(" + a.text + ")"
+            # a typed list of any other element kind: the box wraps its
+            # List (marked as shared - the typed value keeps it too)
+            return "plist_wrap(" + a.text + ")"
         if a.ty == "JValue" and json_node_class() is not None:
             return "pjv(" + a.text + ")"
         if find_class(a.ty) is not None:
@@ -1681,6 +1694,21 @@ class Gen:
     # ---- expressions ----
 
     def expr(self, node: JValue) -> TE:
+        # every expression of a body passes here: that is where the
+        # discovery of the sealed functions (discover_sealing) sees the
+        # ones whose value may be, or hold, a dynamic list
+        r: TE = self.expr_value(node)
+        if self.sealing and may_hold_dyn(r.ty):
+            self.seal_dyn = True
+        return r
+
+    def note_call(self, fname: str) -> int:
+        # a call of the user function fname (the same discovery)
+        if self.sealing:
+            self.seal_calls.append(fname)
+        return 0
+
+    def expr_value(self, node: JValue) -> TE:
         inplace_tgt: str = self.str_inplace_ok
         self.str_inplace_ok = ""
         force_dvo: bool = self.force_dict_val_obj
@@ -1723,6 +1751,9 @@ class Gen:
                 raise ValueError("ir2c: name '" + nm + "' is not defined")
             vt0: str = self.var_type(nm)
             owner0: str = self.slot_owner(nm)
+            if self.sealing and not self.var_declared(nm) and may_hold_dyn(vt0):
+                # a module variable that may be, or hold, a dynamic list
+                self.seal_free = True
             if self.probing and vt0 != "obj" and slot_forced(owner0, nm):
                 # discovery: this variable receives values of more than
                 # one kind, and in this pass its slot still has the kind
@@ -2719,6 +2750,7 @@ class Gen:
                 target: str = vt_f[5:]
                 fnf: FnInfo = find_func(target)
                 if fnf is not None:
+                    self.note_call(target)
                     return self.result_te(fnf, self.checked_result(fnf, self.bind_call("fn_" + target, fnf.ret, None, args, kwargs, fnf.params, fnf.param_types, None, 0, target, False)))
                 raise ValueError("ir2c: unknown function ref: " + target)
             if find_class(nm) is not None:
@@ -2728,6 +2760,7 @@ class Gen:
                 return self.bind_call(nm + "__new", nm, None, args, kwargs, bc3.field_names, bc3.field_types, jarr(bc3.field_defaults), 0, nm, True)
             fn: FnInfo = find_func(nm)
             if fn is not None:
+                self.note_call(nm)
                 return self.result_te(fn, self.checked_result(fn, self.bind_call("fn_" + nm, fn.ret, None, args, kwargs, fn.params, fn.param_types, None, 0, nm, False)))
             return self.builtin_call(nm, args, has_kw)
         if tag(callee) == "attribute":
@@ -2741,6 +2774,7 @@ class Gen:
                     fn2: FnInfo = find_func(m)
                     if fn2 is None:
                         raise ValueError("ir2c: method '" + m + "' is not defined")
+                    self.note_call(m)
                     recv: TE = self.expr(callee.arr[1])
                     return self.result_te(fn2, self.checked_result(fn2, self.bind_call(m, fn2.ret, recv, args, kwargs, fn2.params, fn2.param_types, None, 1, m, False)))
             return self.method_call(callee.arr[1], callee.arr[2].s, args, kwargs)
@@ -2837,9 +2871,24 @@ class Gen:
                 oper_nodes.append(def_node)
                 slot.append(bi)
             bi += 1
+        # a dynamic list given for a typed list parameter is unboxed into
+        # a copy. A callee that only reads it keeps the code it always
+        # had; one that changes it has the copy written back into the
+        # caller's box after the call (copy_writes_back decides, and
+        # refuses a callee that could answer from two views of one list)
+        writes_back: list[bool] = []
+        i_wb: int = 0
+        while i_wb < len(oper):
+            writes_back.append(self.copy_writes_back(oper[i_wb], oper_nodes[i_wb], slot[i_wb], ptypes, params, skip, src_name, owned))
+            i_wb += 1
         # operands that both do work are evaluated by separate statements
         # in order; each parameter's text is the coercion of its operand
         seq: bool = self.need_seq(oper)
+        i_wb = 0
+        while i_wb < len(writes_back):
+            if writes_back[i_wb]:
+                seq = True
+            i_wb += 1
         names: list[str] = []
         i2: int = 0
         while i2 < len(oper):
@@ -2848,6 +2897,12 @@ class Gen:
             else:
                 names.append("")
             i2 += 1
+        # of every list that goes back after the call: its box, the
+        # callee's copy, the element kind, and its operand
+        wb_box: list[str] = []
+        wb_copy: list[str] = []
+        wb_kind: list[str] = []
+        wb_op: list[int] = []
         texts: list[str] = []
         pi2: int = 0
         while pi2 < n_expected:
@@ -2874,7 +2929,23 @@ class Gen:
                             continue
                     if is_list_ty(pt_i) and o.ty == "obj" and fresh_list:
                         self.check_list_lit_for_slot(anode, pt_i)
-                    texts.append(self.coerce_arg(o, pt_i, src_name, owned, fresh_list))
+                    if writes_back[k3]:
+                        # a marked box only wraps a list owned elsewhere
+                        # (a JSON node's element array, a typed value's
+                        # List): there is nothing to write back into
+                        # (refused before the callee runs)
+                        self.seq_stmt("if (" + names[k3] + "->i) silu_shared_list(" + names[k3] + ");")
+                        # the callee works on this copy; it is still at
+                        # hand after the call, when its content goes back
+                        copy: str = self.uniq("cp")
+                        self.seq_stmt("List* " + copy + " = " + self.expect_ty(o, pt_i, "a parameter of '" + src_name + "'") + ";")
+                        texts.append(copy)
+                        wb_box.append(names[k3])
+                        wb_copy.append(copy)
+                        wb_kind.append(pt_i)
+                        wb_op.append(k3)
+                    else:
+                        texts.append(self.coerce_arg(o, pt_i, src_name, owned, fresh_list))
                 k3 += 1
             pi2 += 1
         call: str = cname + "(" + ", ".join(texts) + ")"
@@ -2893,9 +2964,64 @@ class Gen:
                 call = cname + "(" + recv_text + ")"
             else:
                 call = cname + "(" + recv_text + ", " + ", ".join(texts) + ")"
+        if len(wb_copy) > 0:
+            # the list that is written back must not be the box another
+            # typed list parameter was unboxed from: that copy would be a
+            # second view of the same list, read after the first was
+            # changed. Checked at run time (which lists are the same is
+            # not known here); two lists that are both written back are
+            # compared once
+            k6: int = 0
+            while k6 < len(wb_op):
+                k7: int = 0
+                while k7 < len(oper):
+                    if k7 != wb_op[k6] and (not writes_back[k7] or k7 > wb_op[k6]) and slot[k7] >= 0 and oper[k7].ty == "obj" and unboxes_dyn(ptypes[slot[k7] + skip]):
+                        self.seq_stmt("if (" + wb_box[k6] + " == " + names[k7] + ") silu_same_list(" + self.c_string(src_name) + ");")
+                    k7 += 1
+                k6 += 1
+            # the call, then every changed copy back into its box: the
+            # same List, so every alias of the caller's list sees it
+            res: str = self.uniq("cr")
+            if ret == "none":
+                self.seq_stmt(call + ";")
+            else:
+                self.seq_stmt(ctyv(ret) + " " + res + " = " + call + ";")
+            k8: int = 0
+            while k8 < len(wb_copy):
+                self.seq_stmt(writeback_fn(wb_kind[k8]) + "(" + wb_box[k8] + ", " + wb_copy[k8] + ");")
+                k8 += 1
+            if ret == "none":
+                return te(self.seq_wrap("(void)0"), ret)
+            return te(self.seq_wrap(res), ret)
         if not seq:
             return te(call, ret)
         return te(self.seq_wrap(call), ret)
+
+    def copy_writes_back(self, o: TE, anode: JValue, slot_i: int, ptypes: list[str], params: list[str], skip: int, src_name: str, owned: bool) -> bool:
+        # (the real conversion only) the operand is a dynamic list for a
+        # typed list parameter: does the callee change that list, so that
+        # its copy has to go back into the caller's box? Refused here: a
+        # callee that lets the copy outlive the call (Python has one list
+        # there), and one that changes it although it may meet the
+        # caller's list again - through a module variable, or in a
+        # function it calls that reads one: between two views of one
+        # object this backend cannot keep the order of the changes
+        if self.probing or owned or slot_i < 0:
+            return False
+        pt: str = ptypes[slot_i + skip]
+        if o.ty != "obj" or not unboxes_dyn(pt):
+            return False
+        if anode.kind == JKind.ARR and len(anode.arr) >= 1 and tag(anode) == "list":
+            # a literal built by this very call: nobody else holds it
+            return False
+        st: int = cn_state(src_name, slot_i + skip)
+        if st == 0:
+            return False
+        if st == 2:
+            raise ValueError("ir2c: cannot pass a dynamic list to '" + src_name + "' for its parameter '" + params[slot_i + skip] + "': the function lets that copy outlive the call (returns it, stores it, or hands it on) where Python has one list")
+        if not fn_is_sealed(src_name):
+            raise ValueError("ir2c: cannot pass a dynamic list to '" + src_name + "' for its parameter '" + params[slot_i + skip] + "': the function changes it and also evaluates a dynamic value - or calls a function that reads one - which may be this same list again")
+        return True
 
     def coerce_arg(self, a: TE, pt: str, cname: str, owned: bool, fresh_list: bool) -> str:
         # C text of operand a passed to a parameter of type pt - or, for a
@@ -5316,7 +5442,7 @@ def discover_rets(g: Gen) -> int:
         PARAM_KEYS.clear()
         PARAM_KINDS.clear()
         n_forced: int = len(SLOT_OBJ) + len(DICT_OBJ) + len(PARAM_FORCE_OBJ)
-        mgx: Gen = Gen("", 0, [], [], g.lits, [], [], [], "none", "", [], 0, 0, "<module>", [], [], [], False, [], [], "", False, [], False)
+        mgx: Gen = Gen("", 0, [], [], g.lits, [], [], [], "none", "", [], 0, 0, "<module>", [], [], [], False, [], [], "", False, [], False, False, False, [], False)
         mgx.probing = True
         mgx.gen_module(top)
         g.g_names = []
@@ -5328,7 +5454,7 @@ def discover_rets(g: Gen) -> int:
             # every function, annotated or not: the variables assigned
             # several kinds are looked for in all of them (only the result
             # type is an unannotated function's business)
-            pg: Gen = Gen("", 0, [], [], g.lits, [], g.g_names, g.g_types, "none", "", [], 0, 0, "", [], [], [], False, [], [], "", False, [], False)
+            pg: Gen = Gen("", 0, [], [], g.lits, [], g.g_names, g.g_types, "none", "", [], 0, 0, "", [], [], [], False, [], [], "", False, [], False, False, False, [], False)
             pg.probing = True
             if fnp.cls == "":
                 pg.gen_func(fnp)
@@ -5867,7 +5993,609 @@ def body_uses_as_str(node: JValue, name: str) -> bool:
     return False
 
 
-# ---------- C runtime prelude ----------
+# ---------- typed list parameters and dynamic lists ----------
+# A dynamic list (a box holding PObj* elements) and a typed list (raw
+# int64 slots) are two representations of one Python object. A call can
+# only hand a typed list parameter a COPY of a dynamic list (obj_as_list_*,
+# like the other way round plist_ints...), where Python passes the object
+# itself. So whatever the callee changes has to reach the caller's list:
+#
+# * a callee that only reads the parameter keeps the code it always had;
+# * after a call of a callee that changes it, the copy is written back
+#   INTO the caller's box - the same List, so every alias of the caller's
+#   list (a second name, an element of another container) sees it;
+# * never compiled (refused by name, never a wrong answer): a callee that
+#   lets the copy outlive the call, and a callee that changes it although
+#   it may meet the caller's list a second time - through a module
+#   variable, an instance field, or a function it calls that reads one.
+#   Between its two views of one object their changes could not be kept
+#   in order.
+# * checked at run time (which lists are the same is not known at compile
+#   time): the list written back is not the box another typed list
+#   parameter of the call was unboxed from - a second view again - and is
+#   not a box that only wraps the List of a typed value or of a JSON node
+#   (pjv and plist_wrap mark such a box): a typed alias of that list
+#   would be that second view too.
+
+# per function and typed container parameter ("<function>|<index>"), what
+# the function does to the parameter's object:
+#   0  reads it
+#   1  changes it in place
+#   2  lets it outlive the call, or uses it in a form the walk below
+#      cannot read
+CN_KEYS: list[str] = []
+CN_STATE: list[int] = []
+# the state found so far in the parameter being walked (a list: a
+# function cannot assign a module variable)
+CN_FOUND: list[int] = []
+# the builtins whose arguments they only read
+CN_READ_BUILTINS: list[str] = ["print", "len", "str", "repr", "bool", "isinstance", "fmt", "min", "max"]
+# the methods of a list / dict parameter that change it, and those that
+# only read it
+CN_MUT_METHODS: list[str] = ["append", "insert", "extend", "pop", "remove", "clear", "reverse", "setdefault"]
+CN_READ_METHODS: list[str] = ["index", "count", "get"]
+# the methods whose ARGUMENTS they only read (every other method may keep
+# its argument: stored, or handed on)
+CN_READ_ARG_METHODS: list[str] = ["index", "count", "remove", "extend", "get", "join"]
+# the expression nodes whose operands they only read: operators,
+# comparisons, membership. In every other node (a literal, and/or, a
+# conditional expression, a form this backend does not know) an operand
+# may be the node's own value, which is then kept by what surrounds it
+CN_READ_TAGS: list[str] = ["const", "const_b", "funcref", "slice", "+", "-", "*", "/", "//", "%", "**", "<<", ">>", "&", "|", "^", "~", "<", "<=", ">", ">=", "==", "!=", "compare", "chained_compare", "in", "not in", "is", "is not", "not"]
+
+
+def node_tag(e: JValue) -> str:
+    # the tag of an IR node: "" for a scalar, for a wrapper array (the
+    # elements of a literal, the arguments of a call) and for a keyword
+    # pair
+    if e.kind != JKind.ARR or len(e.arr) == 0 or e.arr[0].kind != JKind.STR:
+        return ""
+    return e.arr[0].s
+
+
+def is_tracked(e: JValue, alias: list[str]) -> bool:
+    # e is exactly a name that may hold the walked parameter's object
+    return node_tag(e) == "name" and names_has(alias, e.arr[1].s)
+
+
+def unboxes_dyn(pt: str) -> bool:
+    # a typed list parameter a dynamic list can be unboxed into (the
+    # element kinds obj_as_list_* knows)
+    return pt == "list:int" or pt == "list:bool" or pt == "list:float" or pt == "list:str" or pt == "list"
+
+
+def writeback_fn(pt: str) -> str:
+    # the runtime function copying a typed list of kind pt back into the
+    # box it was unboxed from
+    if pt == "list:bool":
+        return "plist_writeback_bool"
+    if pt == "list:float":
+        return "plist_writeback_float"
+    if pt == "list:str" or pt == "list":
+        return "plist_writeback_str"
+    return "plist_writeback_int"
+
+
+def cn_found(st: int) -> int:
+    if CN_FOUND[0] < st:
+        CN_FOUND[0] = st
+    return 0
+
+
+def cn_state(fname: str, pi: int) -> int:
+    # what fname does to the object of its parameter pi (0 until walked)
+    key: str = fname + "|" + str(pi)
+    i: int = 0
+    while i < len(CN_KEYS):
+        if CN_KEYS[i] == key:
+            return CN_STATE[i]
+        i += 1
+    return 0
+
+
+def cn_record(fname: str, pi: int, st: int) -> int:
+    # raise the recorded state of (fname, pi) to st; 1 when it rose
+    key: str = fname + "|" + str(pi)
+    i: int = 0
+    while i < len(CN_KEYS):
+        if CN_KEYS[i] == key:
+            if CN_STATE[i] < st:
+                CN_STATE[i] = st
+                return 1
+            return 0
+        i += 1
+    CN_KEYS.append(key)
+    CN_STATE.append(st)
+    return 1
+
+
+def cn_copy(names: list[str]) -> list[str]:
+    out: list[str] = []
+    i: int = 0
+    while i < len(names):
+        out.append(names[i])
+        i += 1
+    return out
+
+
+def cn_join(into: list[str], others: list[str]) -> int:
+    # into := into plus the names of others
+    i: int = 0
+    while i < len(others):
+        if not names_has(into, others[i]):
+            into.append(others[i])
+        i += 1
+    return 0
+
+
+def cn_within(part: list[str], whole: list[str]) -> bool:
+    i: int = 0
+    while i < len(part):
+        if not names_has(whole, part[i]):
+            return False
+        i += 1
+    return True
+
+
+def cn_forget(names: list[str], nm: str) -> int:
+    # the name nm is bound to something else: it no longer aliases the
+    # parameter
+    keep: list[str] = cn_copy(names)
+    names.clear()
+    i: int = 0
+    while i < len(keep):
+        if keep[i] != nm:
+            names.append(keep[i])
+        i += 1
+    return 0
+
+
+def cn_expr(e: JValue, alias: list[str], kept: bool) -> int:
+    # the uses inside the expression e of the names in alias (the names
+    # that may hold the walked parameter's object). kept: the value of e
+    # is kept by what surrounds it (stored, returned, put into a literal)
+    # - a name of the set is then a copy that outlives the call. Anywhere
+    # else such a name is only read: by an operator, a comparison, a
+    # subscript, an iteration, a builtin or a method that looks
+    if e.kind != JKind.ARR or len(e.arr) == 0:
+        return 0
+    t: str = node_tag(e)
+    if t == "name":
+        if kept and names_has(alias, e.arr[1].s):
+            cn_found(2)
+        return 0
+    if t == "call":
+        return cn_call(e, alias)
+    if t == "subscript":
+        # an element or a slice of the copy: the copy itself is only read
+        cn_expr(e.arr[1], alias, False)
+        cn_expr(e.arr[2], alias, False)
+        return 0
+    child_kept: bool = not names_has(CN_READ_TAGS, t)
+    i: int = 0
+    while i < len(e.arr):
+        cn_expr(elem(e, i), alias, child_kept)
+        i += 1
+    return 0
+
+
+def cn_args(e: JValue, alias: list[str], kept: bool) -> int:
+    # the positional arguments and the keyword values of the call e
+    args: JValue = e.arr[2]
+    if args.kind == JKind.ARR:
+        i: int = 0
+        while i < len(args.arr):
+            cn_expr(elem(args, i), alias, kept)
+            i += 1
+    if len(e.arr) > 3 and e.arr[3].kind == JKind.ARR:
+        kw: JValue = e.arr[3]
+        i2: int = 0
+        while i2 < len(kw.arr):
+            pair: JValue = elem(kw, i2)
+            cn_expr(pair.arr[1], alias, kept)
+            i2 += 1
+    return 0
+
+
+def cn_arg_state(fn: FnInfo, pi: int) -> int:
+    # the walked object is given as argument pi of a call of fn: what fn
+    # does to it is fn's own summary (closed to a fixed point by
+    # summarize_params). Any other parameter kind takes a boxed copy - a
+    # second list where Python has one
+    if pi >= len(fn.param_types) or not (is_list_ty(fn.param_types[pi]) or is_dict_ty(fn.param_types[pi])):
+        cn_found(2)
+        return 0
+    cn_found(cn_state(fn.name, pi))
+    return 0
+
+
+def cn_forward(fn: FnInfo, e: JValue, alias: list[str]) -> int:
+    # a call of the user function fn
+    args: JValue = e.arr[2]
+    if args.kind == JKind.ARR:
+        i: int = 0
+        while i < len(args.arr):
+            if is_tracked(elem(args, i), alias):
+                cn_arg_state(fn, i)
+            else:
+                cn_expr(elem(args, i), alias, False)
+            i += 1
+    if len(e.arr) > 3 and e.arr[3].kind == JKind.ARR:
+        kw: JValue = e.arr[3]
+        k: int = 0
+        while k < len(kw.arr):
+            pair: JValue = elem(kw, k)
+            j: int = 0
+            while j < len(fn.params):
+                if fn.params[j] == pair.arr[0].s and is_tracked(pair.arr[1], alias):
+                    cn_arg_state(fn, j)
+                j += 1
+            cn_expr(pair.arr[1], alias, False)
+            k += 1
+    return 0
+
+
+def cn_call(e: JValue, alias: list[str]) -> int:
+    callee: JValue = e.arr[1]
+    ct: str = node_tag(callee)
+    if ct == "name":
+        nm: str = callee.arr[1].s
+        fn: FnInfo = find_func(nm)
+        if find_class(nm) is not None:
+            # a record constructor keeps its arguments in fields
+            cn_args(e, alias, True)
+        elif fn is not None:
+            cn_forward(fn, e, alias)
+        elif names_has(CN_READ_BUILTINS, nm):
+            cn_args(e, alias, False)
+        else:
+            # a call this walk cannot read: a builtin it does not know,
+            # a function held in a variable
+            cn_args(e, alias, True)
+        return 0
+    if ct == "attribute":
+        recv: JValue = callee.arr[1]
+        mname: str = callee.arr[2].s
+        if is_tracked(recv, alias):
+            if names_has(CN_MUT_METHODS, mname):
+                cn_found(1)
+            elif not names_has(CN_READ_METHODS, mname):
+                cn_found(2)
+        else:
+            cn_expr(recv, alias, False)
+        cn_args(e, alias, not names_has(CN_READ_ARG_METHODS, mname))
+        return 0
+    cn_args(e, alias, True)
+    return 0
+
+
+def cn_loop(body: JValue, alias: list[str]) -> int:
+    # a loop body runs zero or more times from the state before the loop,
+    # and its own assignments feed the next round. It is walked again
+    # while a round makes more names aliases of the parameter (the set
+    # only grows, so this ends)
+    while True:
+        inner: list[str] = cn_copy(alias)
+        cn_stmts(body, inner)
+        if cn_within(inner, alias):
+            return 0
+        cn_join(alias, inner)
+
+
+def cn_match(st: JValue, alias: list[str]) -> int:
+    # the subject, then every arm from the state before the match (one
+    # arm runs, or none); a capture is bound before its guard runs
+    cn_expr(st.arr[1], alias, False)
+    arms: JValue = st.arr[2]
+    i: int = 0
+    while i < len(arms.arr):
+        arm: JValue = elem(arms, i)
+        a: list[str] = cn_copy(alias)
+        pat: JValue = arm.arr[1]
+        if node_tag(pat) == "match_as" and len(pat.arr) >= 3 and pat.arr[2].kind == JKind.STR:
+            cn_forget(a, pat.arr[2].s)
+        if arm.arr[2].kind != JKind.NIL:
+            cn_expr(arm.arr[2], a, False)
+        cn_stmts(arm.arr[3], a)
+        cn_join(alias, a)
+        i += 1
+    return 1
+
+
+def cn_stmts(stmts: JValue, alias: list[str]) -> int:
+    # one block, statement by statement; 0 when a statement before its
+    # end leaves the function or the block (nothing after it runs)
+    if stmts is None or stmts.kind != JKind.ARR:
+        return 1
+    i: int = 0
+    while i < len(stmts.arr):
+        if cn_stmt(elem(stmts, i), alias) == 0:
+            return 0
+        i += 1
+    return 1
+
+
+def cn_stmt(st: JValue, alias: list[str]) -> int:
+    # the uses of the walked object in one statement; 0 when the
+    # statement does not fall through
+    t: str = node_tag(st)
+    if t == "assign" or t == "ann_assign":
+        if st.arr[1].kind == JKind.STR:
+            if st.arr[2].kind != JKind.NIL:
+                if is_tracked(st.arr[2], alias):
+                    # x = ys: from here on x holds the same object
+                    if not names_has(alias, st.arr[1].s):
+                        alias.append(st.arr[1].s)
+                else:
+                    cn_expr(st.arr[2], alias, False)
+                    cn_forget(alias, st.arr[1].s)
+            return 1
+        # obj.f = v / xs[k] = v: the value would be kept
+        cn_expr(st.arr[2], alias, True)
+        if st.arr[1].kind == JKind.ARR:
+            cn_expr(st.arr[1], alias, False)
+        return 1
+    if t == "subscript_assign":
+        cn_expr(st.arr[3], alias, True)
+        if is_tracked(st.arr[1], alias):
+            cn_found(1)
+        else:
+            cn_expr(st.arr[1], alias, False)
+        cn_expr(st.arr[2], alias, False)
+        return 1
+    if t == "aug_assign":
+        tgt: JValue = st.arr[1]
+        if is_tracked(tgt, alias):
+            # ys += v: a list extends itself, it stays the same object
+            cn_found(1)
+        elif node_tag(tgt) == "subscript":
+            if is_tracked(tgt.arr[1], alias):
+                cn_found(1)
+            else:
+                cn_expr(tgt.arr[1], alias, False)
+            cn_expr(tgt.arr[2], alias, False)
+        else:
+            cn_expr(tgt, alias, False)
+        cn_expr(st.arr[3], alias, False)
+        return 1
+    if t == "delete":
+        if is_tracked(st.arr[1], alias):
+            cn_found(1)
+        else:
+            cn_expr(st.arr[1], alias, False)
+        cn_expr(st.arr[2], alias, False)
+        return 1
+    if t == "return" or t == "raise":
+        # a returned copy, or one an exception object keeps, outlives the
+        # call
+        if len(st.arr) > 1 and st.arr[1].kind == JKind.ARR:
+            cn_expr(st.arr[1], alias, True)
+        return 0
+    if t == "break" or t == "continue":
+        return 0
+    if t == "if":
+        cn_expr(st.arr[1], alias, False)
+        a1: list[str] = cn_copy(alias)
+        live1: int = cn_stmts(st.arr[2], a1)
+        a2: list[str] = cn_copy(alias)
+        live2: int = 1
+        if len(st.arr) > 3:
+            live2 = cn_stmts(st.arr[3], a2)
+        cn_join(alias, a1)
+        cn_join(alias, a2)
+        if live1 == 1 or live2 == 1:
+            return 1
+        return 0
+    if t == "while":
+        cn_expr(st.arr[1], alias, False)
+        cn_loop(st.arr[2], alias)
+        return 1
+    if t == "for":
+        # the iterable is read; its targets are bound to something else
+        cn_expr(st.arr[2], alias, False)
+        tn: list[str] = []
+        for_target_names(st.arr[1], tn)
+        i: int = 0
+        while i < len(tn):
+            cn_forget(alias, tn[i])
+            i += 1
+        cn_loop(st.arr[3], alias)
+        return 1
+    if t == "match":
+        return cn_match(st, alias)
+    if t == "call":
+        cn_expr(st, alias, False)
+        return 1
+    if t == "line" or t == "pass" or t == "const" or t == "func_def" or t == "class_def" or t == "enum_def" or t == "import" or t == "from_import":
+        return 1
+    # a statement this walk cannot read: every name of the set inside it
+    # may be kept (none of these has a C lowering here anyway)
+    cn_expr(st, alias, True)
+    return 1
+
+
+def summarize_params() -> int:
+    # what every function does to the object of each of its typed
+    # container parameters, to a fixed point: a function's answer for a
+    # parameter it forwards is its callee's, so recursion and mutual
+    # recursion need no special case. Run once the parameter types are
+    # final (after the discovery rounds)
+    rounds: int = 0
+    while rounds < 4 * len(FUNCS) + 16:
+        changed: bool = False
+        i: int = 0
+        while i < len(FUNCS):
+            fn: FnInfo = FUNCS[i]
+            j: int = 0
+            while j < len(fn.params):
+                if is_list_ty(fn.param_types[j]) or is_dict_ty(fn.param_types[j]):
+                    CN_FOUND.clear()
+                    CN_FOUND.append(0)
+                    alias: list[str] = [fn.params[j]]
+                    cn_stmts(fn.body, alias)
+                    if cn_record(fn.name, j, CN_FOUND[0]) == 1:
+                        changed = True
+                j += 1
+            i += 1
+        if not changed:
+            return 0
+        rounds += 1
+    # not reached in practice (the states only rise, and there are two
+    # rises per parameter): then nothing is claimed about any of them
+    i = 0
+    while i < len(CN_STATE):
+        CN_STATE[i] = 2
+        i += 1
+    return 0
+
+
+# ---------- the functions that stay in the typed world ----------
+# A callee whose copy is written back after the call must not be able to
+# meet the caller's list again while it runs. It cannot if it evaluates
+# no value that may be, or hold, a dynamic list (it works on typed lists
+# and scalars only - such a value can only have come from outside: a
+# module variable, an instance field, another parameter) - and no
+# function it calls reads a dynamic module variable (such a function is
+# found by following the calls). Every function body is
+# converted once more in discovery mode with `sealing` on: Gen.expr notes
+# each dynamic value it evaluates, the name arm each dynamic module
+# variable it reads, and each call site the function it calls.
+
+# per function (SEAL_NAMES, in FUNCS order): SEAL_DYN is 1 when it
+# evaluated a dynamic value, SEAL_FREE when it read a dynamic module
+# variable, SEAL_OUT when it or a function it calls (transitively) does;
+# SEAL_CALLER / SEAL_CALLEE are the call edges
+SEAL_NAMES: list[str] = []
+SEAL_DYN: list[int] = []
+SEAL_FREE: list[int] = []
+SEAL_OUT: list[int] = []
+SEAL_CALLER: list[str] = []
+SEAL_CALLEE: list[str] = []
+# the classes visited by class_holds_dyn (guards their cycles)
+HD_SEEN: list[str] = []
+
+
+def class_holds_dyn(c: ClassInfo) -> bool:
+    # whether a field of c can be, or hold, a dynamic list
+    if names_has(HD_SEEN, c.name):
+        # a class already being looked at (a self-referential field):
+        # its other fields decide
+        return False
+    HD_SEEN.append(c.name)
+    i: int = 0
+    while i < len(c.field_types):
+        if holds_dyn(c.field_types[i]):
+            return True
+        i += 1
+    return False
+
+
+def holds_dyn(ty: str) -> bool:
+    # whether a value of type ty can be a dynamic list, or hold one. For
+    # a class type it enters class_holds_dyn, whose cycle guard HD_SEEN
+    # may_hold_dyn clears - holds_dyn itself must not (it is re-entered
+    # for every field: clearing here walked a `left: Node` field of Node
+    # forever)
+    if ty == "obj" or ty == "tuple" or ty == "any" or ty == "?" or ty == "dict:any":
+        return True
+    if is_list_ty(ty):
+        return holds_dyn(list_elem_ty(ty))
+    if is_dict_ty(ty):
+        return holds_dyn(dict_val_ty(ty))
+    c: ClassInfo = find_class(ty)
+    if c is not None:
+        return class_holds_dyn(c)
+    return False
+
+
+def may_hold_dyn(ty: str) -> bool:
+    # holds_dyn for a caller outside that recursion
+    HD_SEEN.clear()
+    return holds_dyn(ty)
+
+
+def seal_index(fname: str) -> int:
+    i: int = 0
+    while i < len(SEAL_NAMES):
+        if SEAL_NAMES[i] == fname:
+            return i
+        i += 1
+    return -1
+
+
+def fn_is_sealed(fname: str) -> bool:
+    # fname evaluates no dynamic value, and none of the functions it
+    # calls reads a dynamic module variable (see discover_sealing)
+    i: int = seal_index(fname)
+    if i < 0 or SEAL_DYN[i] != 0:
+        return False
+    k: int = 0
+    while k < len(SEAL_CALLER):
+        if SEAL_CALLER[k] == fname and SEAL_OUT[seal_index(SEAL_CALLEE[k])] != 0:
+            return False
+        k += 1
+    return True
+
+
+def discover_sealing(g: Gen) -> int:
+    # which functions stay in the typed world while they run: every
+    # function body is converted once more in discovery mode with
+    # `sealing` on (the text is thrown away), through the same Gen.expr
+    # that converts for real - so with the types the functions will have
+    # in their real conversion (main checks that the module variables
+    # are the same there)
+    SEAL_NAMES.clear()
+    SEAL_DYN.clear()
+    SEAL_FREE.clear()
+    SEAL_OUT.clear()
+    SEAL_CALLER.clear()
+    SEAL_CALLEE.clear()
+    i: int = 0
+    while i < len(FUNCS):
+        SEAL_NAMES.append(FUNCS[i].name)
+        SEAL_DYN.append(0)
+        SEAL_FREE.append(0)
+        SEAL_OUT.append(0)
+        i += 1
+    i = 0
+    while i < len(FUNCS):
+        fn: FnInfo = FUNCS[i]
+        sg: Gen = Gen("", 0, [], [], g.lits, [], g.g_names, g.g_types, "none", "", [], 0, 0, "", [], [], [], False, [], [], "", False, [], False, False, False, [], False)
+        sg.probing = True
+        sg.sealing = True
+        if fn.cls == "":
+            sg.gen_func(fn)
+        else:
+            sg.gen_method(fn, find_class(fn.cls))
+        if sg.seal_dyn:
+            SEAL_DYN[i] = 1
+        if sg.seal_free:
+            SEAL_FREE[i] = 1
+        k: int = 0
+        while k < len(sg.seal_calls):
+            SEAL_CALLER.append(fn.name)
+            SEAL_CALLEE.append(sg.seal_calls[k])
+            k += 1
+        i += 1
+    # and the same through the calls: a function reads a dynamic module
+    # variable, or calls one that does
+    i = 0
+    while i < len(SEAL_NAMES):
+        SEAL_OUT[i] = SEAL_FREE[i]
+        i += 1
+    changed: bool = True
+    while changed:
+        changed = False
+        k2: int = 0
+        while k2 < len(SEAL_CALLER):
+            callee: int = seal_index(SEAL_CALLEE[k2])
+            caller: int = seal_index(SEAL_CALLER[k2])
+            if callee >= 0 and caller >= 0 and SEAL_OUT[callee] != 0 and SEAL_OUT[caller] == 0:
+                SEAL_OUT[caller] = 1
+                changed = True
+            k2 += 1
+    return 0
+
 
 RUNTIME: list[str] = [
     "#include <stdio.h>",
@@ -6133,6 +6861,27 @@ RUNTIME: list[str] = [
     "static List* obj_as_list_bool(PObj* o) { if (o->tag != 5) { fprintf(stderr, \"TypeError: a list is required, got %s\\n\", p_type_name(o)); exit(1); } List* l = list_new(); for (int64_t i = 0; i < o->items->len; i++) list_push(l, obj_as_bool((PObj*)list_get(o->items, i))); return l; }",
     "static List* obj_as_list_float(PObj* o) { if (o->tag != 5) { fprintf(stderr, \"TypeError: a list is required, got %s\\n\", p_type_name(o)); exit(1); } List* l = list_new(); for (int64_t i = 0; i < o->items->len; i++) list_push_f(l, obj_as_f64((PObj*)list_get(o->items, i))); return l; }",
     "static List* obj_as_list_str(PObj* o) { if (o->tag != 5) { fprintf(stderr, \"TypeError: a list is required, got %s\\n\", p_type_name(o)); exit(1); } List* l = list_new(); for (int64_t i = 0; i < o->items->len; i++) list_push(l, (int64_t)obj_as_str((PObj*)list_get(o->items, i))); return l; }",
+    # ... and after a callee changed such a copy, it goes back INTO the
+    # box it came from: the box's own List, so every alias of the caller's
+    # list sees the change (plist_writeback_*; the box was checked by the
+    # unboxing: tag 5, every element a box of the list's kind). A slot
+    # keeps its element box while it still holds that slot's value
+    "static void list_put(List* l, int64_t i, int64_t v) { if (i >= l->cap) { int64_t nc = l->cap ? l->cap : 8; while (nc <= i) nc *= 2; int64_t* ni = silu_malloc(nc * 8); memset(ni, 0, nc * 8); if (l->cap) memcpy(ni, l->items, l->cap * 8); l->items = ni; l->cap = nc; } l->items[i] = v; }",
+    "static void plist_writeback_int(PObj* o, List* l) { List* d = o->items; int64_t m = d->len; for (int64_t i = 0; i < l->len; i++) { int64_t v = l->items[i]; PObj* e = 0; if (i < m) { e = (PObj*)d->items[i]; if (e->tag != 1 || e->i != v) e = 0; } if (!e) e = pint(v); list_put(d, i, (int64_t)e); } d->len = l->len; }",
+    "static void plist_writeback_bool(PObj* o, List* l) { List* d = o->items; int64_t m = d->len; for (int64_t i = 0; i < l->len; i++) { int64_t v = l->items[i]; PObj* e = 0; if (i < m) { e = (PObj*)d->items[i]; if (e->tag != 3 || e->i != v) e = 0; } if (!e) e = pbool(v); list_put(d, i, (int64_t)e); } d->len = l->len; }",
+    "static void plist_writeback_float(PObj* o, List* l) { List* d = o->items; int64_t m = d->len; for (int64_t i = 0; i < l->len; i++) { int64_t v = l->items[i]; PObj* e = 0; if (i < m) { e = (PObj*)d->items[i]; int64_t b = 0; memcpy(&b, &e->f, 8); if (e->tag != 2 || b != v) e = 0; } if (!e) e = pfloat(bits_f(v)); list_put(d, i, (int64_t)e); } d->len = l->len; }",
+    "static void plist_writeback_str(PObj* o, List* l) { List* d = o->items; int64_t m = d->len; for (int64_t i = 0; i < l->len; i++) { Str* v = (Str*)l->items[i]; PObj* e = 0; if (i < m) { e = (PObj*)d->items[i]; if (e->tag != 4 || !str_eq(e->s, v)) e = 0; } if (!e) e = pstr(v); list_put(d, i, (int64_t)e); } d->len = l->len; }",
+    # a list written back after a call must not be the box another typed
+    # list parameter of that call was unboxed from (checked at run time:
+    # which lists are the same is not known at compile time)
+    "static void silu_same_list(const char* fn) { fprintf(stderr, \"ir2c: '%s' is called with one and the same dynamic list for more than one of its list parameters, and changes one of them\\n\", fn); exit(1); }",
+    # ... nor may it be a box that only wraps a list owned elsewhere: the
+    # element array of a JSON node (pjv) or the List of a typed value
+    # (plist_wrap). Both are marked in i - unused by every list
+    # operation: written back, they would hold boxes among typed slots,
+    # and the typed value would be a second view of the list
+    "static PObj* plist_wrap(List* v) { PObj* o = pmake(5); o->items = v; o->i = 1; return o; }",
+    "static void silu_shared_list(PObj* o) { fprintf(stderr, \"ir2c: the dynamic list passed for a typed list parameter only wraps the list of a typed value, or of a JSON node; changing it through that parameter is not supported\\n\"); exit(1); }",
     # a local read before any assignment on the path (definite
     # assignment analysis, see Gen.gen_stmt): CPython's message verbatim
     "static void silu_unbound_local(const char* name) { fprintf(stderr, \"UnboundLocalError: cannot access local variable '%s' where it is not associated with a value\\n\", name); exit(1); }",
@@ -6194,7 +6943,7 @@ def main() -> int:
     infer_rets()
     infer_rets()
     infer_rets()
-    gen: Gen = Gen("", 0, [], [], [], [], [], [], "none", "", [], 0, 0, "", [], [], [], False, [], [], "", False, [], False)
+    gen: Gen = Gen("", 0, [], [], [], [], [], [], "none", "", [], 0, 0, "", [], [], [], False, [], [], "", False, [], False, False, False, [], False)
     top: JValue = elem(root, 1)
     # The module body is generated FIRST, into its own Gen: the variable
     # table it builds is then the one every function sees. Functions used
@@ -6210,11 +6959,30 @@ def main() -> int:
     # one, with every result type known (a call in the module body used
     # to see `any` for a function whose type was discovered afterwards)
     discover_rets(gen)
-    mg: Gen = Gen("", 0, [], [], gen.lits, [], [], [], "none", "", [], 0, 0, "<module>", [], [], [], False, [], [], "", False, [], False)
+    # the parameter types are final now: what each function does to the
+    # object of a typed container parameter (a call that passes a dynamic
+    # list for one decides by it)
+    summarize_params()
+    # and which functions stay in the typed world while they run. The
+    # module body's own conversion comes next and decides its calls by
+    # it, so the functions are read here with the module variables as the
+    # last discovery round saw them - checked below to be as the real
+    # module pass sees them
+    discover_sealing(gen)
+    seal_names: list[str] = cn_copy(gen.g_names)
+    seal_types: list[str] = cn_copy(gen.g_types)
+    mg: Gen = Gen("", 0, [], [], gen.lits, [], [], [], "none", "", [], 0, 0, "<module>", [], [], [], False, [], [], "", False, [], False, False, False, [], False)
     mg.gen_module(top)
     gen.g_names = []
     gen.g_types = []
     module_globals(gen, mg)
+    if len(gen.g_names) != len(seal_names) or len(gen.g_types) != len(seal_types):
+        raise ValueError("ir2c: internal: the module variables changed after the functions were read for the dynamic-list handoff")
+    i: int = 0
+    while i < len(gen.g_names):
+        if gen.g_names[i] != seal_names[i] or gen.g_types[i] != seal_types[i]:
+            raise ValueError("ir2c: internal: the module variable '" + gen.g_names[i] + "' changed its type after the functions were read for the dynamic-list handoff")
+        i += 1
     mn: int = 0
     while mn < len(mg.may_none):
         MOD_NONE.append(mg.may_none[mn])
@@ -6281,7 +7049,12 @@ def main() -> int:
         gen.emit("    if (j->kind == JKind_BOOL) return pint(j->n);")
         gen.emit("    if (j->kind == JKind_NUM) return pint(j->n);")
         gen.emit("    if (j->kind == JKind_STR) return pstr(j->s);")
-        gen.emit("    if (j->kind == JKind_ARR) { PObj* o = pmake(5); o->items = j->arr; return o; }")
+        # an array node's list box IS the node's typed element array (its
+        # slots hold JValue*, not boxes). i - unused by every list
+        # operation, 1 on every box that only wraps a foreign list (see
+        # plist_wrap) - marks it: a typed copy written back into it would
+        # store boxes among the node's elements (bind_call refuses)
+        gen.emit("    if (j->kind == JKind_ARR) { PObj* o = pmake(5); o->items = j->arr; o->i = 1; return o; }")
         gen.emit("    if (j->kind == JKind_OBJ) return pstr(j->key);")
         gen.emit("    return pnil(); }")
     # prototypes for methods and constructors (used before defined)

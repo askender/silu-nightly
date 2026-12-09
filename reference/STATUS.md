@@ -4,7 +4,7 @@
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
 > **换客户端第一站 = §四 顶部（2026-12-10，夜间第 7 轮已收口、第 8 轮进行中）**：
-> 已全部推 `nightly main`（39 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> 已全部推 `nightly main`（40 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
 > `ll` 36/36×2、前缀快照 `const_prefix.ll` 550,730 B / `tagged_prefix.ll` 8,881 B、探针电池
 > 445×6=2,670 格零发现，35 `parity` / 7 `panicmsg` 基线。GitHub CI：`d39b995`、`9832a35`、
 > `5b633ce` 绿（最后一个在单 runner 上跑了 64 分钟）；其间与 `05fd45d` 的红见下面"CI 更正"；
@@ -93,7 +93,7 @@
 >   required argument(s): n`、rc=1。主会话复核：25 个"返回值 → 退出码"形状里 wasm 与解释器
 >   逐项一致 20 个（含动态 int 的真值），5 个是设计内的 bool 拒绝；w1–w14 一致 11 个，
 >   w12（`def main(n)`）是编译期响亮拒绝。
-> ②**ir2c 的动态列表 → typed 形参**（`wave8-ir2c-handoff`，在修）：被调方 `append`，调用方仍答 `[]`
+> ②**已落地：ir2c 的动态列表 → typed 形参**（`wave8-ir2c-handoff`，§四）：原来被调方 `append`，调用方仍答 `[]`
 >   （探针 `/tmp/wave7_alias_rev/base/b_d2t.si`；`b_d2t_set`、typed→动态、dict、str 列表都对；
 >   ir2c 吃前端 IR，独立于转换器的别名分析）。
 > ③**赋值别名**（`wave8-alias-assign`，在修）：见第 7 轮 ①的余项；要求语料 `.ll` 用户代码逐字节
@@ -1887,6 +1887,71 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **C 后端（ir2c）：动态列表交给 typed list 形参，改的是调用方的列表
+  （2026-12-10，夜间第 8 轮 `wave8-ir2c-handoff`；25 个基准的 C 逐字节不变、
+  探针电池 ir2c 平面 0 静默错答案、基线不增不减）**：`def g(ys: list[int]):
+  ys.append(1)` 以 `a = []` 调 `g(a)` 后打印 `[]`（CPython `[1]`；第 7 轮
+  留下的②）。根因：调用点 `coerce_arg → expect_ty → obj_as_list_*` 把动态
+  列表（PObj* 元素的盒子）解箱成**新的一份** typed `List*`——C 是
+  `fn_g(obj_as_list_int(v_a))`——被调方改副本，没有任何东西回到调用方。
+  94 个探针的家族在旧 ir2c 上 `DIFF=74 MATCH=14 RAISE=3 RAISE-SAME=1
+  REJECT=2`（int/bool/float/str 元素、赋值别名、装在容器里的元素、调用点在
+  函数里/经未注解形参/循环里/按关键字/作操作数、转发与递归的被调方）。
+  现在（`selfhost/ir2c.si` 约 +790 行，仍在自举子集内；参考解释器跑它产出
+  的 C 与编译版逐字节相同）：
+  ①**只读的被调方字节不变**；
+  ②**改副本的被调方**：调用点把盒子落成临时量，解箱进具名副本 `List* cp`，
+  调用后 `plist_writeback_int/bool/float/str(box, cp)` 把副本写回**盒子自己的
+  List**——同一个 List，第二个名字、装着它的容器都看得见；槽位在"同一下标、
+  同一个值"时保留元素盒。每个 (函数, typed 容器形参) 的摘要：0=只读 / 1=原地
+  改 / 2=把副本带出调用或用在走查读不懂的形式里——对函数体做一次语法走查
+  （`cn_*`），跟随绑定到该形参的名字（`x = ys` 进集合、重绑离开、分支取并、
+  循环体走到不动点），沿转发的调用闭包（`summarize_params`）；
+  ③**编译期按名拒绝**（都是合法 Python，每条都有测试）：把副本带出调用的
+  （返回、存进字段、交给会留下它的函数）——Python 那里只有一个列表；改了
+  副本又**可能第二次够到调用方列表**的（读动态模块变量、经实例字段、另一个
+  动态形参、它调用的函数里读）——一个对象的两个视图之间，改动的先后保不住。
+  "够得到吗"：每个函数体在发现阶段用 `sealing` 再转换一遍（同一个
+  `Gen.expr`，类型与真实转换一致；模块变量表前后有对照检查），记下它求值的
+  每个动态值、读的每个动态模块变量、调的每个函数，再沿调用边闭包
+  （`discover_sealing`）；
+  ④**运行期检查**（编译期不知道哪两个是同一个列表）：同一个动态列表给了会
+  改它的被调方的两个 typed list 形参 → 调用前停
+  `ir2c: 'g' is called with one and the same dynamic list ...`；只"包裹"别人
+  列表的盒子（pjv 的 JSON 节点元素数组、`d: object = xs` 的 typed 列表——
+  `plist_wrap`；两者都在盒子的 `i` 上做记号）→
+  `ir2c: ... only wraps the list of a typed value, or of a JSON node ...`。
+  **数字**：家族 94 个，ir2c → `DIFF=2 MATCH=71 RAISE=5 RAISE-SAME=1
+  REJECT=15`（74 个错答案：57 个对了、12 个编译期拒绝、4 个运行期停、1 个
+  仍错；另有 1 个原本答对的程序现在被保守拒绝——分支里重绑后返回，见④）；
+  对照平面 interp `MATCH=92 DIFF=1 RAISE-DIFF=1`、pybuild/siluc1
+  `MATCH=53 DIFF=6 RAISE=1 RAISE-DIFF=1 REJECT=33`（本轮没碰）。专挑写回的
+  第二轮 30 个（模块变量、回调链、互相递归、对象字段、再入、清空后扩容、
+  两万个元素）：`DIFF=25` → `0`（`MATCH=20 REJECT=9 RAISE-DIFF=1`）。25 个
+  基准的 C 与改前逐字节相同；转换时间（ir2c 接受的 23 个基准合计，各 3 轮）
+  359–365 ms → 379–386 ms，约 +5%——每个函数体多一次发现阶段的转换。测试
+  `tests/test_ir2c_semantics.py` 72 → 92
+  （+8 个程序、2 个记录类程序、8 条编译期拒绝、2 条运行期拒绝；期望值都是
+  CPython 现场跑出来的，记录类用参考解释器）。门禁：`tools/gates.sh
+  --no-pytest` 全绿（电池 445 探针 × 6 平面 0 findings）。
+  **仍开着**：①`x = a[0]; ys.insert(0, 9)` 之后 `x is a[1]` 答 False（应
+  True）——元素盒按 (下标, 值) 复用，挪了位置就换新盒（这条改前是
+  IndexError）；②typed 列表装进动态名字是拷贝（`plist_ints`）：`t: list[int]
+  = [1]; a: object = t; g(a); print(a, t)` 答 `[1, 2] [1]`，另一轮扫描的 I4
+  （`inner = [1]; a = [inner]; a[0].append(2)`、`def get() -> list: return
+  data`）同根，pybuild/siluc1 同错，**本轮未处理**；③同族的**兄弟形状没修**：
+  动态列表存进 typed 槽/记录字段/typed 返回值/dict 值也是拷贝（5 个探针，
+  pybuild/siluc1 同错）；④保守拒绝：被调方另有动态形参（哪怕实参是另一个
+  列表）、分支里重绑后返回、在推导式里用到形参（走查把 `list_comp` 当
+  "可能保留"）；⑤既有的 pjv 桥洞：`x: object = root; print(x)` 段错误（改前
+  改后一样）；⑥I5：`r = xs.append(2)` 整个调用被换成常量 None
+  （`clear`/`extend`/`insert`/`reverse` 同），**本轮未处理**。
+  **教训**：①写回只对"盒子拥有自己的 List"成立——pjv 桥、`plist(` 包裹
+  typed 列表这两种盒子只借用别人的数组：第一版写回把盒子塞进了 JSON 节点
+  的元素里（ASan 下 `str_eq` SEGV），新写路径先问"要写的这个存储归谁"；
+  ②发现阶段的表要在真实模块转换**之前**算好（第一版算在之后，模块级调用
+  看到空表，每个调用都被拒）；③`holds_dyn` 递归看类字段，清环哨兵只能在最
+  外层清（每层都清时自引用的 `left: Node` 无限递归）。
 - [x] **循环里覆盖 dict 的值：某些大小下 panic——已落地（2026-12-10，夜间第 8 轮；只动
   `silu/pyobj_runtime.py` 的 `dict_set`，前缀 551,968 → 550,730 B，语料用户代码字节不变）**：
   `d = {"a": 1, "b": 2}` + `for k in d: d[k] = d[k] * 10` 在 pybuild / siluc1 上

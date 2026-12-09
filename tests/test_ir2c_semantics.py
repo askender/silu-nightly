@@ -20,13 +20,21 @@ compile-time refusal of a correct program:
   real test (it answered the constant False / True).
 * a function's read of a module variable the module binds only after
   it may have called the function raises NameError (it answered 0).
+* a dynamic list (a name bound to []) handed to a typed list parameter
+  is the caller's list: what the callee changes reaches it and every
+  alias of it (the callee used to change a copy, and the caller printed
+  `[]`). A callee that cannot be one list with its caller - it keeps
+  its copy, or may meet the caller's list a second time - is refused by
+  name; those programs are correct Python too, and each refusal is
+  asserted (test_ir2c_refuses_a_callee_that_cannot_be_one_list).
 
 Every program runs on a reference first - CPython, or for a record
 class (whose implicit constructor is not Python) the reference
 interpreter - and that run (exit code, stdout, and for a program that
 raises the error class on stderr) is the only source of the expected
 answer. A refusal by ir2c, or a C file clang rejects, fails the test:
-these shapes are exactly the ones it has to compile.
+these shapes are exactly the ones it has to compile (and the refusal
+tests are exactly the ones it must not).
 
     python3 -m pytest tests/test_ir2c_semantics.py -q
 """
@@ -915,6 +923,295 @@ PROGRAMS = [
             print(s2, u)
 """),
                  id="match_nested_and_str_capture"),
+    # a dynamic list (a name bound to []) handed to a typed list parameter:
+    # the callee changes the CALLER's list - every change reaches it, and
+    # every alias of it sees it (it used to change a copy: `[]`)
+    pytest.param(textwrap.dedent("""\
+    def push(ys: list[int], v: int):
+        ys.append(v)
+
+    a = []
+    push(a, 1)
+    push(a, 2)
+    print(a, len(a), a == [1, 2], a is a)
+    b = a
+    push(a, 3)
+    print(a, b, a is b)
+
+    def rewrite(ys: list[int]):
+        ys[0] = 50
+        ys[-1] += 7
+        ys[1] = ys[1] * 2
+
+    xs = []
+    i = 0
+    while i < 4:
+        xs.append(i + 1)
+        i += 1
+    rewrite(xs)
+    print(xs)
+
+    def shrink(ys: list[int]):
+        print(ys.pop(), ys.pop(0))
+        ys.remove(4)
+        ys.insert(1, 99)
+        ys.reverse()
+        ys.extend([70, 80])
+        print(ys, len(ys), 99 in ys, 5 not in ys, ys.index(99))
+
+    shrink(xs)
+    print(xs)
+
+    def wipe(ys: list[int]):
+        ys.clear()
+
+    wipe(xs)
+    print(xs, xs == [])
+    c = []
+    wipe(c)
+    push(c, 5)
+    print(c, xs)
+"""),
+                 id="dyn_list_into_typed_param_int"),
+    # ... for every element kind a dynamic list can be unboxed into
+    pytest.param(textwrap.dedent("""\
+    def add_s(ys: list[str], v: str):
+        ys.append(v)
+
+    def add_f(ys: list[float], v: float):
+        ys.append(v)
+        ys[0] = ys[0] * 2.0
+
+    def add_b(ys: list[bool], v: bool):
+        ys.append(v)
+        ys[0] = not ys[0]
+
+    ws = []
+    add_s(ws, "a")
+    add_s(ws, "b")
+    s = "x"
+    add_s(ws, s)
+    s += "y"
+
+    def joined(ys: list[str]) -> str:
+        ys.append("c")
+        return "-".join(ys)
+
+    print(ws, s, joined(ws), ws)
+    fs = []
+    add_f(fs, 1.5)
+    add_f(fs, 2.5)
+    print(fs)
+    bs = []
+    add_b(bs, True)
+    add_b(bs, False)
+    print(bs)
+"""),
+                 id="dyn_list_into_typed_param_kinds"),
+    # where the call stands: inside a function, through a function's own
+    # untyped parameter, in a loop, by keyword, as an operand
+    pytest.param(textwrap.dedent("""\
+    def push(ys: list[int], v: int) -> int:
+        ys.append(v)
+        return len(ys)
+
+    a = []
+    def run():
+        a = []
+        push(a, 1)
+        return a
+    print(run())
+
+    def through(xs):
+        push(xs, 2)
+        return xs
+    t = []
+    r = through(t)
+    print(t, r, t is r)
+
+    i = 0
+    while i < 3:
+        push(a, i)
+        print(a)
+        i += 1
+
+    push(ys=a, v=9)
+    print(a, push(a, 10), a)
+    n = push(a, 11) * 10 + len(a)
+    print(n, a)
+    print(push(a, 12), a, len(a))
+
+    def val():
+        print("val")
+        return 20
+    def mk():
+        print("mk")
+        m = []
+        m.append(1)
+        return m
+    push(mk(), val())
+"""),
+                 id="dyn_list_into_typed_param_call_shapes"),
+    # the callee forwards its parameter, recurses, aliases it, or rebinds
+    # it (a list it binds afterwards is nobody else's: not written back)
+    pytest.param(textwrap.dedent("""\
+    def twice(zs: list[int], n: int):
+        zs.append(n)
+        zs.append(n)
+
+    def rec(ys: list[int], n: int):
+        if n > 0:
+            ys.append(n)
+            rec(ys, n - 1)
+
+    def aliased(ys: list[int]):
+        t = ys
+        t.append(2)
+        ys.append(len(t))
+
+    def rebind_after(ys: list[int]) -> list[int]:
+        ys.append(3)
+        ys = [9]
+        ys.append(1)
+        return ys
+
+    def rebind_only(ys: list[int]) -> int:
+        ys = ys + [7]
+        ys.append(8)
+        return len(ys)
+
+    def early(ys: list[int], k: int):
+        if k:
+            ys.append(1)
+            return
+        ys.append(2)
+
+    a = []
+    twice(a, 4)
+    print(a)
+    rec(a, 3)
+    print(a)
+    aliased(a)
+    print(a)
+    b = rebind_after(a)
+    print(a, b, b is a)
+    print(rebind_only(a), a)
+    early(a, 1)
+    early(a, 0)
+    print(a)
+"""),
+                 id="dyn_list_param_forwarded_rebound"),
+    # a callee that only reads the parameter keeps the code it always had
+    pytest.param(textwrap.dedent("""\
+    def look(ys: list[int]) -> int:
+        total = 0
+        for y in ys:
+            total += y
+        print(len(ys), ys[0], ys[-1], 2 in ys, ys == [1, 2])
+        return total
+
+    a = []
+    a.append(1)
+    a.append(2)
+    print(look(a))
+    print(a)
+    a.append(3)
+    print(look(a), a)
+"""),
+                 id="dyn_list_into_typed_param_readonly"),
+    # a callee that changes it may well read module scalars and typed
+    # module containers, and take a typed dict and call a typed helper
+    pytest.param(textwrap.dedent("""\
+    STEP = 3
+    NAME = "n"
+    TABLE: dict[str, int] = {"n": 5}
+    ORDER: list[int] = [2, 1]
+    LOG: list[int] = []
+
+    def note(zs: list[int]):
+        LOG.append(len(zs))
+
+    def fill(ys: list[int], d: dict[str, int], k: int):
+        d["n"] = d["n"] + k
+        ys.append(STEP * k)
+        ys.append(TABLE[NAME])
+        for o in ORDER:
+            ys.append(o)
+        ys.append(d["n"])
+        note(ys)
+        ys.append(len(LOG))
+
+    a = []
+    fill(a, {"n": 4}, 2)
+    print(a, LOG)
+"""),
+                 id="dyn_list_into_typed_param_typed_world"),
+    # the written-back list grows past its box's room (after a clear, and
+    # from nothing), and a slot that keeps its value keeps its element
+    pytest.param(textwrap.dedent("""\
+    def refill(ys: list[int]):
+        ys.clear()
+        i = 0
+        while i < 40:
+            ys.append(i * i)
+            i += 1
+
+    def tail(ys: list[int], v: int):
+        ys.append(v)
+
+    a = []
+    i = 0
+    while i < 12:
+        a.append(i)
+        i += 1
+    refill(a)
+    print(len(a), a[0], a[7], a[8], a[39])
+    a = []
+    a.append(3)
+    a.append(4)
+    x = a[1]
+    tail(a, 9)
+    print(x is a[1], x == a[1], a)
+    a = []
+    i = 0
+    while i < 20000:
+        a.append(i)
+        i += 1
+    tail(a, -1)
+    print(len(a), a[0], a[19999], a[20000])
+"""),
+                 id="dyn_list_writeback_growth_identity"),
+    # two dynamic lists changed by one call; one list changed by two
+    # calls of one expression; the argument chosen by a conditional
+    pytest.param(textwrap.dedent("""\
+    def both(xs: list[int], ys: list[str], n: int):
+        xs.append(n)
+        ys.append("x")
+
+    def other(zs: list[int]) -> int:
+        zs.append(7)
+        return 1
+
+    def main_like(ys: list[int], n: int):
+        ys.append(n)
+
+    p = []
+    p.append(1)
+    q = []
+    q.append("a")
+    both(p, q, 2)
+    print(p, q)
+    a = []
+    main_like(a, other(a))
+    print(a)
+    def pick(k):
+        return a if k else p
+    main_like(pick(True), 3)
+    print(a, p)
+    main_like(pick(False), 4)
+    print(a, p)
+"""),
+                 id="dyn_list_into_typed_param_two_lists"),
 ]
 
 
@@ -1000,6 +1297,42 @@ RECORD_PROGRAMS = [
     print(tag(jarr(xs)))
 """),
                  id="record_named_jvalue"),
+    # a method that changes a dynamic list given for its typed parameter:
+    # the receiver (a record whose fields are scalars) keeps the callee in
+    # the typed world
+    pytest.param(textwrap.dedent("""\
+    class Counter:
+        n: int
+
+        def push_all(self, ys: list[int]):
+            ys.append(self.n)
+            self.n += 1
+
+    c = Counter(4)
+    a = []
+    c.push_all(a)
+    c.push_all(a)
+    print(a, c.n)
+"""),
+                 id="rec_dyn_list_method"),
+    pytest.param(textwrap.dedent("""\
+    class Bag:
+        xs: list[int]
+        n: int
+
+        def fill(self, ys: list[int], k: int):
+            i = 0
+            while i < k:
+                ys.append(self.n)
+                self.xs.append(i)
+                i += 1
+
+    b = Bag([], 7)
+    a = []
+    b.fill(a, 3)
+    print(a, b.xs)
+"""),
+                 id="rec_dyn_list_typed_field_callee"),
 ]
 
 
@@ -1034,3 +1367,197 @@ def test_ir2c_refuses_match_as_subpattern(ir2c_bin, tmp_path):
                           capture_output=True, text=True, timeout=120)
     assert to_c.returncode != 0
     assert "match_as with sub-pattern" in (to_c.stdout + to_c.stderr)
+
+
+# A dynamic list handed to a typed list parameter is unboxed into a copy,
+# and the copy is written back into the caller's list after the call.
+# That is exact only while the callee cannot meet the caller's list a
+# second time (its two views of one object could not be kept in order)
+# and does not keep its copy (Python has one list there). Each program
+# here is correct Python; the backend refuses it by name.
+HANDOFF_REFUSALS = [
+    pytest.param(textwrap.dedent("""\
+        def g(ys: list[int]):
+            ys.append(2)
+            return ys
+        a = []
+        b = g(a)
+        print(a, b, a is b)
+    """), "lets that copy outlive the call", id="copy_returned"),
+    pytest.param(textwrap.dedent("""\
+        class Cell:
+            keep: list[int]
+
+        def g(ys: list[int]):
+            ys.append(2)
+            c = Cell([])
+            c.keep = ys
+
+        a = []
+        g(a)
+        print(a)
+    """), "lets that copy outlive the call", id="copy_stored_in_a_field"),
+    pytest.param(textwrap.dedent("""\
+        def g(ys: list[int], k: int):
+            if k:
+                ys = [9]
+            ys.append(1)
+            return ys
+
+        a = []
+        print(g(a, 0), a)
+        print(g(a, 1), a)
+    """), "lets that copy outlive the call", id="copy_maybe_returned"),
+    pytest.param(textwrap.dedent("""\
+        a = []
+
+        def g(ys: list[int]):
+            ys.append(1)
+            print(a)
+
+        a.append(0)
+        g(a)
+        print(a)
+    """), "changes it and also evaluates a dynamic value",
+                 id="reads_the_callers_list_again"),
+    pytest.param(textwrap.dedent("""\
+        a = []
+
+        def g(ys: list[int]):
+            a.append(5)
+            ys.append(1)
+
+        g(a)
+        print(a)
+    """), "changes it and also evaluates a dynamic value",
+                 id="changes_the_callers_list_again"),
+    pytest.param(textwrap.dedent("""\
+        a = []
+
+        def peek():
+            print(a)
+
+        def g(ys: list[int]):
+            ys.append(1)
+            peek()
+
+        g(a)
+        print(a)
+    """), "changes it and also evaluates a dynamic value",
+                 id="meets_it_in_a_function_it_calls"),
+    pytest.param(textwrap.dedent("""\
+        class Box:
+            items: object
+
+            def poke(self):
+                self.items.append(5)
+
+        holder = Box([])
+
+        def g(ys: list[int]):
+            ys.append(1)
+            holder.poke()
+
+        g(holder.items)
+        print(holder.items)
+    """), "changes it and also evaluates a dynamic value",
+                 id="meets_it_through_a_field"),
+    pytest.param(textwrap.dedent("""\
+        def g(ys: list[int], zs):
+            ys.append(1)
+            zs.append(2)
+
+        a = []
+        b = []
+        g(a, b)
+        print(a, b)
+    """), "changes it and also evaluates a dynamic value",
+                 id="another_dynamic_parameter"),
+]
+
+
+def _ir2c_verdict(ir2c_bin, si, tmp_path):
+    """(exit code, everything ir2c printed) for one program."""
+    ir_json = tmp_path / "p.ir.json"
+    gen = subprocess.run(
+        [sys.executable, "-m", "silu", "ir", str(si), "--output", str(ir_json),
+         "--format", "json"],
+        capture_output=True, text=True, cwd=REPO)
+    assert gen.returncode == 0, gen.stderr
+    to_c = subprocess.run([ir2c_bin], input=ir_json.read_text(),
+                          capture_output=True, text=True, timeout=120)
+    return to_c.returncode, to_c.stdout + to_c.stderr
+
+
+@pytest.mark.parametrize("program,words", HANDOFF_REFUSALS)
+def test_ir2c_refuses_a_callee_that_cannot_be_one_list(ir2c_bin, program,
+                                                       words, tmp_path):
+    """Refused before any C is written, naming the function and the
+    reason. The program itself is one the reference plane runs."""
+    py, si = tmp_path / "p.py", tmp_path / "p.si"
+    for path in (py, si):
+        path.write_text(program)
+    if "class " in program:
+        # a record class: the reference interpreter
+        ref = subprocess.run([sys.executable, "-m", "silu", "interpret", str(si)],
+                             capture_output=True, text=True, timeout=120, cwd=REPO)
+    else:
+        ref = subprocess.run([sys.executable, str(py)], capture_output=True,
+                             text=True, timeout=60)
+    assert ref.returncode == 0, ref.stderr
+    rc, text = _ir2c_verdict(ir2c_bin, si, tmp_path)
+    assert rc != 0, "ir2c compiled a program whose callee cannot be one list with its caller:\n" + text[-400:]
+    assert "ir2c: cannot pass a dynamic list to 'g' for its parameter 'ys'" in text, text[-400:]
+    assert words in text, text[-400:]
+
+
+def test_ir2c_refuses_one_list_for_two_list_parameters_at_run_time(ir2c_bin,
+                                                                   tmp_path):
+    """Which arguments are the same list is not known at compile time:
+    the C carries a check and stops loudly before the call."""
+    program = textwrap.dedent("""\
+        def g(ys: list[int], zs: list[int]):
+            ys.append(1)
+            print(len(zs))
+
+        a = []
+        g(a, a)
+        print(a)
+    """)
+    py, si = tmp_path / "p.py", tmp_path / "p.si"
+    for path in (py, si):
+        path.write_text(program)
+    ref = subprocess.run([sys.executable, str(py)], capture_output=True,
+                         text=True, timeout=60)
+    assert (ref.returncode, ref.stdout) == (0, "1\n[1]\n"), (ref.returncode, ref.stdout, ref.stderr)
+    rc, out, err = _through_ir2c(ir2c_bin, si, tmp_path)
+    assert rc == 1, (rc, out, err)
+    assert out == "", out
+    assert "ir2c: 'g' is called with one and the same dynamic list" in err, err
+
+
+def test_ir2c_refuses_to_change_a_list_a_typed_value_keeps(ir2c_bin,
+                                                          tmp_path):
+    """A dynamic value that is a typed list (`d: object = xs`) is a box
+    wrapping the typed list's own storage: a typed name for the same
+    list would be a second view of it again. The C carries a check and
+    stops loudly before the call."""
+    program = textwrap.dedent("""\
+        def g(ys: list[int], zs: list[list[int]]) -> int:
+            ys.append(1)
+            return len(zs)
+
+        xs: list[list[int]] = []
+        d: object = xs
+        print(g(d, xs), len(xs))
+    """)
+    py, si = tmp_path / "p.py", tmp_path / "p.si"
+    for path in (py, si):
+        path.write_text(program)
+    ref = subprocess.run([sys.executable, str(py)], capture_output=True,
+                         text=True, timeout=60)
+    assert (ref.returncode, ref.stdout) == (0, "1 1\n"), (ref.returncode, ref.stdout, ref.stderr)
+    rc, out, err = _through_ir2c(ir2c_bin, si, tmp_path)
+    assert rc == 1, (rc, out, err)
+    assert out == "", out
+    assert "ir2c: the dynamic list passed for a typed list parameter only wraps the list of a typed value" in err, err
