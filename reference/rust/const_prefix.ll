@@ -6514,22 +6514,27 @@ chk_res:
   %".22" = icmp eq i64 %".21", 9218868437227405312
   br i1 %".22", label %"ovf", label %"chk_nan"
 ovf:
-  %".24" = getelementptr [40 x i8], [40 x i8]* @"str.OverflowError_3a_20_2834_2c_20_27Result_20too_20large_27_29", i32 0, i32 0
-  call void @"silu_panic"(i8* %".24")
+  %".24" = call i8* @"strerror"(i32 34)
+  %".25" = call i8* @"malloc"(i64 192)
+  %".26" = getelementptr [26 x i8], [26 x i8]* @"str.OverflowError_3a_20_2834_2c_20_27_25s_27_29", i32 0, i32 0
+  %".27" = call i32 (i8*, i64, i8*, ...) @"snprintf"(i8* %".25", i64 192, i8* %".26", i8* %".24")
+  call void @"silu_panic"(i8* %".25")
   unreachable
 chk_nan:
-  %".27" = fcmp uno double %".11", %".11"
-  br i1 %".27", label %"cplx", label %"done"
+  %".30" = fcmp uno double %".11", %".11"
+  br i1 %".30", label %"cplx", label %"done"
 cplx:
-  %".29" = getelementptr [67 x i8], [67 x i8]* @"str.ValueError_3a_20negative_20number_20cannot_20be_20raised_20to_20a_20fractional_20power", i32 0, i32 0
-  call void @"silu_panic"(i8* %".29")
+  %".32" = getelementptr [67 x i8], [67 x i8]* @"str.ValueError_3a_20negative_20number_20cannot_20be_20raised_20to_20a_20fractional_20power", i32 0, i32 0
+  call void @"silu_panic"(i8* %".32")
   unreachable
 done:
   ret double %".11"
 }
 
 @"str.ZeroDivisionError_3a_200.0_20cannot_20be_20raised_20to_20a_20negative_20power" = constant [60 x i8] c"ZeroDivisionError: 0.0 cannot be raised to a negative power\00"
-@"str.OverflowError_3a_20_2834_2c_20_27Result_20too_20large_27_29" = constant [40 x i8] c"OverflowError: (34, 'Result too large')\00"
+declare i8* @"strerror"(i32 %".1")
+
+@"str.OverflowError_3a_20_2834_2c_20_27_25s_27_29" = constant [26 x i8] c"OverflowError: (34, '%s')\00"
 @"str.ValueError_3a_20negative_20number_20cannot_20be_20raised_20to_20a_20fractional_20power" = constant [67 x i8] c"ValueError: negative number cannot be raised to a fractional power\00"
 define i64 @"int_pow_checked"(i64 %".1", i64 %".2")
 {

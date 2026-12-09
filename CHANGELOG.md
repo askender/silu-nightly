@@ -5,6 +5,19 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Runtime and CI, after the first Linux run of the wave-7 tests:
+- The overflow message of a float `**` is formatted with the host C
+  library's `strerror(34)` now (`float_pow_checked` in
+  `silu/typed_codegen.py`, `f64_pow` in `selfhost/ir2c.si`). The text
+  used to be spelled as macOS's ('Result too large'), so on a Linux host
+  the planes said something else than the CPython next to them
+  ('Numerical result out of range'). Same text on macOS; the prefix
+  snapshot grew 516,155 -> 516,322 B.
+- CI: the fast job's timeout went 45 -> 75 minutes. Waves 3-7 added
+  about 2,300 dual-plane tests (2,369 -> 6,119); four runs had stopped
+  at the cap, which GitHub reports as "cancelled" with no failing test
+  in the log.
+
 Fixed three more wrong answers of the dynamic layer - the boxed `**`,
 `&`/`|`/`^` of two bool boxes and unary minus of INT64_MIN - the same
 on both converters (`silu build` and `siluc1`), in `silu/typed_expr.py`,

@@ -1182,9 +1182,23 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         b.cbranch(is_inf, ovf_blk, chk_nan)
 
         b.position_at_end(ovf_blk)
-        omsg = self._create_global_string_with_builder(
-            "OverflowError: (34, 'Result too large')", b
+        # CPython's message is `(errno, strerror(errno))` in the words of
+        # the HOST's C library: 'Result too large' on macOS, 'Numerical
+        # result out of range' on glibc. The text used to be spelled
+        # here, so on a Linux host the planes said something else than
+        # the CPython next to them.
+        strerror = ir.func_(
+            self.module,
+            ir.FunctionType(ir.PointerType(ir.IntType(8)), [ir.IntType(32)], False),
+            'strerror',
         )
+        err_text = b.call(strerror, [ir.const_(ir.IntType(32), 34)])
+        omsg = b.call(self.malloc, [ir.const_(i64, 192)])
+        b.call(self.snprintf, [
+            omsg, ir.const_(i64, 192),
+            self._create_global_string_with_builder("OverflowError: (34, '%s')", b),
+            err_text,
+        ])
         self._emit_panic(b, omsg)
 
         b.position_at_end(chk_nan)
