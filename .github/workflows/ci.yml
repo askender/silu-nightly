@@ -28,7 +28,12 @@ jobs:
     # 2026-12-06: 30 -> 45. The job had grown to 26.5 of its 30 minutes
     # (2369 passed in 1595 s on 908692d); a timeout would read as a red
     # CI with no failing test in the log.
-    timeout-minutes: 45
+    # 2026-12-09: 45 -> 75. The nightly waves 3-7 added about 2,300
+    # dual-plane tests (each compiles the program on both converters and
+    # runs CPython), 2,369 -> 6,119 tests: 32-36 minutes when a run
+    # finishes, and four runs stopped at the 45-minute cap since 483100a
+    # (a timeout reads as "cancelled" with no failing test in the log).
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
