@@ -207,8 +207,14 @@ def test_llvmlite_text_rejects_unknown_predicates():
 @pytest.mark.parametrize(
     "src,expected_fragment",
     [
-        ("x: int = 5\nprint(x.nope)\n", "is not supported"),
-        ("s: str = 'hi'\nprint(s.nope)\n", "is not supported"),
+        # an attribute read on a name of a known scalar / str kind is
+        # CPython's own text (the reference interpreter's too): it used
+        # to be "attribute '.nope' is not supported on i64" - which a
+        # name whose stale class record had just been dropped answered
+        # as well (wave 7: the elements of a list[Class])
+        ("x: int = 5\nprint(x.nope)\n", "'int' object has no attribute 'nope'"),
+        ("s: str = 'hi'\nprint(s.nope)\n",
+         "'str' object has no attribute 'nope'"),
         ("nope += 1\n", "is not defined"),
     ],
 )

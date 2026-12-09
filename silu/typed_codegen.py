@@ -843,6 +843,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         # static functions referenced as values: name -> PObj-ABI thunk
         self._static_thunks: Dict[str, Any] = {}
         self._unbox_inst_cache = None
+        self._unbox_inst_cls_cache = None
         self._char_idxerr = None
         # memoized _param_shared_names (None = not built yet; the .si
         # twin declares fields through these init assignments)
@@ -912,6 +913,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         # fully-annotated numeric functions (raw machine ABI)
         self.static_funcs: Dict[str, Tuple[List[str], Optional[str], ir.Function]] = {}
         self.current_ret_kind: Optional[str] = None
+        # the element class of the list a `-> list[Class]` function
+        # returns (None for every other function)
+        self.current_ret_elem_class: Optional[str] = None
+        # the class the current function's return annotation names
+        self.current_ret_class_ann: Optional[str] = None
         # module statements and per-function signatures from the
         # cross-function inference pre-pass (run at declaration time)
         self._module_stmt_list: list = []
@@ -934,6 +940,20 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         # (llvmlite NameScope dedup) and work on both planes
         self._owned_str_fresh: Dict[str, bool] = {}
         self._owned_view_parent: Dict[str, Any] = {}
+        # instance WORDS by SSA name (the same keying as the str temps:
+        # per-function-unique name strings on both planes): an i64 value
+        # that is the pointer of an instance of the class on record - an
+        # element of a list[Class], `xs.pop()`, a name bound from either.
+        # The representation stays the i64 word the list stores (the
+        # bytes every corpus program was emitted with); the class rides
+        # beside it, and the consumers of a bare value (the box, the
+        # coercions) read it here. Cleared at every function boundary.
+        self._word_class: Dict[str, str] = {}
+        # the same for a list[Class] VALUE: SSA name -> element class,
+        # noted where the list is read (a name, a holder's field, a call
+        # result). The box turns every element word into the instance
+        # it is (see _box_instance_list)
+        self._list_class: Dict[str, str] = {}
         # P9 phase flag: 1 = the user conversion phase (registration/
         # free active); 0 = the runtime-prefix emission phase (the
         # conv's own runtime bodies are built in __init__ - their
@@ -954,9 +974,20 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         # container FIELDS' element classes: (class, field) -> elem class
         # (class Node: children: list[Node])
         self._field_elem_class: Dict[Tuple[str, str], str] = {}
+        # instance FIELDS' classes: (class, field) -> the class the field
+        # is declared with (class H: inner: C) - the class a dynamic
+        # value must be an instance of to go into it
+        self._field_class: Dict[Tuple[str, str], str] = {}
         # function name -> class when every return expression is a
         # constructor of that one class (lets elem(node, i).s resolve)
         self._call_ret_class: Dict[str, str] = {}
+        # function name -> element class of a `-> list[Class]` result
+        # (every return in the function is checked against it)
+        self._call_ret_elem_class: Dict[str, str] = {}
+        # function name -> the class its WRITTEN return annotation names
+        # (def f() -> C): a dynamic value returned must be an instance
+        # of that class
+        self._call_ret_class_ann: Dict[str, str] = {}
         # name of the list a for-loop is currently iterating (see
         # _convert_list_for_loop)
         self._current_for_iter_name: Optional[str] = None
@@ -8655,6 +8686,29 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             return False
         if name not in self.variables:
             return False
+        inst_cls = (
+            self._list_elem_class.get(name) if kind == RAWLIST_I else None
+        )
+        if inst_cls is not None:
+            # a list[Class]: its box holds the instances
+            # (_box_instance_list) - pylist_to_rawlist takes each for an
+            # int and panics. The list is rebuilt from the box, every
+            # element checked, only when the callee changed its length
+            if before_len is None:
+                fresh = self._pylist_instance_words(builder, boxed, inst_cls)
+                builder.store(fresh, self.variables[name])
+                return True
+            after_len = builder.call(self.pyobj_len_raw, [boxed])
+            changed = builder.icmp_signed("!=", after_len, before_len)
+            chg_blk = self.current_function.append_basic_block("wb_changed")
+            keep_blk = self.current_function.append_basic_block("wb_keep")
+            builder.cbranch(changed, chg_blk, keep_blk)
+            builder.position_at_end(chg_blk)
+            fresh = self._pylist_instance_words(builder, boxed, inst_cls)
+            builder.store(fresh, self.variables[name])
+            builder.branch(keep_blk)
+            builder.position_at_end(keep_blk)
+            return True
         if before_len is not None:
             # convert first, then compare lengths on the raw side (the
             # box is a pyobj; rawlist_len takes the raw pointer)
@@ -8679,6 +8733,12 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         if kind == OBJ:
             return value
         if kind in RAWLIST_KINDS:
+            list_cls = (
+                self._list_value_class(value) if kind == RAWLIST_I else None
+            )
+            if list_cls is not None:
+                # a list[Class]: its elements are instances, not ints
+                return self._box_instance_list(value, list_cls)
             if kind == RAWLIST_S:
                 converter = self.rawlist_str_to_pylist
             elif kind == RAWLIST_F:
@@ -8709,6 +8769,21 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             # CONTENT as an immutable str value (snapshot copy)
             return self.current_builder.call(self.rawstr_to_pystr, [value])
         if kind == I64:
+            word_cls = self._word_value_class(tv)
+            if word_cls is not None:
+                # an instance word (an element of a list[Class], a name
+                # bound from one) crosses as the instance it is. The int
+                # box made here held its ADDRESS (`print(t)`, `[t]`,
+                # `dy[0] == t` comparing an int)
+                cid = ir.const_(
+                    ir.IntType(64), self._class_ids.get(word_cls, -1)
+                )
+                return self.current_builder.call(
+                    self.pyobj_make_instance,
+                    [cid, self.current_builder.inttoptr(
+                        value, ir.PointerType(ir.IntType(8))
+                    )],
+                )
             return self.current_builder.call(self.create_int, [value])
         if kind == F64:
             return self.current_builder.call(self.create_float, [value])
@@ -8756,6 +8831,50 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             return self.current_builder.call(self.create_int, [addr])
         raise ValueError(f"unknown kind {kind}")
 
+    def _unbox_instance_of_class(self) -> Any:
+        """i8* pyobj_unwrap_instance_of(PObj* o, i64 cid, i8* msg),
+        emitted once, on its first use (a module that never unboxes
+        into a class's slot does not carry it): the instance pointer of
+        an instance box OF THE CLASS `cid`; the null instance for the
+        null box (None in an instance slot, as pyobj_unwrap_instance);
+        `msg` for anything else. pyobj_instance_cid answers -1 for a box
+        that is no instance (class ids start at 1), and reads the tag -
+        so the null box is answered first."""
+        if self._unbox_inst_cls_cache is not None:
+            return self._unbox_inst_cls_cache
+        pyobj_ptr = ir.PointerType(self.pyobj.pyobj_type)
+        i64 = ir.IntType(64)
+        i8p = ir.PointerType(ir.IntType(8))
+        unwrap = ir.func_(
+            self.module,
+            ir.FunctionType(i8p, [pyobj_ptr, i64, i8p], False),
+            "pyobj_unwrap_instance_of",
+        )
+        entry = unwrap.append_basic_block("entry")
+        cell_blk = unwrap.append_basic_block("uo_cell")
+        inst_blk = unwrap.append_basic_block("uo_inst")
+        none_blk = unwrap.append_basic_block("uo_none")
+        bad_blk = unwrap.append_basic_block("uo_bad")
+        ub = ir.builder_(entry)
+        arg = unwrap.args[0]
+        want = unwrap.args[1]
+        msg = unwrap.args[2]
+        is_null = ub.icmp_signed(
+            "==", arg, ir.const_(pyobj_ptr, None)
+        )
+        ub.cbranch(is_null, none_blk, cell_blk)
+        ub.position_at_end(cell_blk)
+        cid = ub.call(self.pyobj_instance_cid, [arg])
+        ub.cbranch(ub.icmp_signed("!=", cid, want), bad_blk, inst_blk)
+        ub.position_at_end(inst_blk)
+        ub.ret(ub.call(self.pyobj_instance_ptr, [arg]))
+        ub.position_at_end(none_blk)
+        ub.ret(ub.bitcast(arg, i8p))
+        ub.position_at_end(bad_blk)
+        self._emit_panic(ub, msg)
+        self._unbox_inst_cls_cache = unwrap
+        return unwrap
+
     def _unbox(self, obj: Any, kind: str) -> Any:
         """PyObject* -> raw value of `kind` (panics on type mismatch)."""
         if _is_inst(kind):
@@ -8768,6 +8887,22 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             # bound to an instance slot made every field read land in
             # the PyObject (`t.x` answered 0)
             b = self.current_builder
+            cls = _kind_cls(kind)
+            if cls is not None and cls in self._class_ids:
+                # the slot is of a class the converter knows: the box must
+                # be an instance OF THAT CLASS. The tag-only unwrap below
+                # took any instance: one of ANOTHER class bound to a `C`
+                # slot (a dynamic value, a loop target, a tuple element, a
+                # field) kept the class record, and the next field read
+                # went through the wrong record - past the end of a
+                # record with fewer fields
+                return b.call(self._unbox_instance_of_class(), [
+                    obj,
+                    ir.const_(ir.IntType(64), self._class_ids[cls]),
+                    self._create_global_string(
+                        "TypeError: expected an instance of " + cls
+                    ),
+                ])
             if self._unbox_inst_cache is None:
                 pyobj_ptr = ir.PointerType(self.pyobj.pyobj_type)
                 i8p = ir.PointerType(ir.IntType(8))
@@ -8855,6 +8990,14 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             return (OBJ, boxed)
         if target == OBJ:
             return (OBJ, self._box(tv))
+        word_cls = self._word_value_class(tv)
+        if word_cls is not None and not _is_inst(target):
+            # an instance word is the instance, not the int its
+            # representation is: into another raw kind it would be read
+            # as the pointer's bits (`x: float = t`, a Json scalar)
+            raise TypeError(
+                f"cannot coerce instance:{word_cls} to {target}"
+            )
         if target == JSON:
             # construction: wrap the value in a tagged block. The str
             # path takes its own copy (payload owns; the source slot
@@ -8979,11 +9122,14 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 ),
             )
         if _is_inst(kind) and target == I64:
-            # list[Token] append path: the pointer rides as a word
-            return (
-                I64,
-                self.current_builder.ptrtoint(value, ir.IntType(64)),
-            )
+            # An instance is never an int. This coercion handed its heap
+            # ADDRESS to every int consumer - `n = c` printed it,
+            # `range(c)` looped on it, `xs[c]` indexed by it - and the
+            # list[Class] paths that DO store the pointer as a word are
+            # explicit about it (_instance_elem_word, the for-target and
+            # method receivers). TypeError, like every other kind
+            # mismatch.
+            raise TypeError(f"cannot coerce {kind} to {target}")
         if kind == I64 and target == F64:
             return (F64, self.current_builder.sitofp(value, ir.DoubleType()))
         if kind == I1 and target == F64:
@@ -9528,6 +9674,12 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             )
 
         kind = self._convert_node(value_node)
+        word_cls = self._word_value_class(kind)
+        if word_cls is not None:
+            # an instance word (an element of a list[Class]): one class,
+            # known here - as for the instance kind below. The i64 entry
+            # of the table answered `int`
+            return ir.const_(ir.IntType(1), int(word_cls in class_names))
         static_yes = {
             I64: 0 in tags,
             I1: 3 in tags or 0 in tags,
@@ -11588,6 +11740,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                         "follows a field with a default"
                     )
                 seen_default = seen_default or has_default
+                if field_class is not None:
+                    self._field_class[(name, field_name)] = field_class
                 fields.append((field_name, kind, default_node, field_class))
             elif op == "func_def" and len(stmt) >= 6:
                 method_name = stmt[1]
@@ -11746,26 +11900,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             # an instance-list element: toks[i] where the base is a
             # list[Token] variable, or holder.arr[i] where arr is a
             # container FIELD with an element class on record
-            base = node[1]
-            if (
-                isinstance(base, (list, tuple))
-                and len(base) >= 2
-                and base[0] == "name"
-            ):
-                return self._list_elem_class.get(base[1])
-            if (
-                isinstance(base, (list, tuple))
-                and len(base) >= 3
-                and base[0] == "attribute"
-            ):
-                parent_class = self._class_of_node(base[1])
-                if parent_class is not None:
-                    key = (parent_class, base[2])
-                    if key in self._field_elem_class:
-                        return self._field_elem_class[key]
-                    return None
-                return None
-            return self._class_of_node(base)
+            elem_cls = self._elem_class_of_node(node[1])
+            if elem_cls is not None:
+                return elem_cls
+            return self._class_of_node(node[1])
         if (
             isinstance(node, (list, tuple))
             and len(node) >= 2
@@ -11789,6 +11927,13 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 and len(callee) >= 3
                 and callee[0] == "attribute"
             ):
+                # xs.pop() answers the last element: that of an
+                # instance-element list is an instance of its class (a
+                # list has no method of its own: `pop` is the builtin's)
+                if callee[2] == "pop" and (len(node) <= 2 or not node[2]):
+                    elem_cls = self._elem_class_of_node(callee[1])
+                    if elem_cls is not None:
+                        return elem_cls
                 # method call: the mangled method's return class, same
                 # bookkeeping as plain functions (self.cur() -> Token)
                 recv_class = self._class_of_node(callee[1])
@@ -11802,6 +11947,259 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 return self._call_ret_class.get(mangled)
             return None
         return None
+
+    def _elem_class_of_node(self, base_node: Any) -> Optional[str]:
+        """The element class of an instance-element list: a name on
+        record (`toks: list[Token]` - and of the raw int-list kind, so a
+        record that outlived its list is nobody's class), or a container
+        FIELD with its element class on record (`self.children:
+        list[Node]`). None for every other list: its elements are not
+        instances."""
+        if (
+            isinstance(base_node, (list, tuple))
+            and len(base_node) >= 2
+            and base_node[0] == "name"
+        ):
+            if self.var_kinds.get(base_node[1]) != RAWLIST_I:
+                return None
+            return self._list_elem_class.get(base_node[1])
+        if (
+            isinstance(base_node, (list, tuple))
+            and len(base_node) >= 3
+            and base_node[0] == "attribute"
+        ):
+            parent_class = self._class_of_node(base_node[1])
+            if parent_class is None:
+                return None
+            return self._field_elem_class.get((parent_class, base_node[2]))
+        if (
+            isinstance(base_node, (list, tuple))
+            and len(base_node) >= 2
+            and base_node[0] == "call"
+            and isinstance(base_node[1], (list, tuple))
+            and len(base_node[1]) >= 2
+            and base_node[1][0] == "name"
+        ):
+            # a call of a function annotated `-> list[Class]`: every
+            # return in it is checked against the class
+            return self._call_ret_elem_class.get(base_node[1][1])
+        if base_node[0] == "if_expr" and len(base_node) >= 4:
+            # `xl if c else yl`: a list of the class on both sides
+            then_cls = self._elem_class_of_node(base_node[2])
+            else_cls = self._elem_class_of_node(base_node[3])
+            if then_cls is not None and then_cls == else_cls:
+                return then_cls
+        return None
+
+    def _list_is_class(self, node: Any, elem_class: str) -> bool:
+        """True when the expression is provably a list whose elements
+        are `elem_class`: a typed list of it on record, a `-> list[It]`
+        call, or a list literal whose every element is statically an
+        instance of it."""
+        if self._elem_class_of_node(node) == elem_class:
+            return True
+        if (
+            isinstance(node, (list, tuple))
+            and len(node) >= 1
+            and node[0] == "list"
+        ):
+            for element_node in node[1]:
+                if self._class_of_node(element_node) != elem_class:
+                    return False
+            return True
+        return False
+
+    def _record_param_list_classes(
+        self, param_names: Any, param_annotations: Any, param_kinds: list
+    ) -> None:
+        """A parameter annotated `list[Class]` (`items: list[Token]`)
+        records its element class exactly like the annotated assignment
+        does - it is the same declaration. It kept no record (only an
+        ann_assign did), so inside the function the elements were plain
+        i64 words: `items[0].x` and `for it in items: it.x` were refused
+        ("attribute '.x' is not supported on i64"), and `items[0] + 1`
+        printed the heap address. The parameter's kind must be the raw
+        int-list: one that stayed dynamic boxes its list whole."""
+        for index, pname in enumerate(param_names):
+            if index >= len(param_kinds) or param_kinds[index] != RAWLIST_I:
+                continue
+            ann = (
+                param_annotations[index]
+                if index < len(param_annotations)
+                else None
+            )
+            if (
+                isinstance(ann, (list, tuple))
+                and len(ann) >= 3
+                and ann[0] == "subscript"
+                and isinstance(ann[2], (list, tuple))
+                and len(ann[2]) >= 2
+                and ann[2][0] == "name"
+                and ann[2][1] in self._class_layouts
+            ):
+                self._list_elem_class[pname] = ann[2][1]
+
+    def _is_element_read_node(self, node: Any) -> bool:
+        """An expression whose value is one element of a list: `xs[i]`,
+        or `xs.pop()`."""
+        if not isinstance(node, (list, tuple)) or len(node) < 2:
+            return False
+        if node[0] == "subscript":
+            return True
+        return (
+            node[0] == "call"
+            and isinstance(node[1], (list, tuple))
+            and len(node[1]) >= 3
+            and node[1][0] == "attribute"
+            and node[1][2] == "pop"
+            and (len(node) <= 2 or not node[2])
+        )
+
+    def _note_instance_word(
+        self, node: Any, tv: Tuple[str, Any]
+    ) -> Tuple[str, Any]:
+        """Note the class beside an i64 value that is an instance WORD
+        (see _word_class): an element of a list[Class] (`xs[i]`,
+        `xs.pop()`), a name bound from one (`t = xs[0]; ... t.x`). The
+        value is returned as it is - the word the list stores, the bytes
+        every reader was emitted with - so the consumers of a bare value
+        know what it is: the box makes an instance of it (`print(t)`
+        printed the address), a coercion into another raw kind is
+        refused instead of reading the pointer as that kind. No
+        instruction is emitted here."""
+        if (
+            tv[0] == I64
+            and tv[1] is not None
+            and not isinstance(tv[1], ir.Constant)
+        ):
+            cls = self._class_of_node(node)
+            if cls is not None:
+                self._word_class[tv[1].name] = cls
+        return tv
+
+    def _word_value_class(self, tv: Tuple[str, Any]) -> Optional[str]:
+        """The class of an i64 value that is an instance word, else
+        None."""
+        if (
+            tv[0] != I64
+            or tv[1] is None
+            or isinstance(tv[1], ir.Constant)
+        ):
+            return None
+        return self._word_class.get(tv[1].name)
+
+    def _instance_word_read(
+        self, name: str, tv: Tuple[str, Any]
+    ) -> Tuple[str, Any]:
+        """A name bound from an element of a list[Class] (`t = xs[0]`)
+        keeps the instance as the i64 WORD it rode as (the slot is the
+        one the Rust converter reuses); the class on record is noted
+        beside the loaded word (_note_instance_word)."""
+        return self._note_instance_word(["name", name], tv)
+
+    def _note_classed_list(
+        self, node: Any, tv: Tuple[str, Any]
+    ) -> Tuple[str, Any]:
+        """Note the element class beside a list[Class] value (see
+        _list_class): the list of a name or of a holder's field, the
+        result of a `-> list[Class]` call. No instruction is emitted;
+        the consumers of a bare value find the class in the table."""
+        if (
+            tv[0] == RAWLIST_I
+            and tv[1] is not None
+            and not isinstance(tv[1], ir.Constant)
+        ):
+            cls = self._elem_class_of_node(node)
+            if cls is not None:
+                self._list_class[tv[1].name] = cls
+        return tv
+
+    def _list_value_class(self, value: Any) -> Optional[str]:
+        """The element class of a list value that is a list[Class] on
+        record (see _note_classed_list), else None."""
+        if value is None or isinstance(value, ir.Constant):
+            return None
+        return self._list_class.get(value.name)
+
+    def _box_instance_list(self, list_ptr: Any, elem_class: str) -> Any:
+        """A list[Class] crosses into the dynamic world as a list of its
+        INSTANCES. rawlist_to_pylist makes an int box of every element
+        word, i.e. of the address (`print(xl)` printed
+        `[5737824448, 5737824464]`, `ys = xl` made ys a list of ints,
+        `ys[0] == xl[0]` answered False): the list is built by it, then
+        every element box is replaced by the instance its word is."""
+        b = self.current_builder
+        n = b.call(self.rawlist_len, [list_ptr])
+        py = b.call(self.rawlist_to_pylist, [list_ptr, n])
+        cid = ir.const_(ir.IntType(64), self._class_ids.get(elem_class, -1))
+        idx = self._entry_alloca(ir.IntType(64), "inst_list_i")
+        b.store(ir.const_(ir.IntType(64), 0), idx)
+        cond_blk = self.current_function.append_basic_block("inst_list_cond")
+        body_blk = self.current_function.append_basic_block("inst_list_body")
+        end_blk = self.current_function.append_basic_block("inst_list_end")
+        b.branch(cond_blk)
+        b.position_at_end(cond_blk)
+        i = b.load(idx)
+        b.cbranch(b.icmp_signed("<", i, n), body_blk, end_blk)
+        b.position_at_end(body_blk)
+        key = b.call(self.create_int, [i])
+        item = b.call(self.pyobj_subscript, [py, key])
+        word = b.call(self.unbox_int, [item])
+        inst = b.call(self.pyobj_make_instance, [
+            cid, b.inttoptr(word, ir.PointerType(ir.IntType(8)))
+        ])
+        b.call(self.pyobj_subscript_set, [py, key, inst])
+        b.store(b.add(i, ir.const_(ir.IntType(64), 1)), idx)
+        b.branch(cond_blk)
+        b.position_at_end(end_blk)
+        return py
+
+    def _pylist_instance_words(self, builder: Any, boxed: Any,
+                               elem_class: str) -> Any:
+        """A dynamic list as a raw int list of the instances it must
+        hold: every element is taken as an instance of the class
+        (_dynamic_instance_word - pylist_to_rawlist reads every box as
+        an int)."""
+        n = builder.call(self.pyobj_len_raw, [boxed])
+        # rawlist_new takes the ELEMENT size (a list starts at capacity 4
+        # and grows), not a length: the length allocated n*4 bytes for n
+        # words - three elements wrote past the block
+        out = builder.call(self.rawlist_new, [ir.const_(ir.IntType(64), 8)])
+        idx = self._entry_alloca(ir.IntType(64), "inst_list_i")
+        builder.store(ir.const_(ir.IntType(64), 0), idx)
+        cond_blk = self.current_function.append_basic_block("inst_list_cond")
+        body_blk = self.current_function.append_basic_block("inst_list_body")
+        end_blk = self.current_function.append_basic_block("inst_list_end")
+        builder.branch(cond_blk)
+        builder.position_at_end(cond_blk)
+        i = builder.load(idx)
+        builder.cbranch(builder.icmp_signed("<", i, n), body_blk, end_blk)
+        builder.position_at_end(body_blk)
+        item = builder.call(self.pyobj_subscript, [
+            boxed, builder.call(self.create_int, [i])
+        ])
+        word = self._dynamic_instance_word(item, elem_class)
+        builder.call(self.rawlist_push, [out, word])
+        builder.store(builder.add(i, ir.const_(ir.IntType(64), 1)), idx)
+        builder.branch(cond_blk)
+        builder.position_at_end(end_blk)
+        return out
+
+    def _dynamic_instance_word(self, boxed: Any, elem_class: str) -> Any:
+        """A dynamic value as the instance word of an element of
+        `elem_class` (i64). Its box must be an instance OF THAT CLASS:
+        None, a value of another kind, an instance of another class
+        (its fields are not the class's - the next field read would
+        leave its record) is `TypeError: expected an instance of
+        <class>` at run time (_unbox for a class's slot; None passes
+        that as the null instance, so it is refused here)."""
+        b = self.current_builder
+        ptr = self._unbox(boxed, _inst_kind(elem_class))
+        self._panic_if(
+            b.icmp_signed("==", ptr, self._inst_null),
+            "TypeError: expected an instance of " + elem_class,
+        )
+        return b.ptrtoint(ptr, ir.IntType(64))
 
     def _constructor_call_class(self, value_node: Any) -> Optional[str]:
         """Class name when value_node is a `P(...)` construction call."""
@@ -12579,7 +12977,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             for f_idx, v_node in eval_order:
                 _fn, f_kind, _fd, _ffc = fields[f_idx]
                 eval_vals[f_idx] = self._convert_field_value(
-                    f_kind, v_node, False
+                    f_kind, v_node, False,
+                    self._field_elem_class.get((class_name, _fn)),
+                    self._field_class.get((class_name, _fn)),
                 )
             inst_ptr = self.current_builder.call(
                 self.malloc, [ir.const_(ir.IntType(64), 8 * len(fields))]
@@ -12602,7 +13002,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 raise TypeError(
                     f"{class_name}() missing required argument: '{field_name}'"
                 )
-            value_tv = self._convert_field_value(kind, value_node, False)
+            value_tv = self._convert_field_value(
+                kind, value_node, False,
+                self._field_elem_class.get((class_name, field_name)),
+                self._field_class.get((class_name, field_name)),
+            )
             self.current_builder.store(
                 value_tv[1], self._field_slot(inst_ptr, index, kind)
             )
@@ -12647,7 +13051,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         container first, then the block that owns it."""
         self._ensure_tagged_runtime()
         if node[0] == "list":
-            inner = self._build_raw_list(node[1], RAWLIST_JSON)
+            inner = self._build_raw_list(node[1], RAWLIST_JSON, None)
             return (
                 JSON,
                 self.current_builder.call(
@@ -12722,7 +13126,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         return self._coerce(value, kind)
 
     def _convert_field_value(
-        self, kind: str, value_node: Any, defer_str_copy: bool
+        self, kind: str, value_node: Any, defer_str_copy: bool,
+        elem_class: Optional[str], field_class: Optional[str],
     ) -> Tuple[str, Any]:
         """Convert a field value node to the field kind. Container
         literals ([1, 2] / {"a": 1}) build raw storage directly - the
@@ -12738,7 +13143,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             and len(value_node) >= 1
             and value_node[0] == "list"
         ):
-            return self._build_raw_list(value_node[1], kind)
+            # a list[Class] field: the elements answer to the field's
+            # element class (elem_class, the caller's to look up)
+            return self._build_raw_list(value_node[1], kind, elem_class)
         if (
             kind in RAWDICT_KINDS
             and isinstance(value_node, list)
@@ -12788,6 +13195,18 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         raw = self._convert_node(value_node)
         if kind == RAWSTR and raw[0] == RAWSTR and defer_str_copy:
             return raw
+        if (
+            kind == INSTANCE
+            and raw[0] == OBJ
+            and field_class is not None
+            and field_class in self._class_ids
+        ):
+            # a dynamic value into a field declared with a class: the
+            # box must be an instance OF THAT CLASS (_unbox). The tag-only
+            # unbox took any instance: one of another class in an
+            # `inner: C` field made every `h.inner.x` go through the
+            # wrong record
+            return (INSTANCE, self._unbox(raw[1], _inst_kind(field_class)))
         return self._coerce(raw, kind)
 
     def _emit_method_call(
@@ -12856,9 +13275,16 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 )
             raw_args = [inst_tv[1]]
             for index, arg_node in enumerate(args_node):
+                arg_tv = self._convert_node(arg_node)
+                self._refuse_word_arg(arg_node, arg_tv, param_kinds[index + 1])
+                list_arg = self._instance_list_arg(
+                    arg_node, arg_tv, self.function_defs.get(mangled), index + 1
+                )
                 raw_args.append(
-                    self._coerce(
-                        self._convert_node(arg_node), param_kinds[index + 1]
+                    list_arg if list_arg is not None
+                    else self._coerce_call_arg(
+                        arg_tv, param_kinds[index + 1],
+                        self.function_defs.get(mangled), index + 1,
                     )[1]
                 )
             call = self.current_builder.call(func, raw_args)
@@ -12908,7 +13334,16 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 # recursive call deep-copy the whole string
                 call_args.append(arg_tv[1])
             else:
-                call_args.append(self._coerce(arg_tv, expected)[1])
+                self._refuse_word_arg(arg_node, arg_tv, expected)
+                list_arg = self._instance_list_arg(
+                    arg_node, arg_tv, callee_def, index + 1
+                )
+                call_args.append(
+                    list_arg if list_arg is not None
+                    else self._coerce_call_arg(
+                        arg_tv, expected, callee_def, index + 1
+                    )[1]
+                )
         result = self.current_builder.call(func, call_args)
         for wb_node, wb_boxed, wb_len in writebacks:
             self._rawlist_writeback(
@@ -13252,11 +13687,22 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             ret_ann = func_def[5] if len(func_def) > 5 else None
             if (
                 isinstance(ret_ann, (list, tuple))
+                and len(ret_ann) >= 3
+                and ret_ann[0] == "subscript"
+                and isinstance(ret_ann[2], (list, tuple))
+                and len(ret_ann[2]) >= 2
+                and ret_ann[2][0] == "name"
+                and ret_ann[2][1] in self._class_layouts
+            ):
+                self._call_ret_elem_class[func_name] = ret_ann[2][1]
+            if (
+                isinstance(ret_ann, (list, tuple))
                 and len(ret_ann) >= 2
                 and ret_ann[0] == "name"
                 and ret_ann[1] in self._class_layouts
             ):
                 self._call_ret_class[func_name] = ret_ann[1]
+                self._call_ret_class_ann[func_name] = ret_ann[1]
                 continue
             returns: list = []
             find_returns(func_def[3] if len(func_def) > 3 else [], returns)
@@ -13468,14 +13914,19 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         old_variables = self.variables.copy()
         old_kinds = dict(self.var_kinds)
         old_ret = self.current_ret_kind
+        old_ret_elem = self.current_ret_elem_class
+        old_ret_class = self.current_ret_class_ann
         old_inferred = self._inferred_kinds
         old_var_class = self._var_class
+        old_list_elem_class = self._list_elem_class
         old_funcref_var = self._funcref_var
         old_comp_retired = self._comp_retired
 
         self.current_function = func
         self.current_builder = ir.builder_(entry_block)
         self.current_ret_kind = ret_kind
+        self.current_ret_elem_class = self._call_ret_elem_class.get(func_def[1])
+        self.current_ret_class_ann = self._call_ret_class_ann.get(func_def[1])
         self._funcref_var = {}
         # the fresh targets this body's comprehensions retire are its own
         # (the module's are in _module_comp_retired, by name)
@@ -13486,6 +13937,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         # exactly that as shim double-free)
         self._owned_str_fresh.clear()
         self._owned_view_parent.clear()
+        self._word_class.clear()
+        self._list_class.clear()
         old_cursor_kinds = self.cursor_kinds
         old_cursor_slots = self._cursor_slots
         param_annotations = func_def[4] if len(func_def) > 4 else ()
@@ -13513,6 +13966,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self.variables = dict(self.variables)
         self.var_kinds = dict(self.var_kinds)
         self._var_class = dict(self._var_class)
+        # the list[Class] records are this scope's own from here: a
+        # local `items: list[C]` must not answer for a module-level
+        # `items` converted later (the class record made its elements
+        # instances - a field read off an int)
+        self._list_elem_class = dict(self._list_elem_class)
         self._scope_local_vars = set()
         self._borrowed_strs = set()
         self._owned_strs = set()
@@ -13566,6 +14024,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 and ann[1] in self._class_layouts
             ):
                 self._var_class[pname] = ann[1]
+        self._record_param_list_classes(
+            func_def[2], param_annotations, param_kinds
+        )
 
         self._unbound_flags = {}
         for name in _bind_checks(func_def[3], func_def[2], None):
@@ -13620,8 +14081,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self._owned_strs = old_owned
         self.var_kinds = old_kinds
         self.current_ret_kind = old_ret
+        self.current_ret_elem_class = old_ret_elem
+        self.current_ret_class_ann = old_ret_class
         self._inferred_kinds = old_inferred
         self._var_class = old_var_class
+        self._list_elem_class = old_list_elem_class
         self._funcref_var = old_funcref_var
         self._comp_retired = old_comp_retired
         self.cursor_kinds = old_cursor_kinds
@@ -13640,18 +14104,25 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         old_variables = self.variables.copy()
         old_kinds = dict(self.var_kinds)
         old_ret = self.current_ret_kind
+        old_ret_elem = self.current_ret_elem_class
+        old_ret_class = self.current_ret_class_ann
         old_inferred = self._inferred_kinds
         old_var_class = self._var_class
+        old_list_elem_class = self._list_elem_class
         old_funcref_var = self._funcref_var
         old_comp_retired = self._comp_retired
 
         self.current_function = func
         self.current_builder = ir.builder_(entry_block)
         self.current_ret_kind = None
+        self.current_ret_elem_class = None
+        self.current_ret_class_ann = None
         self._funcref_var = {}
         self._comp_retired = {}
         self._owned_str_fresh.clear()
         self._owned_view_parent.clear()
+        self._word_class.clear()
+        self._list_class.clear()
         old_cursor_kinds = self.cursor_kinds
         old_cursor_slots = self._cursor_slots
         self.cursor_kinds = self._infer_cursors(
@@ -13666,6 +14137,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self.variables = dict(self.variables)
         self.var_kinds = dict(self.var_kinds)
         self._var_class = dict(self._var_class)
+        # the list[Class] records are this scope's own (see the typed
+        # body generator)
+        self._list_elem_class = dict(self._list_elem_class)
         self._scope_local_vars = set()
         self._borrowed_strs = set()
         self._owned_strs = set()
@@ -13725,6 +14199,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 self.variables[param_name] = param_alloca
                 self.var_kinds[param_name] = OBJ
 
+        self._record_param_list_classes(
+            func_def[2], dyn_param_annotations, param_kinds_dyn
+        )
+
         self._unbound_flags = {}
         for name in _bind_checks(func_def[3], func_def[2], None):
             self._declare_unbound_flag(name)
@@ -13753,8 +14231,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self._owned_strs = old_owned
         self.var_kinds = old_kinds
         self.current_ret_kind = old_ret
+        self.current_ret_elem_class = old_ret_elem
+        self.current_ret_class_ann = old_ret_class
         self._inferred_kinds = old_inferred
         self._var_class = old_var_class
+        self._list_elem_class = old_list_elem_class
         self._funcref_var = old_funcref_var
         self._comp_retired = old_comp_retired
         self.cursor_kinds = old_cursor_kinds
@@ -13884,7 +14365,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 _str_name, str_tv, index_slot = self._char_aliases[node[1]]
                 index = self.current_builder.load(index_slot)
                 return self._emit_char_view(str_tv[1], index)
-            return self._load_var(node[1])
+            return self._note_classed_list(
+                node, self._instance_word_read(node[1], self._load_var(node[1]))
+            )
 
         if op == "class_def" or op == "enum_def":
             # layouts/enums and methods were registered in the
@@ -13910,10 +14393,21 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             # the receiver's methods here too
             self._check_receiver_methods(node[1])
             if self._class_of_node(node[1]) is not None:
-                return self._emit_field_read(node[1], node[2])
+                return self._note_classed_list(
+                    node, self._emit_field_read(node[1], node[2])
+                )
             recv_tv = self._convert_node(node[1])
             if recv_tv[0] == OBJ:
                 return self._emit_dyn_attr_read(recv_tv, node[2])
+            if recv_tv[0] in _SCALAR_NAMES or recv_tv[0] == RAWSTR:
+                # a value of a known scalar or str kind carries no
+                # attribute: CPython's text (`t = xs[0]; t = 7; t.x` used
+                # to be "attribute '.x' is not supported on i64" - and
+                # with the stale class record, a read of the address)
+                raise AttributeError(
+                    f"'{_SCALAR_NAMES.get(recv_tv[0], 'str')}' object has "
+                    f"no attribute '{node[2]}'"
+                )
             raise NotImplementedError(
                 "attribute '." + str(node[2]) + "' is not supported on "
                 + str(recv_tv[0])
@@ -13924,6 +14418,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             if isinstance(op_str, str) and op_str.endswith("="):
                 op_str = op_str[:-1]
             cls = self._class_of_node(node[1])
+            if cls is not None and op_str == "+":
+                # `obj.items += rhs` on a list[Class] field
+                self._refuse_aug_into_instance_list(
+                    self._field_elem_class.get((cls, node[2])), node[4]
+                )
             if cls is not None:
                 is_bare_name = (
                     isinstance(node[1], (list, tuple))
@@ -13936,7 +14435,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     self._refuse_none_binop(
                         op_str + "=", current, rhs, None, node[4]
                     )
-                    result = self._typed_binop(op_str, current, rhs)
+                    # the current value is a FIELD (no instance word)
+                    result = self._typed_binop(
+                        op_str, current, rhs, None, node[4]
+                    )
                     self._emit_field_write(node[1], node[2], result)
                 else:
                     inst_tv = self._convert_node(node[1])
@@ -13945,7 +14447,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     self._refuse_none_binop(
                         op_str + "=", current, rhs, None, node[4]
                     )
-                    result = self._typed_binop(op_str, current, rhs)
+                    # the current value is a FIELD (no instance word)
+                    result = self._typed_binop(
+                        op_str, current, rhs, None, node[4]
+                    )
                     self._emit_field_write_tv(cls, inst_tv, node[2], result)
             else:
                 recv_tv = self._convert_node(node[1])
@@ -13956,7 +14461,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     )
                 current = self._emit_dyn_attr_read(recv_tv, node[2])
                 rhs = self._convert_node(node[4])
-                result = self._typed_binop(op_str, current, rhs)
+                result = self._typed_binop(op_str, current, rhs, None, node[4])
                 self._emit_dyn_attr_write(recv_tv, node[2], result)
             return (OBJ, null_obj)
 
@@ -14032,7 +14537,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             left = self._convert_node(node[1])
             right = self._convert_node(node[2])
             self._refuse_none_binop("**", left, right, node[1], node[2])
-            return self._typed_pow(left, right)
+            return self._typed_pow(left, right, node[1], node[2])
 
         if (
             op in ("+", "-", "*", "/", "//", "%", "|", "&", "^", "<<", ">>")
@@ -14053,6 +14558,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     )
 
                 if is_str_const(node[1]) or is_str_const(node[2]):
+                    # before the pre-coercion: an instance operand is
+                    # CPython's TypeError, not the coercion's
+                    self._refuse_instance_binop(
+                        op, left, right, node[1], node[2]
+                    )
                     l_view = left[0] == RAWCHAR_VIEW
                     r_view = right[0] == RAWCHAR_VIEW
                     left = self._coerce(left, RAWSTR)
@@ -14072,7 +14582,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                                 self._owned_str_fresh, right[1].name
                             )
             self._refuse_none_binop(op, left, right, node[1], node[2])
-            return self._typed_binop(op, left, right)
+            return self._typed_binop(op, left, right, node[1], node[2])
 
         if op in ("==", "!=", "<", "<=", ">", ">="):
             # s[i] <op> "<const>" must fuse BEFORE evaluating the
@@ -14091,6 +14601,16 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             # (instances are pointers; null = None)
             left = self._convert_node(node[1])
             right = self._convert_node(node[2])
+            # an instance word (an element of a list[Class], a name bound
+            # from one) is the instance here: identity is the pointers'
+            if self._word_value_class(left) is not None:
+                left = (INSTANCE, self.current_builder.inttoptr(
+                    left[1], LLVM_KIND_TYPES[INSTANCE]
+                ))
+            if self._word_value_class(right) is not None:
+                right = (INSTANCE, self.current_builder.inttoptr(
+                    right[1], LLVM_KIND_TYPES[INSTANCE]
+                ))
 
             def is_null(tv):
                 # a typed pointer slot holds None as a null pointer
@@ -14236,7 +14756,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 self.current_builder.branch(merge_block)
 
             self.current_builder.position_at_end(merge_block)
-            return (common, self.current_builder.load(slot))
+            return self._note_classed_list(
+                node, (common, self.current_builder.load(slot))
+            )
 
         if op == "call":
             return self._convert_call(node)
@@ -14396,6 +14918,35 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     self._emit_local_rawstr_drops()
                     self.current_builder.ret(zero)
                     return (OBJ, null_obj)
+                if self.current_ret_elem_class is not None:
+                    ret_cls = self.current_ret_elem_class
+                    if not self._list_is_class(node[1], ret_cls):
+                        if value[0] != OBJ or self._is_none_node(node[1]):
+                            # the callers go by the annotation (the element
+                            # class of the result is on record): a list of
+                            # ints returned here made their first field
+                            # read fault
+                            raise TypeError(
+                                f"cannot return a list whose elements are not "
+                                f"known to be {ret_cls} from a function "
+                                f"annotated -> list[{ret_cls}]"
+                            )
+                        # a dynamic list: every element is an instance of
+                        # the class or a run-time TypeError
+                        value = (RAWLIST_I, self._pylist_instance_words(
+                            self.current_builder, value[1], ret_cls
+                        ))
+                if (
+                    self.current_ret_kind == INSTANCE
+                    and value[0] == OBJ
+                    and self.current_ret_class_ann in self._class_ids
+                ):
+                    # a dynamic value returned to a `-> C`: it must be an
+                    # instance OF THAT CLASS (_unbox) - the callers go by
+                    # the annotation; the tag-only unbox took any instance
+                    value = (INSTANCE, self._unbox(
+                        value[1], _inst_kind(self.current_ret_class_ann)
+                    ))
                 coerced = self._coerce(value, self.current_ret_kind)
                 self._emit_local_rawstr_drops()
                 self.current_builder.ret(coerced[1])
@@ -14480,7 +15031,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 # del l[i] on a typed list: bounds-checked, the tail
                 # shifts, a str element is freed. This used to box
                 # the list and run dict_pop on the copy - a SIGSEGV.
-                index = self._coerce(self._convert_node(node[2]), I64)[1]
+                index = self._int_operand(node[2])[1]
                 self.current_builder.call(
                     self.rawlist_str_delete_at
                     if obj_tv[0] == RAWLIST_S
@@ -14547,9 +15098,23 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                             self._declare_var(target, kind)
                             self._store_rawstr(target, tv[1])
                             continue
+                        if kind == I64 and _is_inst(tv[0]) and (
+                            self._var_class.get(target) is not None
+                        ):
+                            # a name holding instance words takes its
+                            # new instance as the word
+                            self._word_slot_store(target, tv)
+                            continue
                         if kind is not None:
                             self._refuse_known_kind(elements[index], kind)
                             self._refuse_int_word(elements[index], tv, kind)
+                            # an unpack is a binding: the target's class
+                            # record follows the element (`t = xs[0];
+                            # t, n = 7, 1` kept it, and `t.x` then read
+                            # the address 7)
+                            self._rebind_class_record(
+                                target, elements[index], tv, kind
+                            )
                         coerced = self._coerce(tv, kind)
                         if index in owned_copies:
                             # boxed (an independent copy of the bytes) or
@@ -14593,6 +15158,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                         kind = self.var_kinds.get(target, OBJ)
                         if kind is None:
                             kind = OBJ
+                        self._rebind_class_record(target, None, (OBJ, elem), kind)
                         coerced = self._coerce((OBJ, elem), kind)
                         self._declare_var(target, kind)
                         if kind == RAWSTR:
@@ -14938,7 +15504,15 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             self._emit_field_write(
                 target[1],
                 target[2],
-                self._convert_field_value(field_kind, value_node, True),
+                self._convert_field_value(
+                    field_kind, value_node, True,
+                    self._field_elem_class.get(
+                        (self._class_of_node(target[1]), target[2])
+                    ),
+                    self._field_class.get(
+                        (self._class_of_node(target[1]), target[2])
+                    ),
+                ),
             )
             return (OBJ, null_obj)
         if isinstance(target, str):
@@ -14958,17 +15532,17 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 self._declare_var(target, OBJ)
                 self._funcref_var[target] = mangled
                 return (OBJ, null_obj)
-            # t2 = self.toks[i] (a list[Token] element arrives as
-            # an i64 word): keep the CLASS so t2.kind reads the
+            # t2 = self.toks[i] (a list[Token] element arrives as an
+            # i64 word): keep the CLASS so t2.kind reads the
             # field directly instead of a dynamic getattr on a
             # misboxed int (the historical "local roundtrip"
-            # crash - the inline form always worked)
+            # crash - the inline form always worked). `t = toks.pop()`
+            # answers the same word with the same class
             inst_cls = self._class_of_node(value_node)
             if (
                 inst_cls is not None
                 and isinstance(value_node, list)
-                and len(value_node) >= 3
-                and value_node[0] == "subscript"
+                and self._is_element_read_node(value_node)
             ):
                 elem_tv = self._convert_node(value_node)
                 if elem_tv[0] == I64:
@@ -15021,9 +15595,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     value_node[2] if len(value_node) > 2 else [],
                     value_node[3] if len(value_node) > 3 else [],
                 )
-                self._var_class[target] = ctor_class
-                self._declare_var(target, INSTANCE)
-                self.current_builder.store(inst[1], self.variables[target])
+                self._store_instance(target, inst, ctor_class)
                 return inst
             if (
                 isinstance(value_node, list)
@@ -15034,10 +15606,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 # a = b: instances alias (Python reference semantics)
                 value = self._convert_node(value_node)
                 src_cls = _kind_cls(self.var_kinds.get(value_node[1]))
-                if src_cls:
-                    self._var_class[target] = src_cls
-                self._declare_var(target, INSTANCE)
-                self.current_builder.store(value[1], self.variables[target])
+                self._store_instance(target, value, src_cls)
                 return value
             if (
                 isinstance(value_node, list)
@@ -15047,9 +15616,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             ):
                 # a = b.inner: aliasing an instance field
                 value = self._convert_node(value_node)
-                self._var_class[target] = self._class_of_node(value_node)
-                self._declare_var(target, INSTANCE)
-                self.current_builder.store(value[1], self.variables[target])
+                self._store_instance(
+                    target, value, self._class_of_node(value_node)
+                )
                 return value
         if op == "ann_assign":
             annotation_kind = self._annotation_kind(node[3]) or OBJ
@@ -15195,6 +15764,18 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     raw_ev = self._convert_node(en)
                     if elem_kind == JSON:
                         elem = self._convert_node_to_kind(en, raw_ev, elem_kind)
+                    elif (
+                        annotation_kind == RAWLIST_I
+                        and self._list_elem_class.get(target) is not None
+                    ):
+                        # [C(1)] * n into a list[C]: the element is an
+                        # instance of the class or a refusal
+                        elem = (
+                            I64,
+                            self._instance_elem_word(
+                                self._list_elem_class.get(target), en, raw_ev
+                            ),
+                        )
                     else:
                         elem = self._coerce(raw_ev, elem_kind)
                 elem_vals.append(elem)
@@ -15307,7 +15888,14 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             and len(value_node) >= 1
             and value_node[0] == "list"
         ):
-            raw = self._build_raw_list(value_node[1], annotation_kind)
+            # a list[Class] literal: its elements answer to the class
+            # on record for the name (written in this annotation)
+            elem_class = (
+                self._list_elem_class.get(target)
+                if isinstance(target, str) and annotation_kind == RAWLIST_I
+                else None
+            )
+            raw = self._build_raw_list(value_node[1], annotation_kind, elem_class)
             self._declare_var(target, annotation_kind)
             self.current_builder.store(raw[1], self.variables[target])
             return raw
@@ -15405,6 +15993,36 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         value = self._convert_node(value_node)
         if isinstance(target, str) and value[1] is not None:
             self._refuse_int_word(value_node, value, annotation_kind)
+            if (
+                annotation_kind == I64
+                and _is_inst(value[0])
+                and self._var_class.get(target) is not None
+            ):
+                # the name holds instance words (bound from an element
+                # of a list[Class]): its new instance goes in as one
+                return (I64, self._word_slot_store(target, value))
+            self._rebind_class_record(target, value_node, value, annotation_kind)
+            if (
+                annotation_kind == RAWLIST_I
+                and value[0] == OBJ
+                and self._list_elem_class.get(target) is not None
+                and not self._is_none_node(value_node)
+            ):
+                # a dynamic list into a name on record as a list[Class]
+                # (its declaration, a rebinding): every element is an
+                # instance of the class or a run-time TypeError
+                # (_dynamic_instance_word), and the record stays. The
+                # list unboxer took whatever the list held, and the
+                # record went with the binding - the name was a
+                # list[int] from here on, its field reads refused
+                fresh = self._pylist_instance_words(
+                    self.current_builder, value[1],
+                    self._list_elem_class[target],
+                )
+                self._declare_var(target, annotation_kind)
+                self.current_builder.store(fresh, self.variables[target])
+                return (annotation_kind, fresh)
+            self._rebind_list_record(target, value_node, value, annotation_kind)
             if _is_inst(value[0]) and annotation_kind in (None, OBJ):
                 # an unannotated name bound to an instance: declare it
                 # INSTANCE and record the class (t = self.cur())
@@ -15473,6 +16091,22 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     value[1], self.variables[target]
                 )
                 return value
+            if (
+                annotation_kind == INSTANCE
+                and value[0] == OBJ
+                and self._var_class.get(target) in self._class_ids
+            ):
+                # a dynamic value into a name declared with a class: the
+                # box must be an instance OF THAT CLASS (_unbox). The
+                # tag-only unbox took any instance: one of another class
+                # bound to `c: C` kept the class record, and `c.y` went
+                # through the wrong record
+                coerced = (INSTANCE, self._unbox(
+                    value[1], _inst_kind(self._var_class[target])
+                ))
+                self._declare_var(target, INSTANCE)
+                self.current_builder.store(coerced[1], self.variables[target])
+                return coerced
             coerced = self._convert_node_to_kind(value_node, value, annotation_kind)
             self._declare_var(target, annotation_kind)
             if annotation_kind == RAWSTR:
@@ -15567,7 +16201,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 self._refuse_none_binop(
                     bin_op + "=", current, right_tv, None, rhs_node
                 )
-                result = self._typed_binop(bin_op, current, right_tv)
+                result = self._typed_binop(
+                    bin_op, current, right_tv, target_node, rhs_node
+                )
                 coerced = self._coerce(result, I64)
                 self.current_builder.store(coerced[1], slot)
                 return coerced
@@ -15588,12 +16224,14 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 self._refuse_none_binop(
                     bin_op + "=", current, right_tv, None, rhs_node
                 )
-                result = self._typed_binop("+", current, right_tv) if bin_op == "+" else None
+                result = self._typed_binop(
+                    "+", current, right_tv, None, rhs_node
+                ) if bin_op == "+" else None
                 if result is None:
                     # unsupported op on strings: fallback via boxed
                     current_boxed = self._box(current)
                     result = self._typed_binop(
-                        bin_op, (OBJ, current_boxed), right_tv
+                        bin_op, (OBJ, current_boxed), right_tv, None, rhs_node
                     )
                     coerced = self._coerce(result, RAWSTR)
                 else:
@@ -15623,7 +16261,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 self._refuse_none_binop(
                     bin_op + "=", current, right_tv, None, rhs_node
                 )
-                result = self._typed_binop(bin_op, current, right_tv)
+                # `xs[i] op= v`: the current value is the element the
+                # target reads - an instance if xs is a list[Class]
+                result = self._typed_binop(
+                    bin_op, current, right_tv, target_node, rhs_node
+                )
                 coerced = self._coerce(result, elem_kind)
                 stored = coerced[1]
                 if elem_kind == F64:
@@ -15665,7 +16307,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 self._refuse_none_binop(
                     bin_op + "=", current_tv, right_tv, None, rhs_node
                 )
-                result = self._typed_binop(bin_op, current_tv, right_tv)
+                # the current value is a dict value (no instance word)
+                result = self._typed_binop(
+                    bin_op, current_tv, right_tv, None, rhs_node
+                )
                 coerced = self._coerce(result, value_kind)
                 stored_bits = coerced[1]
                 if value_kind == F64:
@@ -15697,7 +16342,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 bin_op + "=", (OBJ, current_obj), right_tv, None, rhs_node
             )
             result = self._typed_binop(
-                bin_op, (OBJ, current_obj), right_tv
+                bin_op, (OBJ, current_obj), right_tv, target_node, rhs_node
             )
             value = self._box(result)
             self.current_builder.call(
@@ -15709,6 +16354,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         target_name = target_node[1]
         if target_name not in self.var_kinds and target_name not in self.variables:
             raise NameError("name '" + target_name + "' is not defined")
+        if bin_op == "+":
+            self._refuse_aug_into_instance_list(
+                self._elem_class_of_node(target_node), rhs_node
+            )
         if self.var_kinds.get(target_name) == RAWSTR:
             if bin_op == "+":
                 # a BORROWED slot (parameter) must not grow in place -
@@ -15720,7 +16369,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     and target_name not in self._owned_strs
                 ):
                     current = self._load_var(target_name)
-                    result = self._typed_binop("+", current, right_tv)
+                    result = self._typed_binop(
+                        "+", current, right_tv, target_node, rhs_node
+                    )
                     self._store_rawstr(target_name, result[1])
                     return result
                 # s += rhs grows the owned buffer in place; a rhs naming
@@ -15728,7 +16379,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 # realloc would move the buffer under its own source)
                 if isinstance(node[3], list) and node[3][:2] == ["name", target_name]:
                     current = self._load_var(target_name)
-                    result = self._typed_binop("+", current, right_tv)
+                    result = self._typed_binop(
+                        "+", current, right_tv, target_node, rhs_node
+                    )
                     # concat output is a fresh temporary: own it directly
                     # (a coerce here would copy it and leak the original)
                     self._store_rawstr(target_name, result[1])
@@ -15753,7 +16406,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 self._refuse_none_binop(
                     "*=", current, right_tv, None, rhs_node
                 )
-                result = self._typed_binop("*", current, right_tv)
+                result = self._typed_binop("*", current, right_tv, target_node, rhs_node)
                 coerced = (
                     result
                     if result[0] == RAWSTR
@@ -15772,7 +16425,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self._refuse_none_binop(
             bin_op + "=", current, right_tv, None, rhs_node
         )
-        result = self._typed_binop(bin_op, current, right_tv)
+        result = self._typed_binop(bin_op, current, right_tv, target_node, rhs_node)
         coerced = self._coerce(result, self.var_kinds[target_name])
         self.current_builder.store(coerced[1], self.variables[target_name])
         return coerced
@@ -15884,6 +16537,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 # generic helper). Converting the slice node itself
                 # is meaningless - it is structure, not a value
                 if obj_tv[0] in RAWLIST_KINDS:
+                    self._refuse_instance_list_slice(node[1])
                     _sl = node[2]
                     _i64t = ir.IntType(64)
                     _lo_n, _hi_n, _st_n = _sl[1], _sl[2], _sl[3]
@@ -15935,8 +16589,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             else:
                 key_tv = self._convert_node(node[2])
                 # the key is evaluated first, as in CPython - then a
-                # float is no index of a typed str / list
+                # float is no index of a typed str / list, nor is an
+                # instance word (an element of a list[Class])
                 self._refuse_float_key(obj_tv, key_tv)
+                if obj_tv[0] in RAWLIST_KINDS or obj_tv[0] == RAWSTR:
+                    self._refuse_word_int(node[2], key_tv)
             if obj_tv[0] == RAWLIST_S:
                 # element read hands the caller its own copy (slots
                 # are shared; the reading slot owns the copy)
@@ -15964,6 +16621,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     element = self.current_builder.inttoptr(
                         element, LLVM_KIND_TYPES[JSON]
                     )
+                if elem_kind == I64:
+                    # an element of a list[Class] is read as the
+                    # instance word it is: its class noted beside it
+                    return self._note_instance_word(node, (I64, element))
                 return (elem_kind, element)
             if obj_tv[0] == RAWSTR:
                 key_node = node[2]
@@ -16258,7 +16919,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 self._refuse_none_binop(
                     binop, current_tv, right_tv, None, value_node[2]
                 )
-                result = self._typed_binop(binop, current_tv, right_tv)
+                result = self._typed_binop(
+                    binop, current_tv, right_tv, None, value_node[2]
+                )
                 coerced = self._coerce(result, value_kind)
                 store_bits = coerced[1]
                 if value_kind == F64:
@@ -16295,6 +16958,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 value = self._coerce(val_tv, RAWSTR)
                 key_tv = self._convert_node(node[2])
                 self._refuse_float_key(obj_tv, key_tv)
+                self._refuse_word_int(node[2], key_tv)
                 index = self._coerce(key_tv, I64)[1]
                 self.current_builder.call(
                     self.rawlist_str_set,
@@ -16303,20 +16967,27 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 return (OBJ, null_obj)
             if obj_tv[0] in RAWLIST_KINDS:
                 elem_kind = RAWLIST_KINDS[obj_tv[0]]
-                if val_built and obj_tv[0] == RAWLIST_JSON:
-                    value = val_tv
-                else:
-                    value = self._convert_node_to_kind(
-                        node[3], val_tv, elem_kind
-                    )
+                # xs[i] = v on a list[Class]: v is an instance of the
+                # class, or the store is refused
+                elem_bits = self._instance_elem_word(
+                    self._elem_class_of_node(node[1]), node[3], val_tv
+                )
+                if elem_bits is None:
+                    if val_built and obj_tv[0] == RAWLIST_JSON:
+                        value = val_tv
+                    else:
+                        value = self._convert_node_to_kind(
+                            node[3], val_tv, elem_kind
+                        )
+                    elem_bits = value[1]
                 key_tv = self._convert_node(node[2])
                 self._refuse_float_key(obj_tv, key_tv)
+                self._refuse_word_int(node[2], key_tv)
                 index = self._coerce(key_tv, I64)[1]
                 items_i64, index_eff = self._inline_list_slot(
                     obj_tv[1], index, "set",
                     "IndexError: list assignment index out of range",
                 )
-                elem_bits = value[1]
                 if elem_kind == F64:
                     elem_bits = self.current_builder.bitcast(
                         value[1], ir.IntType(64)
@@ -16408,6 +17079,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 keys = None
                 dict_shape = None
                 elem_kind = I64
+                elem_class = None
             else:
                 b.store(ir.const_(ir.IntType(64), 0), idx_ptr)
                 step = None
@@ -16420,17 +17092,18 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 # dynamic. This is the only ground on which a shadowed
                 # typed slot may take an element unboxed (below)
                 elem_kind = OBJ
-                if (
-                    src_tv[0] in RAWLIST_KINDS
-                    and src_tv[0] != RAWLIST_JSON
-                    and not (
-                        isinstance(iter_node, (list, tuple))
-                        and len(iter_node) >= 2
-                        and iter_node[0] == "name"
-                        and iter_node[1] in self._list_elem_class
-                    )
-                ):
-                    elem_kind = RAWLIST_KINDS[src_tv[0]]
+                elem_class = None
+                if src_tv[0] in RAWLIST_KINDS and src_tv[0] != RAWLIST_JSON:
+                    if src_tv[0] == RAWLIST_I:
+                        # a list[Class]: its elements are instances of
+                        # that class (the box of the list holds them as
+                        # such, _box_instance_list) - so the target is
+                        # no plain int here
+                        elem_class = self._elem_class_of_node(iter_node)
+                    if elem_class is None:
+                        elem_kind = RAWLIST_KINDS[src_tv[0]]
+                    else:
+                        elem_kind = _inst_kind(elem_class)
             cond_blk = func.append_basic_block("lc_cond")
             body_blk = func.append_basic_block("lc_body")
             done_blk = func.append_basic_block("lc_done")
@@ -16448,13 +17121,17 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             b.cbranch(more, body_blk, done_blk)
             b.position_at_end(body_blk)
             if keys is not None:
+                # the list was boxed by _box: an instance-element list
+                # is a list of its INSTANCES there (_box_instance_list),
+                # so the element already is the instance - a field
+                # read, a method call and == see it as one
                 elem = b.call(
                     self.list_get,
                     [keys, b.call(self.create_int, [cur])],
                 )
             else:
                 elem = b.call(self.create_int, [cur])
-            self._bind_comprehension_target(target, elem, scope, elem_kind)
+            self._bind_comprehension_target(target, elem, scope, elem_kind, elem_class)
             # evaluate the conditions in order, each in the block the
             # previous one fell through to; any False skips the append.
             # A second `if` used to be emitted after the first one's
@@ -16524,7 +17201,12 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         again afterwards.)
 
         A str slot's value is saved as a COPY: binding an element drops
-        the slot's previous buffer, which would be the saved one."""
+        the slot's previous buffer, which would be the saved one.
+
+        Returns [saved, fresh, classed]: `classed` collects the target
+        names whose CLASS record a comprehension over an instance-element
+        list sets while it runs (_bind_comprehension_target), to be
+        dropped again by _pop_comprehension_scope."""
         b = self.current_builder
         saved = []
         fresh = []
@@ -16540,7 +17222,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 # when the slot only borrowed its buffer before
                 self._owned_strs.add(name)
             saved.append((name, kind, held))
-        return [saved, fresh]
+        return [saved, fresh, []]
 
     def _pop_comprehension_scope(self, scope: list) -> None:
         """Close the scope _push_comprehension_scope opened: every
@@ -16548,7 +17230,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         buffer, so the element bound last dies here - unless nothing was
         bound and the slot still holds the saved copy itself. Every
         fresh target is retired: the comprehension's binding of it is
-        over."""
+        over. The class records the comprehension gave its targets go
+        too: the name is not an instance of that class any more."""
         b = self.current_builder
         for name, kind, old in scope[0]:
             if kind == RAWSTR:
@@ -16564,6 +17247,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             b.store(old, self.variables[name])
         for name in scope[1]:
             self._retire_comprehension_target(name)
+        for name in scope[2]:
+            self._var_class.pop(name, None)
 
     def _retire_comprehension_target(self, name: str) -> None:
         """The comprehension created this name's slot and the name had
@@ -16684,13 +17369,22 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         return (I1 if all_i1 else OBJ, result)
 
     def _bind_comprehension_target(
-        self, target: Any, item: Any, scope: list, elem_kind: str
+        self, target: Any, item: Any, scope: list, elem_kind: str,
+        elem_class: Optional[str],
     ) -> None:
         """Bind one comprehension element to the generator's target, as
         dynamic slots (or unboxed into a typed slot it shadows, when the
         iterable states the element kind). A tuple target (`[n for n, s
         in rows]`) binds each name from the boxed element's fields, like
         a for statement's.
+
+        `elem_class` is the class of the elements of an instance-element
+        list, None for every other iterable. A target bound dynamically
+        is then an instance of that class for the rest of the
+        comprehension: its class record says so (_class_of_node), so a
+        field read is a class dispatch on the box and an operator on the
+        target is refused as an instance - the target used to be a
+        plain int box holding the address.
 
         A tuple target used to be skipped silently: the names kept
         whatever they held before, so `[n for n, s in rows]` after a
@@ -16714,6 +17408,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             self._reject_typed_shadow(saved, target[1])
             self._declare_var(target[1], OBJ)
             b.store(item, self.variables[target[1]])
+            if elem_class is not None:
+                scope[2].append(target[1])
+                self._var_class[target[1]] = elem_class
             return
         if (
             isinstance(target, (list, tuple))
@@ -16824,19 +17521,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         int."""
         if self._class_of_node(node) is not None:
             return True
-        if not (isinstance(node, (list, tuple)) and len(node) >= 3):
+        if not self._is_element_read_node(node):
             return False
-        base = None
-        if node[0] == "subscript":
-            base = node[1]
-        elif (
-            node[0] == "call"
-            and isinstance(node[1], (list, tuple))
-            and len(node[1]) >= 3
-            and node[1][0] == "attribute"
-            and node[1][2] == "pop"
-        ):
-            base = node[1][1]
+        base = node[1] if node[0] == "subscript" else node[1][1]
         if not (isinstance(base, (list, tuple)) and len(base) >= 2):
             return False
         if base[0] == "name" and self.var_kinds.get(base[1]) == RAWLIST_I:
@@ -16865,9 +17552,428 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             return
         raise TypeError(f"cannot coerce {I64} to {target}")
 
+    def _refuse_non_instance_elem(
+        self, elem_class: str, value_node: Any, value_tv: Tuple[str, Any]
+    ) -> None:
+        """A value that is statically NOT an instance of `elem_class` is
+        never stored into a `list[elem_class]` - TypeError here, at
+        compile time, in the style of _refuse_int_word. The element
+        class is what every reader of that list goes by (`xs[i].x` is a
+        field read, an operator on `xs[i]` is refused as an instance): an
+        int, a str or an instance of another class stored unchecked made
+        the next field read fault (`xs.append(5); print(xs[2].x)`,
+        SIGSEGV on both planes). A dynamic value is not this function's
+        business: _instance_elem_word checks its box at run time."""
+        if value_tv[0] == OBJ:
+            shape = self._literal_shape(value_node)
+            if shape in (RAWSTR, "list", "tuple", "dict"):
+                # dynamic in the converter's eyes, but known here: a
+                # string literal, a container literal (`xs.append("s")`
+                # waited for the run-time check)
+                raise TypeError(
+                    f"cannot coerce {shape} to instance:{elem_class}"
+                )
+            return
+        if _is_inst(value_tv[0]):
+            cls = _kind_cls(value_tv[0])
+            if cls is None or cls == elem_class:
+                # a class the converter has no layout for is not
+                # known to be another one
+                return
+        elif (
+            value_tv[0] == I64
+            and self._class_of_node(value_node) == elem_class
+        ):
+            # an instance WORD: an element of another list of this
+            # class, a name bound from one
+            return
+        raise TypeError(
+            f"cannot coerce {value_tv[0]} to instance:{elem_class}"
+        )
+
+    def _refuse_instance_list_slice(self, base_node: Any) -> None:
+        """xs[a:b] on a list[Class] is refused here, by name. The slice
+        goes through the boxed world: _box turns every element word into
+        an INT box, and nothing on the way back knows they are
+        instances - `ys = xs[0:1]` then compared, added to and PRINTED
+        the addresses, and a field read off `ys[0]` was a run-time
+        AttributeError on an int. (The elements of the list itself are
+        classed on record, the slice's are not: it is a new list.)"""
+        elem_class = self._elem_class_of_node(base_node)
+        if elem_class is None:
+            return
+        raise TypeError(
+            f"slicing a list[{elem_class}] is not supported (a slice "
+            f"would hold its instances as ints) - copy the elements in "
+            f"a loop"
+        )
+
+    def _bind_class_record(
+        self, target: str, value_node: Any, value_tv: Tuple[str, Any]
+    ) -> None:
+        """The class record a binding gives its name: the value's class
+        when the value is statically an instance - of an instance kind,
+        an instance word (an element of a list of that class), a call
+        whose return class is on record - and NO record for every other
+        value: the name is not an instance then (`t = xs[0]; t = 7` kept
+        the record, and `t.x` then read the address 7: SIGSEGV on both
+        planes; now `t.x` is the ordinary "'int' object has no
+        attribute")."""
+        if _is_inst(value_tv[0]):
+            cls = _kind_cls(value_tv[0])
+        elif value_tv[0] in (I64, OBJ):
+            cls = self._class_of_node(value_node)
+        else:
+            cls = None
+        if cls is not None:
+            self._var_class[target] = cls
+        else:
+            self._var_class.pop(target, None)
+
+    def _param_annotation(self, callee_def: Any, param_index: int) -> Any:
+        """A callee's written parameter annotation at `param_index`;
+        None when the callee has none there."""
+        if not isinstance(callee_def, (list, tuple)) or len(callee_def) <= 4:
+            return None
+        if not isinstance(callee_def[2], (list, tuple)) or param_index >= len(callee_def[2]):
+            return None
+        anns = callee_def[4] if isinstance(callee_def[4], (list, tuple)) else ()
+        if param_index >= len(anns):
+            return None
+        return anns[param_index]
+
+    def _param_class(self, callee_def: Any, param_index: int) -> Optional[str]:
+        """The class a callee's parameter is declared with
+        (`def f(p: Token)`); None for any other parameter."""
+        ann = self._param_annotation(callee_def, param_index)
+        if (
+            isinstance(ann, (list, tuple))
+            and len(ann) >= 2
+            and ann[0] == "name"
+            and ann[1] in self._class_layouts
+        ):
+            return ann[1]
+        return None
+
+    def _coerce_call_arg(
+        self, arg_tv: Tuple[str, Any], target: Optional[str],
+        callee_def: Any, param_index: int,
+    ) -> Tuple[str, Any]:
+        """`self._coerce(arg_tv, target)` at a call site. A dynamic value
+        for a parameter declared with a class must be an instance OF
+        THAT class (_unbox): the tag-only unbox took any instance - one
+        of another class handed to `def f(p: C)` made every `p.x` in the
+        callee go through the wrong record."""
+        if target == INSTANCE and arg_tv[0] == OBJ:
+            cls = self._param_class(callee_def, param_index)
+            if cls is not None and cls in self._class_ids:
+                return (INSTANCE, self._unbox(arg_tv[1], _inst_kind(cls)))
+        return self._coerce(arg_tv, target)
+
+    def _param_list_class(self, callee_def: Any, param_index: int) -> Optional[str]:
+        """The element class of a callee's `list[Class]` parameter
+        (`def f(items: list[Token])`), read off its written annotation;
+        None for any other parameter."""
+        ann = self._param_annotation(callee_def, param_index)
+        if (
+            isinstance(ann, (list, tuple))
+            and len(ann) >= 3
+            and ann[0] == "subscript"
+            and isinstance(ann[1], (list, tuple))
+            and len(ann[1]) >= 2
+            and ann[1][0] == "name"
+            and ann[1][1] == "list"
+            and isinstance(ann[2], (list, tuple))
+            and len(ann[2]) >= 2
+            and ann[2][0] == "name"
+            and ann[2][1] in self._class_layouts
+        ):
+            return ann[2][1]
+        return None
+
+    def _instance_list_arg(
+        self, arg_node: Any, arg_tv: Tuple[str, Any], callee_def: Any,
+        param_index: int,
+    ) -> Optional[Any]:
+        """The raw list an argument is passed as to a `list[Class]`
+        parameter - None when the parameter is of another kind, or when
+        the argument already is a list of the class (the caller's own
+        conversion). Inside the callee the elements ARE instances of the
+        class on record (`items[0].x` is a field read), so the class
+        becomes a checked fact here, at the call site:
+
+          * a typed list[int] is refused: an int handed in made the
+            first field read fault (`f([1, 2])`, `f(xs)` with
+            xs: list[int]: SIGSEGV on both planes);
+          * a list literal with an element that is statically not an
+            instance of the class is refused too;
+          * every other dynamic list (a literal of computed elements, a
+            list held by an unannotated name, a call result) is
+            converted here, and each of its elements is checked at run
+            time (_dynamic_instance_word). The list unboxer it goes
+            through otherwise takes any instance box's pointer, of
+            whatever class - and a list of ints unchecked."""
+        elem_class = self._param_list_class(callee_def, param_index)
+        if elem_class is None:
+            return None
+        arg_class = self._elem_class_of_node(arg_node)
+        if arg_class == elem_class:
+            return None
+        if arg_class is not None or arg_tv[0] == RAWLIST_I:
+            # a typed raw int-list with no element class on record is
+            # a list[int]; (a typed list of another kind is the
+            # caller's own "expected ..., got ..." error)
+            raise TypeError(
+                f"cannot pass a list[{arg_class or 'int'}] to a "
+                f"list[{elem_class}] parameter"
+            )
+        if arg_tv[0] != OBJ:
+            # a typed list of another element kind: not this function's
+            return None
+        if (
+            isinstance(arg_node, (list, tuple))
+            and len(arg_node) >= 1
+            and arg_node[0] == "list"
+        ):
+            unknown = False
+            for element_node in arg_node[1]:
+                cls = self._class_of_node(element_node)
+                if cls == elem_class:
+                    continue
+                if (
+                    cls is not None
+                    or self._is_none_node(element_node)
+                    or self._literal_shape(element_node) != ""
+                ):
+                    # an instance of another class, None, or a value of
+                    # another kind - known without evaluating it
+                    raise TypeError(
+                        f"cannot pass a list holding a value that is not "
+                        f"a {elem_class} to a list[{elem_class}] parameter"
+                    )
+                unknown = True
+            if not unknown:
+                # every element is statically an instance of the class
+                return None
+        return self._pylist_instance_words(
+            self.current_builder, arg_tv[1], elem_class
+        )
+
+    def _instance_word_class(
+        self, node: Any, tv: Tuple[str, Any]
+    ) -> Optional[str]:
+        """The class of an i64 value that is an instance WORD (an
+        element of a list[Class], a name bound from one); None when the
+        int is an int."""
+        cls = self._word_value_class(tv)
+        if cls is not None:
+            return cls
+        if tv[0] == I64 and self._is_instance_word(node):
+            return self._class_of_node(node)
+        return None
+
+    def _rebind_class_record(
+        self, target: str, value_node: Any, value_tv: Tuple[str, Any],
+        target_kind: Optional[str],
+    ) -> None:
+        """A name is bound to a new value: its class record follows what
+        the slot will hold. An int slot that receives an instance word
+        (`t2 = t`, both bound from elements of a list[Class]) holds that
+        word, so the name gets the word's class - and an int slot that
+        receives any other int has no record (`t = xs[0]; t = 7` kept
+        it, and `t.x` then read the address 7). Any other slot with a
+        record follows the value (_bind_class_record), except an
+        instance slot taking a dynamic value: the checked unbox accepts
+        an instance of any class - which one is not this function's to
+        know - so the slot keeps its own."""
+        if target_kind == I64 and value_tv[0] == I64:
+            cls = self._instance_word_class(value_node, value_tv)
+            if cls is not None:
+                self._var_class[target] = cls
+            else:
+                self._var_class.pop(target, None)
+            return
+        if self._var_class.get(target) is None:
+            return
+        if value_tv[0] == OBJ and _is_inst(target_kind):
+            return
+        self._bind_class_record(target, value_node, value_tv)
+
+    def _word_slot_store(self, target: str, value_tv: Tuple[str, Any]) -> Any:
+        """An instance goes into a name that holds instance WORDS (one
+        bound from an element of a list[Class]) as the word, its class
+        on record - the store the i64 coercion did for every int slot
+        until it was refused (an int slot is no instance slot)."""
+        cls = _kind_cls(value_tv[0])
+        if cls is not None:
+            self._var_class[target] = cls
+        word = self.current_builder.ptrtoint(value_tv[1], ir.IntType(64))
+        self._declare_var(target, I64)
+        self.current_builder.store(word, self.variables[target])
+        return word
+
+    def _store_instance(
+        self, target: str, value_tv: Tuple[str, Any], record_cls: Optional[str]
+    ) -> None:
+        """Bind a name to a statically known instance: an instance slot
+        with the class on record (`record_cls`) - unless the name
+        ALREADY holds instances as words (it was bound from an element
+        of a list[Class]): then that is its slot, and the instance goes
+        in as the word (_word_slot_store). Rebinding such a name used
+        to be refused ("already holds a value of kind i64 and cannot be
+        redeclared as instance"). The record is written only here, after
+        the question: it is what tells the two slots apart."""
+        if (
+            self.var_kinds.get(target) == I64
+            and self._var_class.get(target) is not None
+        ):
+            self._word_slot_store(target, value_tv)
+            return
+        if record_cls:
+            self._var_class[target] = record_cls
+        self._declare_var(target, INSTANCE)
+        self.current_builder.store(value_tv[1], self.variables[target])
+
+    def _refuse_word_int(self, node: Any, tv: Tuple[str, Any]) -> None:
+        """An instance word where an int is required (an index, a range
+        bound): TypeError here, at compile time. The i64 coercion is
+        the identity for the word, and the pointer's bits served as the
+        number (`range(xs[0])` looped on the address, `xs[t]` indexed
+        by it)."""
+        cls = self._instance_word_class(node, tv)
+        if cls is not None:
+            raise TypeError(f"cannot coerce instance:{cls} to {I64}")
+
+    def _int_operand(self, node: Any) -> Any:
+        """`self._coerce(self._convert_node(node), I64)` for a value that
+        must be an int (see _refuse_word_int)."""
+        tv = self._convert_node(node)
+        self._refuse_word_int(node, tv)
+        return self._coerce(tv, I64)
+
+    def _refuse_word_arg(self, node: Any, tv: Tuple[str, Any],
+                         target: str) -> None:
+        """The mirror of _refuse_int_word at a call site: an instance
+        word is never passed to a parameter of another raw kind - for
+        an int parameter it IS an i64, and the identity coercion let
+        the address through. An instance parameter takes the word (it
+        is the pointer), an object one the box."""
+        if _is_inst(target):
+            return
+        self._refuse_word_int(node, tv)
+
+    def _rebind_list_record(
+        self, target: str, value_node: Any, value_tv: Tuple[str, Any],
+        target_kind: Optional[str],
+    ) -> None:
+        """The element class on record for a list name (`xs: list[C]`)
+        follows what the name is bound to, exactly like a class record.
+        A list of that class on record (a list[C] name, field or call
+        result) keeps / gives the record; a typed list[int] is refused;
+        every other value DROPS it - a dynamic one that is not converted
+        into the class's list on the way (a dynamic list for a name ON
+        record is, element by element, in _conv_assign; its unboxer
+        makes an int of every element, and a record kept over it made
+        the next field read trust an int: `ys: list[C] = dl; ys[0].x`
+        SIGSEGV'd on both planes) and a value the converter has no
+        element class for. A slot of another kind is no list of the
+        class either."""
+        if target_kind != RAWLIST_I or value_tv[0] == OBJ:
+            self._list_elem_class.pop(target, None)
+            return
+        if value_tv[0] != RAWLIST_I:
+            return
+        cls = self._elem_class_of_node(value_node)
+        if cls is not None:
+            self._list_elem_class[target] = cls
+            return
+        held = self._list_elem_class.get(target)
+        if (
+            held is not None
+            and isinstance(value_node, (list, tuple))
+            and len(value_node) >= 2
+            and value_node[0] == "name"
+        ):
+            # a typed list name with no element class on record IS a
+            # list[int]
+            raise TypeError(f"cannot coerce list[int] to list[{held}]")
+        self._list_elem_class.pop(target, None)
+
+    def _drop_word_class_records(self, target_node: Any) -> None:
+        """A for-loop target is a binding like any other: a name that
+        holds an instance WORD (bound from an element of a list[Class])
+        loses its class record here. The loops over an instance-element
+        list refuse an existing word target as before; one over ints
+        used to leave the record behind, and a later field read trusted
+        it (the address of an int)."""
+        names: List[str] = []
+        _bound_names(target_node, names)
+        for name in names:
+            if self.var_kinds.get(name) == I64:
+                self._var_class.pop(name, None)
+
+    def _instance_elem_word(
+        self, elem_class: Optional[str], value_node: Any, value_tv: Tuple[str, Any]
+    ) -> Optional[Any]:
+        """The i64 word a value rides as in an instance-element list
+        (the pointer), or None when `elem_class` is - the list is not an
+        instance-element list and the store is an ordinary one, the
+        caller's as before. This is the one place a value ENTERS such a
+        list, so it is where the element class becomes a checked fact:
+        statically not an instance of the class is a compile-time
+        TypeError; a dynamic value is taken as an instance of the class
+        at run time (_dynamic_instance_word: any other box is a
+        TypeError - None included: an element is never the null
+        instance)."""
+        if elem_class is None:
+            return None
+        self._refuse_non_instance_elem(elem_class, value_node, value_tv)
+        if _is_inst(value_tv[0]):
+            return self.current_builder.ptrtoint(
+                value_tv[1], ir.IntType(64)
+            )
+        if value_tv[0] != OBJ:
+            return value_tv[1]
+        self._refuse_none_node(
+            value_node,
+            "'NoneType' object cannot be stored in a list[" + elem_class + "]",
+        )
+        return self._dynamic_instance_word(value_tv[1], elem_class)
+
+    def _refuse_aug_into_instance_list(self, elem_class: Optional[str], rhs_node: Any) -> None:
+        """`xs += rhs` on an instance-element list. The concatenation
+        goes through the boxed world: the list and the right-hand side
+        are boxed, pyobj_add joins them and pylist_to_rawlist reads the
+        elements back - an int box passes that reader unchecked, and the
+        list's element class is no longer a fact. So the right-hand side
+        must be provably made of the class: a list literal whose every
+        element is statically an instance of it, or another list of that
+        class on record. Anything else is refused here, by name."""
+        if elem_class is None:
+            return
+        ok = False
+        if (
+            isinstance(rhs_node, (list, tuple))
+            and len(rhs_node) >= 1
+            and rhs_node[0] == "list"
+        ):
+            ok = True
+            for element_node in rhs_node[1]:
+                if self._class_of_node(element_node) != elem_class:
+                    ok = False
+        elif self._elem_class_of_node(rhs_node) == elem_class:
+            ok = True
+        if not ok:
+            raise TypeError(
+                f"'+=' on a list[{elem_class}] takes a list literal of "
+                f"{elem_class} instances or another list[{elem_class}] "
+                f"- append each element"
+            )
+
     def _convert_for(self, node: list) -> Tuple[str, Any]:
         target_node, iter_node, body_stmts = node[1], node[2], node[3]
         self._reuse_retired_targets(target_node)
+        self._drop_word_class_records(target_node)
 
         # `for i, x in enumerate(seq)` desugars to a plain `for x in seq`
         # with a hidden counter: counter=0; loop { i = counter; body;
@@ -17017,14 +18123,14 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         step = None
         if len(args_node) == 1:
             start = ir.const_(ir.IntType(64), 0)
-            stop = self._coerce(self._convert_node(args_node[0]), I64)[1]
+            stop = self._int_operand(args_node[0])[1]
         elif len(args_node) == 2:
-            start = self._coerce(self._convert_node(args_node[0]), I64)[1]
-            stop = self._coerce(self._convert_node(args_node[1]), I64)[1]
+            start = self._int_operand(args_node[0])[1]
+            stop = self._int_operand(args_node[1])[1]
         elif len(args_node) == 3:
-            start = self._coerce(self._convert_node(args_node[0]), I64)[1]
-            stop = self._coerce(self._convert_node(args_node[1]), I64)[1]
-            step = self._coerce(self._convert_node(args_node[2]), I64)[1]
+            start = self._int_operand(args_node[0])[1]
+            stop = self._int_operand(args_node[1])[1]
+            step = self._int_operand(args_node[2])[1]
             step_const = _extract_i64_const(step)
             if step_const == 0:
                 raise ValueError("range() arg 3 must not be zero")
@@ -17629,9 +18735,13 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         len3 = b.select(three, ir.const_(i64, 3), len2)
         return b.select(two, ir.const_(i64, 2), len3)
 
-    def _build_raw_list(self, element_nodes: list, kind: str) -> Tuple[str, Any]:
+    def _build_raw_list(
+        self, element_nodes: list, kind: str, elem_class: Optional[str]
+    ) -> Tuple[str, Any]:
         """[a, b, c] literal stored into a rawlist-typed variable. Str
-        lists take copies of every element (the list owns them)."""
+        lists take copies of every element (the list owns them). The
+        elements of a list[Class] (`elem_class`) enter through
+        _instance_elem_word: an instance of the class, or a refusal."""
         elem_kind = RAWLIST_KINDS[kind]
         if kind == RAWLIST_S:
             list_ptr = self.current_builder.call(
@@ -17649,18 +18759,30 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             [ir.const_(ir.IntType(64), elem_size)],
         )
         for element_node in element_nodes:
-            # once: a nested literal (a list of Json lists) is built raw
-            # here directly - evaluated as a dynamic value first, every
-            # one of its parts ran again at each nesting level
-            elem = self._eval_to_kind(element_node, elem_kind)
-            elem_bits = elem[1]
-            if elem_kind == F64:
-                elem_bits = self.current_builder.bitcast(elem[1], ir.IntType(64))
-            if elem_kind == JSON:
-                # blocks ride the 8-byte slots as their pointer bits
-                elem_bits = self.current_builder.ptrtoint(
-                    elem[1], ir.IntType(64)
+            elem_bits = None
+            if elem_kind == I64:
+                # a list[Class]: each element is an instance of the
+                # class or the build stops here (an int used to ride
+                # along unchecked, and the next field read faulted)
+                elem_bits = self._instance_elem_word(
+                    elem_class, element_node, self._convert_node(element_node)
                 )
+            if elem_bits is None:
+                # once: a nested literal (a list of Json lists) is built
+                # raw here directly - evaluated as a dynamic value
+                # first, every one of its parts ran again at each
+                # nesting level
+                elem = self._eval_to_kind(element_node, elem_kind)
+                elem_bits = elem[1]
+                if elem_kind == F64:
+                    elem_bits = self.current_builder.bitcast(
+                        elem[1], ir.IntType(64)
+                    )
+                if elem_kind == JSON:
+                    # blocks ride the 8-byte slots as their pointer bits
+                    elem_bits = self.current_builder.ptrtoint(
+                        elem[1], ir.IntType(64)
+                    )
             self.current_builder.call(self.rawlist_push, [list_ptr, elem_bits])
         return (kind, list_ptr)
 

@@ -199,22 +199,22 @@ class TypedCallMixin:
             list_ptr = raw_obj_tv[1]
             if method_name == "append" and args_node:
                 arg_tv = self._convert_node(args_node[0])
-                if _is_inst(arg_tv[0]):
-                    # instance elements ride the list as raw pointers
+                # a list[Class]: the argument is an instance of the
+                # class or the call is refused (an int used to ride
+                # along unchecked - and the next field read faulted)
+                elem_word = self._instance_elem_word(
+                    self._elem_class_of_node(func_node[1]), args_node[0], arg_tv
+                )
+                if elem_word is not None:
                     self.current_builder.call(
-                        self.rawlist_push,
-                        [
-                            list_ptr,
-                            self.current_builder.ptrtoint(
-                                arg_tv[1], ir.IntType(64)
-                            ),
-                        ],
+                        self.rawlist_push, [list_ptr, elem_word]
                     )
-                    # append answers None in Python (it used to
-                    # hand back the list itself)
                     return (OBJ, ir.const_(
                         ir.PointerType(self.pyobj.pyobj_type), None
                     ))
+                # a list of another element kind: an instance (or an
+                # instance word: an element of a list[Class]) is refused
+                # by the coercion below - it rode along as its address
                 elem = self._coerce(arg_tv, elem_kind)
                 if raw_kind == RAWLIST_S:
                     # the list stores its own copy of the string
@@ -294,6 +294,12 @@ class TypedCallMixin:
                             bits, ir.PointerType(ir.IntType(8))
                         ),
                     )
+                if elem_kind == I64:
+                    # an element of a list[Class] pops as an instance
+                    # word: the class is noted beside it
+                    return self._note_instance_word(
+                        ["call", func_node, [], []], (I64, bits)
+                    )
                 return (elem_kind, bits)
             if method_name == "clear" and not args_node:
                 if raw_kind == RAWLIST_S:
@@ -327,6 +333,14 @@ class TypedCallMixin:
                     "ValueError: list.index(x): x not in list",
                 )
                 return (I64, found)
+            elem_class = self._elem_class_of_node(func_node[1])
+            if elem_class is not None:
+                # the program says list[Class], so does the refusal (the
+                # raw kind names an int list - which is how an unchecked
+                # element of one used to end in it)
+                raise NotImplementedError(
+                    f"method '{method_name}' is not supported on "
+                    f"list[{elem_class}]")
             return self._unsupported_raw_method(raw_kind, method_name)
         if raw_kind in RAWDICT_KINDS:
             value_kind = RAWDICT_KINDS[raw_kind]
@@ -751,12 +765,21 @@ class TypedCallMixin:
                     raw_args.append(arg_tv[1])
                 else:
                     self._refuse_int_word(arg_node, arg_tv, kind)
-                    raw_args.append(self._coerce(arg_tv, kind)[1])
+                    self._refuse_word_arg(arg_node, arg_tv, kind)
+                    list_arg = self._instance_list_arg(
+                        arg_node, arg_tv, self.function_defs.get(mangled), index
+                    )
+                    raw_args.append(
+                        list_arg if list_arg is not None
+                        else self._coerce_call_arg(
+                            arg_tv, kind, self.function_defs.get(mangled), index
+                        )[1]
+                    )
             call = self.current_builder.call(fn, raw_args)
             if ret_kind == INSTANCE:
                 cls = self._call_ret_class.get(mangled)
                 return (_inst_kind(cls) if cls else INSTANCE, call)
-            return (ret_kind, call)
+            return self._note_classed_list(node, (ret_kind, call))
 
         if func_name == "print":
             kwargs = node[3] if len(node) > 3 else []
@@ -814,7 +837,12 @@ class TypedCallMixin:
                     arg_tv = self._convert_node(arg_node)
                     b = self.current_builder
                     printed = False
-                    if arg_tv[0] == I64:
+                    if arg_tv[0] == I64 and (
+                        self._word_value_class(arg_tv) is None
+                    ):
+                        # (an instance word is no int: it prints like the
+                        # instance it is, through the box below - this
+                        # arm printed its address)
                         fmt = self._create_global_string("%lld")
                         b.call(self.printf, [fmt, arg_tv[1]])
                         printed = True
@@ -1081,6 +1109,14 @@ class TypedCallMixin:
             # annotation contract (x: int = f) keeps its panic via
             # the implicit-coercion path, this builtin does not
             arg_tv = self._convert_node(args_node[0])
+            word_cls = self._word_value_class(arg_tv)
+            if word_cls is not None:
+                # an instance word (an element of a list[Class]) is no
+                # real number: this arm answered its address
+                raise TypeError(
+                    "int() argument must be a string, a bytes-like object "
+                    f"or a real number, not '{word_cls}'"
+                )
             if arg_tv[0] == I64:
                 return (I64, arg_tv[1])
             if arg_tv[0] == I1:
@@ -1189,7 +1225,11 @@ class TypedCallMixin:
             if arg_tv[0] in (I64, F64, I1) or _is_inst(arg_tv[0]):
                 # len(5) printed 0: the static type is known and
                 # has no length - CPython's own TypeError
-                type_name = _kind_cls(arg_tv[0]) or _SCALAR_NAMES[arg_tv[0]]
+                type_name = (
+                    self._word_value_class(arg_tv)
+                    or _kind_cls(arg_tv[0])
+                    or _SCALAR_NAMES[arg_tv[0]]
+                )
                 raise TypeError(
                     f"object of type '{type_name}' has no len()")
             boxed = self._box(arg_tv)
@@ -1331,14 +1371,23 @@ class TypedCallMixin:
                 else:
                     # an int is an instance parameter's only as a word
                     self._refuse_int_word(arg_node, arg_tv, kind)
-                    raw_args.append(self._coerce(arg_tv, kind)[1])
+                    self._refuse_word_arg(arg_node, arg_tv, kind)
+                    list_arg = self._instance_list_arg(
+                        arg_node, arg_tv, self.function_defs.get(func_name), index
+                    )
+                    raw_args.append(
+                        list_arg if list_arg is not None
+                        else self._coerce_call_arg(
+                            arg_tv, kind, self.function_defs.get(func_name), index
+                        )[1]
+                    )
             if len(raw_args) == len(param_kinds):
                 call = self.current_builder.call(func, raw_args)
                 if ret_kind == INSTANCE:
                     # instance returns carry their class into the box
                     cls = self._call_ret_class.get(func_name)
                     return (_inst_kind(cls) if cls else INSTANCE, call)
-                return (ret_kind, call)
+                return self._note_classed_list(node, (ret_kind, call))
             # a wrong number of arguments used to yield a CONSTANT of
             # the return type: f() on a one-parameter function printed 0
             raise NotImplementedError(
@@ -1378,7 +1427,12 @@ class TypedCallMixin:
                 if expected == OBJ:
                     boxed_args.append(self._box(arg_tv))
                 elif expected in RAWLIST_KINDS:
-                    if arg_tv[0] == expected:
+                    list_arg = self._instance_list_arg(
+                        arg_node, arg_tv, callee_def, arg_index
+                    )
+                    if list_arg is not None:
+                        boxed_args.append(list_arg)
+                    elif arg_tv[0] == expected:
                         boxed_args.append(arg_tv[1])
                     elif arg_tv[0] in RAWLIST_KINDS:
                         raise TypeError(
@@ -1400,8 +1454,11 @@ class TypedCallMixin:
                     # (str coercion copies at the boundary). An int is
                     # an instance parameter's only as a word
                     self._refuse_int_word(arg_node, arg_tv, expected)
+                    self._refuse_word_arg(arg_node, arg_tv, expected)
                     boxed_args.append(
-                        self._coerce(arg_tv, expected)[1]
+                        self._coerce_call_arg(
+                            arg_tv, expected, callee_def, arg_index
+                        )[1]
                     )
                 if expected == OBJ and arg_tv[0] in RAWLIST_KINDS:
                     before_len = self.current_builder.call(
@@ -1431,7 +1488,20 @@ class TypedCallMixin:
             elem = self._coerce(self._convert_node(item_node), RAWSTR)
             return self.current_builder.call(str_fn, [list_ptr, elem[1]])
         elem_kind = RAWLIST_KINDS[raw_kind]
-        elem = self._coerce(self._convert_node(item_node), elem_kind)
+        item_tv = self._convert_node(item_node)
+        if elem_kind == I64 and (
+            _is_inst(item_tv[0])
+            or self._word_value_class(item_tv) is not None
+        ):
+            # an instance (the pointer, as the word a list of instances
+            # stores it) looked up in a list: count / index. The i64
+            # coercion is refused for an instance - it read the address
+            return self.current_builder.call(bits_fn, [
+                list_ptr,
+                item_tv[1] if item_tv[0] == I64
+                else self.current_builder.ptrtoint(item_tv[1], ir.IntType(64)),
+            ])
+        elem = self._coerce(item_tv, elem_kind)
         elem_bits = elem[1]
         if elem_kind == F64:
             elem_bits = self.current_builder.bitcast(

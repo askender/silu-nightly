@@ -159,6 +159,12 @@ class TypedMatchMixin:
                 kind = OBJ
             if kind == INSTANCE and fclass:
                 self._var_class[name] = fclass
+            else:
+                # the capture is a binding: a name that was an instance
+                # (a word bound from a list[Class] element) is this
+                # field now - no class record may stay behind for a
+                # later field read to trust
+                self._bind_class_record(name, None, (kind, value))
             self._declare_var(name, kind)
             self.current_builder.store(value, self.variables[name])
 
@@ -415,6 +421,13 @@ class TypedMatchMixin:
                         ),
                     )
                 else:
+                    # a capture is a binding: an instance word keeps
+                    # its class record, any other subject leaves none
+                    self._bind_class_record(
+                        capture,
+                        node[1] if subject_kind == I64 else None,
+                        subject_tv,
+                    )
                     self._declare_var(capture, subject_kind)
                     self.current_builder.store(
                         subject_tv[1], self.variables[capture]

@@ -31,33 +31,33 @@ Documented Silu wording (CPython raises TypeError too, with another
 text): an operand that is only a dynamic value is named `object`; an
 augmented assignment names the plain operator (`+`, where CPython and
 the None-literal refusal say `+=` - `_typed_binop` does not know it is
-augmented); `**` on an instance and an instance next to a string
-LITERAL under `+` are refused by the kind coercion with its own text.
+augmented); an instance next to a string is named `'str'`, where
+CPython has a text of its own for sequences (`can only concatenate str
+(not "C") to str`, `can't multiply sequence by non-int of type 'C'`).
 
 An element of a `list[Class]` and a call whose return class is on
 record are instances whose VALUE is not of the instance kind (an i64
 word, a dynamic box). The comparison gate and unary minus see the
 operand's node, so they refuse those too (`-xl[0]`, `xl[0] < 1`,
-`-mk()`); `_typed_binop` receives values only.
+`-mk()`).
 
-Known limitation, pinned (DECLARED_CLASS_REFUSED): that node-level
-class is a declaration, not a checked fact. A `list[Class]` takes int
-elements (an int is an i64 word too) and a name bound from one of its
-elements takes an int, and the class stays on record - so an ordering
-operator or unary minus on such an int is refused as the declared
-class although CPython runs the program. Before the gate these few
-programs ran. The same stale record makes `t.x` after `t = xl[0];
-t = 7` read address 7: enforcing the record where the int is stored
-is the real fix, and not this gate's.
+Wave 7 (`tests/test_wave7_inst_elem.py`) closed what this file pinned
+as open: the binary gate, pow and the augmented forms read the node as
+well, so `xl[0] + 1`, `t + 1` for a name bound from an element, a
+comprehension target and `xl[0] += 1` are refused with CPython's text
+(here in REFUSE_CPYTHON_TEXT / REFUSE_PLANE_TEXT, they used to print
+the heap address under a strict xfail); and the node-level class is a
+checked fact now - a value that is not an instance of the class is
+refused where it is stored into the list[Class], and a name bound from
+an element drops its record when it is rebound. So the
+DECLARED_CLASS_REFUSED block is gone: `t = xl[0]; t = 7; print(-t)`
+prints -7 like CPython (in KEEP_WORKING), and the programs that stored
+an int into the list are refused at the store (wave 7's STORE_REFUSED).
 
-Still open, pinned as strict xfail so the pin goes red when one is
-fixed (then delete it): an element of a `list[Class]` in a BINARY
-operator and a comprehension target over such a list are i64 words
-without their class at the operator (`xl[0] + 1` still prints the
-address). The run-time unary minus / pow of the dynamic path answer
-`None` / `1.0` for an instance box no longer: their emitters were fixed
-in the same wave, so those programs are in RUNTIME_TYPE_ERROR (the box
-carries no class: the message names `instance`).
+The run-time unary minus / pow of the dynamic path answer `None` /
+`1.0` for an instance box no longer: their emitters were fixed in the
+same wave, so those programs are in RUNTIME_TYPE_ERROR (the box carries
+no class: the message names `instance`).
 """
 
 import ast
@@ -324,6 +324,38 @@ REFUSE_CPYTHON_TEXT = [
     ("if_condition", "if c + 1:\n    print('yes')\n"),
     ("while_condition", "while c < 1:\n    print('yes')\n    break\n"),
     ("assigned", "v = c + 1\nprint(v)\n"),
+    # --- wave 7: the element of a list[Class], a name bound from one and
+    #     a comprehension target are refused at the BINARY operators and
+    #     at pow too (they used to print the heap address)
+    ("add_elem", "print(xl[0] + 1)\n"),
+    ("add_elem_right", "print(1 + xl[0])\n"),
+    ("add_elem_and_var", "print(c + xl[0])\n"),
+    ("add_var_and_elem", "print(xl[0] + c)\n"),
+    ("add_field_and_elem", "print(c.x + xl[0])\n"),
+    ("add_elem_to_name", "t = xl[0]\nprint(t + 1)\n"),
+    ("sub_elem_right", "print(1 - xl[0])\n"),
+    ("mul_elem", "print(xl[0] * 2)\n"),
+    ("floordiv_elem", "print(xl[0] // 2)\n"),
+    ("bitor_elem", "print(xl[0] | 1)\n"),
+    ("add_elem_both", "print(xl[0] + xl[1])\n"),
+    ("add_pop_result", "print(xl.pop() + 1)\n"),
+    ("neg_pop_result", "print(-xl.pop())\n"),
+    ("add_comprehension_target", "print([t + 1 for t in xl])\n"),
+    ("neg_comprehension_target", "print([-t for t in xl])\n"),
+    ("lt_comprehension_target", "print([t < 1 for t in xl])\n"),
+    # --- `**` reads the node as well: CPython's own text
+    ("pow_int", "print(c ** 2)\n"),
+    ("pow_int_right", "print(2 ** c)\n"),
+    ("pow_float", "print(c ** 2.0)\n"),
+    ("pow_bool", "print(c ** flag)\n"),
+    ("pow_other_class_right", "print(2 ** d)\n"),
+    ("pow_both", "print(c ** c2)\n"),
+    ("pow_ctor", "print(C(1) ** 2)\n"),
+    ("pow_elem", "print(xl[0] ** 2)\n"),
+    ("pow_elem_right", "print(2 ** xl[0])\n"),
+    # a call whose return class is on record, at the binary operators
+    ("fn_result_add", "print(mk() + 1)\n"),
+    ("fn_result_pow", "print(mk() ** 2)\n"),
 ]
 
 # ---------------------------------------------------------------------------
@@ -356,8 +388,10 @@ REFUSE_PLANE_TEXT = [
      "unsupported operand type(s) for +: 'int' and 'C'"),
     ("aug_loop_var", "for t in xl:\n    t += 1\nprint('done')\n",
      "unsupported operand type(s) for +: 'C' and 'int'"),
+    # an element of a list[Class] is the class at the operator now (it
+    # used to be named by its kind, 'int')
     ("aug_elem_and_var", "xl[0] += c\nprint(xl[0].x)\n",
-     "unsupported operand type(s) for +: 'int' and 'C'"),
+     "unsupported operand type(s) for +: 'C' and 'C'"),
     ("aug_dynamic_operand", "c += dyn\nprint(c.x)\n",
      "unsupported operand type(s) for +: 'C' and 'object'"),
     # an operand that is only a dynamic value is named 'object'
@@ -372,13 +406,19 @@ REFUSE_PLANE_TEXT = [
      "'<' not supported between instances of 'C' and 'object'"),
     ("gt_dynamic_operand_right", "print(dyn > c)\n",
      "'>' not supported between instances of 'object' and 'C'"),
-    # a string LITERAL is a dynamic value outside the concat path
+    # a string literal under * / < and an instance on the LEFT of a
+    # string literal under +: the gate's text (CPython has one of its
+    # own for sequences)
     ("mul_str_literal", "print(c * 'ab')\n",
-     "unsupported operand type(s) for *: 'C' and 'object'"),
+     "unsupported operand type(s) for *: 'C' and 'str'"),
     ("mul_str_literal_right", "print('ab' * c)\n",
-     "unsupported operand type(s) for *: 'object' and 'C'"),
+     "unsupported operand type(s) for *: 'str' and 'C'"),
     ("lt_str_literal", "print(c < 'ab')\n",
-     "'<' not supported between instances of 'C' and 'object'"),
+     "'<' not supported between instances of 'C' and 'str'"),
+    ("add_str_literal", "print(c + 'x')\n",
+     "unsupported operand type(s) for +: 'C' and 'str'"),
+    ("add_str_literal_right", "print('x' + c)\n",
+     "unsupported operand type(s) for +: 'str' and 'C'"),
     # CPython has a text of its own for a sequence operand
     # (`can't multiply sequence by non-int of type 'C'`, ...)
     ("mul_str_var", "print(c * s)\n",
@@ -395,12 +435,15 @@ REFUSE_PLANE_TEXT = [
      "unsupported operand type(s) for -: 'list' and 'C'"),
     ("mul_typed_list", "print(c * xs)\n",
      "unsupported operand type(s) for *: 'C' and 'list'"),
-    # the element of a list[Class] next to an instance-kind operand: the
-    # word is named by its kind (the operator has no node for it)
-    ("add_elem_and_var", "print(c + xl[0])\n",
+    # `**` with a dynamic operand: the operand is named 'object'
+    ("pow_dynamic_operand", "print(c ** dyn)\n",
+     "unsupported operand type(s) for ** or pow(): 'C' and 'object'"),
+    # wave 7: an element of a list[Class] (and a name bound from one)
+    # under an augmented assignment
+    ("aug_elem", "xl[0] += 1\nprint(xl[0].x)\n",
      "unsupported operand type(s) for +: 'C' and 'int'"),
-    ("add_elem_right", "print(xl[0] + c)\n",
-     "unsupported operand type(s) for +: 'int' and 'C'"),
+    ("aug_elem_to_name", "t = xl[0]\nt += 1\nprint(t.x)\n",
+     "unsupported operand type(s) for +: 'C' and 'int'"),
 ]
 
 # ---------------------------------------------------------------------------
@@ -416,45 +459,11 @@ DEAD_CODE_REFUSED = [
 ]
 
 # ---------------------------------------------------------------------------
-# 2c. Known limitation: the class of an i64 word is a declaration. These
-#     programs run on CPython and ran before the gate; both planes now
-#     refuse them on the declared class (see the module docstring)
+# (2c, DECLARED_CLASS_REFUSED, is gone: the class of an element is a
+#  checked fact since wave 7 - see the module docstring. `t = xl[0];
+#  t = 7` is an int now, see KEEP_WORKING; storing the int into the
+#  list[Class] is refused at the store, see tests/test_wave7_inst_elem.py.)
 # ---------------------------------------------------------------------------
-DECLARED_CLASS_REFUSED = [
-    ("declared_elem_after_int_append",
-     "xl.append(5)\nprint(xl[2] < 1)\n",
-     "'<' not supported between instances of 'C' and 'int'"),
-    ("declared_elem_after_int_store",
-     "xl[0] = 5\nprint(xl[0] < 1)\n",
-     "'<' not supported between instances of 'C' and 'int'"),
-    ("declared_elem_after_int_list_rebind",
-     "xl = [1, 2]\nprint(-xl[0])\n",
-     "bad operand type for unary -: 'C'"),
-    ("declared_name_after_int_rebind",
-     "t = xl[0]\nt = 7\nprint(-t)\n",
-     "bad operand type for unary -: 'C'"),
-    ("declared_name_after_int_rebind_order",
-     "t = xl[0]\nt = 7\nprint(t < 1)\n",
-     "'<' not supported between instances of 'C' and 'int'"),
-]
-
-# ---------------------------------------------------------------------------
-# 3. Refused at compile time on both planes, as a TypeError naming the
-#    class, with one text on both - the text is Silu's own:
-#    `**` goes through _typed_pow, a string literal under `+` through
-#    the concat pre-coercion; both refuse on the kind
-# ---------------------------------------------------------------------------
-REFUSE_LOUD = [
-    ("pow_int", "print(c ** 2)\n"),
-    ("pow_int_right", "print(2 ** c)\n"),
-    ("pow_float", "print(c ** 2.0)\n"),
-    ("pow_bool", "print(c ** flag)\n"),
-    ("pow_other_class_right", "print(2 ** d)\n"),
-    ("pow_both", "print(c ** c2)\n"),
-    ("pow_ctor", "print(C(1) ** 2)\n"),
-    ("add_str_literal", "print(c + 'x')\n"),
-    ("add_str_literal_right", "print('x' + c)\n"),
-]
 
 # ---------------------------------------------------------------------------
 # 4. An instance that is only DYNAMIC stays on the run-time path: the
@@ -471,32 +480,16 @@ RUNTIME_TYPE_ERROR = [
     ("dyn_lt", "print(di < 1)\n"),
     ("dyn_aug", "di += 1\nprint('ok')\n"),
     ("dyn_param", "def f(t):\n    return t + 1\nprint(f(C(1)))\n"),
-    ("fn_result_add", "print(mk() + 1)\n"),
     # the run-time unary minus / pow of the dynamic path: their error
     # blocks used to answer None / 1.0 for an instance box
     ("dyn_unary_minus", "print(-di)\n"),
     ("dyn_unannot_param_neg", "def f(t):\n    return -t\nprint(f(C(1)))\n"),
     ("dyn_pow", "print(di ** 2)\n"),
-    ("fn_result_pow", "print(mk() ** 2)\n"),
-    ("static_pow_dynamic_operand", "print(c ** dyn)\n"),
 ]
-
-# ---------------------------------------------------------------------------
-# 5. Open: CPython raises TypeError, a plane still exits 0
-# ---------------------------------------------------------------------------
-OPEN_WORD = ("an element of a list[Class] (and a comprehension target "
-             "over one) is an i64 word without its class where the "
-             "operator only sees the value")
-OPEN_REPORTS = [
-    ("open_elem_add", "print(xl[0] + 1)\n", OPEN_WORD),
-    ("open_elem_add_right", "print(1 + xl[0])\n", OPEN_WORD),
-    ("open_elem_to_name_add", "t = xl[0]\nprint(t + 1)\n", OPEN_WORD),
-    ("open_elem_with_field_add", "print(c.x + xl[0])\n", OPEN_WORD),
-    ("open_comprehension_add", "print([t + 1 for t in xl])\n", OPEN_WORD),
-    ("open_comprehension_neg", "print([-t for t in xl])\n", OPEN_WORD),
-    ("open_elem_aug", "xl[0] += 1\nprint(xl[0].x)\n", OPEN_WORD),
-    ("open_elem_to_name_aug", "t = xl[0]\nt += 1\nprint(t.x)\n", OPEN_WORD),
-]
+# (a call whose return class is on record, `mk() + 1` / `mk() ** 2`, and
+#  `c ** dyn` are refused at compile time since wave 7: REFUSE_CPYTHON_TEXT
+#  / REFUSE_PLANE_TEXT. The former OPEN_REPORTS - an element of a
+#  list[Class] under a binary operator - are in REFUSE_CPYTHON_TEXT.)
 
 # ---------------------------------------------------------------------------
 # 6. What must keep working: ==, !=, is, is not on instances, every
@@ -557,6 +550,24 @@ KEEP_WORKING = [
     ("dynamic_instance_eq", "print(di == c, di == 1, di == di)\n"),
     ("uncalled_function_dynamic_param", "def f(t):\n    return t + 1\nprint('done')\n"),
     ("truthiness", "print(not c)\nif c:\n    print('yes')\n"),
+    # a name bound from an element of a list[Class] is an int once it is
+    # rebound to one: no stale class record (it used to be refused as
+    # the class / `t.x` read the address)
+    ("name_rebound_to_int_neg", "t = xl[0]\nt = 7\nprint(-t)\n"),
+    ("name_rebound_to_int_order", "t = xl[0]\nt = 7\nprint(t < 1)\n"),
+    ("name_rebound_to_int_field", "t = xl[0]\nt = 7\nprint(t)\n"),
+    ("name_rebound_to_int_arith", "t = xl[0]\nt = 7\nprint(t + 1)\n"),
+    ("elem_pass_to_typed_function",
+     "def f(t: C) -> int:\n    return t.x\nt = xl[0]\nprint(f(t))\n"),
+    ("elem_field_read", "print(xl[0].x, xl[1].x)\n"),
+    ("comprehension_field_read", "print([t.x for t in xl])\n"),
+    ("pop_field_read", "print(xl.pop().x, len(xl))\n"),
+    ("elem_to_typed_function_direct",
+     "def f(t: C) -> int:\n    return t.x\nprint(f(xl[0]))\n"),
+    ("is_elem_and_var", "print(c is xl[0], xl[0] is not c)\n"),
+    ("count_index_elem", "print(xl.count(xl[0]), xl.index(xl[1]))\n"),
+    ("elem_is_none", "print(xl[0] is None, xl[0] is not None)\n"),
+    ("isinstance_elem", "print(isinstance(xl[0], C), isinstance(xl[0], int))\n"),
 ]
 
 # the programs of KEEP_WORKING that also run under real ASan, on the
@@ -575,9 +586,7 @@ def _all_refusals():
     """(key, body) of every program both planes must refuse."""
     return ([(("cpy", n), b) for n, b in REFUSE_CPYTHON_TEXT]
             + [(("plane", n), b) for n, b, _t in REFUSE_PLANE_TEXT]
-            + [(("dead", n), b) for n, b, _t in DEAD_CODE_REFUSED]
-            + [(("declared", n), b) for n, b, _t in DECLARED_CLASS_REFUSED]
-            + [(("loud", n), b) for n, b in REFUSE_LOUD])
+            + [(("dead", n), b) for n, b, _t in DEAD_CODE_REFUSED])
 
 
 @pytest.fixture(scope="module")
@@ -592,8 +601,6 @@ def results():
         cases[("panic", n)] = b
     for n, b in KEEP_WORKING:
         cases[("keep", n)] = b
-    for n, b, _why in OPEN_REPORTS:
-        cases[("open", n)] = b
 
     def run_one(item):
         (kind, name), body = item
@@ -713,35 +720,6 @@ def test_refusal_is_by_static_kind_dead_code_too(results, name, body,
     assert got == expected, f"{name}: refusal {got!r} != {expected!r}"
 
 
-@pytest.mark.parametrize("name,body,expected", DECLARED_CLASS_REFUSED,
-                         ids=[c[0] for c in DECLARED_CLASS_REFUSED])
-def test_refused_on_the_declared_class_of_an_i64_word(results, name, body,
-                                                      expected):
-    """CPython runs the program; both planes refuse it on the declared
-    class. A change here must be deliberate: either the int is refused
-    where it is stored into the list[Class] / the element-bound name
-    (better), or the gate learned not to trust the record."""
-    res = results[("declared", name)]
-    c_rc, _c_out, c_err = res["cpy"]
-    assert c_rc == 0, f"{name}: CPython did not run it: {c_err!r}"
-    got = _assert_refused(res, name)
-    assert got == expected, f"{name}: refusal {got!r} != {expected!r}"
-
-
-@pytest.mark.parametrize("name,body", REFUSE_LOUD,
-                         ids=[c[0] for c in REFUSE_LOUD])
-def test_refuse_loud_naming_the_class(results, name, body):
-    """The text is Silu's own (`cannot coerce instance:C to f64`); what
-    the contract fixes is that it is a compile-time refusal, the same
-    one on both planes, naming the class."""
-    res = results[("loud", name)]
-    _assert_cpython_type_error(res, name)
-    got = _assert_refused(res, name)
-    assert re.search(r"('C'|'D'|instance:[CD])", got), (
-        f"{name}: the refusal does not name the class: {got!r}"
-    )
-
-
 @pytest.mark.parametrize("key,body", _all_refusals(),
                          ids=[k[1] for k, _b in _all_refusals()])
 def test_python_plane_raises_type_error(results, key, body):
@@ -779,26 +757,6 @@ def test_dynamic_instance_fails_loudly_at_run_time(results, name, body):
         f"{name}: the two planes describe the failure differently:\n"
         f"  pybuild: {outs['python']!r}\n  siluc1:  {outs['selfhosted']!r}"
     )
-
-
-@pytest.mark.xfail(strict=True,
-                   reason="an element of a list[Class] is an i64 word at "
-                          "a binary operator / comprehension target / "
-                          "augmented subscript: still the address")
-@pytest.mark.parametrize("name,body,why", OPEN_REPORTS,
-                         ids=[c[0] for c in OPEN_REPORTS])
-def test_open_report_fails_loudly(results, name, body, why):
-    """The contract every report above must end in: the planes refuse
-    the program or fail at run time with a TypeError - they must not
-    exit 0 (they print the heap address, `None` or `1.0` today)."""
-    res = results[("open", name)]
-    _assert_cpython_type_error(res, name)
-    for plane in PLANES:
-        rc, out = res[plane]
-        assert rc is None or (rc == 1 and out.strip().startswith("TypeError:")), (
-            f"{name} [{plane}]: still a silent answer ({why}): "
-            f"rc={rc} out={out!r}"
-        )
 
 
 @pytest.mark.parametrize("name,body", KEEP_WORKING,

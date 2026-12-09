@@ -36,6 +36,11 @@ class TypedExprMixin:
         a call with a recorded return class (a dynamic box)."""
         if _is_inst(tv[0]):
             return True
+        if self._word_value_class(tv) is not None:
+            # a value that is an instance word (noted beside the SSA
+            # value when it was produced: an element read, a name bound
+            # from one) - the node may be any wrapper around it
+            return True
         return self._class_of_node(node) is not None
 
     def _operand_type_name(self, tv: Tuple[str, Any], node: Any) -> str:
@@ -45,6 +50,14 @@ class TypedExprMixin:
         'object' for a dynamic value."""
         if self._is_none_node(node):
             return "NoneType"
+        if (
+            isinstance(node, (list, tuple))
+            and len(node) >= 2
+            and node[0] == "const"
+            and isinstance(node[1], str)
+        ):
+            # a string literal is boxed like any dynamic value
+            return "str"
         if self._operand_is_instance(tv, node):
             # the class from the kind, else from the node (the element
             # of a list[Class] is an i64 word: its kind says int);
@@ -61,6 +74,26 @@ class TypedExprMixin:
         if tv[0] in RAWDICT_KINDS:
             return "dict"
         return "object"
+
+    def _instance_vs_other_kind(
+        self,
+        left: Tuple[str, Any],
+        right: Tuple[str, Any],
+        left_node: Any,
+        right_node: Any,
+    ) -> bool:
+        """`==` / `!=` between a statically known instance and a value
+        that is statically of ANOTHER kind (an int, a float, a str, a
+        typed container) - decided at compile time: unequal. Not decided
+        here: two instances (identity, or the boxed deep comparison),
+        an instance and a dynamic value or the None literal (the boxed
+        run-time comparison)."""
+        left_inst = self._operand_is_instance(left, left_node)
+        right_inst = self._operand_is_instance(right, right_node)
+        if left_inst == right_inst:
+            return False
+        other = right if left_inst else left
+        return other[0] is not None and other[0] != OBJ
 
     def _refuse_none_binop(
         self,
@@ -88,23 +121,46 @@ class TypedExprMixin:
             + self._operand_type_name(right, right_node) + "'"
         )
 
-    def _typed_binop(self, op: str, left: Tuple[str, Any], right: Tuple[str, Any]) -> Tuple:
-        # Silu has no operator overloading: an instance operand of an
-        # arithmetic, bitwise or shift operator is a TypeError in
-        # CPython whatever the other operand is. The instance pointer
-        # coerces to i64 (list[Class] stores its elements as words), so
-        # the integer promote below computed with the heap ADDRESS
-        # (`c + 1` printed it, `c < 1` compared it). Refused here when
-        # the operand is of the instance kind (the operands arrive as
-        # values, without their nodes - the comparison gate and the
-        # unary minus also know the node); an operand that is only
-        # dynamic stays on the run-time path below.
-        if _is_inst(left[0]) or _is_inst(right[0]):
+    def _refuse_instance_binop(
+        self,
+        op: str,
+        left: Tuple[str, Any],
+        right: Tuple[str, Any],
+        left_node: Any,
+        right_node: Any,
+    ) -> None:
+        """Silu has no operator overloading: an instance operand of an
+        arithmetic, bitwise, shift or power operator is a TypeError in
+        CPython whatever the other operand is. The instance pointer
+        coerces to i64 (a list[Class] stores its elements as words), so
+        the integer promote of _typed_binop computed with the heap
+        ADDRESS (`c + 1` printed it, `xl[0] ** 2` overflowed). The
+        operand nodes come along so an instance that is not of the
+        instance kind is seen too: the element of a list[Class], a
+        pop() result, a name bound from either - all i64 words whose
+        class is on record. An operand that is only dynamic stays on
+        the run-time path."""
+        if self._operand_is_instance(left, left_node) or self._operand_is_instance(
+            right, right_node
+        ):
             raise TypeError(
                 "unsupported operand type(s) for " + op + ": '"
-                + self._operand_type_name(left, None) + "' and '"
-                + self._operand_type_name(right, None) + "'"
+                + self._operand_type_name(left, left_node) + "' and '"
+                + self._operand_type_name(right, right_node) + "'"
             )
+
+    def _typed_binop(
+        self,
+        op: str,
+        left: Tuple[str, Any],
+        right: Tuple[str, Any],
+        left_node: Any,
+        right_node: Any,
+    ) -> Tuple:
+        # an instance operand never reaches the promotes below (see
+        # _refuse_instance_binop); the nodes are None where the caller
+        # has none - a loaded field, a dict value
+        self._refuse_instance_binop(op, left, right, left_node, right_node)
         # RAWCHAR_VIEW operands join the concat dispatch: a char view
         # coerces to its one-char RAWSTR via _rawstr_operand - falling
         # through to the arithmetic promote instead yielded the views'
@@ -320,9 +376,18 @@ class TypedExprMixin:
             return (I64, self._py_mod_inline(l_val, r_val))
         raise NotImplementedError(f"typed binop {op}")
 
-    def _typed_pow(self, left: Tuple[str, Any], right: Tuple[str, Any]) -> Tuple:
+    def _typed_pow(
+        self,
+        left: Tuple[str, Any],
+        right: Tuple[str, Any],
+        left_node: Any,
+        right_node: Any,
+    ) -> Tuple:
         """x ** y: int ** int stays int (repeated multiply), float ** 0.5
         takes the sqrt fast path, everything else goes through libc pow."""
+        # an instance operand is a TypeError, never the int pow loop /
+        # the f64 coercion of its address (`xl[0] ** 2` overflowed)
+        self._refuse_instance_binop("** or pow()", left, right, left_node, right_node)
         if left[0] == OBJ or right[0] == OBJ:
             boxed_l = self._box(left)
             boxed_r = self._box(right)
@@ -798,6 +863,19 @@ class TypedExprMixin:
                 + self._operand_type_name(left, left_node) + "' and '"
                 + self._operand_type_name(right, right_node) + "'"
             )
+        if op in ("==", "!=") and self._instance_vs_other_kind(
+            left, right, left_node, right_node
+        ):
+            # an instance against a value that is statically of another
+            # kind is simply unequal: CPython's default equality answers
+            # NotImplemented and falls back to identity. Answered here,
+            # with no coercion - the float promote below refused
+            # `c == 1.5` ("cannot coerce instance:C to f64"), the int
+            # one compared the address
+            return (
+                I1,
+                ir.const_(ir.IntType(1), 1 if op == "!=" else 0),
+            )
         if left[0] == RAWCHAR_VIEW or right[0] == RAWCHAR_VIEW:
             # view <op> view / const / rawstr: wrap each side in a
             # stack header (borrowed, no allocation) and memcmp.
@@ -922,6 +1000,27 @@ class TypedExprMixin:
             r_obj = self._box(right)
             runtime = self.pyobj_cmp[op]
             return (OBJ, self.current_builder.call(runtime, [l_obj, r_obj]))
+
+        if op in ("==", "!=") and (
+            left[0] == I64 or _is_inst(left[0])
+        ) and (right[0] == I64 or _is_inst(right[0])) and (
+            _is_inst(left[0]) or _is_inst(right[0])
+            or self._word_value_class(left) is not None
+            or self._word_value_class(right) is not None
+        ):
+            # identity of two instances: their addresses. An instance is
+            # no int (_coerce refuses the pointer as i64), so the word
+            # is taken explicitly here - the same instructions the
+            # integer promote below used to emit for it
+            l_val = (
+                left[1] if left[0] == I64
+                else self.current_builder.ptrtoint(left[1], ir.IntType(64))
+            )
+            r_val = (
+                right[1] if right[0] == I64
+                else self.current_builder.ptrtoint(right[1], ir.IntType(64))
+            )
+            return (I1, self.current_builder.icmp_signed(op, l_val, r_val))
 
         target = F64 if left[0] == F64 or right[0] == F64 else I64
         __ptup = self._promote_pair(left, right, target)

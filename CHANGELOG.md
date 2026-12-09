@@ -5,6 +5,61 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Converter: the elements of a `list[Class]` are instances, and class
+records are checked facts (`silu/typed_codegen.py`, `silu/typed_expr.py`,
+`silu/typed_call.py`, `silu/typed_match.py`; 36 corpus `.ll` files
+byte-identical in user code):
+- An element of a `list[C]` (`xs[i]`, `xs.pop()`, a name bound from
+  either, a comprehension target, a loop variable) is an instance of `C`
+  to every consumer. An instance under a binary, shift, bitwise, power or
+  augmented operator, or unary minus, is CPython's TypeError at compile
+  time with the class named (`unsupported operand type(s) for +: 'C' and
+  'int'`). Before, the element's i64 representation was computed with and
+  printed as its heap address (`xl[0] + 1` printed `5047868593`).
+- `print(xl[0])` prints `<unknown object>` instead of the address; an
+  element used as an int (`xs.append(xl[0])` into a `list[int]`,
+  `range(xl[0])`, `xs[xl[0]]`, `int(xl[0])`, `len(xl[0])`) is refused at
+  compile time; `isinstance(xl[0], C)` is decided at compile time;
+  `c == 1.5` is `False` and `c != 1.5` is `True`.
+- The element class is enforced where a value enters a `list[C]`. A
+  literal, `xs[i] = v`, `append` and `[x] * n` refuse a value that is
+  statically not a `C` (`cannot coerce i64 to instance:C`); a dynamic
+  value is checked at run time (`TypeError: expected an instance of C`,
+  an instance of another class included); `xs += v` takes a list literal
+  of `C` instances or another `list[C]`. A dynamic list passed to a
+  `list[C]` parameter, bound to a `list[C]` name or returned from a
+  `-> list[C]` function is converted element by element with the same
+  check.
+- A class record follows its binding exactly: `t = xl[0]; t = 7; t.x` and
+  `xl = [8]; xl[0].x` are compile-time errors instead of SIGSEGV; a for
+  target, a tuple assignment, a match capture and a comprehension target
+  all replace or drop the record.
+- A dynamic value enters a slot declared with a class (a name `c: C`, an
+  instance field, a parameter `p: C`, a `-> C` return, a loop variable)
+  only as an instance of that class. The tag-only unbox accepted an
+  instance of another class, and the next field read went through the
+  wrong record (ASan heap-buffer-overflow read on `c: C = pick(D(1));
+  c.y`).
+- A `list[C]` that crosses into the dynamic world (`print(xl)`,
+  `ys = xl`, `f(xl)` for an object parameter, `xl + [C(3)]`) is a list of
+  its instances.
+- An attribute read on a name of a known scalar or str kind is CPython's
+  text (`'int' object has no attribute 'nope'`).
+- Still refused by name although CPython runs the program: slicing a
+  `list[C]`, `insert` / `extend` on a typed list, a typed `list[int]`
+  where a `list[C]` is expected, an instance word for a parameter the
+  inference typed as int.
+- The Rust oracle bails (exit 3) instead of emitting crashing code for
+  every instance-operand shape: `c + s`, `int(c)`, `float(c)`, `str(c)`,
+  dynamic operators, dict literal keys and values, str slot init and
+  assignment, attribute assignment into a field of another type,
+  typed-list append of an instance, dynamic subscript keys and values,
+  membership items, an int for a class parameter.
+- `selfhost/ir2c.si`, the one program outside the gates that unboxes
+  into instance slots, changes by design. New gate
+  `tests/test_wave7_inst_elem.py`: 361 programs, real ASan on 35 of them
+  on both planes.
+
 Runtime and CI, after the first Linux run of the wave-7 tests:
 - The overflow message of a float `**` is formatted with the host C
   library's `strerror(34)` now (`float_pow_checked` in

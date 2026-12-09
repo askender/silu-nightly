@@ -1268,6 +1268,7 @@ fn conv_aug_assign(b: &mut FnB, st: &Val,
             let ov = eval_expr(b, &base, slot_ref, slot_ref, &fs);
             let obj = to_pyobj(b, ov);
             let kv = eval_expr(b, &key_node, slot_ref, slot_ref, &fs);
+            refuse_instance_operand(&key_node, "dynamic subscript key");
             if seq_recv { check_seq_key_typed(&kv, "sequence"); }
             let key = to_pyobj(b, kv);
             let cur = b.nx();
@@ -2851,6 +2852,7 @@ fn conv_ann_assign(b: &mut FnB, st: &Val) {
             FN_S.with(|y| y.borrow_mut().push(name.clone()));
             let fs = F_SLOTS.with(|f| f.borrow().clone());
             SLICE_NO_COPY.with(|c| *c.borrow_mut() = true);
+            refuse_instance_operand(&init, "str slot init");
             let v = eval_mod(b, &init, &fs);
             SLICE_NO_COPY.with(|c| *c.borrow_mut() = false);
             let r = to_raw_alias(b, v, init.head() == "name" || borrows_dict_entry(&init));
@@ -3176,6 +3178,7 @@ fn conv_ann_assign(b: &mut FnB, st: &Val) {
                 // interns precede it in the tail (join_concat probe
                 // evidence)
                 SLICE_NO_COPY.with(|c| *c.borrow_mut() = true);
+                refuse_instance_operand(&init, "str slot init");
                 let fsx = F_SLOTS.with(|f| f.borrow().clone());
                 let v = eval_mod(b, &init, &fsx);
                 if !reusing { tail_push(format!("@\"{}\" = global i8* null", name)); }
@@ -3377,6 +3380,16 @@ fn conv_assign(b: &mut FnB, st: &Val) {
             .unwrap_or_else(|| bail("attribute assign field"));
         let fs = F_SLOTS.with(|f| f.borrow().clone());
         let v = eval_mod(b, &st.get(2), &fs);
+        if let Some(cls) = instance_class_of(&st.get(2)) {
+            // an instance goes into a field of its own class only: into an
+            // int field its pointer was stored (invalid IR), into a str
+            // field copied as a string
+            if fty != cls {
+                bail(&format!(
+                    "attribute assign: a '{}' instance into a field of type '{}'",
+                    cls, fty));
+            }
+        }
         if fty == "str" {
             // one copy, after the base load: the field owns its buffer
             // (RAWSTR->RAWSTR assignment eagerly copies - the Python
@@ -3705,6 +3718,8 @@ fn conv_assign(b: &mut FnB, st: &Val) {
                     }
                     return;
                 }
+                // `s = c` copied the instance block as a string
+                refuse_instance_operand(&rhs, "str slot assignment");
                 let r = to_raw_alias(b, v, rhs.head() == "name" || borrows_dict_entry(&rhs));
                 // _declare_var null-stores every new RAWSTR local: one
                 // silent slot between the rhs conversion and the old-value
@@ -4017,6 +4032,7 @@ fn conv_assign(b: &mut FnB, st: &Val) {
             let fs = F_SLOTS.with(|f| f.borrow().clone());
             let was_char1 = rhs.head() == "subscript" && rhs.get(2).head() != "slice";
             let v = eval_mod(b, &rhs, &fs);
+            refuse_instance_operand(&rhs, "str slot assignment");
             let r = to_raw_alias(b, v, rhs.head() == "name" || borrows_dict_entry(&rhs));
             if was_char1 { b.silent(); }
             TEMP_STRS.with(|t| t.borrow_mut().retain(|x| x != &r));
@@ -4308,6 +4324,9 @@ fn conv_subscript_assign(b: &mut FnB, st: &Val) {
         let key_node = st.get(2);
         let seq_recv = is_py_seq(&obj);
         if seq_recv { check_seq_key_ast(&key_node, "sequence"); }
+        // an instance key/value was boxed as a string of its block
+        refuse_instance_operand(&st.get(2), "dynamic subscript store key");
+        refuse_instance_operand(&st.get(3), "dynamic subscript store value");
         let fs = F_SLOTS.with(|f| f.borrow().clone());
         let vv = eval_mod(b, &st.get(3), &fs);
         let dl = b.nx();
@@ -4423,6 +4442,8 @@ fn emit_membership(b: &mut FnB, e: &Val, iv: Typed, dv: Typed) -> String {
     }
     // dynamic container: pyobj_contains over both boxes
     if matches!(dv, Typed::Pyo(_) | Typed::PStr(_)) {
+        // the item boxed as a string of its block (`c in [c]`: SIGSEGV)
+        refuse_instance_operand(&e.get(1), "membership item");
         let d = to_pyobj(b, dv);
         let item_box = to_pyobj(b, iv);
         let c = b.nx();
@@ -5398,6 +5419,13 @@ fn conv_block(b: &mut FnB, stmts: &[Val], loops: &mut Vec<String>) -> bool {
                         "  %\"{}\" = call i64 @\"rawlist_push\"(i8* %\"{}\", i64 %\"{}\")",
                         c, l, ib));
                 } else if let Typed::Inst(r) = &v {
+                    // a user-class instance belongs in a list of its own
+                    // class (or of Json blocks); pushed into a list[int] it
+                    // rode as its pointer's bits - the typed planes'
+                    // compile-time refusal
+                    if !is_class(&elem) && elem != "json" {
+                        refuse_instance_operand(&args[0], "append to a list[int]");
+                    }
                     // instance elements push as i64 (ptrtoint)
                     let pt = b.nx();
                     b.line(format!(
@@ -5423,7 +5451,7 @@ fn conv_block(b: &mut FnB, stmts: &[Val], loops: &mut Vec<String>) -> bool {
                         l, py_slot(&obj)));
                     let fs2 = F_SLOTS.with(|f| f.borrow().clone());
                     let v = eval_mod(b, &args[0], &fs2);
-                    let r = to_pyobj(b, v);
+                    let r = to_pyobj_expr(b, &args[0], v);
                     let c = b.nx();
                     b.line(format!(
                         "  %\"{}\" = call {{i32, i8*}}* @\"list_append\"({{i32, i8*}}* %\"{}\", {{i32, i8*}}* {})",
@@ -8114,6 +8142,7 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
         && e.get(1).get(1).str_of() == "int" {
         let ia = e.get(2).items();
         if ia.len() != 1 && ia.len() != 2 { bail("int arity"); }
+        refuse_instance_operand(&ia[0], "int()");
         let v = eval_expr(b, &ia[0], slot_i, slot_f, fslots);
         if ia.len() == 1 {
             match v {
@@ -8197,6 +8226,7 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
         // (strtod on the validated text, inside the runtime)
         let ia = e.get(2).items();
         if ia.len() != 1 { bail("float arity"); }
+        refuse_instance_operand(&ia[0], "float()");
         let v = eval_expr(b, &ia[0], slot_i, slot_f, fslots);
         let (r, owned) = match v {
             Typed::Str(r) | Typed::Inst(r) => (r, false),
@@ -8260,6 +8290,7 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
             return Typed::PStr(empty_pystr(b));
         }
         if ia.len() != 1 { bail("str arity"); }
+        refuse_instance_operand(&ia[0], "str()");
         let v = eval_expr(b, &ia[0], slot_i, slot_f, fslots);
         let obj = to_pyobj(b, v);
         let cv = b.nx();
@@ -8501,6 +8532,9 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
             let c = b.nx();
             b.line(format!("  %\"{}\" = call {{i32, i8*}}* @\"create_dict\"()", c));
             for pair in e.get(1).items() {
+                // an instance key/value was boxed as a string of its block
+                refuse_instance_operand(&pair.get(0), "dict literal key");
+                refuse_instance_operand(&pair.get(1), "dict literal value");
                 let kv = eval_expr(b, &pair.get(0), slot_i, slot_f, fslots);
                 let key = to_pyobj(b, kv);
                 let vv = eval_expr(b, &pair.get(1), slot_i, slot_f, fslots);
@@ -9080,6 +9114,7 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                     return Typed::Pyo(format!("%\"{}\"", c2));
                 }
                 let kv = eval_expr(b, &key_node, slot_i, slot_f, fslots);
+                refuse_instance_operand(&key_node, "dynamic subscript key");
                 if seq_recv { check_seq_key_typed(&kv, "sequence"); }
                 let ci = to_pyobj(b, kv);
                 let c2 = b.nx();
@@ -10221,13 +10256,11 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                                 r
                             }
                             Typed::PStr(_) | Typed::Pyo(_) => to_raw(b, v),
-                            Typed::I64(ir) => {
-                                let pt = b.nx();
-                                b.line(format!(
-                                    "  %\"{}\" = inttoptr i64 {} to i8*",
-                                    pt, ir));
-                                format!("%\"{}\"", pt)
-                            }
+                            // an int for a pointer parameter became the
+                            // pointer (f(5) for `a: C`: SIGSEGV on the first
+                            // field read) - the typed planes refuse it
+                            Typed::I64(_) => bail(&format!(
+                                "call arg type: an int for a '{}' parameter", t)),
                             _ => bail("call arg type"),
                         };
                         parts.push(format!("i8* {}", r));
@@ -10291,6 +10324,10 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
         "+" if is_str_expr(&e.get(1)) || is_str_expr(&e.get(2)) => {
             // str concat: eval both sides (pystr domain), to_rawstr each
             // in order, rawstr_concat (wordcount evidence)
+            // an instance operand rode as a rawstr pointer: rawstr_concat
+            // read the instance block as a string (SIGSEGV)
+            refuse_instance_operand(&e.get(1), "str concatenation");
+            refuse_instance_operand(&e.get(2), "str concatenation");
             let _ = slot_f;
             let pause_lhs = e.get(1).head() == "subscript"
                 && is_str_expr(&e.get(1))
@@ -10410,6 +10447,10 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
             let op = e.head();
             if matches!(lt, Typed::Pyo(_) | Typed::PStr(_))
                 || matches!(rt, Typed::Pyo(_) | Typed::PStr(_)) {
+                // an instance operand was boxed as a string (to_pyobj):
+                // `ys * c` crashed in pyobj_mul
+                refuse_instance_operand(&e.get(1), "dynamic operand");
+                refuse_instance_operand(&e.get(2), "dynamic operand");
                 let l = to_pyobj(b, lt);
                 let r = to_pyobj(b, rt);
                 let f = match op {
@@ -10984,6 +11025,40 @@ fn inst_cls_of_expr(e: &Val) -> Option<String> {
                 .and_then(|(_, _, r)| r.strip_prefix("inst:").map(str::to_string)))
         }
         _ => None,
+    }
+}
+
+/// The class of a user-class INSTANCE expression, for the places a value
+/// of another kind is required. An instance rides as a plain i8* - the
+/// type a rawstr rides as too - so every arm that takes a `Typed::Inst`
+/// as a string reads its block as one (`c + s`, `s = c`, `int(c)`,
+/// `str(c)`: SIGSEGV). The typed value alone cannot tell them apart; the
+/// node can. None for everything that is not an instance.
+fn instance_class_of(e: &Val) -> Option<String> {
+    if let Some(cls) = inst_cls_of_expr(e) {
+        return Some(cls);
+    }
+    if e.head() == "attribute" {
+        // a class-typed field read: a.inner
+        let bn = e.get(1).get(1).str_of();
+        let fld = e.get(2).str_of();
+        return fn_ty_of(&bn)
+            .or_else(|| if has_fn_slot(&bn) { None } else { global_ty_of(&bn) })
+            .and_then(|c| class_fields(&c))
+            .and_then(|fs| fs.into_iter().find(|(f, _)| f == &fld))
+            .map(|(_, t)| t)
+            .filter(|t| is_class(t));
+    }
+    None
+}
+
+/// An instance operand where the typed planes refuse one too (`'C' + 1`,
+/// `int(c)`): refused here instead of bytes that crash. The typed planes
+/// answer CPython's TypeError at compile time; this plane bails.
+fn refuse_instance_operand(e: &Val, what: &str) {
+    if let Some(cls) = instance_class_of(e) {
+        bail(&format!("{} with a '{}' instance in {}", what, cls,
+            CUR_FN.with(|f| f.borrow().clone())));
     }
 }
 
@@ -13521,6 +13596,7 @@ fn eval_mod(b: &mut FnB, e: &Val, fslots: &[String]) -> Typed {
             return Typed::PStr(empty_pystr(b));
         }
         if ia.len() != 1 { bail("str arity"); }
+        refuse_instance_operand(&ia[0], "str()");
         let fs = F_SLOTS.with(|f| f.borrow().clone());
         let v = eval_expr(b, &ia[0],
             &|n: &str| format!("@\"{}\"", n),

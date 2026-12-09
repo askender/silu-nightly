@@ -4,9 +4,10 @@
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
 > **换客户端第一站 = §四 顶部（2026-12-09，夜间第 6 轮已收口、第 7 轮进行中）**：
-> 已全部推 `nightly main`（28 笔连续代码提交 `4af99fe..HEAD`；`ir` 37/37×2、
-> `ll` 36/36×2、前缀快照 `const_prefix.ll` 516,155 B / `tagged_prefix.ll` 8,881 B、探针电池
-> 445×6=2,670 格零发现，35 `parity` / 7 `panicmsg` 基线；HEAD 的 GitHub CI fast 作业绿）：
+> 已全部推 `nightly main`（31 笔连续代码提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> `ll` 36/36×2、前缀快照 `const_prefix.ll` 516,322 B / `tagged_prefix.ll` 8,881 B、探针电池
+> 445×6=2,670 格零发现，35 `parity` / 7 `panicmsg` 基线。GitHub CI：`d39b995` 绿；其后的红见
+> 下面"CI 更正"，`9832a35` 起待复核）：
 > - 第 1–4 波（18 笔，`4af99fe..7aab417`）已全部推 `nightly main` 且 CI 绿。
 > - 第 5 波已落地（6 笔，`483100a..e788398`）：①`wave5-typed-slots`（`483100a`）；
 >   ②`wave5-comp-scope` + `wave5-rust-oracle` 双实现同提交（`b35534c`，基线 -3、`parity 37→35`）；
@@ -37,19 +38,25 @@
 >   （只读被调方分类器 + 原地写回 + 逃逸响亮拒绝 + Rust 镜像）；"`b = a` 赋值"待它落地后分派
 >   （`_add_kind_candidate` 只允许未注解名字推断成 `I64/F64/I1/RAWSTR/RAWLIST_S/JSON`，
 >   `list[int]`/dict 一律装箱）。
-> ②**装箱算术失真——已落地**（本提交 `wave7-boxed-arith`，§四首条）：装箱 pow 按 tag 分派、整数对走
+> ②**装箱算术失真——已落地**（`85551f1`，§四）：装箱 pow 按 tag 分派、整数对走
 >   `int_pow_checked`（与 typed 路径共用 `_emit_int_pow_loop`）；两个 bool 盒的 `& | ^` 答 bool；
->   动态一元负号溢出检查；前缀 516,155 B。
-> ③**`list[C]` 元素与类记录**（`wave6-inst-ops` 顺带发现，主树已复核，探针 `/tmp/wave7_inst/i*.si`）：
+>   动态一元负号溢出检查。
+> ③**`list[C]` 元素与类记录——已落地**（本提交 `wave7-inst-elem`，§四首条）：原先
 >   `xl[0] + 1`、`[t + 1 for t in xl]`、`t = xl[0]; t + 1` 打印地址；`xl[0] += 1` 写回坏指针；
 >   类记录陈旧 → 两个 typed 平面段错误（`t = xl[0]; t = 7; print(t.x)`、`xl = [8]`、`xl.append(5)`）；
->   `[t.x for t in xl]` 误报 `AttributeError: 'int' object`（应 `[1, 2]`）；`c == 1.5` 被误拒
->   （"cannot coerce instance:C to f64"）；`xl[0:1][0] < 1`、`xl.pop() < 1` 比地址。**子代理
->   `wave7-inst-elem` 在修**（连带 Rust 神谕对 `c * xs`/`c + s` 改为 bail）。
-> ④**实参种类**（主树已复核）：`[1] in d` 静默答 False（应 `TypeError: unhashable type`）；
+>   `[t.x for t in xl]` 误报 `AttributeError: 'int' object`；`c == 1.5` 被误拒；`xl[0:1][0] < 1`、
+>   `xl.pop() < 1` 比地址；解箱进类槽只查 tag 不查类（真 ASan 堆越界读）。现在实例字按 SSA 名
+>   登记种类、二元/移位/位/幂/增强/负号按节点拒绝、值进入 `list[C]` 与类槽处检查种类与类、
+>   类记录跟随每种绑定形式；Rust 神谕对实例操作数形状一律 bail。
+> ④**实参种类**：`[1] in d` 静默答 False（应 `TypeError: unhashable type`）；
 >   `xs.pop(None)` 静默弹末元素、`xs.insert(None, 9)` 崩、`d.pop(None)` 打印空；`dict(1)` 答 `{}`；
 >   `xs[None:2]` 报 TypeError（应开区间端点）；动态名字上的函数值相等判假（`f = mk; g = f; f == g`
->   答 False）。**子代理 `wave7-args` 在修。**
+>   答 False）。**子代理 `wave7-args` 已交付**（386 项新测试，工作树待落地）；None 步长按
+>   CPython 即步长 1（简报原先的前提有误）。
+> **CI 更正（2026-12-09）**：`483100a`/`b35534c`/`e788398`/`85551f1` 的 "cancelled" 不是被更新的
+>   推送取代，而是 fast 作业撞 45 分钟上限——第 3–7 波给 fast 层加了约 2,300 个双平面测试
+>   （2,369 → 6,119），`05fd45d` 把上限调到 75 分钟；`05fd45d` 随后在 Linux 上红在一条主机相关
+>   文案（见教训 ⑤），`9832a35` 从根上修。
 > **其余线索（未分派）**：`1 & 1.5` 由 clang 拒（应转换器编译期拒绝）；动态值负移位数无检查
 >   （`o: object = True; o << -1` 两平面分别答 -9223372036854775808 / 0）；`and`/`or` 的结果是函数/实例
 >   值时打印 `<unknown object>`；`list[T]` 与 `list[int]` 共用 `rawlist_i64` 解箱器无法区分；
@@ -75,7 +82,12 @@
 >    `target datalayout` 两行**——快照在 arm64 mac 上提取，CI 的 fast 作业跑在 Linux runner 上
 >    （`tests/test_wave6_pow_unary.py::_host_independent`，同 `diff_harness._canonical_ll`）；
 >    ④**运行时 mixin 里的发射器可能有第二个调用者**——opt-in 动态后端 `SiluToLLVMConverter`
->    没有 typed mixin，`_create_unary_minus` 里不能调 `_panic_if`/`_overflow_checked`。
+>    没有 typed mixin，`_create_unary_minus` 里不能调 `_panic_if`/`_overflow_checked`；
+>    ⑤**CPython 里由 errno 组成的文案是宿主 C 库的 `strerror`**（`OverflowError: (34, …)`：
+>    macOS "Result too large"、glibc "Numerical result out of range"）——运行时要调
+>    `strerror(34)` 组文案，不能把某台机器的写法写死，更不能在测试里要求与"本机 CPython"
+>    逐字相同却在别的主机跑（`9832a35`）；
+>    ⑥**CI 的 "cancelled" 先看时长**：恰好卡在 `timeout-minutes` 上的是超时，不是被新推送取代。
 >
 > **待观察（不改，属语言既定语义但文档未写明）**：注解 `float` 槽存入 int 会被转成 float
 > （`q: float = 1.5; q = 9` 四个编译平面均打印 `9.0`，解释器 `9`）——与
@@ -1805,6 +1817,36 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **`list[Class]` 的元素与类记录（2026-12-09，夜间第 7 轮 `wave7-inst-elem`；36 语料 `.ll`
+  三平面逐字节不变、前缀不变）**：`list[C]` 的元素以 i64 字（实例指针）传递，类只在按名字的
+  记录里、没有任何检查——`xl[0] + 1` 打印堆地址（`5047868593`）、`[t + 1 for t in xl]`、
+  `t = xl[0]; t + 1` 同错；`xl[0] += 1` 打印 `0`（写回坏指针）；`xl.append(5)` / `xl = [8]` /
+  `t = xl[0]; t = 7` 之后的首个字段读在两个编译平面上 SIGSEGV；`[t.x for t in xl]` 误报
+  `AttributeError: 'int' object`；`c == 1.5` 被误拒（"cannot coerce instance:C to f64"）；
+  `yl = xl[0:1]; yl[0] < 1`、`t = xl.pop(); t < 1` 比地址；`xl[0] = 9` 可存入。
+  根因三处：`_coerce` 的 instance→i64 臂把指针交给每个 int 消费者；记录只是声明不是事实；
+  `_unbox` 进类槽只查 tag 不查类（顺带发现：`c: C = pick(D(1)); c.y` 真 ASan 堆越界读）。
+  修复：`_word_class` / `_list_class` 按 SSA 名登记种类（纯记账，语料字节不变）；二元/移位/
+  位/幂/增强/负号运算符按节点拒绝实例（`_refuse_instance_binop`，CPython 文案、带类名）；
+  `_instance_elem_word` 是值进入 `list[C]` 的唯一入口（静态不对编译期 TypeError，动态值运行期
+  `TypeError: expected an instance of C`，别的类的实例同样拒绝）；动态列表进入 `list[C]`
+  形参/名字/返回值走 `_pylist_instance_words` 逐元素检查；`_box_instance_list` +
+  `_rawlist_writeback` 的类分支（进动态世界是实例列表）；`pyobj_unwrap_instance_of`（首次使用
+  才发射）让类槽的解箱按 class id 验证；类记录跟随每种绑定形式（重绑、for 目标、元组赋值、
+  match 捕获、推导式目标）；`instance == 另一种类` 是常量（`c == 1.5` 为 `False`）。
+  连带：`rawlist_new` 收的是**元素大小**不是长度（新守卫 `test_rawlist_new_is_given_an_element_size`，
+  第一版传了长度、ASan 当场抓获越界写）；int/str 名字上的属性读改成 CPython 文案
+  （`tests/test_ir_invariants.py` 两条钉随之改）；typed list 上不支持的方法对 `list[C]` 报
+  `list[C]`；Rust 神谕对每个实例操作数形状 bail（原先 `c + s` 等产出运行段错误的 .ll）。
+  新钉板 `tests/test_wave7_inst_elem.py`（361 程序 / 449 项，35 个程序双平面真 ASan）；第 6 轮
+  `wave6-inst-ops` 的 8 条 strict xfail 钉与"已知局限"段随之删除。主会话独立复核：i1–i15、
+  j1–j10（`/tmp/wave7_inst/`）——地址/段错误全部消失，合法的 `list[C]` 用法（循环、append、
+  pop、下标存取、`[x] * n`、`+=`、字段、参数与返回值、推导式）均正确。
+  **仍响亮但 CPython 能跑**：`list[C]` 切片、typed list 的 `insert`/`extend`、未注解形参收实例字、
+  `yl += xl`、`list[C]` 的循环变量再被 int 循环重绑后参与算术、`(c if cond else c2).x`、
+  `match c:` 的未注解主体。**自举注意**：`selfhost/ir2c.si` 是唯一有实例解箱的语料外程序，
+  `.ll` 按设计变化（ir2c 语义/ASan 测试通过）。**未修的既有洞**：typed list 过动态边界是
+  拷贝（第 7 轮①在修）；None 仍能以空实例进入类声明的槽（同 `x: str = None` 那条）。
 - [x] **装箱 `**` 经 double、动态层两个 bool 的 `& | ^` 答 int、动态一元负号在
   INT64_MIN 回绕（2026-12-09，夜间第 7 轮 `wave7-boxed-arith`；36 语料 `.ll` 用户
   函数逐字节不变）**：①`pyobj_pow` 读了两个 tag 却不看，把任意 payload 装成
