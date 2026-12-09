@@ -5,6 +5,50 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Fixed four wrong answers of the compiled planes around `**`, unary
+minus and the bool bitwise operators, in `silu/typed_codegen.py`,
+`silu/typed_expr.py` and `silu/pyobj_runtime.py` (36 corpus `.ll` files
+byte-identical in user code on both converters):
+- `pyobj_pow` read the tag words of its two boxes and then ignored them
+  while it loaded the payload of any box as two doubles: `print([1, 2] **
+  [1, 2])` printed `4.0`, `print("a" ** 2)` `1.0`, `print(2 ** "a")`
+  `2.0` where CPython raises `TypeError: unsupported operand type(s) for
+  ** or pow(): 'list' and 'list'`, and a None operand (a null box)
+  crashed reading the tag word. `pyobj_pow_check`, the first instruction
+  of `pyobj_pow`, validates both operands before any payload is loaded,
+  in the shape of the unboxers: a null box or a tag that is not
+  int/float/bool panics with CPython's message and the two type names
+  (`pyobj_type_name` / `pyobj_panic_fmt`; `'NoneType'` for a null box).
+  No other runtime function gained a null check.
+- `bool **` answered a float (`True ** 1` printed `1.0`, `2 ** True`
+  `2.0`, `False ** 0` `1.0`): a bool is an int in Python, so `**` takes
+  the integer path for bool operands. A constant negative exponent keeps
+  CPython's float answer (`True ** -1` is `1.0`); a negative run-time
+  exponent stays the integer path's loud `int pow with negative
+  exponent`, like `2 ** n`.
+- unary minus on a non-number printed None (`print(-[1, 2])`) and a None
+  operand crashed: the error block of `_create_unary_minus` branched to
+  the merge with a null result. It now panics `TypeError: bad operand
+  type for unary -: '<type>'`, and the null test comes before the tag
+  word is read.
+- `&`/`|`/`^` of two bools answered an int (`True & True` printed `1`):
+  the integer path promoted the pair to i64 first. Two bools now answer
+  a bool; with an int on either side the result is an int (`True & 3` is
+  `1`) and so is every shift.
+Runtime functions changed: `pyobj_pow` modified, `pyobj_pow_check`
+added; the prefix snapshot grew 511,513 -> 513,110 B (tagged unchanged,
+8,881 B). No Rust mirror: the oracle already bails on bool `**`,
+non-constant unary minus and `&`/`|`/`^`. Tests:
+`tests/test_wave6_pow_unary.py` (241 tests: both typed planes, real
+ASan on the passing and panicking paths, structural checks).
+Still open, found while probing: the dynamic `pyobj_bitand` / `bitor` /
+`bitxor` answer an int box for two bools (`a = True; a &= True` prints
+`1`, likewise an `object`-typed or container-element bool); unary minus
+on a record instance negates the pointer and prints an address-derived
+number; the boxed pow computes through a double (`x: object = 3; x ** 37`
+prints 450283905890997376 for ...363) and the dynamic unary minus wraps
+on INT64_MIN; `+x`, `~x` and `abs(x)` are compile-time refusals.
+
 Fixed value-kind preservation, container/parameter dynamic promotion,
 tuple-vs-list strictness, and dynamic sequence index checks in the C
 backend (`selfhost/ir2c.si`):

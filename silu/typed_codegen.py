@@ -987,11 +987,87 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self._create_copy_dispatch_runtime()
         self._create_raw_list_runtime()
 
-        # PyObject* pyobj_pow(PyObject* base, PyObject* exp) via libc pow
+        # void pyobj_pow_check(PyObject* base, PyObject* exp) - the first
+        # instruction of pyobj_pow: both operands of ** must be int,
+        # float or bool boxes. A null box (None) or any other tag takes
+        # the error block - CPython's TypeError with the two type names
+        # (NoneType for a null box) - BEFORE any payload is loaded, in
+        # the shape of _emit_unbox_int / _emit_unbox_float. pyobj_pow
+        # used to read the tags and then ignore them while it loaded the
+        # payload of ANY box as doubles: `[1, 2] ** [1, 2]` printed 4.0
+        # and a None operand died reading the tag word of a null box.
+        # The check is its own function, emitted BEFORE pyobj_pow: a
+        # string global is printed right after the function that creates
+        # it, and pyobj_pow is the last function of the Rust oracle's
+        # const prefix - a global created inside it would fall outside
+        # the snapshot.
         i32t = ir.IntType(32)
         i64t = ir.IntType(64)
         pyobj_ptr = ir.PointerType(self.pyobj.pyobj_type)
         zero32 = ir.const_(i32t, 0)
+        one32 = ir.const_(i32t, 1)
+        three32 = ir.const_(i32t, 3)
+        null_obj = ir.const_(pyobj_ptr, None)
+        self.pyobj_pow_check = ir.func_(
+            self.module,
+            ir.FunctionType(ir.VoidType(), [pyobj_ptr, pyobj_ptr], False),
+            'pyobj_pow_check',
+        )
+        entry = self.pyobj_pow_check.append_basic_block("entry")
+        base_blk = self.pyobj_pow_check.append_basic_block("pow_base_tag")
+        exp_blk = self.pyobj_pow_check.append_basic_block("pow_exp_null")
+        exp_tag_blk = self.pyobj_pow_check.append_basic_block("pow_exp_tag")
+        ok_block = self.pyobj_pow_check.append_basic_block("pow_ok")
+        bad_block = self.pyobj_pow_check.append_basic_block("pow_bad")
+        builder = ir.builder_(entry)
+        base_arg, exp_arg = self.pyobj_pow_check.args
+        builder.cbranch(
+            builder.icmp_signed("!=", base_arg, null_obj), base_blk, bad_block
+        )
+        builder.position_at_end(base_blk)
+        base_tag = builder.load(builder.gep(base_arg, [zero32, zero32]))
+        base_num = builder.or_(
+            builder.icmp_signed("==", base_tag, zero32),
+            builder.or_(
+                builder.icmp_signed("==", base_tag, one32),
+                builder.icmp_signed("==", base_tag, three32),
+            ),
+        )
+        builder.cbranch(base_num, exp_blk, bad_block)
+        builder.position_at_end(exp_blk)
+        builder.cbranch(
+            builder.icmp_signed("!=", exp_arg, null_obj), exp_tag_blk, bad_block
+        )
+        builder.position_at_end(exp_tag_blk)
+        exp_tag = builder.load(builder.gep(exp_arg, [zero32, zero32]))
+        exp_num = builder.or_(
+            builder.icmp_signed("==", exp_tag, zero32),
+            builder.or_(
+                builder.icmp_signed("==", exp_tag, one32),
+                builder.icmp_signed("==", exp_tag, three32),
+            ),
+        )
+        builder.cbranch(exp_num, ok_block, bad_block)
+        builder.position_at_end(ok_block)
+        builder.ret_void()
+
+        # the first %s is the base's type name (pyobj_panic_fmt's own),
+        # the second the exponent's
+        builder.position_at_end(bad_block)
+        exp_name = builder.call(self.pyobj_type_name, [exp_arg])
+        builder.call(self.pyobj_panic_fmt, [
+            base_arg,
+            self._create_global_string_with_builder(
+                "TypeError: unsupported operand type(s) for ** or pow(): "
+                "'%s' and '%s'",
+                builder,
+            ),
+            exp_name,
+        ])
+        builder.unreachable()
+
+        # PyObject* pyobj_pow(PyObject* base, PyObject* exp) via libc pow,
+        # its operands validated by pyobj_pow_check first
         self.pyobj_pow = ir.func_(
             self.module,
             ir.FunctionType(pyobj_ptr, [pyobj_ptr, pyobj_ptr], False), 'pyobj_pow',
@@ -1000,6 +1076,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         entry = self.pyobj_pow.append_basic_block("entry")
         builder = ir.builder_(entry)
         base_arg, exp_arg = self.pyobj_pow.args
+        builder.call(self.pyobj_pow_check, [base_arg, exp_arg])
         base_tag = builder.load(builder.gep(base_arg, [zero32, zero32]))
         exp_tag = builder.load(builder.gep(exp_arg, [zero32, zero32]))
         base_f64 = self._load_number_as_f64(builder, base_arg)

@@ -12683,49 +12683,86 @@ sjoin_item:
 
 @"str.join" = constant [5 x i8] c"join\00"
 @"str.TypeError_3a_20can_20only_20join_20an_20iterable_20of_20str_2c_20not_20_27_25s_27" = constant [54 x i8] c"TypeError: can only join an iterable of str, not '%s'\00"
+define void @"pyobj_pow_check"({i32, i8*}* %".1", {i32, i8*}* %".2")
+{
+entry:
+  %".4" = icmp ne {i32, i8*}* %".1", null
+  br i1 %".4", label %"pow_base_tag", label %"pow_bad"
+pow_base_tag:
+  %".6" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 0
+  %".7" = load i32, i32* %".6"
+  %".8" = icmp eq i32 %".7", 0
+  %".9" = icmp eq i32 %".7", 1
+  %".10" = icmp eq i32 %".7", 3
+  %".11" = or i1 %".9", %".10"
+  %".12" = or i1 %".8", %".11"
+  br i1 %".12", label %"pow_exp_null", label %"pow_bad"
+pow_exp_null:
+  %".14" = icmp ne {i32, i8*}* %".2", null
+  br i1 %".14", label %"pow_exp_tag", label %"pow_bad"
+pow_exp_tag:
+  %".16" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 0
+  %".17" = load i32, i32* %".16"
+  %".18" = icmp eq i32 %".17", 0
+  %".19" = icmp eq i32 %".17", 1
+  %".20" = icmp eq i32 %".17", 3
+  %".21" = or i1 %".19", %".20"
+  %".22" = or i1 %".18", %".21"
+  br i1 %".22", label %"pow_ok", label %"pow_bad"
+pow_ok:
+  ret void
+pow_bad:
+  %".25" = call i8* @"pyobj_type_name"({i32, i8*}* %".2")
+  %".26" = getelementptr [70 x i8], [70 x i8]* @"str.TypeError_3a_20unsupported_20operand_20type_28s_29_20for_20_2a_2a_20or_20pow_28_29_3a_20_27_25s_27_20and_20_27_25s_27", i32 0, i32 0
+  call void @"pyobj_panic_fmt"({i32, i8*}* %".1", i8* %".26", i8* %".25")
+  unreachable
+}
+
+@"str.TypeError_3a_20unsupported_20operand_20type_28s_29_20for_20_2a_2a_20or_20pow_28_29_3a_20_27_25s_27_20and_20_27_25s_27" = constant [70 x i8] c"TypeError: unsupported operand type(s) for ** or pow(): '%s' and '%s'\00"
 define {i32, i8*}* @"pyobj_pow"({i32, i8*}* %".1", {i32, i8*}* %".2")
 {
 entry:
-  %".4" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 0
-  %".5" = load i32, i32* %".4"
-  %".6" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 0
-  %".7" = load i32, i32* %".6"
-  %".8" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 1
-  %".9" = load i8*, i8** %".8"
-  %".10" = bitcast i8* %".9" to double*
-  %".11" = load double, double* %".10"
-  %".12" = bitcast i8* %".9" to i64*
-  %".13" = load i64, i64* %".12"
-  %".14" = sitofp i64 %".13" to double
-  %".15" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 0
-  %".16" = load i32, i32* %".15"
-  %".17" = icmp eq i32 %".16", 1
-  %".18" = select  i1 %".17", double %".11", double %".14"
-  %".19" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 1
-  %".20" = load i8*, i8** %".19"
-  %".21" = bitcast i8* %".20" to double*
-  %".22" = load double, double* %".21"
-  %".23" = bitcast i8* %".20" to i64*
-  %".24" = load i64, i64* %".23"
-  %".25" = sitofp i64 %".24" to double
-  %".26" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 0
-  %".27" = load i32, i32* %".26"
-  %".28" = icmp eq i32 %".27", 1
-  %".29" = select  i1 %".28", double %".22", double %".25"
-  %".30" = call double @"float_pow_checked"(double %".18", double %".29")
-  %".31" = icmp eq i32 %".5", 0
-  %".32" = icmp eq i32 %".5", 3
-  %".33" = or i1 %".31", %".32"
-  %".34" = icmp eq i32 %".7", 0
-  %".35" = icmp eq i32 %".7", 3
-  %".36" = or i1 %".34", %".35"
-  %".37" = and i1 %".33", %".36"
-  %".38" = fptosi double %".30" to i64
-  %".39" = sitofp i64 %".38" to double
-  %".40" = fcmp oeq double %".30", %".39"
-  %".41" = and i1 %".37", %".40"
-  %".42" = call {i32, i8*}* @"create_int"(i64 %".38")
-  %".43" = call {i32, i8*}* @"create_float"(double %".30")
-  %".44" = select  i1 %".41", {i32, i8*}* %".42", {i32, i8*}* %".43"
-  ret {i32, i8*}* %".44"
+  call void @"pyobj_pow_check"({i32, i8*}* %".1", {i32, i8*}* %".2")
+  %".5" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 0
+  %".6" = load i32, i32* %".5"
+  %".7" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 0
+  %".8" = load i32, i32* %".7"
+  %".9" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 1
+  %".10" = load i8*, i8** %".9"
+  %".11" = bitcast i8* %".10" to double*
+  %".12" = load double, double* %".11"
+  %".13" = bitcast i8* %".10" to i64*
+  %".14" = load i64, i64* %".13"
+  %".15" = sitofp i64 %".14" to double
+  %".16" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 0
+  %".17" = load i32, i32* %".16"
+  %".18" = icmp eq i32 %".17", 1
+  %".19" = select  i1 %".18", double %".12", double %".15"
+  %".20" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 1
+  %".21" = load i8*, i8** %".20"
+  %".22" = bitcast i8* %".21" to double*
+  %".23" = load double, double* %".22"
+  %".24" = bitcast i8* %".21" to i64*
+  %".25" = load i64, i64* %".24"
+  %".26" = sitofp i64 %".25" to double
+  %".27" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 0
+  %".28" = load i32, i32* %".27"
+  %".29" = icmp eq i32 %".28", 1
+  %".30" = select  i1 %".29", double %".23", double %".26"
+  %".31" = call double @"float_pow_checked"(double %".19", double %".30")
+  %".32" = icmp eq i32 %".6", 0
+  %".33" = icmp eq i32 %".6", 3
+  %".34" = or i1 %".32", %".33"
+  %".35" = icmp eq i32 %".8", 0
+  %".36" = icmp eq i32 %".8", 3
+  %".37" = or i1 %".35", %".36"
+  %".38" = and i1 %".34", %".37"
+  %".39" = fptosi double %".31" to i64
+  %".40" = sitofp i64 %".39" to double
+  %".41" = fcmp oeq double %".31", %".40"
+  %".42" = and i1 %".38", %".41"
+  %".43" = call {i32, i8*}* @"create_int"(i64 %".39")
+  %".44" = call {i32, i8*}* @"create_float"(double %".31")
+  %".45" = select  i1 %".42", {i32, i8*}* %".43", {i32, i8*}* %".44"
+  ret {i32, i8*}* %".45"
 }

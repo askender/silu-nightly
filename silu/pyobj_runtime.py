@@ -6698,8 +6698,28 @@ class PyobjRuntimeMixin:
         return self.current_builder.call(self.pyobj_cmp["<"], [left, right])
 
     def _create_unary_minus(self, operand: ir.Value) -> ir.Value:
-        """Unary minus over int/bool/float PyObjects."""
+        """Unary minus over int/bool/float PyObjects. Any other box, a
+        null one (None) included, is CPython's
+        `TypeError: bad operand type for unary -: '<type>'` (the
+        unboxers' shape: the null test comes before the tag word is
+        read). The error block used to branch to the merge with a null
+        result, so `-[1, 2]` printed None."""
         builder = self.current_builder
+        null_obj = ir.const_(ir.PointerType(self.pyobj.pyobj_type), None)
+
+        ok_block = self.current_function.append_basic_block("unary_minus_ok")
+        float_block = self.current_function.append_basic_block("unary_minus_float")
+        int_check_block = self.current_function.append_basic_block(
+            "unary_minus_int_chk"
+        )
+        int_block = self.current_function.append_basic_block("unary_minus_int")
+        error_block = self.current_function.append_basic_block("unary_minus_error")
+        merge_block = self.current_function.append_basic_block("unary_minus_merge")
+        builder.cbranch(
+            builder.icmp_signed("!=", operand, null_obj), ok_block, error_block
+        )
+
+        builder.position_at_end(ok_block)
         tag = builder.load(
             builder.gep(
                 operand,
@@ -6710,13 +6730,6 @@ class PyobjRuntimeMixin:
         is_float = builder.icmp_signed("==", tag, ir.const_(ir.IntType(32), 1))
         is_numeric = _is_numeric_tag(builder, tag)
 
-        float_block = self.current_function.append_basic_block("unary_minus_float")
-        int_check_block = self.current_function.append_basic_block(
-            "unary_minus_int_chk"
-        )
-        int_block = self.current_function.append_basic_block("unary_minus_int")
-        error_block = self.current_function.append_basic_block("unary_minus_error")
-        merge_block = self.current_function.append_basic_block("unary_minus_merge")
         builder.cbranch(is_float, float_block, int_check_block)
 
         # Float negation - fmul by -1.0 keeps -0.0's sign bit
@@ -6741,17 +6754,23 @@ class PyobjRuntimeMixin:
         )
         builder.branch(merge_block)
 
-        # Error case
+        # Error case: CPython's TypeError, named after the box's type
+        # (pyobj_type_name answers NoneType for a null box)
         builder.position_at_end(error_block)
-        null_result = ir.const_(ir.PointerType(self.pyobj.pyobj_type), None)
-        builder.branch(merge_block)
+        builder.call(self.pyobj_panic_fmt, [
+            operand,
+            self._create_global_string_with_builder(
+                "TypeError: bad operand type for unary -: '%s'", builder
+            ),
+            self._create_global_string_with_builder("", builder),
+        ])
+        builder.unreachable()
 
         # Merge block with PHI node
         builder.position_at_end(merge_block)
         phi = builder.phi(ir.PointerType(self.pyobj.pyobj_type))
         phi.add_incoming(float_result, float_block)
         phi.add_incoming(int_result, int_block)
-        phi.add_incoming(null_result, error_block)
 
         return phi
 

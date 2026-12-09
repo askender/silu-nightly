@@ -3,9 +3,9 @@
 > 交接快照：当前状态、未决事项、调查现场、关键教训。
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
-> **换客户端第一站 = §四 顶部（2026-12-09，夜间第 5 轮已收口）**：
-> 已全部推 `nightly main`（25 笔连续代码提交 `4af99fe..HEAD`；`ir` 37/37×2、
-> `ll` 36/36×2、前缀快照 `const_prefix.ll` 511,513 B / `tagged_prefix.ll` 8,881 B、探针电池
+> **换客户端第一站 = §四 顶部（2026-12-09，夜间第 6 轮进行中）**：
+> 已全部推 `nightly main`（26 笔连续代码提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> `ll` 36/36×2、前缀快照 `const_prefix.ll` 513,110 B / `tagged_prefix.ll` 8,881 B、探针电池
 > 445×6=2,670 格零发现，35 `parity` / 7 `panicmsg` 基线）：
 > - 第 1–4 波（18 笔，`4af99fe..7aab417`）已全部推 `nightly main` 且 CI 绿。
 > - 第 5 波已落地（6 笔，`483100a..HEAD`）：①`wave5-typed-slots`（`483100a`）；
@@ -17,13 +17,18 @@
 >   ⑤`wave5-ir2c-kinds`（本提交：`selfhost/ir2c.si` 值种类保真/容器与形参动态提升/tuple 边界/
 >   `seq_idx_te` 下标校验，基线再 -4 条 `ir2c`，110 项新测试含真 ASan）。**第 5 波 6 棵全部落地，零遗留工作树。**
 >
-> **第 6 波待开（2,360 程序"错误种类操作数矩阵"扫出的 5 个根因，脚本 `/tmp/main_sweep/kind_matrix.py`）**：
-> ①记录实例被当成 `i64` 堆地址参与算术/比较/一元 `-`（`_typed_binop`/`_typed_compare` 的 `I64`
->   提升臂未排除 `INSTANCE`：`c + 1` 打印 `4829764785`、`-c`、`c < 1`）；②`pyobj_pow`（`silu/typed_codegen.py`
->   `_create_pyobj_pow`）读了标签却不校验即 `_load_number_as_f64`（`[1, 2] ** [1, 2]` 得 `4.0`、
->   `{"a": 1} ** "ab"` 得 `1.0`），且 `bool ** int` 返回 `1.0`；③`_create_unary_minus`（`silu/pyobj_runtime.py`）
->   的 `error_block` 静默返回 `null`（`-[1, 2]`/`-mk` 打印 `None`）；④`bool` 位运算 `&`/`|`/`^`
->   返回 `I64`（`True & True` 打印 `1`）；⑤函数值相等判假（`mk == mk` 答 `False`）。
+> **第 6 波进行中（2,360 程序"错误种类操作数矩阵"扫出的 5 个根因，脚本 `/tmp/main_sweep/kind_matrix.py`）**：
+> ②③④ 已落地（`wave6-pow-unary`，§四首条：`pyobj_pow` 标签校验 `pyobj_pow_check`、`bool **` 走整数路径、
+> `_create_unary_minus` 错误块 panic、两个 bool 的 `& | ^` 答 bool；前缀 513,110 B；241 项新测试）；
+> **① 仍在工作树 `silu-wt/wave6-inst-ops`（子代理在跑）**：记录实例被当成 `i64` 堆地址参与算术/比较/一元 `-`
+>   （`_typed_binop`/`_typed_compare` 的 `I64` 提升臂未排除 `INSTANCE`：`c + 1` 打印 `4829764785`、`-c`、`c < 1`）
+>   ——目标：编译期按 CPython 文案 TypeError、报类名不报地址；
+> ⑤函数值相等判假（`mk == mk` 答 `False`）——主树实测 pybuild 对裸函数值已响亮拒绝，低优。
+> **第 6 波子代理新报的线索（主树已复核，未分派）**：装箱 pow 经 double 计算（`x: object = 3; x ** 37`
+>   答 `…7376`，应 `…7363`；`x ** 63` 饱和）；动态层 `pyobj_bitand/bitor/bitxor` 对两个 bool 答 int 盒
+>   （`a = True; a &= True` 答 `1`）；动态一元负号在 `INT64_MIN` 回绕；位运算/移位遇 float 操作数发出
+>   非法 IR（`1 & 1.5`：pybuild/siluc1 都由 clang 拒，应编译期拒绝）。
+> **已知的下一批线索（子代理实测，未分派）**：`list(None)`/`tuple(None)`/`dict(None)`/`sum(None)`、
 > **已知的下一批线索（子代理实测，未分派）**：`list(None)`/`tuple(None)`/`dict(None)`/`sum(None)`、
 >   `[x for x in None]`、`a, b = None`、`xs.insert(None, 9)` 仍崩；`xs.pop(None)` 静默弹末元素；
 >   `xs[None:2]` 报 TypeError（CPython 当开区间端点）；`dict(1)` 答 `{}`；`def g(xs): xs[0] = 7`
@@ -1769,6 +1774,41 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **`**` 的非数值操作数、bool 的 `**` 与 `& | ^`、非数的一元负号（2026-12-09，
+  夜间第 6 轮 `wave6-pow-unary`；36 语料 `.ll` 用户函数逐字节不变）**：
+  ①`pyobj_pow` 读了两个盒子的 tag 却不看，把任意盒子的 payload 当两个 double 装入：
+  `print([1, 2] ** [1, 2])` 答 `4.0`、`print("a" ** 2)` 答 `1.0`（CPython 抛
+  `TypeError: unsupported operand type(s) for ** or pow(): 'list' and 'list'`），None
+  操作数（空盒）读 tag 字段段错误——新增 `pyobj_pow_check`（`pyobj_pow` 的第一条
+  指令，按 unboxer 形状：先判空再读 tag，非 int/float/bool 或空盒进同一个错误块），
+  复用 `pyobj_type_name` + `pyobj_panic_fmt` 报 CPython 文案与两个类型名（空盒为
+  `NoneType`）；**没有给任何其他运行时函数加入口判空**。检查是独立函数并先于
+  `pyobj_pow` 发射：字符串全局量紧跟创建它的函数打印，而 `pyobj_pow` 是 Rust 神谕
+  const 前缀的最后一个函数，在它里面新建的全局量会落到快照之外（神谕输出的
+  `pyobj_pow` 引用未定义全局量，plain 语料全部失配）；②`bool **` 答 float
+  （`True ** 1` 答 `1.0`）：bool 即 int，走整数路径；常量负指数保留 CPython 的浮点
+  答案（`True ** -1` 为 `1.0`），运行期负指数与 `2 ** n` 一样响亮报
+  `int pow with negative exponent`；③一元负号作用于非数静默答 None（`print(-[1, 2])`），
+  None 操作数段错误——`_create_unary_minus`（内联发射，用户码）的错误块改为 panic
+  `TypeError: bad operand type for unary -: '<type>'`（判空在读 tag 之前），不再有
+  null 入边的 phi；④两个 bool 的 `& | ^` 答 int（`True & True` 答 `1`）——整数路径
+  先提升到 i64 所致；现在答 bool，一侧为 int 时仍是 int（`True & 3` 为 `1`），移位不变。
+  运行时函数：`pyobj_pow` 改、`pyobj_pow_check` 增；前缀 `const_prefix.ll`
+  511,513 → 513,110 B（tagged 不变 8,881 B）。**无需 Rust 镜像**：神谕对 bool `**`、
+  非常量一元负号、`& | ^` 本就 bail。探针 168 程序×双平面：`NO-RAISE 27→1`、
+  `CRASH 11→0`、`WRONG 48→12`、`MATCH 49→121`，0 回退；两转换器用户码逐字节一致
+  145/145。新增 `tests/test_wave6_pow_unary.py`（241 项，含双平面真 ASan 与结构断言；
+  结构断言在旧编译器上为红）。**与用户裁决项的关系**：`x = None; x ** 2` 与 `-x`
+  这两个"运行期 None 操作数"形状随标签校验一并从段错误变为 TypeError（校验必须先
+  判空才能读 tag，把空盒故意放进"合法"分支等于写代码保住一次段错误）；其余运行时
+  函数的入口判空仍不动，仍由用户裁决。
+  **仍开着**：记录类实例的 `-p` 把指针取负后打印地址派生数（typed 臂把 instance 按
+  i64 字强制，第 6 波①在修）；动态层 `pyobj_bitand/bitor/bitxor` 对两个 bool 仍答 int 盒
+  （`a = True; a &= True` 答 `1`，`object` 值/容器元素/未注解形参同理）；装箱 pow 经
+  double 计算（`x: object = 3; x ** 37` 答 …7376，应 …363；`x ** 63` 饱和），动态一元
+  负号在 INT64_MIN 回绕（typed 臂是响亮的 OverflowError）；`+x`/`~x`/`abs(x)` 与
+  静态 str/函数值的 `-` 是编译期拒绝（非 CPython 文案）；位运算/移位遇 float 操作数
+  发出非法 IR（`1 & 1.5` 两个转换器都由 clang 拒绝，应改成转换器编译期拒绝）。
 - [x] **`None` 字面量作动态操作数 + 非整数下标键（2026-12-09，夜间第 5 轮
   `wave5-none-literal`；优先级 A 根治，36 语料 `.ll` 用户函数逐字节不变）**：
   ①`None + 1`/`1 + None`/其余二元与 `**`/`-None`/`1 in None`/`for x in None`/`None[0]`

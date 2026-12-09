@@ -210,6 +210,15 @@ class TypedExprMixin:
                     ),
                 )
 
+        # & | ^ of two bools is a bool in CPython (True & True prints
+        # True); with an int on either side the result is an int, like
+        # every shift. Promoting the pair first made every one an i64.
+        if op in ("|", "&", "^") and left[0] == I1 and right[0] == I1:
+            if op == "|":
+                return (I1, self.current_builder.or_(left[1], right[1], ""))
+            if op == "&":
+                return (I1, self.current_builder.and_(left[1], right[1], ""))
+            return (I1, self.current_builder.xor(left[1], right[1], ""))
         # integer path (bools promote to i64)
         __ptup = self._promote_pair(left, right, I64)
         l_kind, l_val = __ptup[0]
@@ -284,6 +293,20 @@ class TypedExprMixin:
             boxed_l = self._box(left)
             boxed_r = self._box(right)
             return (OBJ, self.current_builder.call(self.pyobj_pow, [boxed_l, boxed_r]))
+        # A bool IS an int in Python: True ** 2 is the int 1 and 2 **
+        # True the int 2 - bools fell through to the float pow below and
+        # printed 1.0. A constant negative exponent is left alone: an
+        # int base keeps the int path's loud refusal (the documented
+        # `2 ** -1` rule), a bool base stays on the float pow, where
+        # CPython's answer is a float (True ** -1 is 1.0).
+        exp_const = _extract_i64_const(right[1])
+        if (
+            (left[0] == I64 or left[0] == I1)
+            and (right[0] == I64 or right[0] == I1)
+            and not (exp_const is not None and exp_const < 0)
+        ):
+            left = self._coerce(left, I64)
+            right = self._coerce(right, I64)
         if left[0] == I64 and right[0] == I64:
             # exponentiation by squaring on i64 with overflow check
             i64 = ir.IntType(64)

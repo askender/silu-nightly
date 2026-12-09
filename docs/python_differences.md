@@ -25,7 +25,7 @@ verify` 会把这类分歧当成对拍差异报出来。
 |---|---|---|---|
 | 整数 | 任意精度 bigint | 有符号 i64 | 与 CPython 一致（bigint） |
 | 超范围运算 | 正确结果 | panic（默认）/回绕（`SILU_CHECKS=0`） | 正确的 bigint 结果 |
-| `2 ** -1` | `0.5` | panic `int pow with negative exponent` | `0.5` |
+| `2 ** -1` | `0.5` | panic `int pow with negative exponent`（`bool` 即 int：`True ** n` 的 `n` 是运行期负数时同样 panic；常量 `True ** -1` 得 `1.0`） | `0.5` |
 | `INT64_MIN // -1` / `INT64_MIN % -1` | `9223372036854775808` / `0` | `//` panic `OverflowError: integer overflow in floordiv`；`%` 得 `0`（2026-12-06 起） | 与 CPython 一致 |
 | 超出 i64 的整数字面量 | 正确的 bigint | 前端报错 `integer literal out of i64 range`（三个前端同一文案，2026-12-07 起） | 与 CPython 一致 |
 | `round` / `divmod` | 有 | 无（响亮拒绝） | 无（运行期 `NameError`） |
@@ -176,7 +176,14 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
   `AttributeError: 'NoneType' object has no attribute 'attr'`（2026-12-06
   起）。None 上的方法调用、`len(None)`、`None + 1`、`None < 1`、`1 in None`、
   `for x in None`、`None[0]` 都是编译期错误，文案同 CPython（2026-12-09 起）；
-  运行期才出现的 None 作操作数仍会崩溃——待空指针入口检查。
+  `**` 的两个操作数与一元 `-` 的操作数在运行期是 None 时报 CPython 文案的
+  `TypeError`（2026-12-09 起）；其余运行期才出现的 None 作操作数仍会崩溃——
+  待空指针入口检查。
+- **`**` 的操作数必须是 int/float/bool**：`[1, 2] ** [1, 2]`、`"a" ** 2` 在
+  运行期都是
+  `TypeError: unsupported operand type(s) for ** or pow(): 'list' and 'list'`；
+  一元 `-` 作用于非数同样是 CPython 文案的
+  `TypeError: bad operand type for unary -: 'list'`（2026-12-09 起）。
 - **带返回注解的函数每条路径都必须 return**（注解不是 `object` 时）：
   可能落空的函数编译期拒绝（`function 'f' can fall off the end without
   returning ...`，2026-12-06 起）；`while True:` 无 break、通配符之后的
