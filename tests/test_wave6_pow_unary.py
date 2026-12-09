@@ -536,6 +536,21 @@ def test_pyobj_pow_checks_its_operands_first(modules, plane):
                     "'%s' and '%s'"), text
 
 
+def _host_independent(text):
+    """The target triple and datalayout lines come from the HOST (the
+    snapshot was extracted on an arm64 mac; a linux CI host emits linux
+    lines there - the same normalisation as the ll gate's
+    `diff_harness._canonical_ll`): environment, not converter semantics."""
+    out = []
+    for line in text.split("\n"):
+        if (line.startswith("target triple = ")
+                or line.startswith("target datalayout = ")):
+            out.append(line.split(" = ", 1)[0] + " = <host>")
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
 @pytest.mark.parametrize("plane", ap.PLANE_NAMES)
 def test_the_pow_and_subscript_checks_live_in_the_prefix(modules, snapshot, plane):
     """The Rust oracle emits `snapshot + user functions` for a plain
@@ -556,13 +571,27 @@ def test_the_pow_and_subscript_checks_live_in_the_prefix(modules, snapshot, plan
         "a global after the last function would not reach a plain "
         "program of the Rust oracle")
 
-    plain = modules["plain"][plane]
+    const = _host_independent(const)
+    plain = _host_independent(modules["plain"][plane])
     assert plain.startswith(const + "\n")
     # what follows the snapshot is user code, never a runtime global
     assert plain[len(const) + 1:].startswith("define "), (
         plain[len(const) - 80:len(const) + 120])
-    tagged_mod = modules["tagged"][plane]
-    assert tagged_mod.startswith(const + "\n" + tagged + "\n")
+    tagged_mod = _host_independent(modules["tagged"][plane])
+    assert tagged_mod.startswith(const + "\n" + _host_independent(tagged) + "\n")
+
+
+def test_the_prefix_check_is_host_independent():
+    """The same assertion with a linux header in place of the mac one:
+    the first CI run of this file was red on the linux runner only."""
+    mac = ('; ModuleID = "silu_module"\ntarget triple = "arm64-apple-darwin24.6.0"\n'
+           'target datalayout = "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64"\n'
+           'define void @"f"() {\nret void\n}\n')
+    linux = mac.replace('target triple = "arm64-apple-darwin24.6.0"',
+                        'target triple = "x86_64-unknown-linux-gnu"').replace(
+        'target datalayout = "e-m:o-p270', 'target datalayout = "e-m:e-p270')
+    assert not linux.startswith(mac)
+    assert _host_independent(linux).startswith(_host_independent(mac))
 
 
 @pytest.mark.parametrize("plane", ap.PLANE_NAMES)
