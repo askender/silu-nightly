@@ -396,7 +396,9 @@ class TypedExprMixin:
     def _int_pow_loop(self, base: Any, exponent: Any) -> Tuple:
         """int ** int with a runtime exponent: exponentiation by
         squaring on i64 in a generated loop, overflow-checked and exact
-        over the whole range. This replaces a detour through libc pow:
+        over the whole range - the loop is _emit_int_pow_loop, the one
+        the boxed `**` runs as the runtime function int_pow_checked.
+        This replaces a detour through libc pow:
         the double rounded every |result| above 2**53 (3 ** 40 came
         back as ...59056928000) and its exactness guard was inverted,
         so exact results raised "int pow result not exact" while
@@ -405,25 +407,47 @@ class TypedExprMixin:
         cannot change at run time, so it is a loud error."""
         i64 = ir.IntType(64)
         zero = ir.const_(i64, 0)
-        one = ir.const_(i64, 1)
-        fn = self.current_function
-        builder = self.current_builder
         self._panic_if(
-            builder.icmp_signed("<", exponent, zero),
+            self.current_builder.icmp_signed("<", exponent, zero),
             "TypeError: int pow with negative exponent",
         )
         base_ptr = self._entry_alloca(i64, "pow_base")
         exp_ptr = self._entry_alloca(i64, "pow_exp")
         res_ptr = self._entry_alloca(i64, "pow_res")
+        result = self._emit_int_pow_loop(
+            self.current_function, self.current_builder, base, exponent,
+            base_ptr, exp_ptr, res_ptr,
+        )
+        return (I64, result)
+
+    def _emit_int_pow_loop(self, func: Any, builder: Any, base: Any,
+                           exponent: Any, base_ptr: Any, exp_ptr: Any,
+                           res_ptr: Any) -> Any:
+        """base ** exponent for an exponent >= 0, emitted into `func`
+        with `builder`: exponentiation by squaring on i64, exact, every
+        product through llvm.smul.with.overflow - a result outside i64
+        is a loud `OverflowError: integer overflow in mul`, never a
+        rounded number. base_ptr / exp_ptr / res_ptr are the three i64
+        slots of the loop (an alloca in a loop would grow the stack per
+        iteration, so the caller allocates them in the entry block).
+        The last squaring is skipped: after the final shift the squared
+        base would never be used, and (-2) ** 63 must still give
+        exactly INT64_MIN. Returns the result; the builder continues in
+        pow_end. Two callers, one loop: the typed path inlines it in
+        the user function (_int_pow_loop), the boxed `**` calls it as
+        the runtime function int_pow_checked (typed_codegen)."""
+        i64 = ir.IntType(64)
+        zero = ir.const_(i64, 0)
+        one = ir.const_(i64, 1)
         builder.store(base, base_ptr)
         builder.store(exponent, exp_ptr)
         builder.store(one, res_ptr)
-        loop_block = fn.append_basic_block("pow_loop")
-        body_block = fn.append_basic_block("pow_body")
-        odd_block = fn.append_basic_block("pow_odd")
-        shift_block = fn.append_basic_block("pow_shift")
-        square_block = fn.append_basic_block("pow_square")
-        end_block = fn.append_basic_block("pow_end")
+        loop_block = func.append_basic_block("pow_loop")
+        body_block = func.append_basic_block("pow_body")
+        odd_block = func.append_basic_block("pow_odd")
+        shift_block = func.append_basic_block("pow_shift")
+        square_block = func.append_basic_block("pow_square")
+        end_block = func.append_basic_block("pow_end")
         builder.branch(loop_block)
 
         builder.position_at_end(loop_block)
@@ -439,7 +463,8 @@ class TypedExprMixin:
         builder.position_at_end(odd_block)
         pair = builder.call(
             self.smul_overflow, [builder.load(res_ptr), builder.load(base_ptr)])
-        builder.store(self._overflow_checked(pair, "mul"), res_ptr)
+        builder.store(
+            self._overflow_checked_in(func, builder, pair, "mul"), res_ptr)
         builder.branch(shift_block)
 
         builder.position_at_end(shift_block)
@@ -453,11 +478,12 @@ class TypedExprMixin:
         pair = builder.call(
             self.smul_overflow,
             [builder.load(base_ptr), builder.load(base_ptr)])
-        builder.store(self._overflow_checked(pair, "mul"), base_ptr)
+        builder.store(
+            self._overflow_checked_in(func, builder, pair, "mul"), base_ptr)
         builder.branch(loop_block)
 
         builder.position_at_end(end_block)
-        return (I64, builder.load(res_ptr))
+        return builder.load(res_ptr)
 
     def _typed_shift(self, op: str, l_val: Any, r_val: Any) -> Tuple:
         """x << n / x >> n with CPython's shift-count rules, on i64.
@@ -558,9 +584,18 @@ class TypedExprMixin:
         return as_int
 
     def _overflow_checked(self, pair: Any, op: str) -> Any:
-        result = self.current_builder.extract_value(pair, 0)
-        overflowed = self.current_builder.extract_value(pair, 1)
-        self._panic_if(overflowed, f"OverflowError: integer overflow in {op}")
+        """The value of an llvm.*.with.overflow result, a loud
+        OverflowError when it overflowed - in the function being
+        converted (_overflow_checked_in is the same for any function)."""
+        return self._overflow_checked_in(
+            self.current_function, self.current_builder, pair, op)
+
+    def _overflow_checked_in(self, func: Any, builder: Any, pair: Any,
+                             op: str) -> Any:
+        result = builder.extract_value(pair, 0)
+        overflowed = builder.extract_value(pair, 1)
+        self._panic_if_in(
+            func, builder, overflowed, f"OverflowError: integer overflow in {op}")
         return result
 
     def _floor_div_inline(self, left: Any, right: Any) -> Any:

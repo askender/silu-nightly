@@ -4,9 +4,9 @@
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
 > **换客户端第一站 = §四 顶部（2026-12-09，夜间第 6 轮已收口、第 7 轮进行中）**：
-> 已全部推 `nightly main`（27 笔连续代码提交 `4af99fe..HEAD`；`ir` 37/37×2、
-> `ll` 36/36×2、前缀快照 `const_prefix.ll` 513,110 B / `tagged_prefix.ll` 8,881 B、探针电池
-> 445×6=2,670 格零发现，35 `parity` / 7 `panicmsg` 基线）：
+> 已全部推 `nightly main`（28 笔连续代码提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> `ll` 36/36×2、前缀快照 `const_prefix.ll` 516,155 B / `tagged_prefix.ll` 8,881 B、探针电池
+> 445×6=2,670 格零发现，35 `parity` / 7 `panicmsg` 基线；HEAD 的 GitHub CI fast 作业绿）：
 > - 第 1–4 波（18 笔，`4af99fe..7aab417`）已全部推 `nightly main` 且 CI 绿。
 > - 第 5 波已落地（6 笔，`483100a..e788398`）：①`wave5-typed-slots`（`483100a`）；
 >   ②`wave5-comp-scope` + `wave5-rust-oracle` 双实现同提交（`b35534c`，基线 -3、`parity 37→35`）；
@@ -17,13 +17,15 @@
 >   ⑤`wave5-ir2c-kinds`（`e788398`：`selfhost/ir2c.si` 值种类保真/容器与形参动态提升/tuple 边界/
 >   `seq_idx_te` 下标校验，基线再 -4 条 `ir2c`，110 项新测试含真 ASan）。
 > - 第 6 波已落地（2,360 程序"错误种类操作数矩阵"扫出的 5 个根因）：①`wave6-inst-ops`
->   （本提交：实例作算术/排序操作数与一元负号编译期拒绝、绝不打印堆地址，568 项新测试）；
+>   （`8d037c5`：实例作算术/排序操作数与一元负号编译期拒绝、绝不打印堆地址，568 项新测试）；
 >   ②③④ `wave6-pow-unary`（`1ae186f`：`pyobj_pow_check`、`bool **` 走整数路径、
->   `_create_unary_minus` 错误块 panic、两个 bool 的 `& | ^` 答 bool，前缀 513,110 B，241 项新测试）；
->   ⑤函数值相等（`mk == mk`）——pybuild 对裸函数值已响亮拒绝，低优。
+>   `_create_unary_minus` 错误块 panic、两个 bool 的 `& | ^` 答 bool，241 项新测试）；
+>   `d39b995` 测试修正：前缀快照比较先归一化主机相关两行（CI 的 fast 作业跑在 Linux runner 上，
+>   `1ae186f`/`8d037c5` 的红只来自这一条）；⑤函数值相等（`mk == mk`）——动态名字上的函数值相等
+>   判假，归第 7 轮 `wave7-args`。
 >
-> **第 7 轮进行中（三个根因族，主会话先用真 CPython 六平面复核，探针在 `/tmp/wave7_repro/`、
-> `/tmp/wave7_inst/`，六平面跑法 `/tmp/wave7_repro/planes.py <仓库根> <scratch> [--only=...] 探针名...`）**：
+> **第 7 轮进行中（主会话先用真 CPython 六平面复核，探针在 `/tmp/wave7_repro/`、`/tmp/wave7_inst/`，
+> 六平面跑法 `/tmp/wave7_repro/planes.py <仓库根> <scratch> [--only=...] 探针名...`）**：
 > ①**【最高优】typed ↔ dynamic 容器交接静默破坏引用语义**（`docs/semantics.md §3` 承诺
 >   "`b = a` 共享同一对象，函数参数传入的也是引用"）。24 个形状在 pybuild/siluc1 全部静默答错
 >   （Rust 神谕对"动态列表 → typed 形参"同错，其余响亮 bail），解释器、ir2c（24/24）、wasm（23/24）都对：
@@ -32,22 +34,33 @@
 >   新列表，typed 别名被甩开）；`a: list[int] = …; b = a` 得到的是装箱拷贝（`b[0] = 9` 不影响 `a`）。
 >   根因：`_box`（`rawlist_to_pylist`）与 `_coerce(OBJ→RAWLIST_I)`（`pylist_to_rawlist`）都是拷贝，
 >   `_rawlist_writeback` 只管列表、只看长度、替换调用方槽位。**子代理 `wave7-alias-call` 在修调用边界**
->   （只读被调方分类器 + 原地写回 + 逃逸响亮拒绝 + Rust 镜像）；"`b = a` 赋值"尚未分派。
-> ②**装箱算术失真**：装箱 pow 经 double（`x: object = 3; x ** 37` 答 `…7376`，应 `…363`；`x ** 63`
->   饱和成 i64 上界）；动态 `& | ^` 两个 bool 答 int 盒（`a = True; a &= True` 答 `1`）；动态一元负号在
->   INT64_MIN 回绕。Rust/ir2c/wasm 对这些形状都响亮拒绝。**子代理 `wave7-boxed-arith` 在修。**
+>   （只读被调方分类器 + 原地写回 + 逃逸响亮拒绝 + Rust 镜像）；"`b = a` 赋值"待它落地后分派
+>   （`_add_kind_candidate` 只允许未注解名字推断成 `I64/F64/I1/RAWSTR/RAWLIST_S/JSON`，
+>   `list[int]`/dict 一律装箱）。
+> ②**装箱算术失真——已落地**（本提交 `wave7-boxed-arith`，§四首条）：装箱 pow 按 tag 分派、整数对走
+>   `int_pow_checked`（与 typed 路径共用 `_emit_int_pow_loop`）；两个 bool 盒的 `& | ^` 答 bool；
+>   动态一元负号溢出检查；前缀 516,155 B。
 > ③**`list[C]` 元素与类记录**（`wave6-inst-ops` 顺带发现，主树已复核，探针 `/tmp/wave7_inst/i*.si`）：
 >   `xl[0] + 1`、`[t + 1 for t in xl]`、`t = xl[0]; t + 1` 打印地址；`xl[0] += 1` 写回坏指针；
 >   类记录陈旧 → 两个 typed 平面段错误（`t = xl[0]; t = 7; print(t.x)`、`xl = [8]`、`xl.append(5)`）；
 >   `[t.x for t in xl]` 误报 `AttributeError: 'int' object`（应 `[1, 2]`）；`c == 1.5` 被误拒
->   （"cannot coerce instance:C to f64"）；`xl[0:1][0] < 1`、`xl.pop() < 1` 比地址。**未分派。**
-> **其余线索（未分派）**：`xs.pop(None)` 静默弹末元素（答 3）；`dict(1)` 答 `{}`；`xs[None:2]` 报
->   TypeError（CPython 当开区间端点）；`1 & 1.5` 发出非法 IR（pybuild/siluc1 都由 clang 拒，应编译期
->   拒绝）；`list[T]` 与 `list[int]` 共用 `rawlist_i64` 解箱器无法区分；wasm：动态 ABI 函数里对 typed
->   列表 `pop`/`insert` 陷阱、`x: object` 的 `**` 陷阱；Rust 神谕接受 `c * xs`/`c + s` 并产出运行段错误的 .ll。
+>   （"cannot coerce instance:C to f64"）；`xl[0:1][0] < 1`、`xl.pop() < 1` 比地址。**子代理
+>   `wave7-inst-elem` 在修**（连带 Rust 神谕对 `c * xs`/`c + s` 改为 bail）。
+> ④**实参种类**（主树已复核）：`[1] in d` 静默答 False（应 `TypeError: unhashable type`）；
+>   `xs.pop(None)` 静默弹末元素、`xs.insert(None, 9)` 崩、`d.pop(None)` 打印空；`dict(1)` 答 `{}`；
+>   `xs[None:2]` 报 TypeError（应开区间端点）；动态名字上的函数值相等判假（`f = mk; g = f; f == g`
+>   答 False）。**子代理 `wave7-args` 在修。**
+> **其余线索（未分派）**：`1 & 1.5` 由 clang 拒（应转换器编译期拒绝）；动态值负移位数无检查
+>   （`o: object = True; o << -1` 两平面分别答 -9223372036854775808 / 0）；`and`/`or` 的结果是函数/实例
+>   值时打印 `<unknown object>`；`list[T]` 与 `list[int]` 共用 `rawlist_i64` 解箱器无法区分；
+>   wasm：动态 ABI 函数里对 typed 列表 `pop`/`insert` 陷阱、`x: object` 的 `**` 陷阱、`xl[0] + 1`
+>   （`list[C]`）答 1049。
+> **操作数矩阵已基本清空**（主树 `8d037c5`：动态 2,360 / typed 2,783 程序，`/tmp/wave7_repro/
+> kind_matrix2.py`、`typed_matrix.py`，`KM_PLANES=interp,pybuild`）：除 None 操作数外的剩余项
+> 全部归入上面的 ④ 与"其余线索"。
 > **保留给用户裁决、不动**：运行期才出现的 None 的空指针入口检查——`list(None)`/`sum(None)`、
->   `[x for x in None]`、`a, b = None`、`xs.insert(None, 9)` 仍崩（`**` 与一元 `-` 的操作数已随标签
->   校验变为 TypeError，见 §四）。
+>   `[x for x in None]`、`a, b = None` 仍崩（`**` 与一元 `-` 的操作数已随标签校验变为 TypeError，
+>   `pop`/`insert` 的下标按"实参种类检查"归 ④，见 §四）。
 >
 > **主会话审计结论（2026-12-09，脚本在 `/tmp/main_sweep/`：`sweep.py` 目标名碰撞 1,170 程序、
 > `order_sweep.py` 求值顺序约 150 形状×5 平面、`probe2-5.py` 定点复现）**：`siluc1` 对电池
@@ -58,7 +71,11 @@
 > **教训**：①自写探针的 CPython 参照遇记录类必须用显式 `__init__` 或解释器
 >    （`c = C(1, "a")` 让 CPython 立刻 `TypeError`，整批参照作废）；②手工探针脚本不会按
 >    mtime 重建 `silu-conv`——`git merge --ff-only` 之后主树二进制是旧的，先 `cargo build`
->    再测 Rust 平面。
+>    再测 Rust 平面；③**逐字节比较前缀快照的测试必须先归一化 `target triple` /
+>    `target datalayout` 两行**——快照在 arm64 mac 上提取，CI 的 fast 作业跑在 Linux runner 上
+>    （`tests/test_wave6_pow_unary.py::_host_independent`，同 `diff_harness._canonical_ll`）；
+>    ④**运行时 mixin 里的发射器可能有第二个调用者**——opt-in 动态后端 `SiluToLLVMConverter`
+>    没有 typed mixin，`_create_unary_minus` 里不能调 `_panic_if`/`_overflow_checked`。
 >
 > **待观察（不改，属语言既定语义但文档未写明）**：注解 `float` 槽存入 int 会被转成 float
 > （`q: float = 1.5; q = 9` 四个编译平面均打印 `9.0`，解释器 `9`）——与
@@ -1788,6 +1805,39 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **装箱 `**` 经 double、动态层两个 bool 的 `& | ^` 答 int、动态一元负号在
+  INT64_MIN 回绕（2026-12-09，夜间第 7 轮 `wave7-boxed-arith`；36 语料 `.ll` 用户
+  函数逐字节不变）**：①`pyobj_pow` 读了两个 tag 却不看，把任意 payload 装成
+  double、调 `float_pow_checked`、再 `fptosi`→`sitofp` 往返比较，"看着像整数"就留
+  int 盒：`x: object = 3; x ** 37` 答 …7376（应 …363）、`2 ** 63` 饱和成 INT64_MAX、
+  `2 ** 64` 答 1.8446744073709552e+19、`1 ** -1` 答 `1`。现在按 tag 分派：两个盒子
+  都是 int/bool 且指数非负 → 整数 pow（新运行时函数 `int_pow_checked`，就是 typed
+  路径自己的循环——`_emit_int_pow_loop` 由 `_int_pow_loop`（内联进用户函数）与
+  `int_pow_checked`（运行时函数）共用：平方求幂、每个乘积过
+  `llvm.smul.with.overflow`），结果超出 i64（`2 ** 63`、`(-2) ** 64`，运行期指数
+  同理）是 typed 平面的响亮 `OverflowError: integer overflow in mul`；其余（任一侧
+  float 盒，或负指数）走带检查的浮点 pow、答 float 盒（int ** 负整数在 CPython 是
+  float：`2 ** -1` 为 `0.5`、`1 ** -1` 为 `1.0`），三种失败文案与 typed 一致；
+  ②`pyobj_bitand/bitor/bitxor` 把 i64 结果一律 `create_int`：两个 bool 盒现在答
+  bool 单例，一侧为 int 时仍是 int（与移位、与两个 bool 的 `+ - * //` 一致）；
+  ③`_create_unary_minus` 的 int 臂是 `sub i64 0, v`——改为 typed 臂的检查
+  （`llvm.ssub.with.overflow` + 响亮 `OverflowError: integer overflow in sub`）。
+  **这个发射器在运行时 mixin 里，还有第二个调用者——opt-in 的动态后端
+  `SiluToLLVMConverter`（没有 typed mixin）**：检查必须用运行时自己的块 +
+  `_emit_panic` 发射，不能用 `_panic_if`/`_overflow_checked`（第一版用了，
+  `tests/test_silu_ir_to_llvm.py` 3 项 AttributeError）。运行时函数：
+  `int_pow_checked` 增，`pyobj_pow`、`pyobj_bitand/bitor/bitxor` 改；前缀
+  `const_prefix.ll` 513,110 → 516,155 B（tagged 不变 8,881 B）；新函数在 `pyobj_pow`
+  之前发射，`pyobj_pow` 仍是前缀的最后一个函数。**无需 Rust 镜像**：神谕对这些形状
+  一律 bail。探针：原 3 个探针 pybuild/siluc1 `DIFF=3` → `MATCH=1 RAISE=2`（响亮
+  文案与 typed 同）；拆分 16 个 `DIFF=13 LOUD=2 MATCH=1` → `LOUD=10 MATCH=6`；
+  扩展 88 个 `DIFF=34 → 0`。新增 `tests/test_wave7_boxed_arith.py`（265 项；在
+  1ae186f 上 119 红 / 146 绿，结构断言全红）。`tests/test_wave6_pow_unary.py` 里一元
+  负号 phi 入边的钉随之改（int 结果从 `unary_minus_int_ok` 到达 merge）。
+  **仍开着**：动态值的负移位数没有检查（`o: object = True; o << -1`：`silu build`
+  答 -9223372036854775808、siluc1 答 0，CPython `ValueError: negative shift
+  count`）；`o & 1.5` 文案 `TypeError: unsupported operand types for bitand`
+  （CPython 带运算符与两个类型名）；`+x`/`~x`/`abs(x)` 与 `**=` 仍是编译期拒绝。
 - [x] **实例作算术/排序操作数与一元负号 → 编译期拒绝，绝不用堆地址（2026-12-09，
   夜间第 6 轮 `wave6-inst-ops`；36 语料 `.ll` 逐字节不变、纯拒绝、Rust 神谕无需镜像）**：
   记录类没有运算符重载，CPython 对 `c + 1`/`c < 1`/`-c` 一律 TypeError；两个 typed
@@ -1844,11 +1894,11 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   这两个"运行期 None 操作数"形状随标签校验一并从段错误变为 TypeError（校验必须先
   判空才能读 tag，把空盒故意放进"合法"分支等于写代码保住一次段错误）；其余运行时
   函数的入口判空仍不动，仍由用户裁决。
-  **仍开着**：装箱 pow 经
-  double 计算（`x: object = 3; x ** 37` 答 …7376，应 …363；`x ** 63` 饱和），动态一元
-  负号在 INT64_MIN 回绕（typed 臂是响亮的 OverflowError）；`+x`/`~x`/`abs(x)` 与
+  **已随后修掉**（第 6 轮 `wave6-inst-ops` 与第 7 轮 `wave7-boxed-arith`）：装箱 pow 经
+  double 计算、动态一元负号在 INT64_MIN 回绕、动态层两个 bool 的 `& | ^` 答 int 盒。
+  **仍开着**：`+x`/`~x`/`abs(x)` 与
   静态 str/函数值的 `-` 是编译期拒绝（非 CPython 文案）；位运算/移位遇 float 操作数
-  发出非法 IR（`1 & 1.5` 两个转换器都由 clang 拒绝，应改成转换器编译期拒绝）。
+  发出非法 IR（`1 & 1.5` 两个转换器都由 clang 拒，应改成转换器编译期拒绝）。
 - [x] **`None` 字面量作动态操作数 + 非整数下标键（2026-12-09，夜间第 5 轮
   `wave5-none-literal`；优先级 A 根治，36 语料 `.ll` 用户函数逐字节不变）**：
   ①`None + 1`/`1 + None`/其余二元与 `**`/`-None`/`1 in None`/`for x in None`/`None[0]`

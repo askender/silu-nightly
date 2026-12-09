@@ -978,6 +978,12 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         )
         self.pow_f64 = ir.func_(self.module, pow_ty, 'pow')
         self._create_float_pow_checked_runtime()
+        # the int twin of float_pow_checked, for the boxed `**`. Created
+        # here, before pyobj_pow: a string global is printed right after
+        # the function that creates it, pyobj_pow is the LAST function
+        # of the Rust oracle's const prefix, and int_pow_checked carries
+        # its own overflow message
+        self._create_int_pow_checked_runtime()
 
         self._create_unbox_runtime()
         self._create_identity_eq_runtime()
@@ -1066,41 +1072,57 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         ])
         builder.unreachable()
 
-        # PyObject* pyobj_pow(PyObject* base, PyObject* exp) via libc pow,
-        # its operands validated by pyobj_pow_check first
+        # PyObject* pyobj_pow(PyObject* base, PyObject* exp), its
+        # operands validated by pyobj_pow_check first. Both boxes int or
+        # bool and the exponent not negative: the exact integer pow
+        # (int_pow_checked, the typed path's loop) in an int box.
+        # Everything else is the checked float pow in a float box: a
+        # float box on either side, or a negative exponent - int **
+        # negative int is a float in CPython (2 ** -1 is 0.5, and
+        # 1 ** -1 is 1.0). Every pair used to go through the double and
+        # the int box was kept whenever that looked integral: 3 ** 37
+        # printed 450283905890997376 for ...363, 2 ** 63 saturated to
+        # INT64_MAX, 2 ** 64 printed 1.8446744073709552e+19, and
+        # 1 ** -1 printed 1.
         self.pyobj_pow = ir.func_(
             self.module,
             ir.FunctionType(pyobj_ptr, [pyobj_ptr, pyobj_ptr], False), 'pyobj_pow',
 
         )
         entry = self.pyobj_pow.append_basic_block("entry")
+        exp_int_blk = self.pyobj_pow.append_basic_block("pow_exp_int")
+        float_blk = self.pyobj_pow.append_basic_block("pow_float")
+        int_blk = self.pyobj_pow.append_basic_block("pow_int")
         builder = ir.builder_(entry)
         base_arg, exp_arg = self.pyobj_pow.args
         builder.call(self.pyobj_pow_check, [base_arg, exp_arg])
         base_tag = builder.load(builder.gep(base_arg, [zero32, zero32]))
         exp_tag = builder.load(builder.gep(exp_arg, [zero32, zero32]))
+        exp_is_float = builder.icmp_signed("==", exp_tag, one32)
+        builder.cbranch(exp_is_float, float_blk, exp_int_blk)
+
+        # an int/bool exponent: with a float base, or a negative one,
+        # the result is a float
+        builder.position_at_end(exp_int_blk)
+        exp_i64 = self._load_number_as_i64(builder, exp_arg)
+        base_is_float = builder.icmp_signed("==", base_tag, one32)
+        exp_negative = builder.icmp_signed("<", exp_i64, ir.const_(i64t, 0))
+        builder.cbranch(
+            builder.or_(base_is_float, exp_negative), float_blk, int_blk
+        )
+
+        builder.position_at_end(float_blk)
         base_f64 = self._load_number_as_f64(builder, base_arg)
         exp_f64 = self._load_number_as_f64(builder, exp_arg)
-        result = builder.call(self.float_pow_checked, [base_f64, exp_f64])
-        # int ** int with non-negative int result stays int (Python semantics
-        # for the common integer case); anything else is float
-        base_is_intish = builder.or_(
-            builder.icmp_signed("==", base_tag, zero32),
-            builder.icmp_signed("==", base_tag, ir.const_(i32t, 3)),
-        )
-        exp_is_int = builder.or_(
-            builder.icmp_signed("==", exp_tag, zero32),
-            builder.icmp_signed("==", exp_tag, ir.const_(i32t, 3)),
-        )
-        both_int = builder.and_(base_is_intish, exp_is_int)
-        as_i64 = builder.fptosi(result, i64t)
-        roundtrip = builder.sitofp(as_i64, ir.DoubleType())
-        is_integral = builder.fcmp_ordered("==", result, roundtrip)
-        keep_int = builder.and_(both_int, is_integral)
-        int_obj = builder.call(self.create_int, [as_i64])
-        float_obj = builder.call(self.create_float, [result])
-        out = builder.select(keep_int, int_obj, float_obj)
-        builder.ret(out)
+        builder.ret(builder.call(self.create_float, [
+            builder.call(self.float_pow_checked, [base_f64, exp_f64])
+        ]))
+
+        builder.position_at_end(int_blk)
+        base_i64 = self._load_number_as_i64(builder, base_arg)
+        builder.ret(builder.call(self.create_int, [
+            builder.call(self.int_pow_checked, [base_i64, exp_i64])
+        ]))
 
     # ================== runtime additions ==================
 
@@ -1179,6 +1201,35 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         b.ret(res)
 
         self.float_pow_checked = fn
+
+    def _create_int_pow_checked_runtime(self):
+        """i64 int_pow_checked(i64 base, i64 exponent): int ** int for
+        int/bool boxes with a non-negative exponent - the exact,
+        overflow-checked loop of the typed path (_emit_int_pow_loop),
+        as one runtime function. A result outside i64 is the typed
+        planes' own `OverflowError: integer overflow in mul` (`n = 64;
+        print(2 ** n)`), never a number that was rounded or saturated.
+
+        The three loop slots are allocated in the entry block: the loop
+        runs up to 63 times and an alloca inside it would grow the
+        stack on every iteration (tests/test_ir_invariants.py)."""
+        i64 = ir.IntType(64)
+        fn = ir.func_(
+            self.module,
+            ir.FunctionType(i64, [i64, i64], False),
+            'int_pow_checked',
+        )
+        entry = fn.append_basic_block("entry")
+        builder = ir.builder_(entry)
+        base, exponent = fn.args
+        base_ptr = builder.alloca(i64, None, "pow_base")
+        exp_ptr = builder.alloca(i64, None, "pow_exp")
+        res_ptr = builder.alloca(i64, None, "pow_res")
+        result = self._emit_int_pow_loop(
+            fn, builder, base, exponent, base_ptr, exp_ptr, res_ptr
+        )
+        builder.ret(result)
+        self.int_pow_checked = fn
 
     def _create_identity_eq_runtime(self):
         """i1 pyobj_identity_eq(PObj* a, PObj* b) - `is` semantics over
@@ -8954,16 +9005,25 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         raise TypeError(f"cannot coerce {kind} to {target}")
 
     def _panic_if(self, condition: Any, message: str):
-        """Abort with message when condition holds."""
-        func = self.current_function
+        """Abort with message when condition holds - in the function
+        being converted (_panic_if_in is the same for any function)."""
+        self._panic_if_in(
+            self.current_function, self.current_builder, condition, message)
+
+    def _panic_if_in(self, func: Any, builder: Any, condition: Any,
+                     message: str) -> None:
+        """Abort with message when condition holds, emitted into `func`
+        with `builder`: the block layout of _panic_if for a loop that is
+        emitted into a user function and into a runtime function alike
+        (_emit_int_pow_loop)."""
         bad_block = func.append_basic_block("panic_bad")
         ok_block = func.append_basic_block("panic_ok")
-        self.current_builder.cbranch(condition, bad_block, ok_block)
+        builder.cbranch(condition, bad_block, ok_block)
 
-        self.current_builder.position_at_end(bad_block)
-        msg = self._create_global_string_with_builder(message, self.current_builder)
-        self._emit_panic(self.current_builder, msg)
-        self.current_builder.position_at_end(ok_block)
+        builder.position_at_end(bad_block)
+        msg = self._create_global_string_with_builder(message, builder)
+        self._emit_panic(builder, msg)
+        builder.position_at_end(ok_block)
 
     def _declare_unbound_flag(self, name: str) -> None:
         """An entry-block flag of the local `name`: 1 until a statement

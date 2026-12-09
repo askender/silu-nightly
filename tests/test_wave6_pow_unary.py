@@ -33,20 +33,22 @@ converter (`silu build`) and on the self-hosted twin (`siluc1`):
 Expected messages and outputs come from real CPython at test time.
 
 Found while probing, NOT fixed here (outside the emitters this work
-owns) - nothing below asserts them:
+owns) - nothing below asserts them. The first and the third were fixed
+the next day (wave 7, tests/test_wave7_boxed_arith.py):
 - the DYNAMIC bitwise operations (`pyobj_bitand` / `pyobj_bitor` /
-  `pyobj_bitxor`, one factory for every numeric binop) still answer an
+  `pyobj_bitxor`, one factory for every numeric binop) still answered an
   int box for two bools. Reached by a module variable that is the
   target of an augmented assignment (it is a dynamic global:
-  `a = True; a &= True` prints 1), an object-typed value, a container
-  element, an unannotated parameter;
+  `a = True; a &= True` printed 1), an object-typed value, a container
+  element, an unannotated parameter. FIXED in wave 7;
 - unary minus on a record instance (`p = P(1); print(-p)`) negates the
   pointer - the typed arm coerces an instance to i64 as a word - and
   prints an address-derived number where CPython raises TypeError;
-- the boxed pow computes through a double (`x: object = 3; x ** 37`
-  prints 450283905890997376 for ...363; `x: object = 2; x ** 63`
-  saturates) and the dynamic unary minus wraps on INT64_MIN where the
-  typed arm is a loud OverflowError;
+- the boxed pow computed through a double (`x: object = 3; x ** 37`
+  printed 450283905890997376 for ...363; `x: object = 2; x ** 63`
+  saturated) and the dynamic unary minus wrapped on INT64_MIN where
+  the typed arm is a loud OverflowError. Both FIXED in wave 7 - which
+  is why the int arm above now ends in an overflow check;
 - `+x`, `~x` and `abs(x)` are compile-time refusals (not in Silu's
   compiled subset), and so are `-"ab"` / `-f` on a statically typed
   str / function value (a refusal in the converter's own words).
@@ -617,12 +619,16 @@ def test_unary_minus_has_no_null_valued_exit(modules, plane):
                        for ln in lines[:guard]), lines[:guard]
         assert "i32 0, i32 0" in lines[guard + 2], lines[guard + 1:guard + 4]
         # exactly the two results reach the merge: the error block has no
-        # incoming value there - it panics
+        # incoming value there - it panics. The int result arrives from
+        # the ok block of its overflow check (wave 7: 0 - INT64_MIN is a
+        # loud OverflowError), not from unary_minus_int itself
         phis = [ln for ln in lines if " phi " in ln]
         assert len(phis) == 1, phis
         assert phis[0].count("[") == 2, phis[0]
         assert "null" not in phis[0] and "unary_minus_error" not in phis[0]
-        assert '%"unary_minus_float"' in phis[0] and '%"unary_minus_int"' in phis[0]
+        assert '%"unary_minus_float"' in phis[0]
+        assert '%"unary_minus_int_ok"' in phis[0]
+        assert '%"unary_minus_int"' not in phis[0]
         error = body.split("unary_minus_error:", 1)[1].split(
             "unary_minus_merge:", 1)[0]
         assert "unary_minus_merge" not in error and "br " not in error
@@ -630,7 +636,9 @@ def test_unary_minus_has_no_null_valued_exit(modules, plane):
                          r'\{i32, i8\*\}\* %"\.\d+", i8\* %"\.\d+", i8\* %"\.\d+"\)',
                          error)
         assert error.rstrip().endswith("unreachable")
-        assert body.count("unreachable") == 1
+        # two ways out that never return: the type error, and the int
+        # arm's OverflowError (wave 7)
+        assert body.count("unreachable") == 2
 
 
 @pytest.mark.parametrize("plane", ap.PLANE_NAMES)

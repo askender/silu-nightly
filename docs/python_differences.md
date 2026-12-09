@@ -26,6 +26,7 @@ verify` 会把这类分歧当成对拍差异报出来。
 | 整数 | 任意精度 bigint | 有符号 i64 | 与 CPython 一致（bigint） |
 | 超范围运算 | 正确结果 | panic（默认）/回绕（`SILU_CHECKS=0`） | 正确的 bigint 结果 |
 | `2 ** -1` | `0.5` | panic `int pow with negative exponent`（`bool` 即 int：`True ** n` 的 `n` 是运行期负数时同样 panic；常量 `True ** -1` 得 `1.0`） | `0.5` |
+| 动态值的 `**`（`x: object = 3; x ** 37`） | 精确整数 / float | 两个操作数都是 int/bool 盒且指数非负时精确计算（2026-12-09 起），结果超出 i64 panic `OverflowError: integer overflow in mul`；任一侧是 float 盒或指数为负时答 float（`x ** -1` 得 `0.5`） | 与 CPython 一致 |
 | `INT64_MIN // -1` / `INT64_MIN % -1` | `9223372036854775808` / `0` | `//` panic `OverflowError: integer overflow in floordiv`；`%` 得 `0`（2026-12-06 起） | 与 CPython 一致 |
 | 超出 i64 的整数字面量 | 正确的 bigint | 前端报错 `integer literal out of i64 range`（三个前端同一文案，2026-12-07 起） | 与 CPython 一致 |
 | `round` / `divmod` | 有 | 无（响亮拒绝） | 无（运行期 `NameError`） |

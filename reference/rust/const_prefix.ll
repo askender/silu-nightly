@@ -923,12 +923,21 @@ int_op:
   %".30" = bitcast i8* %".29" to i64*
   %".31" = load i64, i64* %".30"
   %".32" = or i64 %".27", %".31"
-  %".33" = call {i32, i8*}* @"create_int"(i64 %".32")
-  ret {i32, i8*}* %".33"
+  %".33" = icmp eq i32 %".5", 3
+  %".34" = icmp eq i32 %".7", 3
+  %".35" = and i1 %".33", %".34"
+  br i1 %".35", label %"bool_op", label %"int_box"
 error:
-  %".35" = getelementptr [47 x i8], [47 x i8]* @"str.TypeError_3a_20unsupported_20operand_20types_20for_20bitor", i32 0, i32 0
-  call void @"silu_panic"(i8* %".35")
+  %".42" = getelementptr [47 x i8], [47 x i8]* @"str.TypeError_3a_20unsupported_20operand_20types_20for_20bitor", i32 0, i32 0
+  call void @"silu_panic"(i8* %".42")
   unreachable
+bool_op:
+  %".37" = icmp ne i64 %".32", 0
+  %".38" = call {i32, i8*}* @"create_bool"(i1 %".37")
+  ret {i32, i8*}* %".38"
+int_box:
+  %".40" = call {i32, i8*}* @"create_int"(i64 %".32")
+  ret {i32, i8*}* %".40"
 }
 
 @"str.TypeError_3a_20unsupported_20operand_20types_20for_20bitor" = constant [47 x i8] c"TypeError: unsupported operand types for bitor\00"
@@ -966,12 +975,21 @@ int_op:
   %".30" = bitcast i8* %".29" to i64*
   %".31" = load i64, i64* %".30"
   %".32" = and i64 %".27", %".31"
-  %".33" = call {i32, i8*}* @"create_int"(i64 %".32")
-  ret {i32, i8*}* %".33"
+  %".33" = icmp eq i32 %".5", 3
+  %".34" = icmp eq i32 %".7", 3
+  %".35" = and i1 %".33", %".34"
+  br i1 %".35", label %"bool_op", label %"int_box"
 error:
-  %".35" = getelementptr [48 x i8], [48 x i8]* @"str.TypeError_3a_20unsupported_20operand_20types_20for_20bitand", i32 0, i32 0
-  call void @"silu_panic"(i8* %".35")
+  %".42" = getelementptr [48 x i8], [48 x i8]* @"str.TypeError_3a_20unsupported_20operand_20types_20for_20bitand", i32 0, i32 0
+  call void @"silu_panic"(i8* %".42")
   unreachable
+bool_op:
+  %".37" = icmp ne i64 %".32", 0
+  %".38" = call {i32, i8*}* @"create_bool"(i1 %".37")
+  ret {i32, i8*}* %".38"
+int_box:
+  %".40" = call {i32, i8*}* @"create_int"(i64 %".32")
+  ret {i32, i8*}* %".40"
 }
 
 @"str.TypeError_3a_20unsupported_20operand_20types_20for_20bitand" = constant [48 x i8] c"TypeError: unsupported operand types for bitand\00"
@@ -1009,12 +1027,21 @@ int_op:
   %".30" = bitcast i8* %".29" to i64*
   %".31" = load i64, i64* %".30"
   %".32" = xor i64 %".27", %".31"
-  %".33" = call {i32, i8*}* @"create_int"(i64 %".32")
-  ret {i32, i8*}* %".33"
+  %".33" = icmp eq i32 %".5", 3
+  %".34" = icmp eq i32 %".7", 3
+  %".35" = and i1 %".33", %".34"
+  br i1 %".35", label %"bool_op", label %"int_box"
 error:
-  %".35" = getelementptr [48 x i8], [48 x i8]* @"str.TypeError_3a_20unsupported_20operand_20types_20for_20bitxor", i32 0, i32 0
-  call void @"silu_panic"(i8* %".35")
+  %".42" = getelementptr [48 x i8], [48 x i8]* @"str.TypeError_3a_20unsupported_20operand_20types_20for_20bitxor", i32 0, i32 0
+  call void @"silu_panic"(i8* %".42")
   unreachable
+bool_op:
+  %".37" = icmp ne i64 %".32", 0
+  %".38" = call {i32, i8*}* @"create_bool"(i1 %".37")
+  ret {i32, i8*}* %".38"
+int_box:
+  %".40" = call {i32, i8*}* @"create_int"(i64 %".32")
+  ret {i32, i8*}* %".40"
 }
 
 @"str.TypeError_3a_20unsupported_20operand_20types_20for_20bitxor" = constant [48 x i8] c"TypeError: unsupported operand types for bitxor\00"
@@ -6504,6 +6531,64 @@ done:
 @"str.ZeroDivisionError_3a_200.0_20cannot_20be_20raised_20to_20a_20negative_20power" = constant [60 x i8] c"ZeroDivisionError: 0.0 cannot be raised to a negative power\00"
 @"str.OverflowError_3a_20_2834_2c_20_27Result_20too_20large_27_29" = constant [40 x i8] c"OverflowError: (34, 'Result too large')\00"
 @"str.ValueError_3a_20negative_20number_20cannot_20be_20raised_20to_20a_20fractional_20power" = constant [67 x i8] c"ValueError: negative number cannot be raised to a fractional power\00"
+define i64 @"int_pow_checked"(i64 %".1", i64 %".2")
+{
+entry:
+  %"pow_base" = alloca i64
+  %"pow_exp" = alloca i64
+  %"pow_res" = alloca i64
+  store i64 %".1", i64* %"pow_base"
+  store i64 %".2", i64* %"pow_exp"
+  store i64 1, i64* %"pow_res"
+  br label %"pow_loop"
+pow_loop:
+  %".8" = load i64, i64* %"pow_exp"
+  %".9" = icmp sgt i64 %".8", 0
+  br i1 %".9", label %"pow_body", label %"pow_end"
+pow_body:
+  %".11" = load i64, i64* %"pow_exp"
+  %".12" = and i64 %".11", 1
+  %".13" = icmp eq i64 %".12", 1
+  br i1 %".13", label %"pow_odd", label %"pow_shift"
+pow_odd:
+  %".15" = load i64, i64* %"pow_res"
+  %".16" = load i64, i64* %"pow_base"
+  %".17" = call {i64, i1} @"llvm.smul.with.overflow.i64"(i64 %".15", i64 %".16")
+  %".18" = extractvalue {i64, i1} %".17", 0
+  %".19" = extractvalue {i64, i1} %".17", 1
+  br i1 %".19", label %"panic_bad", label %"panic_ok"
+pow_shift:
+  %".26" = load i64, i64* %"pow_exp"
+  %".27" = ashr i64 %".26", 1
+  store i64 %".27", i64* %"pow_exp"
+  %".29" = icmp sgt i64 %".27", 0
+  br i1 %".29", label %"pow_square", label %"pow_loop"
+pow_square:
+  %".31" = load i64, i64* %"pow_base"
+  %".32" = load i64, i64* %"pow_base"
+  %".33" = call {i64, i1} @"llvm.smul.with.overflow.i64"(i64 %".31", i64 %".32")
+  %".34" = extractvalue {i64, i1} %".33", 0
+  %".35" = extractvalue {i64, i1} %".33", 1
+  br i1 %".35", label %"panic_bad.1", label %"panic_ok.1"
+pow_end:
+  %".42" = load i64, i64* %"pow_res"
+  ret i64 %".42"
+panic_bad:
+  %".21" = getelementptr [39 x i8], [39 x i8]* @"str.OverflowError_3a_20integer_20overflow_20in_20mul", i32 0, i32 0
+  call void @"silu_panic"(i8* %".21")
+  unreachable
+panic_ok:
+  store i64 %".18", i64* %"pow_res"
+  br label %"pow_shift"
+panic_bad.1:
+  %".37" = getelementptr [39 x i8], [39 x i8]* @"str.OverflowError_3a_20integer_20overflow_20in_20mul", i32 0, i32 0
+  call void @"silu_panic"(i8* %".37")
+  unreachable
+panic_ok.1:
+  store i64 %".34", i64* %"pow_base"
+  br label %"pow_loop"
+}
+
 define i64 @"unbox_int"({i32, i8*}* %".1")
 {
 entry:
@@ -12727,42 +12812,49 @@ entry:
   %".6" = load i32, i32* %".5"
   %".7" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 0
   %".8" = load i32, i32* %".7"
-  %".9" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 1
-  %".10" = load i8*, i8** %".9"
-  %".11" = bitcast i8* %".10" to double*
-  %".12" = load double, double* %".11"
-  %".13" = bitcast i8* %".10" to i64*
+  %".9" = icmp eq i32 %".8", 1
+  br i1 %".9", label %"pow_float", label %"pow_exp_int"
+pow_exp_int:
+  %".11" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 1
+  %".12" = load i8*, i8** %".11"
+  %".13" = bitcast i8* %".12" to i64*
   %".14" = load i64, i64* %".13"
-  %".15" = sitofp i64 %".14" to double
-  %".16" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 0
-  %".17" = load i32, i32* %".16"
-  %".18" = icmp eq i32 %".17", 1
-  %".19" = select  i1 %".18", double %".12", double %".15"
-  %".20" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 1
-  %".21" = load i8*, i8** %".20"
-  %".22" = bitcast i8* %".21" to double*
-  %".23" = load double, double* %".22"
-  %".24" = bitcast i8* %".21" to i64*
-  %".25" = load i64, i64* %".24"
-  %".26" = sitofp i64 %".25" to double
-  %".27" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 0
-  %".28" = load i32, i32* %".27"
-  %".29" = icmp eq i32 %".28", 1
-  %".30" = select  i1 %".29", double %".23", double %".26"
-  %".31" = call double @"float_pow_checked"(double %".19", double %".30")
-  %".32" = icmp eq i32 %".6", 0
-  %".33" = icmp eq i32 %".6", 3
-  %".34" = or i1 %".32", %".33"
-  %".35" = icmp eq i32 %".8", 0
-  %".36" = icmp eq i32 %".8", 3
-  %".37" = or i1 %".35", %".36"
-  %".38" = and i1 %".34", %".37"
-  %".39" = fptosi double %".31" to i64
-  %".40" = sitofp i64 %".39" to double
-  %".41" = fcmp oeq double %".31", %".40"
-  %".42" = and i1 %".38", %".41"
-  %".43" = call {i32, i8*}* @"create_int"(i64 %".39")
-  %".44" = call {i32, i8*}* @"create_float"(double %".31")
-  %".45" = select  i1 %".42", {i32, i8*}* %".43", {i32, i8*}* %".44"
-  ret {i32, i8*}* %".45"
+  %".15" = icmp eq i32 %".6", 1
+  %".16" = icmp slt i64 %".14", 0
+  %".17" = or i1 %".15", %".16"
+  br i1 %".17", label %"pow_float", label %"pow_int"
+pow_float:
+  %".19" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 1
+  %".20" = load i8*, i8** %".19"
+  %".21" = bitcast i8* %".20" to double*
+  %".22" = load double, double* %".21"
+  %".23" = bitcast i8* %".20" to i64*
+  %".24" = load i64, i64* %".23"
+  %".25" = sitofp i64 %".24" to double
+  %".26" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 0
+  %".27" = load i32, i32* %".26"
+  %".28" = icmp eq i32 %".27", 1
+  %".29" = select  i1 %".28", double %".22", double %".25"
+  %".30" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 1
+  %".31" = load i8*, i8** %".30"
+  %".32" = bitcast i8* %".31" to double*
+  %".33" = load double, double* %".32"
+  %".34" = bitcast i8* %".31" to i64*
+  %".35" = load i64, i64* %".34"
+  %".36" = sitofp i64 %".35" to double
+  %".37" = getelementptr {i32, i8*}, {i32, i8*}* %".2", i32 0, i32 0
+  %".38" = load i32, i32* %".37"
+  %".39" = icmp eq i32 %".38", 1
+  %".40" = select  i1 %".39", double %".33", double %".36"
+  %".41" = call double @"float_pow_checked"(double %".29", double %".40")
+  %".42" = call {i32, i8*}* @"create_float"(double %".41")
+  ret {i32, i8*}* %".42"
+pow_int:
+  %".44" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 1
+  %".45" = load i8*, i8** %".44"
+  %".46" = bitcast i8* %".45" to i64*
+  %".47" = load i64, i64* %".46"
+  %".48" = call i64 @"int_pow_checked"(i64 %".47", i64 %".14")
+  %".49" = call {i32, i8*}* @"create_int"(i64 %".48")
+  ret {i32, i8*}* %".49"
 }

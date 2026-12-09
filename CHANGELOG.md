@@ -5,6 +5,55 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Fixed three more wrong answers of the dynamic layer - the boxed `**`,
+`&`/`|`/`^` of two bool boxes and unary minus of INT64_MIN - the same
+on both converters (`silu build` and `siluc1`), in `silu/typed_expr.py`,
+`silu/typed_codegen.py` and `silu/pyobj_runtime.py` (36 corpus `.ll`
+files byte-identical in user code):
+- The boxed `**` computed every pair through the double and kept the int
+  box whenever the result "looked integral": `x: object = 3; x ** 37`
+  printed 450283905890997376 for ...363, `2 ** 63` saturated to
+  INT64_MAX, `2 ** 64` printed 1.8446744073709552e+19, and `1 ** -1`
+  printed `1`. `pyobj_pow` now dispatches on the tags. Both boxes int or
+  bool and the exponent not negative is the exact integer pow: the new
+  runtime function `int_pow_checked` is the typed path's own loop
+  (`_emit_int_pow_loop`, shared with `_int_pow_loop`: exponentiation by
+  squaring on i64, every product through llvm.smul.with.overflow), so a
+  result outside i64 (`2 ** 63`, `(-2) ** 64`, a run-time exponent too)
+  is the typed planes' loud `OverflowError: integer overflow in mul`,
+  never a made-up number. Everything else - a float box on either side,
+  or a negative exponent - is the checked float pow in a float box, with
+  the typed planes' three messages (`int ** negative int` is a float in
+  CPython: `2 ** -1` is 0.5 and `1 ** -1` is 1.0).
+- `&`/`|`/`^` of two bool BOXES answered an int on every dynamic path
+  (`o: object = True; o & o` printed `1`, `a = True; a &= True` printed
+  `1`, `xs[0] &= xs[1]` stored `0`): `pyobj_bitand` / `pyobj_bitor` /
+  `pyobj_bitxor` boxed the i64 result with `create_int`. Two bool boxes
+  now answer the bool singleton; with an int on either side the result
+  is an int, like every shift and like `+ - * //` of two bools.
+- Unary minus of INT64_MIN wrapped (`x: object = -9223372036854775808;
+  print(-x)` printed -9223372036854775808; CPython prints
+  9223372036854775808): the int arm of `_create_unary_minus` computed
+  `sub i64 0, v`. It is now the typed arm's check: llvm.ssub.with.overflow
+  and a loud `OverflowError: integer overflow in sub`. The emitter also
+  serves the opt-in dynamic backend (`SiluToLLVMConverter`, which has no
+  typed mixin), so the check is emitted with the runtime's own blocks and
+  `_emit_panic`, not with the typed mixin's `_panic_if`.
+Runtime functions changed: `int_pow_checked` added; `pyobj_pow`,
+`pyobj_bitand`, `pyobj_bitor` and `pyobj_bitxor` modified; the prefix
+snapshot grew 513,110 -> 516,155 B (tagged unchanged, 8,881 B). The new
+function is emitted before `pyobj_pow`, which stays the last function of
+the prefix. No Rust mirror: the oracle bails on every one of these
+shapes. Tests: `tests/test_wave7_boxed_arith.py` (265 tests: both typed
+planes, values from CPython at test time, real ASan on the new paths,
+structural checks that are red on the old converter).
+Still open, found while probing: a negative shift count on a dynamic
+value is unchecked in the dynamic runtime (`o: object = True; o << -1`
+answers -9223372036854775808 on `silu build` and 0 on `siluc1`; CPython
+raises `ValueError: negative shift count`); `o & 1.5` says
+`TypeError: unsupported operand types for bitand` where CPython names
+the operator and both types.
+
 Refused instance operands of the arithmetic / ordering operators and of
 unary minus at compile time, with CPython's message, in
 `silu/typed_expr.py` and the unary-minus arm of `silu/typed_codegen.py`
@@ -81,13 +130,13 @@ added; the prefix snapshot grew 511,513 -> 513,110 B (tagged unchanged,
 non-constant unary minus and `&`/`|`/`^`. Tests:
 `tests/test_wave6_pow_unary.py` (241 tests: both typed planes, real
 ASan on the passing and panicking paths, structural checks).
-Still open, found while probing: the dynamic `pyobj_bitand` / `bitor` /
-`bitxor` answer an int box for two bools (`a = True; a &= True` prints
-`1`, likewise an `object`-typed or container-element bool); unary minus
-on a record instance negates the pointer and prints an address-derived
-number; the boxed pow computes through a double (`x: object = 3; x ** 37`
-prints 450283905890997376 for ...363) and the dynamic unary minus wraps
-on INT64_MIN; `+x`, `~x` and `abs(x)` are compile-time refusals.
+Found while probing (all fixed the same day - wave 6 inst-ops and wave 7
+above): the dynamic `pyobj_bitand` / `bitor` / `bitxor` answered an int
+box for two bools (`a = True; a &= True` printed `1`); unary minus on a
+record instance negated the pointer and printed an address-derived
+number; the boxed pow computed through a double (`x: object = 3; x ** 37`
+printed 450283905890997376 for ...363) and the dynamic unary minus
+wrapped on INT64_MIN. `+x`, `~x` and `abs(x)` are compile-time refusals.
 
 Fixed value-kind preservation, container/parameter dynamic promotion,
 tuple-vs-list strictness, and dynamic sequence index checks in the C

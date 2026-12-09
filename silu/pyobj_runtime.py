@@ -6245,6 +6245,28 @@ class PyobjRuntimeMixin:
                 builder.position_at_end(ook_block)
             else:
                 int_result = int_apply(builder, left_i64, right_i64)
+            # & | ^ of two bools answer a BOOL box, as in CPython (True &
+            # True prints True): boxing the i64 made it an int (printed
+            # 1) on every dynamic path - a dynamic global under `&=`, a
+            # container element, an object-typed value. With an int on
+            # either side the result is an int, like every shift and
+            # like + - * // of two bools.
+            if func_name in ("bitor", "bitand", "bitxor"):
+                tag_bool = ir.const_(ir.IntType(32), 3)
+                both_bool = builder.and_(
+                    builder.icmp_signed("==", left_tag, tag_bool),
+                    builder.icmp_signed("==", right_tag, tag_bool),
+                )
+                bool_op_block = func.append_basic_block("bool_op")
+                int_box_block = func.append_basic_block("int_box")
+                builder.cbranch(both_bool, bool_op_block, int_box_block)
+                builder.position_at_end(bool_op_block)
+                builder.ret(builder.call(self.create_bool, [
+                    builder.icmp_signed(
+                        "!=", int_result, ir.const_(ir.IntType(64), 0)
+                    )
+                ]))
+                builder.position_at_end(int_box_block)
             builder.ret(builder.call(self.create_int, [int_result]))
 
         builder.position_at_end(error_block)
@@ -6703,7 +6725,12 @@ class PyobjRuntimeMixin:
         `TypeError: bad operand type for unary -: '<type>'` (the
         unboxers' shape: the null test comes before the tag word is
         read). The error block used to branch to the merge with a null
-        result, so `-[1, 2]` printed None."""
+        result, so `-[1, 2]` printed None.
+
+        The int arm is overflow-checked like the typed one: 0 - INT64_MIN
+        is 2**63, outside i64, and a loud OverflowError (the bare sub
+        wrapped to INT64_MIN itself, where CPython answers
+        9223372036854775808)."""
         builder = self.current_builder
         null_obj = ir.const_(ir.PointerType(self.pyobj.pyobj_type), None)
 
@@ -6713,6 +6740,10 @@ class PyobjRuntimeMixin:
             "unary_minus_int_chk"
         )
         int_block = self.current_function.append_basic_block("unary_minus_int")
+        overflow_block = self.current_function.append_basic_block(
+            "unary_minus_overflow"
+        )
+        int_ok_block = self.current_function.append_basic_block("unary_minus_int_ok")
         error_block = self.current_function.append_basic_block("unary_minus_error")
         merge_block = self.current_function.append_basic_block("unary_minus_merge")
         builder.cbranch(
@@ -6746,12 +6777,32 @@ class PyobjRuntimeMixin:
         builder.position_at_end(int_check_block)
         builder.cbranch(is_numeric, int_block, error_block)
 
+        # 0 - INT64_MIN is 2**63, outside i64: a loud OverflowError (the bare
+        # sub wrapped to INT64_MIN itself, where CPython answers
+        # 9223372036854775808). The message is the typed arm's. Blocks +
+        # _emit_panic are the runtime's own idiom, not the typed mixin's
+        # _panic_if: the dynamic backend calls this emitter too and has no
+        # typed mixin.
         builder.position_at_end(int_block)
         i64_val = self._load_number_as_i64(builder, operand)
-        int_result = builder.call(
-            self.create_int,
-            [builder.sub(ir.const_(ir.IntType(64), 0), i64_val)],
+        pair = builder.call(
+            self.ssub_overflow, [ir.const_(ir.IntType(64), 0), i64_val]
         )
+        negated = builder.extract_value(pair, 0)
+        overflowed = builder.extract_value(pair, 1)
+        builder.cbranch(overflowed, overflow_block, int_ok_block)
+
+        builder.position_at_end(overflow_block)
+        self._emit_panic(
+            builder,
+            self._create_global_string_with_builder(
+                "OverflowError: integer overflow in sub", builder
+            ),
+        )
+
+        # the merge is reached from the block that boxes the checked value
+        builder.position_at_end(int_ok_block)
+        int_result = builder.call(self.create_int, [negated])
         builder.branch(merge_block)
 
         # Error case: CPython's TypeError, named after the box's type
@@ -6770,7 +6821,7 @@ class PyobjRuntimeMixin:
         builder.position_at_end(merge_block)
         phi = builder.phi(ir.PointerType(self.pyobj.pyobj_type))
         phi.add_incoming(float_result, float_block)
-        phi.add_incoming(int_result, int_block)
+        phi.add_incoming(int_result, int_ok_block)
 
         return phi
 
