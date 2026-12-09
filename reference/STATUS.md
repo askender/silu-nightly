@@ -3,37 +3,51 @@
 > 交接快照：当前状态、未决事项、调查现场、关键教训。
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
-> **换客户端第一站 = §四 顶部（2026-12-09，夜间第 6 轮进行中）**：
-> 已全部推 `nightly main`（26 笔连续代码提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> **换客户端第一站 = §四 顶部（2026-12-09，夜间第 6 轮已收口、第 7 轮进行中）**：
+> 已全部推 `nightly main`（27 笔连续代码提交 `4af99fe..HEAD`；`ir` 37/37×2、
 > `ll` 36/36×2、前缀快照 `const_prefix.ll` 513,110 B / `tagged_prefix.ll` 8,881 B、探针电池
 > 445×6=2,670 格零发现，35 `parity` / 7 `panicmsg` 基线）：
 > - 第 1–4 波（18 笔，`4af99fe..7aab417`）已全部推 `nightly main` 且 CI 绿。
-> - 第 5 波已落地（6 笔，`483100a..HEAD`）：①`wave5-typed-slots`（`483100a`）；
+> - 第 5 波已落地（6 笔，`483100a..e788398`）：①`wave5-typed-slots`（`483100a`）；
 >   ②`wave5-comp-scope` + `wave5-rust-oracle` 双实现同提交（`b35534c`，基线 -3、`parity 37→35`）；
 >   ③`wave5-wasm-kinds`（`4e1b241`：`tools/wasm_gates.sh` 8/8 绿）；
->   ④`wave5-none-literal`（本提交：`None` 字面量作动态操作数编译期拒绝、`pyobj_subscript_key`
+>   ④`wave5-none-literal`（`52eafdd`：`None` 字面量作动态操作数编译期拒绝、`pyobj_subscript_key`
 >   运行期键校验、typed str/list float 键与 str 键 dict 的 None 键编译期拒绝 + Rust 镜像、
->   `add_none`/`iterate_none` 删钉、前缀 511,513 B、293 项新测试）；
->   ⑤`wave5-ir2c-kinds`（本提交：`selfhost/ir2c.si` 值种类保真/容器与形参动态提升/tuple 边界/
->   `seq_idx_te` 下标校验，基线再 -4 条 `ir2c`，110 项新测试含真 ASan）。**第 5 波 6 棵全部落地，零遗留工作树。**
+>   `add_none`/`iterate_none` 删钉、293 项新测试）；
+>   ⑤`wave5-ir2c-kinds`（`e788398`：`selfhost/ir2c.si` 值种类保真/容器与形参动态提升/tuple 边界/
+>   `seq_idx_te` 下标校验，基线再 -4 条 `ir2c`，110 项新测试含真 ASan）。
+> - 第 6 波已落地（2,360 程序"错误种类操作数矩阵"扫出的 5 个根因）：①`wave6-inst-ops`
+>   （本提交：实例作算术/排序操作数与一元负号编译期拒绝、绝不打印堆地址，568 项新测试）；
+>   ②③④ `wave6-pow-unary`（`1ae186f`：`pyobj_pow_check`、`bool **` 走整数路径、
+>   `_create_unary_minus` 错误块 panic、两个 bool 的 `& | ^` 答 bool，前缀 513,110 B，241 项新测试）；
+>   ⑤函数值相等（`mk == mk`）——pybuild 对裸函数值已响亮拒绝，低优。
 >
-> **第 6 波进行中（2,360 程序"错误种类操作数矩阵"扫出的 5 个根因，脚本 `/tmp/main_sweep/kind_matrix.py`）**：
-> ②③④ 已落地（`wave6-pow-unary`，§四首条：`pyobj_pow` 标签校验 `pyobj_pow_check`、`bool **` 走整数路径、
-> `_create_unary_minus` 错误块 panic、两个 bool 的 `& | ^` 答 bool；前缀 513,110 B；241 项新测试）；
-> **① 仍在工作树 `silu-wt/wave6-inst-ops`（子代理在跑）**：记录实例被当成 `i64` 堆地址参与算术/比较/一元 `-`
->   （`_typed_binop`/`_typed_compare` 的 `I64` 提升臂未排除 `INSTANCE`：`c + 1` 打印 `4829764785`、`-c`、`c < 1`）
->   ——目标：编译期按 CPython 文案 TypeError、报类名不报地址；
-> ⑤函数值相等判假（`mk == mk` 答 `False`）——主树实测 pybuild 对裸函数值已响亮拒绝，低优。
-> **第 6 波子代理新报的线索（主树已复核，未分派）**：装箱 pow 经 double 计算（`x: object = 3; x ** 37`
->   答 `…7376`，应 `…7363`；`x ** 63` 饱和）；动态层 `pyobj_bitand/bitor/bitxor` 对两个 bool 答 int 盒
->   （`a = True; a &= True` 答 `1`）；动态一元负号在 `INT64_MIN` 回绕；位运算/移位遇 float 操作数发出
->   非法 IR（`1 & 1.5`：pybuild/siluc1 都由 clang 拒，应编译期拒绝）。
-> **已知的下一批线索（子代理实测，未分派）**：`list(None)`/`tuple(None)`/`dict(None)`/`sum(None)`、
-> **已知的下一批线索（子代理实测，未分派）**：`list(None)`/`tuple(None)`/`dict(None)`/`sum(None)`、
->   `[x for x in None]`、`a, b = None`、`xs.insert(None, 9)` 仍崩；`xs.pop(None)` 静默弹末元素；
->   `xs[None:2]` 报 TypeError（CPython 当开区间端点）；`dict(1)` 答 `{}`；`def g(xs): xs[0] = 7`
->   作用于 `list[int]` 时写回被跳过（长度未变时 `_rawlist_writeback` 不拷回）；`list[T]` 与
->   `list[int]` 共用 `rawlist_i64` 解箱器无法区分。
+> **第 7 轮进行中（三个根因族，主会话先用真 CPython 六平面复核，探针在 `/tmp/wave7_repro/`、
+> `/tmp/wave7_inst/`，六平面跑法 `/tmp/wave7_repro/planes.py <仓库根> <scratch> [--only=...] 探针名...`）**：
+> ①**【最高优】typed ↔ dynamic 容器交接静默破坏引用语义**（`docs/semantics.md §3` 承诺
+>   "`b = a` 共享同一对象，函数参数传入的也是引用"）。24 个形状在 pybuild/siluc1 全部静默答错
+>   （Rust 神谕对"动态列表 → typed 形参"同错，其余响亮 bail），解释器、ir2c（24/24）、wasm（23/24）都对：
+>   动态列表传 `list[int]` 形参后被调方原地改——`ys = [1, 2]; g(ys)` 仍打印 `[1, 2]`（应 `[7, 2]`）；
+>   typed 列表/dict 传未注解形参——原地元素写全部丢失（只有 append 靠"长度变了"写回，且写回的是
+>   新列表，typed 别名被甩开）；`a: list[int] = …; b = a` 得到的是装箱拷贝（`b[0] = 9` 不影响 `a`）。
+>   根因：`_box`（`rawlist_to_pylist`）与 `_coerce(OBJ→RAWLIST_I)`（`pylist_to_rawlist`）都是拷贝，
+>   `_rawlist_writeback` 只管列表、只看长度、替换调用方槽位。**子代理 `wave7-alias-call` 在修调用边界**
+>   （只读被调方分类器 + 原地写回 + 逃逸响亮拒绝 + Rust 镜像）；"`b = a` 赋值"尚未分派。
+> ②**装箱算术失真**：装箱 pow 经 double（`x: object = 3; x ** 37` 答 `…7376`，应 `…363`；`x ** 63`
+>   饱和成 i64 上界）；动态 `& | ^` 两个 bool 答 int 盒（`a = True; a &= True` 答 `1`）；动态一元负号在
+>   INT64_MIN 回绕。Rust/ir2c/wasm 对这些形状都响亮拒绝。**子代理 `wave7-boxed-arith` 在修。**
+> ③**`list[C]` 元素与类记录**（`wave6-inst-ops` 顺带发现，主树已复核，探针 `/tmp/wave7_inst/i*.si`）：
+>   `xl[0] + 1`、`[t + 1 for t in xl]`、`t = xl[0]; t + 1` 打印地址；`xl[0] += 1` 写回坏指针；
+>   类记录陈旧 → 两个 typed 平面段错误（`t = xl[0]; t = 7; print(t.x)`、`xl = [8]`、`xl.append(5)`）；
+>   `[t.x for t in xl]` 误报 `AttributeError: 'int' object`（应 `[1, 2]`）；`c == 1.5` 被误拒
+>   （"cannot coerce instance:C to f64"）；`xl[0:1][0] < 1`、`xl.pop() < 1` 比地址。**未分派。**
+> **其余线索（未分派）**：`xs.pop(None)` 静默弹末元素（答 3）；`dict(1)` 答 `{}`；`xs[None:2]` 报
+>   TypeError（CPython 当开区间端点）；`1 & 1.5` 发出非法 IR（pybuild/siluc1 都由 clang 拒，应编译期
+>   拒绝）；`list[T]` 与 `list[int]` 共用 `rawlist_i64` 解箱器无法区分；wasm：动态 ABI 函数里对 typed
+>   列表 `pop`/`insert` 陷阱、`x: object` 的 `**` 陷阱；Rust 神谕接受 `c * xs`/`c + s` 并产出运行段错误的 .ll。
+> **保留给用户裁决、不动**：运行期才出现的 None 的空指针入口检查——`list(None)`/`sum(None)`、
+>   `[x for x in None]`、`a, b = None`、`xs.insert(None, 9)` 仍崩（`**` 与一元 `-` 的操作数已随标签
+>   校验变为 TypeError，见 §四）。
 >
 > **主会话审计结论（2026-12-09，脚本在 `/tmp/main_sweep/`：`sweep.py` 目标名碰撞 1,170 程序、
 > `order_sweep.py` 求值顺序约 150 形状×5 平面、`probe2-5.py` 定点复现）**：`siluc1` 对电池
@@ -1774,6 +1788,34 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **实例作算术/排序操作数与一元负号 → 编译期拒绝，绝不用堆地址（2026-12-09，
+  夜间第 6 轮 `wave6-inst-ops`；36 语料 `.ll` 逐字节不变、纯拒绝、Rust 神谕无需镜像）**：
+  记录类没有运算符重载，CPython 对 `c + 1`/`c < 1`/`-c` 一律 TypeError；两个 typed
+  平面原先把实例指针当整数用——`_coerce` 的 `_is_inst(kind) and target == I64` 臂
+  （list[Class] 的指针按字存）让 `_typed_binop`/`_typed_compare` 的整数提升与一元负号臂
+  静默通过：`c + 1` 打印地址、`c < 1` 比地址、`-c` 取负、`while -c:` 死循环、`c += 1`
+  与 `xl[0] += c` 写回坏指针（后者 pybuild 段错误）。修复（`silu/typed_expr.py` +
+  `silu/typed_codegen.py` 一元负号臂，+50/−2 行）：`_operand_is_instance`（实例种类，
+  或节点上有类记录——`list[C]` 元素、返回类在册的调用）+ `_operand_type_name` 报类名；
+  `_typed_binop` 顶部按种类拒，`_typed_compare` 排序臂与一元负号臂按种类或节点拒；文案
+  同 CPython，pybuild 与 siluc1 一致。`==`/`!=`/`is`、字段运算（`c.x + 1`、`-c.x`）、
+  实例传参不变；纯动态操作数仍走运行期路径。自建 826 程序矩阵：pybuild 静默错答
+  423 → 38。新门禁 `tests/test_wave6_inst_ops.py` 568 格（229 程序；修前 289 红）。
+  电池 445×6 零发现、parity 35 / panicmsg 7 不变。与 `1ae186f` 合并后，动态路径对实例盒的
+  一元负号/`**` 已是运行期 TypeError（盒上没有类名，文案是 `'instance'`）——对应 5 条
+  strict xfail 钉已按约定降为普通测试（`RUNTIME_TYPE_ERROR`）。
+  **仍开着**（strict xfail 钉，修好即红、同时删钉）：`list[C]` 元素与推导式目标在
+  **二元**算子下是 i64 字、`_typed_binop` 只拿到值——`xl[0] + 1`、`[t + 1 for t in xl]`、
+  `xl[0] += 1` 仍是地址（要在 `_convert_node` 二元臂、`_conv_aug_assign` 下标臂、
+  `_conv_comprehension` 目标处按节点拒）。
+  **已知局限**：i64 字上的类是声明不是事实——`list[C]` 里塞 int 或 `t = xl[0]; t = 7`
+  之后，排序/一元负号仍按声明的类拒（修前能跑）。
+  **顺带发现、未修**：(a) 类记录陈旧 → 两个 typed 平面段错误：`t = xl[0]; t = 7;
+  print(t.x)`、`xl = [8]; print(xl[0].x)`、`xl.append(5); print(xl[2].x)`；(b) Rust
+  神谕对 `c * xs`、`c + s` 不 bail，产出的 .ll 运行段错误，其余实例算术一律 bail；
+  (c) `c == 1.5` 被误拒、`(c, 1) < (c, 2)` 答 True、`[t.x for t in xl]` 运行期
+  `AttributeError: 'int' object`、`yl = xl[0:1]; yl[0] < 1` 与 `t = xl.pop(); t < 1`
+  比地址、`xl[0] = 9` 可存入 `list[C]`（应编译期拒绝）；解释器把实例类型叫 `SiluInstance`。
 - [x] **`**` 的非数值操作数、bool 的 `**` 与 `& | ^`、非数的一元负号（2026-12-09，
   夜间第 6 轮 `wave6-pow-unary`；36 语料 `.ll` 用户函数逐字节不变）**：
   ①`pyobj_pow` 读了两个盒子的 tag 却不看，把任意盒子的 payload 当两个 double 装入：
@@ -1802,9 +1844,7 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   这两个"运行期 None 操作数"形状随标签校验一并从段错误变为 TypeError（校验必须先
   判空才能读 tag，把空盒故意放进"合法"分支等于写代码保住一次段错误）；其余运行时
   函数的入口判空仍不动，仍由用户裁决。
-  **仍开着**：记录类实例的 `-p` 把指针取负后打印地址派生数（typed 臂把 instance 按
-  i64 字强制，第 6 波①在修）；动态层 `pyobj_bitand/bitor/bitxor` 对两个 bool 仍答 int 盒
-  （`a = True; a &= True` 答 `1`，`object` 值/容器元素/未注解形参同理）；装箱 pow 经
+  **仍开着**：装箱 pow 经
   double 计算（`x: object = 3; x ** 37` 答 …7376，应 …363；`x ** 63` 饱和），动态一元
   负号在 INT64_MIN 回绕（typed 臂是响亮的 OverflowError）；`+x`/`~x`/`abs(x)` 与
   静态 str/函数值的 `-` 是编译期拒绝（非 CPython 文案）；位运算/移位遇 float 操作数

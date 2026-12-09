@@ -13918,6 +13918,15 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             self._refuse_none_node(
                 node[1], "bad operand type for unary -: 'NoneType'"
             )
+            if self._operand_is_instance(operand, node[1]):
+                # an instance has no unary minus (no operator
+                # overloading): the i64 coercion below negated its heap
+                # ADDRESS. A field read (`-c.x`) is an int and never
+                # gets here; a dynamic operand takes the boxed path.
+                raise TypeError(
+                    "bad operand type for unary -: '"
+                    + self._operand_type_name(operand, node[1]) + "'"
+                )
             if operand[0] == OBJ:
                 boxed = self._box(operand)
                 return (OBJ, self._create_unary_minus(boxed))

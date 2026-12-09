@@ -183,8 +183,10 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   attribute ...`；带非 `object` 返回注解的函数每条路径必须 return（落空
   编译期拒绝）；`INT64_MIN // -1` panic OverflowError、`% -1` 得 0。新
   测试 `tests/test_dynamic_semantics.py`（334 格）、`test_ir_invariants.py`
-  +40。**仍开着**：None 作为动态操作数（`len(None)`、`None + 1`、方法
-  调用）段错误——空指针入口检查是用户裁决项；`None < 1` 静默答 False。
+  +40。**仍开着**：运行期才出现的 None 作为动态操作数（`len(None)`、
+  `None + 1`、方法调用）段错误——空指针入口检查是用户裁决项；源码里可见的
+  None 字面量作操作数（`None < 1`、`1 in None`、`-None`…）自 2026-12-09 起
+  编译期按 CPython 文案拒绝（STATUS §四）。
   **并行工作树须知**：siluc 驱动的运行时缓存槽已改为按内容分槽
   （`~/.cache/silu-runtime/driver/rt-<key>/`，key = siluc1 字节 + clang
   版本行的哈希；daemon socket 与 builds.log 都在槽内）——不同编译器/不同

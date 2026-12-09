@@ -20,6 +20,7 @@ from silu.typed_helpers import (
     RAWDICT_KINDS, RAWLIST_KINDS,
     _SCALAR_NAMES,
     _extract_i64_const,
+    _is_inst, _kind_cls,
 )
 
 
@@ -28,12 +29,29 @@ class TypedExprMixin:
     def _promote_pair(self, left: Tuple[str, Any], right: Tuple[str, Any], target: str) -> Tuple:
         return self._coerce(left, target), self._coerce(right, target)
 
+    def _operand_is_instance(self, tv: Tuple[str, Any], node: Any) -> bool:
+        """A statically known instance operand: of the instance kind, or
+        an expression whose class is on record although its value is
+        not of that kind - the element of a list[Class] (an i64 word),
+        a call with a recorded return class (a dynamic box)."""
+        if _is_inst(tv[0]):
+            return True
+        return self._class_of_node(node) is not None
+
     def _operand_type_name(self, tv: Tuple[str, Any], node: Any) -> str:
         """CPython's name for the type of an operand in a compile-time
-        TypeError: 'NoneType' for a const-None node, the scalar and
-        container names for static kinds, 'object' for a dynamic value."""
+        TypeError: 'NoneType' for a const-None node, the class of an
+        instance, the scalar and container names for static kinds,
+        'object' for a dynamic value."""
         if self._is_none_node(node):
             return "NoneType"
+        if self._operand_is_instance(tv, node):
+            # the class from the kind, else from the node (the element
+            # of a list[Class] is an i64 word: its kind says int);
+            # 'object' when neither says - a plain instance kind, a
+            # parameter annotated with a class the converter has no
+            # layout for
+            return _kind_cls(tv[0]) or self._class_of_node(node) or "object"
         if tv[0] in _SCALAR_NAMES:
             return _SCALAR_NAMES[tv[0]]
         if tv[0] == RAWSTR or tv[0] == RAWCHAR_VIEW:
@@ -71,6 +89,22 @@ class TypedExprMixin:
         )
 
     def _typed_binop(self, op: str, left: Tuple[str, Any], right: Tuple[str, Any]) -> Tuple:
+        # Silu has no operator overloading: an instance operand of an
+        # arithmetic, bitwise or shift operator is a TypeError in
+        # CPython whatever the other operand is. The instance pointer
+        # coerces to i64 (list[Class] stores its elements as words), so
+        # the integer promote below computed with the heap ADDRESS
+        # (`c + 1` printed it, `c < 1` compared it). Refused here when
+        # the operand is of the instance kind (the operands arrive as
+        # values, without their nodes - the comparison gate and the
+        # unary minus also know the node); an operand that is only
+        # dynamic stays on the run-time path below.
+        if _is_inst(left[0]) or _is_inst(right[0]):
+            raise TypeError(
+                "unsupported operand type(s) for " + op + ": '"
+                + self._operand_type_name(left, None) + "' and '"
+                + self._operand_type_name(right, None) + "'"
+            )
         # RAWCHAR_VIEW operands join the concat dispatch: a char view
         # coerces to its one-char RAWSTR via _rawstr_operand - falling
         # through to the arithmetic promote instead yielded the views'
@@ -718,6 +752,11 @@ class TypedExprMixin:
     def _typed_compare(self, op: str, left: Tuple[str, Any], right: Tuple[str, Any], left_node: Any, right_node: Any):
         if op in ("<", "<=", ">", ">=") and (
             self._is_none_node(left_node) or self._is_none_node(right_node)
+            # an instance has no ordering either (no operator
+            # overloading): never its address, which the integer promote
+            # below would compare
+            or self._operand_is_instance(left, left_node)
+            or self._operand_is_instance(right, right_node)
         ):
             raise TypeError(
                 "'" + op + "' not supported between instances of '"

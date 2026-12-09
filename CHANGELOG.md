@@ -5,6 +5,46 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Refused instance operands of the arithmetic / ordering operators and of
+unary minus at compile time, with CPython's message, in
+`silu/typed_expr.py` and the unary-minus arm of `silu/typed_codegen.py`
+(36 corpus `.ll` files byte-identical; no corpus file has the shape, so
+the Rust oracle needed no mirror):
+- Silu classes are records without operator overloading, so `c + 1`,
+  `c << 1`, `c < 1`, `-c` are TypeErrors in CPython. Both typed planes
+  computed with the heap ADDRESS: an instance pointer coerces to i64
+  (`list[Class]` stores its elements as words) and the integer promote
+  took it. `c + 1` printed it, `c < 1` compared it, `-c` negated it,
+  `while -c:` looped forever, and `c += 1` / `xl[0] += c` stored a
+  corrupted pointer (SIGSEGV on pybuild for the latter). A statically
+  known instance operand is now refused with
+  `unsupported operand type(s) for +: 'C' and 'int'`,
+  `'<' not supported between instances of 'C' and 'int'`,
+  `bad operand type for unary -: 'C'` - the class named, one text on
+  pybuild and siluc1. "Statically known" is the instance kind, or a node
+  whose class is on record (an element of a `list[C]`, a call with a
+  recorded return class: `-xl[0]`, `xl[0] < 1`, `-mk()`).
+- Unchanged on purpose: `==` / `!=` / `is` / `is not` on instances,
+  every operator on a field (`c.x + 1`, `c.x < 2`, `-c.x`), instances
+  passed to functions; an operand that is only dynamic keeps the
+  run-time path. The None literal next to an instance is named by its
+  class now too (`'C' and 'NoneType'`, was `'object'`).
+- Documented Silu wording: a dynamic operand is named `object`; an
+  augmented assignment names the plain operator (`+` where CPython says
+  `+=`); `**` and a string LITERAL under `+` are refused by the kind
+  coercion with its own text.
+- Known limitation: the class of an i64 word (a `list[Class]` element,
+  a name bound from one) is a declaration, not a checked fact - an int
+  stored there is still refused as the declared class under an ordering
+  operator or unary minus.
+- Still open (strict xfail pins): `xl[0] + 1` and a comprehension
+  target over a `list[Class]` are i64 words where the BINARY operator
+  has no node - still the address.
+New gate `tests/test_wave6_inst_ops.py`: 568 tests over 229 programs
+(CPython's text at run time, both typed planes, the reference
+interpreter, real ASan on both planes); 289 of them are red on the
+previous commit.
+
 Fixed four wrong answers of the compiled planes around `**`, unary
 minus and the bool bitwise operators, in `silu/typed_codegen.py`,
 `silu/typed_expr.py` and `silu/pyobj_runtime.py` (36 corpus `.ll` files
