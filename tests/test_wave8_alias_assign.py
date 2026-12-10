@@ -1,0 +1,968 @@
+"""Wave 8: a typed container that reached an unannotated name was a
+detached COPY, not an alias.
+
+On the compiled planes a typed container (`a: list[int]`) and a dynamic
+one are different representations. An unannotated name took the dynamic
+representation whenever its right-hand side was one, so the assignment
+CONVERTED (`_box`: rawlist_to_pylist / rawdict_to_pydict) - a copy -
+on the Python converter (`silu build`) and on the self-hosted twin
+(`siluc1`) alike:
+
+    a: list[int] = [1, 2]
+    b = a
+    b[0] = 9
+    print(a)                # printed [1, 2]; CPython: [9, 2]
+
+The same conversion made the copy wherever else a typed container
+crossed into the dynamic world: as the answer of a function of the
+dynamic ABI (`def get(): return a2`), and as an element a dynamic
+container keeps (`for b in [a]`, `xs = [a]`, `xs.append(a)`, a loop
+over what came out of it). CPython, the reference interpreter, ir2c
+and the wasm backend share one object through all of these.
+
+Now:
+
+- an unannotated name whose every assignment yields one and the same
+  typed list or dict takes that kind: `b = a` is a `load` and a
+  `store` of the one pointer, for every family (list[int], list[float],
+  list[str], dict[int, int], dict[str, int], dict[str, str]), at module
+  level and in a function, through a chain (`b = c = a`), a tuple
+  assignment and a re-assignment (`b = a2`). The corpus and the probe
+  battery are byte-identical: no program of either had the shape;
+- a name with another kind as well (`b = None; b = a`, `b = a; b = 5`)
+  stays dynamic, and so does a typed container kept by a dynamic
+  container. A compile-time walk follows those copies by name - what
+  is changed in place, what is read, through which names (an element of
+  the keeper, a loop variable over it, a name assigned from one of
+  those), and what a called function does to them - and refuses, naming
+  the names, every copy the program can see: a copy changed in place
+  and its source read afterwards, a source changed and the copy read
+  afterwards. A copy nothing changes is left alone (`xs = [a]` that is
+  only printed);
+- a function of the dynamic ABI that answers a typed container living
+  on after the call (a module-level name, an instance field, a copy) is
+  refused; one answering a container only it made is not;
+- a detached copy the module's own code leaves in a module-level name
+  lives on into every call after it: the check of each function starts
+  from it (a function that changes it or its source in place, or that
+  may change anything, is refused);
+- `b += [x]` after `b = a` re-binds the name, as on every plane. Up to
+  the aug the name is the alias; of the typed lists, list[int] and
+  list[str] keep their kind across it. An alias of a list[float] is a
+  dynamic copy instead - the aug's answer cannot go back into a typed
+  float list - and is refused when something sees it before the aug
+  re-binds it.
+
+The Rust oracle emits the alias byte for byte for every family it can
+read, follows a kept copy the crude way (by names, over the statements
+that follow) and refuses what it cannot look into closer.
+"""
+
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(REPO, "tools"))
+
+from tests import asan_programs as ap  # noqa: E402
+from tests import test_semantics_vs_cpython as sem  # noqa: E402
+
+asan_run = ap.asan_run
+
+PLANES = ["python", "selfhosted"]
+WORKERS = min(6, (os.cpu_count() or 2) * 2)
+
+# kind -> (annotation, literal `a`, literal `a2`, an in-place change
+# made through a name, the noun)
+KINDS = {
+    "li": ("list[int]", "[1, 2]", "[5, 6]", "{n}[0] = 9", "list"),
+    "lf": ("list[float]", "[1.5, 2.5]", "[5.5, 6.5]", "{n}[0] = 9.5", "list"),
+    "ls": ("list[str]", '["x", "y"]', '["u", "v"]', '{n}[0] = "z"', "list"),
+    "dii": ("dict[int, int]", "{0: 1, 1: 2}", "{0: 6, 1: 7}", "{n}[0] = 9", "dict"),
+    "dsi": ("dict[str, int]", '{"k": 1, "m": 2}', '{"k": 6, "m": 7}',
+            '{n}["k"] = 9', "dict"),
+    "dss": ("dict[str, str]", '{"k": "1", "m": "2"}', '{"k": "6", "m": "7"}',
+            '{n}["k"] = "9"', "dict"),
+}
+
+
+def _head(k):
+    ann, lit, lit2, _ch, _noun = KINDS[k]
+    return "a: %s = %s\na2: %s = %s\n" % (ann, lit, ann, lit2)
+
+
+def _change(k, name):
+    return KINDS[k][3].format(n=name)
+
+
+def _els(k, name):
+    if k == "dii":
+        return "%s[0], %s[1]" % (name, name)
+    if k in ("dsi", "dss"):
+        return '%s["k"], %s["m"]' % (name, name)
+    return "%s[0], %s[1]" % (name, name)
+
+
+# ---------------------------------------------------------------------------
+# 1. Values: byte for byte CPython's
+# ---------------------------------------------------------------------------
+MATCH_CPYTHON = []
+for _k in KINDS:
+    # the alias shares the object: changed through one name, read through both
+    MATCH_CPYTHON.append((
+        "alias_" + _k,
+        _head(_k) + "b = a\n" + _change(_k, "b") + "\nprint(%s, %s, len(b))\n"
+        % (_els(_k, "a"), _els(_k, "b"))))
+    MATCH_CPYTHON.append((
+        "readonly_" + _k,
+        _head(_k) + "b = a\nprint(%s, len(b), len(a))\n" % _els(_k, "b")))
+    MATCH_CPYTHON.append((
+        "realias_" + _k,
+        _head(_k) + "b = a\n" + _change(_k, "b") + "\nb = a2\n" + _change(_k, "b")
+        + "\nprint(%s, %s, %s, len(b))\n"
+        % (_els(_k, "a"), _els(_k, "a2"), _els(_k, "b"))))
+    # a literal a dynamic container: read only, the copy is seen by nobody
+    MATCH_CPYTHON.append((
+        "for_read_" + _k,
+        _head(_k) + "for b in [a]:\n    print(%s)\nprint(%s)\n"
+        % (_els(_k, "b"), _els(_k, "a"))))
+    MATCH_CPYTHON.append((
+        "store_read_" + _k,
+        _head(_k) + "xs = [a, a2]\nprint(%s, %s, len(xs))\n"
+        % (_els(_k, "xs[0]"), _els(_k, "xs[1]"))))
+
+_L = _head("li")
+MATCH_CPYTHON += [
+    ("chain_li", _L + "b = c = a\nc[1] = 7\nprint(a[0], a[1], b[1], len(c))\n"),
+    ("tuple_li", _L + "b, c = a, a2\nb[0] = 3\nprint(a[0], c[0], b[1], len(c))\n"),
+    ("two_aliases_li",
+     _L + "b = a\nc = b\nc[0] = 9\nprint(a[0], b[0], c[0], a[1])\n"),
+    # a name of two kinds stays dynamic: bound to the container last, only read
+    ("none_init_read_li", _L + "b = None\nb = a\nprint(b[0], a[1], len(b))\n"),
+    ("rebind_harmless_li", _L + "b = a\nb = 5\nprint(a[0], a[1], b)\n"),
+    ("rebind_dynamic_li", _L + "b = a\nb = [7]\nb[0] = 9\nprint(a[0], b[0])\n"),
+    ("conditional_read_li",
+     _L + "b = None\nif len(a) > 1:\n    b = a\nprint(b[0], a[1])\n"),
+    # in a function: the parameter's object through a local name
+    ("fn_local_li",
+     _L + "def f(xs: list[int]) -> int:\n    ys = xs\n    ys[0] = 5\n"
+          "    return xs[0] * 10 + len(ys)\nprint(f(a), a[1])\n"),
+    ("fn_realias_li",
+     _L + "def f(xs: list[int]) -> int:\n    ys: list[int] = [7, 8]\n"
+          "    r = xs\n    r[0] = 3\n    r = ys\n    r[1] = 4\n"
+          "    return r[0] + ys[1] + xs[0]\nprint(f(a), a[1])\n"),
+    # the answer of a typed-ABI function
+    ("fn_answer_li",
+     "def make() -> list[int]:\n    out: list[int] = [7, 8]\n    return out\n"
+     "b = make()\nb[0] = 9\nprint(b[0], b[1], len(b))\n"),
+    ("fn_answer_ls",
+     'def make() -> list[str]:\n    out: list[str] = ["u", "v"]\n'
+     '    return out\nb = make()\nb[0] = "w"\nprint(b[0], b[1], len(b))\n'),
+    ("fn_answer_changed_inside_li",
+     "def make() -> list[int]:\n    out: list[int] = [7, 8]\n"
+     "    out[1] = 5\n    return out\nb = make()\nb[0] = 9\nprint(b[0], b[1])\n"),
+    # a dynamic container keeping the copy: changed through another name only
+    ("comp_read_li", _L + "bs = [b for b in [a]]\nprint(bs, a)\n"),
+    ("store_ok_unrelated_li",
+     _L + "xs = [a]\nys = []\nys.append(1)\nprint(a[0], xs, ys)\n"),
+    ("store_ok_rebound_li", _L + "xs = [a]\nxs = []\na[0] = 9\nprint(xs, a)\n"),
+    # a function of the dynamic ABI answering a container only it made
+    ("ret_own_li",
+     "def make():\n    out: list[int] = []\n    out.append(7)\n    return out\n"
+     "b = make()\nb[0] = 9\nprint(b[0], len(b))\n"),
+    ("ret_split_ls",
+     'def words(s: str):\n    parts: list[str] = s.split(",")\n'
+     '    return parts\nw = words("x,y")\nw[0] = "z"\nprint(w[0], w[1])\n'),
+    # a module-level copy a function only reads
+    ("module_copy_read_fn_li",
+     _L + "b = None\nb = a\ndef h():\n    return b[0]\nprint(h(), a[0])\n"),
+    # a function changing something else the module-level names keep
+    ("module_copy_unrelated_fn_li",
+     _L + "b = None\nb = a\nys = []\ndef k():\n    ys.append([1])\n"
+          "    ys[0][0] = 1\nk()\nprint(a[0], b[0], ys)\n"),
+    # the alias is live up to an aug, which then re-binds the name (the
+    # source is read, the aug's answer is not: CPython answers the same)
+    ("aug_change_li", _L + "b = a\nb[0] = 9\nb += [5]\nprint(a[0], len(b))\n"),
+    ("aug_change_ls",
+     _head("ls") + 'b = a\nb[0] = "z"\nb += ["w"]\nprint(a[0], len(b))\n'),
+]
+del _L
+
+ALL_SHAPES_SRC = (
+    "a: list[int] = [1, 2]\na2: list[int] = [5, 6]\nb = a\nb[0] = 9\nc = b\nc[1] = 7\n"
+    "d, e = a, a2\nb = a2\nb[1] = 3\n"
+    "def f(xs: list[int]) -> int:\n    ys = xs\n    ys[0] = 5\n    return xs[0]\n"
+    "def make() -> list[int]:\n    out: list[int] = [7, 8]\n    return out\n"
+    "m = make()\nm[0] = 1\n"
+    "print(a[0], a[1], b[0], b[1], d[1], e[0], f(a), m[0])\n")
+
+# ---------------------------------------------------------------------------
+# 2. Refusals: every copy the program can see, named
+# ---------------------------------------------------------------------------
+REFUSED = []
+for _k in KINDS:
+    # two kinds: dynamic, so the first binding was a copy - changed, then
+    # the source read
+    REFUSED.append((
+        "none_init_" + _k,
+        _head(_k) + "b = None\nb = a\n" + _change(_k, "b") + "\nprint(%s, %s)\n"
+        % (_els(_k, "a"), _els(_k, "b")),
+        ["assignment of 'a' (a typed %s) to the name 'b'" % KINDS[_k][4],
+         "detached COPY"]))
+    # a literal keeps the copy in its loop variable
+    REFUSED.append((
+        "for_change_" + _k,
+        _head(_k) + "for b in [a]:\n    " + _change(_k, "b")
+        + "\nprint(%s)\n" % _els(_k, "a"),
+        ["keeping of 'a' (a typed %s) through the dynamic name 'b'" % KINDS[_k][4],
+         "detached COPY"]))
+
+_L = _head("li")
+REFUSED += [
+    ("stale_read_li", _L + "b = None\nb = a\na[0] = 9\nprint(b[0], b[1])\n",
+     ["to the name 'b'", "changes 'a' in place", "reads 'b'"]),
+    ("rebind_after_li", _L + "b = a\nb[0] = 9\nb = 5\nprint(a[0], b)\n",
+     ["to the name 'b'", "detached COPY"]),
+    ("rebind_before_li", _L + "b = 5\nb = a\nb[0] = 9\nprint(a[0], b[1])\n",
+     ["to the name 'b'", "detached COPY"]),
+    ("escape_store_li",
+     _L + "b = a\nxs = [b]\nb = 5\nxs[0][0] = 9\nprint(a[0])\n",
+     ["to the name 'b'", "detached COPY"]),
+    ("fn_two_kinds_li",
+     _L + "def f(xs: list[int]) -> int:\n    r = xs\n    r[0] = 3\n    r = 5\n"
+          "    return xs[0]\nprint(f(a), a[1])\n",
+     ["to the name 'r'", "detached COPY"]),
+    ("field_changed_li",
+     "class Box:\n    items: list[int]\n\nh = Box([1, 2])\nb = h.items\nb[0] = 9\n"
+     "print(h.items[0], b[1])\n",
+     ["the field 'items' of an instance", "to the name 'b'", "detached COPY"]),
+    # kept by a dynamic container
+    ("for_stale_li", _L + "for b in [a]:\n    a[0] = 9\n    print(b[0])\n",
+     ["keeping of 'a'", "through the dynamic name 'b'"]),
+    ("for_two_li", _L + "for b in [a, a2]:\n    b[0] = 9\nprint(a[0], a2[0])\n",
+     ["keeping of 'a'", "through the dynamic name 'b'"]),
+    # (the copy is kept by the comprehension's own name; the change
+    # through an element of its result is one this walk cannot place)
+    ("comp_change_li",
+     _L + "bs = [b for b in [a]]\nbs[0][0] = 9\nprint(a[0], bs)\n",
+     ["keeping of 'a'", "through the dynamic name 'b'"]),
+    ("store_direct_li", _L + "xs = [a]\nxs[0][0] = 9\nprint(a[0])\n",
+     ["keeping of 'a'", "through the dynamic name 'xs'"]),
+    ("store_elem_li", _L + "xs = [a]\nx = xs[0]\nx[0] = 9\nprint(a[0])\n",
+     ["keeping of 'a'", "through the dynamic name 'xs'"]),
+    ("store_iter_li", _L + "xs = [a]\nfor x in xs:\n    x[0] = 9\nprint(a[0])\n",
+     ["keeping of 'a'", "through the dynamic name 'xs'"]),
+    ("store_two_hops_li",
+     _L + "xs = [a]\nx = xs[0]\ny = x\ny[0] = 9\nprint(a[0])\n",
+     ["keeping of 'a'", "through the dynamic name 'xs'"]),
+    ("store_stale_li", _L + "xs = [a]\na[0] = 9\nprint(xs)\n",
+     ["keeping of 'a'", "through the dynamic name 'xs'", "reads that copy"]),
+    ("append_li", _L + "xs = []\nxs.append(a)\nxs[0][0] = 9\nprint(a[0])\n",
+     ["keeping of 'a'", "through the dynamic name 'xs'"]),
+    ("sub_store_li", _L + "xs = [a2]\nxs[0] = a\nxs[0][0] = 9\nprint(a[0])\n",
+     ["keeping of 'a'", "through the dynamic name 'xs'"]),
+    ("dict_store_dss",
+     'a: dict[str, str] = {"k": "1"}\nd = {"x": a}\nd["x"]["k"] = "9"\nprint(a)\n',
+     ["keeping of 'a' (a typed dict)", "through the dynamic name 'd'"]),
+    ("callee_elem_li",
+     _L + "def g(ws):\n    ws[0][0] = 9\nxs = [a]\ng(xs)\nprint(a[0])\n",
+     ["keeping of 'a'", "through the dynamic name 'xs'"]),
+    # answered by a function of the dynamic ABI while it lives on
+    ("ret_module_li",
+     _L + "def get():\n    return a2\nb = get()\nb[0] = 9\nprint(a2[0], b[1])\n",
+     ["return of 'a2' (a typed list) from the function 'get'", "detached COPY"]),
+    ("ret_module_dsi",
+     'd2: dict[str, int] = {"k": 5}\ndef get():\n    return d2\nb = get()\n'
+     'b["k"] = 9\nprint(d2["k"], b["k"])\n',
+     ["return of 'd2' (a typed dict) from the function 'get'", "detached COPY"]),
+    ("ret_copy_li",
+     _L + "def f():\n    b = None\n    b = a\n    return b\nc = f()\n"
+          "c[0] = 9\nprint(a[0])\n",
+     ["return of 'b' from the function 'f': 'b' holds a detached COPY of "
+      "the list 'a'"]),
+    ("ret_field_li",
+     "class Box:\n    items: list[int]\n\nh = Box([1, 2])\n"
+     "def f(h2: Box):\n    return h2.items\nc = f(h)\nc[0] = 9\n"
+     "print(h.items[0])\n",
+     ["return of the field 'items' of an instance (a typed list) from the "
+      "function 'f'", "detached COPY"]),
+    # a module-level copy a function changes
+    ("live_copy_changed_in_fn_li",
+     _L + "b = None\nb = a\ndef f():\n    b[0] = 9\nf()\nprint(a[0], b[1])\n",
+     ["detached COPY"]),
+    ("live_source_changed_in_fn_li",
+     _L + "b = None\nb = a\ndef g():\n    a[0] = 9\ng()\nprint(a[0], b[1])\n",
+     ["detached COPY"]),
+    # an alias of a typed float list is a dynamic name (the aug's answer
+    # cannot go back into a typed float list): changed before the aug
+    # re-binds it, then the source read
+    ("aug_change_lf",
+     _head("lf") + "b = a\nb[0] = 9.5\nb += [3.5]\nprint(a[0], len(b))\n",
+     ["assignment of 'a' (a typed list) to the name 'b'", "detached COPY"]),
+]
+del _L
+
+# ---------------------------------------------------------------------------
+# 3. Record classes (no constructor in CPython): the interpreter is the
+#    reference. A typed field read into a dynamic name is a copy that is
+#    only read here: compiled.
+# ---------------------------------------------------------------------------
+RECORD_CASES = [
+    ("field_read_li",
+     "class Box:\n    items: list[int]\n\nh = Box([1, 2])\nb = h.items\n"
+     "print(b, h.items[0])\n"),
+    ("field_read_ls",
+     'class Box:\n    items: list[str]\n\nh = Box(["x", "y"])\nb = h.items\n'
+     'print(b, h.items[1])\n'),
+    ("field_read_dsi",
+     'class Box:\n    items: dict[str, int]\n\nh = Box({"k": 1})\nb = h.items\n'
+     'print(b, h.items["k"])\n'),
+]
+
+# ---------------------------------------------------------------------------
+# A typed container kept by a function: what keeps it holds a copy that
+# lives on after the call, beside the one the caller holds under its own
+# name. The walk cannot follow it there, so the function is refused by
+# name - whichever holder it chose, harmless or not.
+# ---------------------------------------------------------------------------
+_XS = "xs = []\n"
+REFUSED += [
+    ("cross_keep_param_li",
+     _XS + "def keep(a: list[int]) -> None:\n    xs.append(a)\n"
+           "a: list[int] = [1, 2]\nkeep(a)\na.append(9)\nprint(len(xs[0]))\n",
+     ["function 'keep'", "its parameter 'a'", "dynamic name 'xs'",
+      "detached COPY"]),
+    ("cross_keep_param_copy_changed_li",
+     _XS + "def keep(a: list[int]) -> None:\n    xs.append(a)\n"
+           "a: list[int] = [1, 2]\nkeep(a)\nxs[0].append(9)\nprint(len(a))\n",
+     ["function 'keep'", "its parameter 'a'", "dynamic name 'xs'"]),
+    ("cross_keep_param_dict_li",
+     "d = {}\ndef keep(k: str, a: list[int]) -> None:\n    d[k] = a\n"
+     "a: list[int] = [1, 2]\nkeep(\"k\", a)\na.append(9)\nprint(len(d[\"k\"]))\n",
+     ["function 'keep'", "its parameter 'a'", "dynamic name 'd'"]),
+    ("cross_keep_module_name_li",
+     _XS + "a: list[int] = [1, 2]\ndef keep() -> None:\n    xs.append(a)\n"
+           "keep()\na.append(9)\nprint(len(xs[0]))\n",
+     ["function 'keep'", "the module-level name 'a'", "dynamic name 'xs'"]),
+    ("cross_keep_local_container_li",
+     "def keep(a: list[int]) -> list:\n    ys = []\n    ys.append(a)\n"
+     "    return ys\na: list[int] = [1, 2]\nb = keep(a)\nb[0].append(9)\n"
+     "print(len(a))\n",
+     ["function 'keep'", "its parameter 'a'", "dynamic name 'ys'"]),
+    ("cross_keep_param_readonly_li",
+     _XS + "def keep(a: list[int]) -> None:\n    xs.append(a)\n"
+           "a: list[int] = [1, 2]\nkeep(a)\nprint(len(xs[0]), len(a))\n",
+     ["function 'keep'", "its parameter 'a'", "dynamic name 'xs'"]),
+    ("cross_keep_loop_target_li",
+     "def f(a: list[int]) -> None:\n    for b in [a]:\n        b[0] = 9\n"
+     "    print(a[0])\na: list[int] = [1, 2]\nf(a)\n",
+     ["function 'f'", "its parameter 'a'", "dynamic name 'b'"]),
+    ("cross_keep_nested_li",
+     _XS + "def inner(b: list[int]) -> None:\n    xs.append(b)\n"
+           "def outer(a: list[int]) -> None:\n    inner(a)\n    a.append(9)\n"
+           "    print(len(xs[0]))\na: list[int] = [1, 2]\nouter(a)\n",
+     ["function 'inner'", "its parameter 'b'", "dynamic name 'xs'"]),
+    # an instance field
+    ("cross_keep_field_li",
+     "class Box:\n    f: list\n\n    def set(self, a: list[int]) -> None:\n"
+     "        self.f = a\n\nc = Box(None)\na: list[int] = [1, 2]\nc.set(a)\n"
+     "c.f.append(9)\nprint(len(a))\n",
+     ["function 'Box__set'", "its parameter 'a'",
+      "the field 'f' of the dynamic name 'self'"]),
+    # an instance the function makes
+    ("cross_keep_ctor_li",
+     "class Box:\n    f: list\n\ndef keep(a: list[int]) -> Box:\n    return Box(a)\n"
+     "a: list[int] = [1, 2]\nc = keep(a)\nc.f.append(9)\nprint(len(a))\n",
+     ["function 'keep'", "its parameter 'a'", "in an instance it makes"]),
+    # the module's own constructor call: followed by name, seen
+    ("module_ctor_keep_li",
+     "class Box:\n    f: list\n\na: list[int] = [1, 2]\nc = Box(a)\n"
+     "c.f.append(9)\nprint(len(a))\n",
+     ["keeping of 'a'", "through the dynamic name 'c'"]),
+    # the function's own container, kept in a field of the instance and
+    # changed through it
+    ("own_kept_field_changed_li",
+     "class Box:\n    f: list\n\n    def set(self) -> None:\n"
+     "        a: list[int] = [1, 2]\n        self.f = a\n        self.f.append(9)\n"
+     "        print(len(a))\n\nc = Box(None)\nc.set()\n",
+     ["keeping of 'a'", "through the dynamic name 'self'"]),
+    # ... and answered by the typed ABI beside the copy the field keeps
+    ("own_kept_and_answered_li",
+     "class Box:\n    f: list\n\n    def set(self) -> list[int]:\n"
+     "        a: list[int] = [1, 2]\n        self.f = a\n        return a\n"
+     "\nc = Box(None)\nb = c.set()\nc.f.append(9)\nprint(len(b))\n",
+     ["return of 'a'", "answers the list itself", "detached COPY"]),
+    # a typed container FIELD stored in a dynamic container: a copy the
+    # check has no name to follow
+    ("field_store_direct_li",
+     "class Box:\n    v: list[int]\n\nc = Box([1, 2])\nxs = []\nxs.append(c.v)\n"
+     "c.v.append(9)\nprint(len(xs[0]))\n",
+     ["storing of the field 'v' of 'c'", "dynamic name 'xs'", "detached COPY"]),
+    ("field_store_direct_fn_li",
+     "class Box:\n    v: list[int]\n\ndef f(c: Box) -> None:\n    xs = []\n"
+     "    xs.append(c.v)\n    c.v.append(9)\n    print(len(xs[0]))\n"
+     "\nb = Box([1, 2])\nf(b)\n",
+     ["storing of the field 'v' of 'c'", "dynamic name 'xs'"]),
+    # an instance a function answers (the class comes from the
+    # signature inference's record)
+    ("field_store_factory_li",
+     "class Box:\n    v: list[int]\n\ndef make() -> Box:\n    return Box([1, 2])\n"
+     "xs = []\nc = make()\nxs.append(c.v)\nc.v.append(9)\nprint(len(xs[0]))\n",
+     ["storing of the field 'v' of 'c'", "dynamic name 'xs'"]),
+    # ... into a field of the dynamic representation of an instance the
+    # scope makes
+    ("field_store_ctor_dynamic_li",
+     "class Box:\n    v: list[int]\n\nclass Holder:\n    f: list\n\n"
+     "a = Box([1, 2])\nh = Holder(a.v)\na.v.append(9)\nprint(len(h.f))\n",
+     ["storing of the field 'v' of 'a'", "in an instance it makes"]),
+    # a name of the typed kind bound from a field, kept in a function
+    ("field_alias_kept_fn_li",
+     "class Box:\n    v: list[int]\n\ndef f(c: Box) -> None:\n    t = c.v\n"
+     "    out = []\n    out.append(t)\n    c.v.append(9)\n"
+     "    print(len(out[0]))\n\nb = Box([1, 2])\nf(b)\n",
+     ["function 'f'", "a typed container field of an instance",
+      "dynamic name 'out'"]),
+]
+
+# ---------------------------------------------------------------------------
+# Typed container FIELDS: a typed container goes into a typed field as it
+# is (one object), a method of the typed ABI answers the field itself, and
+# the name bound to that answer shares it. (Record classes: the reference
+# is the interpreter.)
+# ---------------------------------------------------------------------------
+RECORD_CASES += [
+    ("typed_field_param_alias",
+     "class Box:\n    v: list[int]\n\n    def set(self, a: list[int]) -> None:\n"
+     "        self.v = a\n\n\nc = Box([5, 6])\na: list[int] = [1, 2]\nc.set(a)\n"
+     "c.v.append(9)\nprint(len(a), c.v[2])\n"),
+    ("typed_field_own_local",
+     "class Box:\n    v: list[int]\n\n    def set(self) -> None:\n"
+     "        a: list[int] = [1, 2]\n        self.v = a\n        self.v.append(9)\n"
+     "        print(len(a))\n\n\nc = Box([5, 6])\nc.set()\n"),
+    ("ctor_typed_field_alias",
+     "class Box:\n    v: list[int]\n\n\na: list[int] = [1, 2]\nc = Box(a)\n"
+     "c.v.append(9)\nprint(len(a), c.v[0])\n"),
+    ("getter_answer_is_shared",
+     "class Box:\n    v: list[int]\n\n    def get(self) -> list[int]:\n"
+     "        return self.v\n\n\nc = Box([1, 2])\nb = c.get()\nb[0] = 9\n"
+     "print(c.v[0], len(b))\n"),
+    ("getter_answer_sees_the_field",
+     "class Box:\n    v: list[int]\n\n    def get(self) -> list[int]:\n"
+     "        return self.v\n\n\nc = Box([1, 2])\nb = c.get()\nc.v.append(9)\n"
+     "print(len(b), b[2])\n"),
+    ("getter_answer_readonly",
+     "class Box:\n    v: list[int]\n\n    def get(self) -> list[int]:\n"
+     "        return self.v\n\n\nc = Box([1, 2])\nb = c.get()\n"
+     "print(b[0], len(b))\n"),
+    # a typed container field handed to a constructor field of its own
+    # kind (the self-hosted converter's `Gen(..., g.lits, ...)`)
+    ("ctor_typed_field_from_field",
+     "class Box:\n    v: list[int]\n\n    def get(self) -> list[int]:\n"
+     "        return self.v\n\na = Box([1, 2])\nb = Box(a.v)\n"
+     "a.v.append(9)\nprint(len(b.v), b.get()[2])\n"),
+]
+
+# ---------------------------------------------------------------------------
+# `b += [x]` after the alias. The aug re-binds a list on every Silu
+# plane, the reference interpreter included (a language decision - the
+# MATCH_INTERPRETER cases of tests/test_semantics_vs_cpython.py), so the
+# interpreter is the reference here, and CPython's answer is not.
+# ---------------------------------------------------------------------------
+AUG_AFTER_ALIAS = [
+    ("aug_li", _head("li") + "b = a\nb += [5]\nprint(len(a), len(b))\n"),
+    ("aug_ls", _head("ls") + 'b = a\nb += ["z"]\nprint(len(a), len(b))\n'),
+    ("aug_lf", _head("lf") + "b = a\nb += [3.5]\nprint(len(a), len(b))\n"),
+    ("aug_then_change_li",
+     _head("li") + "b = a\nb += [5]\nb[0] = 9\nprint(a[0], len(b))\n"),
+    ("aug_fn_lf",
+     _head("lf") + "def f() -> int:\n    b = a\n    b += [3.5]\n"
+                   "    return len(a) * 10 + len(b)\nprint(f())\n"),
+]
+
+# ---------------------------------------------------------------------------
+# Real ASan on both planes: the aliases share one object and the
+# function's own container outlives the call
+# ---------------------------------------------------------------------------
+ASAN_IDS = (
+    ["alias_" + k for k in KINDS] + ["realias_" + k for k in KINDS]
+    + ["store_read_" + k for k in KINDS]
+    + ["chain_li", "tuple_li", "two_aliases_li", "fn_local_li", "fn_realias_li",
+       "fn_answer_li", "fn_answer_ls", "comp_read_li", "ret_own_li", "ret_split_ls",
+       "module_copy_read_fn_li", "none_init_read_li", "store_ok_unrelated_li",
+       "module_copy_unrelated_fn_li", "aug_change_li", "aug_change_ls"])
+ASAN_CASES = [c for c in MATCH_CPYTHON if c[0] in ASAN_IDS]
+assert sorted(c[0] for c in ASAN_CASES) == sorted(ASAN_IDS), [
+    c[0] for c in ASAN_CASES]
+
+# the programs the Rust oracle can read (they print elements: it cannot
+# print a typed container by name, call a function with a typed dict
+# parameter, or compile an annotated list literal inside a function)
+ORACLE_BYTE_IDS = (
+    ["alias_" + k for k in KINDS] + ["readonly_" + k for k in KINDS]
+    + ["realias_" + k for k in KINDS]
+    + ["for_read_li", "for_read_dii", "fn_local_li"])
+
+# (id, source, what the oracle says) of the refusals the oracle can
+# reach: the programs print elements. `None` where its own alphabet
+# stops it earlier (the words it stops with).
+ORACLE_REFUSED = [
+    ("o_none_init_li",
+     _head("li") + "b = None\nb = a\nb[0] = 9\nprint(a[0], b[1])\n",
+     ["assignment of 'a' (a typed list) to the name 'b'", "detached COPY"]),
+    ("o_none_init_dss",
+     _head("dss") + "b = None\nb = a\nb[\"k\"] = \"9\"\nprint(a[\"k\"], b[\"m\"])\n",
+     ["assignment of 'a' (a typed dict) to the name 'b'", "detached COPY"]),
+    ("o_rebind_after_li",
+     _head("li") + "b = a\nb[0] = 9\nb = 5\nprint(a[0], b)\n",
+     ["'b' is assigned a value of another kind as well", "detached COPY"]),
+    ("o_for_change_li",
+     _head("li") + "for b in [a]:\n    b[0] = 9\nprint(a[0], a[1])\n",
+     ["detached COPY of the typed list 'a'", "read of 'a'"]),
+    ("o_for_change_dsi",
+     _head("dsi") + "for b in [a]:\n    b[\"k\"] = 9\nprint(a[\"k\"], len(b))\n",
+     ["detached COPY of the typed dict 'a'", "read of 'a'"]),
+    ("o_for_stale_li",
+     _head("li") + "for b in [a]:\n    a[0] = 9\n    print(b[0])\n",
+     ["detached COPY of the typed list 'a'", "read of 'b'"]),
+    ("o_store_stale_li",
+     _head("li") + "xs = [a]\na[0] = 9\nprint(xs[0][0], xs[0][1])\n",
+     ["detached COPY of the typed list 'a'", "read of 'xs'"]),
+    ("o_store_elem_li",
+     _head("li") + "xs = [a]\nx = xs[0]\nx[0] = 9\nprint(a[0], a[1])\n",
+     ["detached COPY of the typed list 'a'", "read of 'a'"]),
+    ("o_ret_module_li",
+     _head("li") + "def get():\n    return a2\nb = get()\nb[0] = 9\n"
+     "print(a2[0], b[1])\n",
+     ["return of 'a2' (a typed list)", "detached COPY"]),
+    ("o_field_changed_li",
+     "class Box:\n    items: list[int]\n\nh = Box([1, 2])\nb = h.items\nb[0] = 9\n"
+     "print(h.items[0], b[1])\n",
+     ["the field 'items' of an instance", "detached COPY"]),
+    ("o_live_copy_changed_in_fn_li",
+     _head("li") + "b = None\nb = a\ndef f():\n    b[0] = 9\nf()\n"
+     "print(a[0], b[1])\n",
+     ["assignment of 'a' (a typed list) to the name 'b'", "detached COPY"]),
+    # its own alphabet: a store into an element of a dynamic container
+    ("o_store_direct_li",
+     _head("li") + "xs = [a]\nxs[0][0] = 9\nprint(a[0], a[1])\n",
+     None),
+    ("o_append_li",
+     _head("li") + "xs = []\nxs.append(a)\nxs[0][0] = 9\nprint(a[0])\n",
+     None),
+    # a function keeps a typed container somebody else reaches as well
+    ("o_cross_keep_param_li",
+     "xs = []\ndef keep(a: list[int]) -> None:\n    xs.append(a)\n"
+     "a: list[int] = [1, 2]\nkeep(a)\na.append(9)\nprint(len(xs[0]))\n",
+     ["cannot convert the function 'keep'", "its parameter 'a'",
+      "the dynamic name 'xs'", "detached COPY"]),
+    ("o_cross_keep_module_name_li",
+     "xs = []\na: list[int] = [1, 2]\ndef keep() -> None:\n    xs.append(a)\n"
+     "keep()\na.append(9)\nprint(len(xs[0]))\n",
+     ["cannot convert the function 'keep'", "the module-level name 'a'",
+      "the dynamic name 'xs'"]),
+    ("o_cross_keep_ctor_li",
+     "class Box:\n    f: list\n\na: list[int] = [1, 2]\nc = Box(a)\n"
+     "c.f.append(9)\nprint(len(a))\n",
+     ["constructor call of 'Box'", "its argument 'a'", "the field 'f'",
+      "detached COPY"]),
+    # a typed container field stored in a dynamic container
+    ("o_field_store_direct_li",
+     "class Box:\n    v: list[int]\n\nc = Box([1, 2])\nxs = []\nxs.append(c.v)\n"
+     "c.v.append(9)\nprint(len(xs[0]))\n",
+     ["storing of the field 'v' of 'c'", "detached COPY"]),
+]
+
+# (id, source, what the oracle says) of the shapes the Python planes
+# compile right and the oracle refused to miscompile: a method called on
+# a typed container field, a loop over one. Its method dispatch read
+# such a field as a str field (`AttributeError: 'str' object has no
+# attribute 'append'`, a loop that ran zero times) - wrong bytes older
+# than this work, met by the detached-alias probes. Reference: the
+# interpreter (record classes).
+ORACLE_MISREAD = [
+    ("o_typed_field_method_li",
+     "class Box:\n    v: list[int]\n\nc = Box([5, 6])\nc.v.append(7)\n"
+     "print(c.v[2])\n",
+     ["call of the method 'append' on the field 'v' of 'c'"]),
+    ("o_typed_field_method_self_li",
+     "class Box:\n    v: list[int]\n\n    def push(self, x: int) -> int:\n"
+     "        self.v.append(x)\n        return self.v[2]\n\n"
+     "c = Box([5, 6])\nprint(c.push(7))\n",
+     ["call of the method 'append' on the field 'v' of 'self'"]),
+    ("o_typed_field_loop_li",
+     "class Box:\n    v: list[int]\n\nc = Box([5, 6])\nfor x in c.v:\n"
+     "    print(x)\n",
+     ["loop over the field 'v' of 'c'"]),
+]
+
+_SSA = r'%("?\.\d+"?)'
+_LINE_MARKER_RE = re.compile(r'^store i64 \d+, i64\* @"__silu_line"$')
+
+
+def _cpython(src):
+    return sem._cpython(src)
+
+
+def _function_text(ll, name):
+    """The body lines of `define ... @"name"(...) { ... }`."""
+    m = re.search(r'^define [^\n]*@"%s"\([^\n]*\n\{\n(.*?)\n\}\n'
+                  % re.escape(name), ll, re.S | re.M)
+    assert m, f"function {name} is not emitted"
+    return m.group(1)
+
+
+def _main_lines(ll):
+    """main's instructions, without the line markers and labels."""
+    body = _function_text(ll, "main")
+    return [ln.strip() for ln in body.split("\n")
+            if ln.strip() and not ln.strip().endswith(":")
+            and not _LINE_MARKER_RE.match(ln.strip())]
+
+
+def _host_independent(text):
+    """The module (or the prefix snapshot) with the two host header
+    lines - `target triple` / `target datalayout` name the machine the
+    module was emitted for - replaced by fixed words; byte-exact
+    everywhere else."""
+    out = []
+    for line in text.split("\n"):
+        if line.startswith("target triple"):
+            line = "target triple = <host>"
+        elif line.startswith("target datalayout"):
+            line = "target datalayout = <host>"
+        out.append(line)
+    return "\n".join(out)
+
+
+def _words(message):
+    """A plane's refusal without its lead (`Error building <path>: `,
+    the exception class the self-hosted plane prints)."""
+    message = re.sub(r"^Error building \S+: ", "", message)
+    return re.sub(r"^[A-Za-z]+Error: ", "", message)
+
+
+@pytest.fixture(scope="module")
+def plain_results():
+    """CPython, the reference interpreter and both compiled planes for
+    every program."""
+    sem._ensure_siluc1()
+    jobs = {}
+    for group, cases in (("ok", MATCH_CPYTHON), ("refused", REFUSED),
+                         ("record", RECORD_CASES), ("aug", AUG_AFTER_ALIAS)):
+        for case in cases:
+            jobs[(group, case[0])] = case[1]
+    jobs[("ok", "all_shapes")] = ALL_SHAPES_SRC
+
+    def run_one(item):
+        key, src = item
+        return key, {"cpy": _cpython(src),
+                     "interp": sem._interp(src),
+                     "python": sem._build_and_run(src),
+                     "selfhosted": sem._selfhosted_and_run(src)}
+
+    with ThreadPoolExecutor(max_workers=WORKERS) as ex:
+        return dict(ex.map(run_one, jobs.items()))
+
+
+@pytest.mark.parametrize("cid,src", MATCH_CPYTHON, ids=[c[0] for c in MATCH_CPYTHON])
+@pytest.mark.parametrize("plane", PLANES)
+def test_values_match_cpython(plain_results, cid, src, plane):
+    res = plain_results[("ok", cid)]
+    c_rc, c_out = res["cpy"]
+    assert c_rc == 0, f"{cid}: CPython failed"
+    assert res[plane] == (0, c_out), (
+        f"{cid} [{plane}]: {res[plane]!r} != CPython {(0, c_out)!r}")
+
+
+@pytest.mark.parametrize("plane", PLANES)
+def test_every_shape_in_one_module(plain_results, plane):
+    res = plain_results[("ok", "all_shapes")]
+    assert res["cpy"][0] == 0
+    assert res[plane] == (0, res["cpy"][1]), (
+        f"[{plane}]: {res[plane]!r} != CPython {(0, res['cpy'][1])!r}")
+
+
+@pytest.mark.parametrize("cid,src,fragments", REFUSED, ids=[c[0] for c in REFUSED])
+@pytest.mark.parametrize("plane", PLANES)
+def test_a_detached_copy_the_program_sees_is_refused(
+        plain_results, cid, src, fragments, plane):
+    """CPython runs the program (it is valid Python; a record class has
+    no constructor there); each plane refuses it before emitting
+    anything and says why, naming the names."""
+    res = plain_results[("refused", cid)]
+    if "class " not in src:
+        assert res["cpy"][0] == 0, f"{cid}: expected a program CPython runs"
+    rc, message = res[plane]
+    assert rc is None, (
+        f"{cid} [{plane}]: the program was compiled and answered {message!r}")
+    for fragment in fragments:
+        assert fragment in message, f"{cid} [{plane}]: {fragment!r} not in {message!r}"
+    for name in re.findall(r"'([A-Za-z_][A-Za-z_0-9]*)'", " ".join(fragments)):
+        assert "'" + name + "'" in message, (cid, plane, name, message)
+
+
+def test_both_planes_refuse_in_the_same_words(plain_results):
+    for cid, _src, _fragments in REFUSED:
+        python = _words(plain_results[("refused", cid)]["python"][1])
+        twin = _words(plain_results[("refused", cid)]["selfhosted"][1])
+        assert twin == python, (cid, python, twin)
+
+
+@pytest.mark.parametrize("cid,src", RECORD_CASES, ids=[c[0] for c in RECORD_CASES])
+@pytest.mark.parametrize("plane", PLANES)
+def test_record_class_shapes_match_the_interpreter(plain_results, cid, src, plane):
+    res = plain_results[("record", cid)]
+    i_rc, i_out = res["interp"]
+    assert i_rc == 0, f"{cid}: the reference interpreter failed"
+    assert res[plane] == (0, i_out), (
+        f"{cid} [{plane}]: {res[plane]!r} != interpreter {(0, i_out)!r}")
+
+
+@pytest.mark.parametrize("cid,src", AUG_AFTER_ALIAS,
+                         ids=[c[0] for c in AUG_AFTER_ALIAS])
+@pytest.mark.parametrize("plane", PLANES)
+def test_an_aug_after_the_alias_answers_as_the_interpreter(
+        plain_results, cid, src, plane):
+    """The alias is compiled across the aug (it used to be refused for a
+    typed float list: `cannot unbox into rawlist_f64`) and answers what
+    the reference interpreter answers."""
+    res = plain_results[("aug", cid)]
+    i_rc, i_out = res["interp"]
+    assert i_rc == 0, f"{cid}: the reference interpreter failed"
+    assert res[plane] == (0, i_out), (
+        f"{cid} [{plane}]: {res[plane]!r} != interpreter {(0, i_out)!r}")
+
+
+@pytest.mark.parametrize("plane", ap.PLANE_NAMES)
+def test_an_alias_takes_the_rules_of_its_kind(plane):
+    """`b += [5]` on a name of the typed str list - the alias of one, or
+    one annotated: the same loud failure on both planes (the aug's
+    answer holds an int), where the alias used to be a dynamic copy that
+    took the int."""
+    alias = _head("ls") + "b = a\nb += [5]\nprint(b)\n"
+    annotated = 'b: list[str] = ["x", "y"]\nb += [5]\nprint(b)\n'
+    answers = []
+    for src in (alias, annotated):
+        with tempfile.TemporaryDirectory() as td:
+            binary = ap.build_plain(ap.plane_ll(plane, src.encode("utf-8")), td)
+            r = subprocess.run([binary], capture_output=True, text=True,
+                               timeout=60)
+        # a panic of the compiled planes prints its text on stdout
+        answers.append((r.returncode, re.sub(r" \(line \d+\)", "", r.stdout),
+                        r.stderr))
+    assert answers[0][0] != 0 and "TypeError: expected str" in answers[0][1], (
+        plane, answers[0])
+    assert answers[0] == answers[1], (plane, answers)
+
+
+# ---------------------------------------------------------------------------
+# Real ASan on both planes
+# ---------------------------------------------------------------------------
+@pytest.fixture(scope="module")
+def asan_control():
+    """The proof that this toolchain really reports an over-read."""
+    kind = asan_run.control()
+    assert kind == "heap-buffer-overflow", (
+        f"a silent sanitizer is worse than none: the control over-read "
+        f"answered {kind!r}")
+
+
+@pytest.fixture(scope="module")
+def asan_built(asan_control):
+    ap.ensure_siluc1()
+    cells = [(cid, src.encode("utf-8"), b"", ap.PLANE_NAMES)
+             for cid, src in ASAN_CASES]
+    built = ap.build_cells(cells)
+    yield built
+    ap.discard(built)
+
+
+@pytest.mark.parametrize("cid,src", ASAN_CASES, ids=[c[0] for c in ASAN_CASES])
+@pytest.mark.parametrize("plane", ap.PLANE_NAMES)
+def test_the_aliases_are_asan_clean(asan_built, plain_results, cid, src, plane):
+    """One object behind two names, and a function's own container
+    outliving its call, under the real sanitizer: no report, the plain
+    binary's answer, CPython's output."""
+    _work, asan_bin, plain_bin = asan_built[(cid, plane)]
+    c_rc, c_out = plain_results[("ok", cid)]["cpy"]
+    assert c_rc == 0
+    result = asan_run.run(asan_bin, b"", timeout=120)
+    assert result.kind is None, (
+        f"{cid} [{plane}]: ASan reported {result.summary}\n{result.stderr[-2000:]}")
+    plain = ap.run_plain(plain_bin, b"")
+    assert (result.returncode, result.stdout) == plain, (
+        f"{cid} [{plane}]: ASan {(result.returncode, result.stdout)!r} != "
+        f"plain {plain!r}")
+    assert result.returncode == 0, f"{cid} [{plane}]: {result.stdout!r}"
+    assert result.stdout.decode("utf-8", "replace") == c_out, (
+        f"{cid} [{plane}]: {result.stdout!r} != CPython {c_out!r}")
+
+
+# ---------------------------------------------------------------------------
+# Structure of the emitted code
+# ---------------------------------------------------------------------------
+_ALIAS_LOAD = re.compile(r'^(%(".+")) = load i8\*, i8\*\* @"a"$')
+_BOX = re.compile(r'call \{i32, i8\*\}\* @"(rawlist_to_pylist[a-z_0-9]*|rawdict_to_pydict[a-z_0-9]*|pylist_to_rawlist[a-z_0-9]*|rawdict_[a-z_]*from_pydict[a-z_]*)\(')
+
+
+def _alias_store(lines, source, target):
+    """`load i8*, i8** @source` at once followed by `store i8* <it>, i8** @target`."""
+    for i, ln in enumerate(lines[:-1]):
+        m = _ALIAS_LOAD.match(ln)
+        if m and lines[i + 1] == 'store i8* %s, i8** @"%s"' % (m.group(1), target):
+            return True
+    return False
+
+
+@pytest.mark.parametrize("plane", ap.PLANE_NAMES)
+@pytest.mark.parametrize("kind", list(KINDS))
+def test_an_alias_is_one_pointer_not_a_box(plane, kind):
+    """`b = a` is a load and a store of the container's pointer: no
+    conversion into the dynamic representation, and `b` is a global of
+    the typed representation (`i8* null`), not a pyobj box."""
+    src = _head(kind) + "b = a\nprint(%s, len(b))\n" % _els(kind, "b")
+    ll = ap.plane_ll(plane, src.encode("utf-8"))
+    lines = _main_lines(ll)
+    assert _alias_store(lines, "a", "b"), (plane, kind, lines)
+    assert not [ln for ln in lines if _BOX.search(ln)], (plane, kind, lines)
+    assert '\n@"b" = global i8* null\n' in ll, (plane, kind)
+    assert '\n@"b" = global {i32, i8*}* null\n' not in ll, (plane, kind)
+
+
+def test_an_alias_in_a_function_is_a_load_and_a_store_of_the_parameter():
+    src = ("def f(xs: list[int]) -> int:\n    ys = xs\n    return ys[0] + len(ys)\n"
+           "print(f([3, 4]))\n")
+    for plane in ap.PLANE_NAMES:
+        body = _function_text(ap.plane_ll(plane, src.encode("utf-8")), "f")
+        lines = [ln.strip() for ln in body.split("\n") if ln.strip()]
+        load_xs = re.compile(r'^(%("\.\d+")) = load i8\*, i8\*\* %"xs"$')
+        loads = [i for i, ln in enumerate(lines) if load_xs.match(ln)]
+        assert len(loads) == 1, (plane, lines)
+        i = loads[0]
+        expected = "store i8* " + load_xs.match(lines[i]).group(1) + ', i8** %"ys"'
+        assert lines[i + 1] == expected, (plane, lines)
+        assert not [ln for ln in lines if _BOX.search(ln)], (plane, lines)
+
+
+def test_both_planes_emit_the_same_bytes_for_the_changed_shapes():
+    src = ALL_SHAPES_SRC.encode("utf-8")
+    conv = _host_independent(ap.plane_ll("conv", src))
+    pyll = _host_independent(ap.plane_ll("pyll", src))
+    assert conv.rstrip("\n") == pyll.rstrip("\n")
+
+
+# ---------------------------------------------------------------------------
+# The Rust oracle
+# ---------------------------------------------------------------------------
+def _oracle():
+    """silu-conv, or None when it is not built."""
+    rust = os.path.join(REPO, "reference", "rust", "target", "debug",
+                        "silu-conv")
+    return rust if os.path.exists(rust) else None
+
+
+def _snapshot():
+    with open(os.path.join(REPO, "reference", "rust", "const_prefix.ll"),
+              encoding="utf-8") as h:
+        return _host_independent(h.read()) + "\n"
+
+
+def _oracle_words(src, tmp_path):
+    """silu-conv's exit code and its last line without the plane's prefix."""
+    path = tmp_path / "p.si"
+    path.write_text(src, encoding="utf-8")
+    r = subprocess.run([_oracle(), str(path)], capture_output=True,
+                       text=True, cwd=REPO, timeout=600)
+    assert r.stdout == "", r.stdout[:200]
+    return r.returncode, r.stderr.rstrip("\n").split("\n")[-1].replace(
+        "silu-conv: unsupported in R2 milestone: ", "", 1)
+
+
+@pytest.mark.parametrize("cid", ORACLE_BYTE_IDS)
+def test_the_rust_oracle_emits_the_alias_byte_for_byte(tmp_path, cid):
+    """Every family the oracle can read: its module is the snapshot
+    followed by exactly what the Python converter and its twin emit."""
+    if _oracle() is None:
+        pytest.skip("silu-conv is not built")
+    src = dict((c[0], c[1]) for c in MATCH_CPYTHON)[cid]
+    path = tmp_path / "p.si"
+    path.write_text(src, encoding="utf-8")
+    r = subprocess.run([_oracle(), str(path)], capture_output=True,
+                       text=True, cwd=REPO, timeout=600)
+    assert r.returncode == 0, (cid, r.stderr[-400:])
+    snapshot = _snapshot()
+    rust_ll = _host_independent(r.stdout)
+    assert rust_ll.startswith(snapshot), cid
+    rest = rust_ll[len(snapshot):].rstrip("\n")
+    for plane in ap.PLANE_NAMES:
+        twin = _host_independent(ap.plane_ll(plane, src.encode("utf-8")))
+        assert twin.startswith(snapshot), (cid, plane)
+        assert rest == twin[len(snapshot):].rstrip("\n"), (cid, plane)
+
+
+@pytest.mark.parametrize("cid,src,fragments", ORACLE_REFUSED,
+                         ids=[c[0] for c in ORACLE_REFUSED])
+def test_the_rust_oracle_refuses_what_the_python_planes_refuse(
+        tmp_path, fragments, cid, src):
+    """Every program the Python planes refuse, the oracle refuses too:
+    naming the names around a detached COPY where its walk reaches, or
+    stopped earlier by a construct of its own alphabet (never a module
+    with the wrong copy in it)."""
+    if _oracle() is None:
+        pytest.skip("silu-conv is not built")
+    py_rc = sem._build_and_run(src)
+    assert py_rc[0] is None, (cid, "the Python plane compiles it now", py_rc)
+    twin_rc = sem._selfhosted_and_run(src)
+    assert twin_rc[0] is None, (cid, twin_rc)
+    rc, words = _oracle_words(src, tmp_path)
+    assert rc == 3, (cid, rc, words[:300])
+    if fragments is None:
+        # its own alphabet: a store into an element of a dynamic container
+        assert "subscript_assign base" in words, (cid, words)
+        return
+    for fragment in fragments:
+        assert fragment in words, (cid, fragment, words)
+
+
+@pytest.mark.parametrize("cid,src,fragments", ORACLE_MISREAD,
+                         ids=[c[0] for c in ORACLE_MISREAD])
+def test_the_rust_oracle_refuses_what_it_would_misread(
+        tmp_path, fragments, cid, src):
+    """The Python planes answer what the interpreter answers; the oracle
+    refuses, naming the field - never the module it used to emit."""
+    if _oracle() is None:
+        pytest.skip("silu-conv is not built")
+    want = sem._interp(src)
+    assert want[0] == 0, (cid, want)
+    for plane in PLANES:
+        got = (sem._build_and_run(src) if plane == "python"
+               else sem._selfhosted_and_run(src))
+        assert got == want, (cid, plane, got, want)
+    rc, words = _oracle_words(src, tmp_path)
+    assert rc == 3, (cid, rc, words[:300])
+    for fragment in fragments:
+        assert fragment in words, (cid, fragment, words)
+
+
+def test_the_rust_oracle_follows_a_harmless_kept_copy(tmp_path):
+    """A copy nothing can see is compiled by the oracle too (the bytes
+    of the Python planes); the program answers what CPython answers."""
+    if _oracle() is None:
+        pytest.skip("silu-conv is not built")
+    src = dict((c[0], c[1]) for c in MATCH_CPYTHON)["for_read_li"]
+    path = tmp_path / "p.si"
+    path.write_text(src, encoding="utf-8")
+    r = subprocess.run([_oracle(), str(path)], capture_output=True,
+                       text=True, cwd=REPO, timeout=600)
+    assert r.returncode == 0, r.stderr[-400:]
+    snapshot = _snapshot()
+    rust_ll = _host_independent(r.stdout)
+    assert rust_ll.startswith(snapshot)
+    twin = _host_independent(ap.plane_ll("conv", src.encode("utf-8")))
+    assert rust_ll[len(snapshot):].rstrip("\n") == twin[len(snapshot):].rstrip("\n")

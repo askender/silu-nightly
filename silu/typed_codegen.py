@@ -924,6 +924,25 @@ _ALIAS_ELEM_METHODS = {
 }
 # methods that answer a new object (a copy of the receiver, or a view)
 _ALIAS_FRESH_METHODS = {"copy": True, "keys": True, "values": True, "items": True}
+# builtins whose answer is a scalar (a number, a str, a bool, none): no
+# container a name keeps can come out of them. Every other call may
+# answer an object one of its arguments refers to
+_ALIAS_SCALAR_CALLEES = {
+    "print": True, "len": True, "sum": True, "str": True, "repr": True,
+    "fmt": True, "bool": True, "all": True, "any": True,
+    "isinstance": True, "require": True, "int": True, "float": True,
+    "ord": True, "chr": True, "range": True, "input": True,
+    "read_stdin": True, "file_exists": True, "read_file": True,
+    "strbuf": True, "json_tag": True, "json_int": True,
+    "json_float": True, "json_bool": True, "json_str": True,
+    "json_free": True, "min": True, "max": True,
+}
+# builtin methods whose answer is a scalar built from the arguments
+# (their receiver may still be answered from)
+_ALIAS_SCALAR_ARG_METHODS = {
+    "join": True, "index": True, "count": True, "startswith": True,
+    "endswith": True, "find": True, "rfind": True,
+}
 
 
 class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCallMixin):
@@ -1118,6 +1137,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         # module-level names once the module body is converted (a
         # function's own scope shadows them for the names it rebinds)
         self._alias_recs: Dict[str, Dict[str, Any]] = {}
+        # function -> the parameters its answer may come out of (None:
+        # any of them), see _alias_answer_names
+        self._alias_answers: Dict[str, Any] = {}
         self._alias_dirty: bool = False
         self._module_kinds: Any = None
         # own names (see the comment above the class): per scope, the
@@ -1125,6 +1147,15 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         # away; the module's statements, that its table is computed from
         self._alias_own: Dict[str, Dict[str, bool]] = {}
         self._alias_module_body: Any = None
+        # the detached-alias check of the module's own code, run once
+        # before the module's first statement: its walk, the kinds and
+        # the instance classes of the module-level names (a function's
+        # check reads them)
+        self._detach_notes: Any = None
+        self._detach_module_live: Any = None
+        self._detach_module_table: Dict[str, Any] = {}
+        self._detach_module_classes: Dict[str, str] = {}
+        self._scope_class_names: Any = None
         self._enum_ctr_seq = 0
         self._multi_rhs_seq = 0
         # enums (class Color(Enum): RED = 1): name -> {member: int}
@@ -9595,7 +9626,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             return rec
         rec = {
             "mut": {}, "esc": {}, "fg": {}, "fu": False, "unk": False,
-            "ev": [], "tg": {}, "hz": {},
+            "ev": [], "tg": {}, "hz": {}, "dv": [],
+            # the function CHANGES an object of unknown provenance (it
+            # keeps one too, like `fu` says: that alone changes nothing)
+            "chg": False,
         }
         self._alias_recs[fname] = rec
         self._alias_dirty = True
@@ -9625,13 +9659,16 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             "kinds": kinds,
             "anns": func_def[4] if len(func_def) > 4 else (),
             "cls": self._method_class.get(fname),
+            "classes": self._detach_classes(fname),
         }
         src: Dict[str, Any] = {}
         index = 0
         while index < len(params):
             src[params[index]] = [("p", index)]
             index += 1
-        self._alias_scan(func_def[3], [src, rec, info])
+        # the fourth slot is the conditional depth of the walk (see
+        # _detach_note): the alias closure itself does not read it
+        self._alias_scan(func_def[3], [src, rec, info, [0]])
         return rec
 
     def _alias_effects(self, fname: str) -> Dict[str, Any]:
@@ -9768,6 +9805,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 if crec["unk"] and not rec["unk"]:
                     rec["unk"] = True
                     changed = True
+                if crec["chg"] and not rec["chg"]:
+                    rec["chg"] = True
+                    changed = True
         return changed
 
     def _alias_scan(self, stmts: Any, ctx: list) -> None:
@@ -9787,7 +9827,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         for name in outer:
             inner[name] = outer[name]
         ctx[0] = inner
+        ctx[3][0] += 1
+        self._detach_note(ctx, "[", None, None, None)
         self._alias_scan(stmts, ctx)
+        self._detach_note(ctx, "]", None, None, None)
+        ctx[3][0] -= 1
         ctx[0] = outer
         for name in inner:
             self._alias_add_tags(name, inner[name], ctx)
@@ -9806,12 +9850,17 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 out.append(tag)
         ctx[0][name] = out
 
-    def _alias_set_tags(self, target: Any, tags: list, ctx: list) -> None:
+    def _alias_set_tags(self, target: Any, tags: list, ctx: list, src: Any) -> None:
         """a binding gives its target names exactly these provenances (an
         empty list is a provenance too: a parameter rebound to a new
-        object is no longer the parameter)"""
+        object is no longer the parameter). `src`, when the walk knows
+        what is bound, is [the name bound, or None; the typed container
+        kind a call's answer has, or None] - for the detached-alias
+        check (_detach_note); without it the names are re-bound to
+        something that check does not follow"""
         names: List[str] = []
         _bound_names(target, names)
+        self._detach_note(ctx, "b" if src is not None else "r", None, tags, [target, src])
         for name in names:
             if len(tags) == 0:
                 if name in ctx[2]["params"]:
@@ -9844,13 +9893,47 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             else:
                 # never bound here: a module-level name
                 tags = [("g", name)]
+        self._detach_note(ctx, "t", name, tags, None)
         if len(tags) > 0:
             ctx[1]["ev"].append(["t", tags])
         return tags
 
-    def _alias_mutate_tags(self, tags: list, ctx: list) -> None:
-        """the objects behind these provenances are changed in place"""
+    def _detach_note(self, ctx: list, kind: str, name: Any, tags: Any, extra: Any) -> None:
+        """One event of the walk as the detached-alias check reads it
+        (see the comment above the class): the NAMES a read or a change
+        goes through, where the alias-call events keep provenances only.
+        Every scope's walk records them: [kind, name, tags, extra, the
+        conditional depth of the walk at this point].
+          b  a binding: extra is [the target, [the name bound or None,
+             the typed container kind a call's answer has or None]]
+          r  the names are re-bound to something the check does not
+             follow (a loop target, a capture, `x += v` on a value)
+          t  a read, m a change in place, s the value is kept by
+             somebody else (stored, handed to a callee that may keep it)
+          c  a call of a module function: extra is [callee, entries]
+          k  something ran that may change any object it can reach (a
+             callee this walk cannot look into, a target it cannot
+             place, a construct it cannot read)
+          f  a binding: extra is its target, the tags the names its value
+             may come out of (what they hold can be reached through it)
+          v  `return value`: extra is [the value, the typed container
+             kind a field has or None]
+          [  ]  a nested statement list begins / ends (the objects the
+             typed container names hold are the list's own inside)"""
+        dv = ctx[1].get("dv")
+        if dv is None:
+            dv = []
+            ctx[1]["dv"] = dv
+        dv.append([kind, name, tags, extra, ctx[3][0]])
+
+    def _alias_mutate_tags(self, tags: list, ctx: list, name: Any, stored: bool) -> None:
+        """the objects behind these provenances are changed in place
+        (`name`: the name the change goes through, when it is one;
+        `stored`: nothing changed YET - the value was kept by somebody
+        else, and the walk counts on a change through that alias later)"""
         rec = ctx[1]
+        if not stored:
+            self._detach_note(ctx, "m", name, tags, None)
         if len(tags) > 0:
             rec["ev"].append(["m", list(tags)])
         for tag in tags:
@@ -9858,27 +9941,345 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 rec["mut"][tag[1]] = True
             elif tag[0] == "u":
                 rec["fu"] = True
+                if not stored:
+                    rec["chg"] = True
             else:
                 rec["fg"][tag] = True
 
-    def _alias_stored_tags(self, tags: list, ctx: list) -> None:
+    def _alias_stored_tags(
+        self, tags: list, ctx: list, name: Any, holder: Any
+    ) -> None:
         """the objects behind these provenances are stored somewhere (a
         container, a field) or handed to a callee that may keep them: a
         parameter escapes; anything else may be changed through the new
-        alias later, which this walk cannot see"""
+        alias later, which this walk cannot see. `holder` (None, or the
+        names of the dynamic container that keeps the value) is what the
+        detached-alias check follows a copy kept there through"""
         rec = ctx[1]
+        self._detach_note(ctx, "s", name, tags, holder)
         for tag in tags:
             if tag[0] == "p":
                 rec["esc"][tag[1]] = True
             else:
-                self._alias_mutate_tags([tag], ctx)
+                self._alias_mutate_tags([tag], ctx, name, True)
 
-    def _alias_stored_arg(self, node: Any, ctx: list) -> None:
-        """an expression whose VALUE is kept by someone else"""
+    def _alias_stored_arg(self, node: Any, ctx: list, holder: Any) -> None:
+        """an expression whose VALUE is kept by someone else (`holder`:
+        see _alias_stored_tags)"""
         if self._alias_is_name(node):
-            self._alias_stored_tags(self._alias_tags_of(node[1], ctx), ctx)
+            self._alias_stored_tags(
+                self._alias_tags_of(node[1], ctx), ctx, node[1], holder
+            )
+            return
+        if self._alias_is_literal(node):
+            self._alias_literal(node, ctx, holder)
+            return
+        if self._alias_field_kept(node, ctx, holder):
             return
         self._alias_expr(node, ctx)
+
+    def _alias_field_kept(self, node: Any, ctx: list, holder: Any) -> bool:
+        """a typed container FIELD of an instance (`c.v`, `self.items`)
+        is stored in a dynamic container or field: a detached copy of
+        what whoever holds the instance reaches too. The field has no
+        name of its own for the check to follow, so the note names it
+        for the refusal (_detach_field_store). Not for a typed container
+        field (that keeps a typed container as it is), nor for a callee
+        this walk cannot look into. Answers whether the value was walked"""
+        if isinstance(holder, tuple):
+            # ("field", names, field, kind): the target's field
+            if holder[3] is not None:
+                return False
+            holder = holder[1]
+        elif not isinstance(holder, (list, tuple)):
+            return False
+        kind = self._detach_field_kind(node, ctx)
+        if kind is None:
+            return False
+        self._alias_expr(node, ctx)
+        self._detach_note(
+            ctx, "s", None, [node[1][1], node[2], kind], holder
+        )
+        return True
+
+    def _alias_is_literal(self, node: Any) -> bool:
+        """a list / tuple / set / dict literal: a new dynamic container
+        that keeps its elements"""
+        if not (isinstance(node, (list, tuple)) and len(node) >= 2):
+            return False
+        return node[0] in ("list", "tuple", "set", "dict")
+
+    def _alias_literal(self, node: Any, ctx: list, holder: Any) -> None:
+        """a container literal: every element is kept by it"""
+        if node[0] == "dict":
+            for pair in node[1]:
+                if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                    self._alias_stored_arg(pair[0], ctx, holder)
+                    self._alias_stored_arg(pair[1], ctx, holder)
+            return
+        for elem in node[1]:
+            self._alias_stored_arg(elem, ctx, holder)
+
+    def _alias_add_names(self, out: List[str], more: List[str]) -> None:
+        for name in more:
+            if name not in out:
+                out.append(name)
+
+    def _alias_flows(self, node: Any, ctx: list) -> List[str]:
+        """the names a value may come out of - an alias of a name, an
+        element of what a name is, a function's answer out of the
+        parameters its returns hand on, a new container built from them.
+        Nothing is noted here"""
+        if not (isinstance(node, (list, tuple)) and len(node) >= 2):
+            return []
+        if not isinstance(node[0], str):
+            return []
+        tag = node[0]
+        if tag == "name":
+            return [node[1]]
+        out: List[str] = []
+        if tag in ("list", "tuple", "set"):
+            for elem in node[1]:
+                self._alias_add_names(out, self._alias_flows(elem, ctx))
+        elif tag == "dict":
+            for pair in node[1]:
+                if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                    self._alias_add_names(out, self._alias_flows(pair[1], ctx))
+        elif tag in ("subscript", "attribute"):
+            self._alias_add_names(out, self._alias_flows(node[1], ctx))
+        elif tag == "if_expr" and len(node) >= 4:
+            self._alias_add_names(out, self._alias_flows(node[2], ctx))
+            self._alias_add_names(out, self._alias_flows(node[3], ctx))
+        elif tag in ("list_comp", "set_comp", "dict_comp") and len(node) >= 3:
+            # the result keeps its elements: what its targets may hold
+            for gen in node[2]:
+                names: List[str] = []
+                _bound_names(gen[0], names)
+                self._alias_add_names(out, names)
+        elif tag == "call" and len(node) >= 3:
+            func = node[1]
+            args = node[2]
+            kwargs = node[3] if len(node) > 3 else []
+            if self._alias_is_name(func):
+                if (
+                    func[1] in _ALIAS_SCALAR_CALLEES
+                    and func[1] not in self.function_defs
+                ):
+                    return []
+                if func[1] in self.function_defs and func[1] not in ctx[2]["local"]:
+                    # a function of the program: its answer comes out of
+                    # the arguments its returns hand on
+                    answer = self._alias_answer_names(func[1])
+                    if answer is not None:
+                        params = _params_of(self.function_defs[func[1]][2])
+                        index = 0
+                        while index < len(args) and index < len(params):
+                            if params[index] in answer:
+                                self._alias_add_names(
+                                    out, self._alias_flows(args[index], ctx))
+                            index += 1
+                        for pair in kwargs:
+                            if (
+                                isinstance(pair, (list, tuple))
+                                and len(pair) >= 2 and pair[0] in answer
+                            ):
+                                self._alias_add_names(
+                                    out, self._alias_flows(pair[1], ctx))
+                        return out
+            elif (
+                isinstance(func, (list, tuple))
+                and len(func) >= 3
+                and func[0] == "attribute"
+            ):
+                self._alias_add_names(out, self._alias_flows(func[1], ctx))
+                if func[2] in _ALIAS_SCALAR_ARG_METHODS:
+                    return out
+            for arg in args:
+                self._alias_add_names(out, self._alias_flows(arg, ctx))
+            for pair in kwargs:
+                if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                    self._alias_add_names(out, self._alias_flows(pair[1], ctx))
+        return out
+
+    def _alias_stmt_lists_of(self, stmts: Any) -> List[Any]:
+        """a statement list and every statement list nested in it (the
+        bodies of nested functions are other scopes')"""
+        out: List[Any] = []
+        self._alias_collect_lists(stmts, out)
+        return out
+
+    def _alias_collect_lists(self, stmts: Any, out: List[Any]) -> None:
+        if not isinstance(stmts, (list, tuple)):
+            return
+        out.append(stmts)
+        for st in stmts:
+            if not (isinstance(st, (list, tuple)) and len(st) >= 4):
+                continue
+            op = st[0] if isinstance(st[0], str) else ""
+            if op == "if":
+                self._alias_collect_lists(st[2], out)
+                self._alias_collect_lists(st[3], out)
+            elif op == "while":
+                self._alias_collect_lists(st[2], out)
+            elif op == "for":
+                self._alias_collect_lists(st[3], out)
+                if len(st) > 4:
+                    self._alias_collect_lists(st[4], out)
+            elif op == "match":
+                for case in st[2] if isinstance(st[2], (list, tuple)) else []:
+                    if (
+                        isinstance(case, (list, tuple))
+                        and len(case) >= 4 and case[0] == "match_case"
+                    ):
+                        self._alias_collect_lists(case[3], out)
+
+    def _alias_note_bindings(self, stmts: Any, fresh: Dict[str, bool]) -> None:
+        """every binding of a statement list: a name stays fresh only
+        while each of its bindings is a container literal"""
+        for st in stmts if isinstance(stmts, (list, tuple)) else []:
+            if not (isinstance(st, (list, tuple)) and len(st) >= 2):
+                continue
+            if not isinstance(st[0], str):
+                continue
+            op = st[0]
+            value: Any = None
+            names: List[str] = []
+            if op == "assign" and isinstance(st[1], str) and len(st) >= 3:
+                value = st[2]
+                names.append(st[1])
+            elif op == "ann_assign" and isinstance(st[1], str) and len(st) >= 3:
+                value = st[2]
+                names.append(st[1])
+            elif op in ("aug_assign", "tuple_assign", "for"):
+                _bound_names(st[1], names)
+            elif op == "multi_assign":
+                for sub in st[1] if isinstance(st[1], (list, tuple)) else []:
+                    if isinstance(sub, (list, tuple)) and len(sub) >= 2:
+                        _bound_names(sub[1], names)
+            elif op == "match":
+                for case in st[2] if isinstance(st[2], (list, tuple)) else []:
+                    if (
+                        isinstance(case, (list, tuple))
+                        and len(case) >= 2 and case[0] == "match_case"
+                    ):
+                        _pattern_captures(case[1], names)
+            literal = value is not None and self._alias_is_literal(value)
+            for name in names:
+                if name in fresh:
+                    fresh[name] = fresh[name] and literal
+                else:
+                    fresh[name] = literal
+
+    def _alias_note_returns(self, stmts: Any, out: List[Any]) -> None:
+        """the values of the `return` statements of a statement list"""
+        for st in stmts if isinstance(stmts, (list, tuple)) else []:
+            if not (isinstance(st, (list, tuple)) and len(st) >= 2):
+                continue
+            if st[0] == "return" and len(st) > 1:
+                out.append(st[1])
+
+    def _alias_answer_names(self, callee: str) -> Any:
+        """the parameters the answer of a function of the program may
+        come out of: those a `return` hands on, directly or through the
+        arguments of what it returns. None when that cannot be said (a
+        return hands on a name bound some other way, or the function is
+        still being asked about: it may hand on its own answer)"""
+        got = self._alias_answers.get(callee)
+        if got is not None:
+            return got
+        self._alias_answers[callee] = "asking"
+        func_def = self.function_defs[callee]
+        params = _params_of(func_def[2])
+        lists = self._alias_stmt_lists_of(func_def[3])
+        fresh: Dict[str, bool] = {}
+        for one in lists:
+            self._alias_note_bindings(one, fresh)
+        returns: List[Any] = []
+        for one in lists:
+            self._alias_note_returns(one, returns)
+        bound: List[str] = []
+        _locals_of(func_def[3], bound)
+        local: Dict[str, bool] = {}
+        for name in bound:
+            local[name] = True
+        ctx = [{}, {}, {"local": local, "params": params, "fname": callee}, [0]]
+        answer: List[str] = []
+        for value in returns:
+            for name in self._alias_flows(value, ctx):
+                if name in params:
+                    if name not in answer:
+                        answer.append(name)
+                elif not fresh.get(name, False):
+                    self._alias_answers[callee] = None
+                    return None
+        self._alias_answers[callee] = answer
+        return answer
+
+    def _alias_target_base(self, node: Any) -> Any:
+        """the name at the bottom of a subscript / attribute chain
+        (`xs[i][j]` is xs), as a one-name list; None without one"""
+        while (
+            isinstance(node, (list, tuple))
+            and len(node) >= 3
+            and node[0] in ("subscript", "attribute")
+        ):
+            node = node[1]
+        if self._alias_is_name(node):
+            return [node[1]]
+        return None
+
+    def _alias_root_name(self, node: Any) -> Any:
+        """the name at the bottom of a chain, as the detached-alias check
+        names what a change goes through (None without one)"""
+        names = self._alias_target_base(node)
+        return names[0] if names is not None else None
+
+    def _alias_kept_by(self, target: Any, ctx: list) -> Any:
+        """who keeps the value stored through `obj.f = v`: the instance's
+        names - or, for an instance of a class this walk can name,
+        ("field", names, field, kind). The detached-alias check reads a
+        typed container field as no copy of a typed container (it is
+        stored as it is, as between two typed names), and names the
+        field in a refusal"""
+        names = self._alias_target_base(target)
+        if names is None or not self._alias_is_name(target[1]):
+            return names
+        cls: Any = None
+        if target[1][1] in ctx[2]["params"]:
+            cls = self._alias_param_class(
+                ctx[2]["params"].index(target[1][1]), ctx
+            )
+        if cls is None:
+            cls = ctx[2]["classes"].get(target[1][1])
+        if cls is None or cls not in self._class_layouts:
+            return names
+        kind: Any = None
+        for field in self._class_layouts[cls]["fields"]:
+            if field[0] == target[2]:
+                kind = field[1]
+        return ("field", names, target[2], kind)
+
+    def _alias_is_fresh(self, value: Any, ctx: list) -> bool:
+        """a typed container this scope made itself and nobody else
+        holds yet: a literal, or the answer of a builtin (a str's
+        split, a container's keys). The answer of a function of the
+        program is not: it may be a container that lives on elsewhere"""
+        if self._alias_is_literal(value):
+            return True
+        if not (isinstance(value, (list, tuple)) and len(value) >= 2):
+            return False
+        if value[0] != "call":
+            return False
+        func = value[1]
+        if self._alias_is_name(func):
+            return func[1] not in self.function_defs or func[1] in ctx[2]["local"]
+        if (
+            isinstance(func, (list, tuple))
+            and len(func) >= 3
+            and func[0] == "attribute"
+        ):
+            return func[2] in ("split", "splitlines", "keys", "values", "items")
+        return False
 
     def _alias_unknown_node(self, node: Any, ctx: list) -> None:
         """a construct this walk cannot read (a nested function, a
@@ -9889,13 +10290,20 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         _read_nodes(node, reads, [])
         for read in reads:
             if isinstance(read, (list, tuple)) and len(read) >= 2:
-                self._alias_stored_tags(self._alias_tags_of(read[1], ctx), ctx)
+                self._alias_stored_tags(
+                    self._alias_tags_of(read[1], ctx), ctx, read[1], None
+                )
+        # a function DEFINITION runs nothing; everything else here may
+        # have changed any object it can reach
+        if not (isinstance(node, (list, tuple)) and len(node) > 0 and node[0] == "func_def"):
+            self._detach_note(ctx, "k", None, None, None)
 
     def _alias_site(self, callee: str, entries: list, ctx: list) -> None:
         """a call of a function of this module, at its position of the
         walk: the closure replays it - what the callee changes, and what
         it touches after changing a copy it was given"""
         ctx[1]["ev"].append(["c", callee, entries])
+        self._detach_note(ctx, "c", None, None, [callee, entries])
 
     def _alias_param_class(self, index: int, ctx: list) -> Optional[str]:
         """the class of a parameter: the method's own class for self,
@@ -10098,19 +10506,167 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
 
     def _alias_bind(self, target: Any, value: Any, ctx: list) -> None:
         """`target = value`: the value's reads first, then the target
-        refers to what the value refers to"""
+        refers to what the value refers to. A container literal is kept
+        by the target (its elements' copies are followed there), and the
+        target's value may come out of the names inside the value (the
+        detached-alias check follows what they hold through it)"""
         if self._alias_is_name(value):
-            self._alias_set_tags(target, self._alias_tags_of(value[1], ctx), ctx)
+            tags = self._alias_tags_of(value[1], ctx)
+            self._alias_set_tags(target, tags, ctx, [value[1], None, None, False])
+            self._detach_note(ctx, "f", None, [value[1]], target)
             return
-        self._alias_expr(value, ctx)
-        self._alias_set_tags(target, self._alias_value_tags(value, ctx), ctx)
+        holders: Any = None
+        fresh = self._alias_is_fresh(value, ctx)
+        literal = self._alias_is_literal(value)
+        if literal:
+            holders = []
+            _bound_names(target, holders)
+        ctor: Any = None
+        if not literal:
+            ctor = self._alias_ctor_of(value)
+            if ctor is None:
+                self._alias_expr(value, ctx)
+            else:
+                self._alias_ctor_reads(
+                    ctor, value[2], value[3] if len(value) > 3 else [], ctx, []
+                )
+        self._alias_set_tags(
+            target, self._alias_value_tags(value, ctx), ctx,
+            [
+                None, self._detach_value_kind(value, ctx),
+                self._detach_value_what(value, ctx), fresh,
+            ],
+        )
+        # after the value's walk: what the names inside it hold is known
+        self._detach_note(ctx, "f", None, self._alias_flows(value, ctx), target)
+        if literal:
+            # after the binding: the elements are kept by the names just
+            # bound (a copy of a typed container among them is followed
+            # through them)
+            self._alias_literal(value, ctx, holders)
+        if ctor is not None:
+            # the same for what the new instance keeps in its fields
+            holders = []
+            _bound_names(target, holders)
+            self._alias_ctor_keeps(
+                ctor, value[2], value[3] if len(value) > 3 else [], ctx, holders
+            )
+
+    def _alias_ctor_of(self, value: Any) -> Any:
+        """the class whose constructor `value` calls, when it does"""
+        if not (
+            isinstance(value, (list, tuple))
+            and len(value) >= 3
+            and value[0] == "call"
+        ):
+            return None
+        func = value[1]
+        if not (self._alias_is_name(func) and func[1] in self._class_layouts):
+            return None
+        return func[1]
+
+    def _detach_value_what(self, value: Any, ctx: list) -> Any:
+        """how the refusal names a typed container value that is not a
+        name (None for every other value)"""
+        kind = self._detach_value_kind(value, ctx)
+        if kind is None:
+            return None
+        if value[0] == "call":
+            return "the answer of a function"
+        return "the field '" + value[2] + "' of an instance"
+
+    def _detach_value_kind(self, value: Any, ctx: list) -> Any:
+        """the typed container kind of a value that is not a name: a
+        call's answer, or a typed container field of an instance; None
+        for every other value"""
+        kind = self._detach_call_kind(value, ctx)
+        if kind is None:
+            kind = self._detach_field_kind(value, ctx)
+        return kind
+
+    def _detach_field_kind(self, value: Any, ctx: list) -> Any:
+        """the typed container kind of `<name>.<field>` when the name is
+        an instance of a class this walk can name (a parameter's class,
+        a class written in an annotation); None otherwise"""
+        if not (isinstance(value, (list, tuple)) and len(value) >= 3 and value[0] == "attribute"):
+            return None
+        base = value[1]
+        if not self._alias_is_name(base):
+            return None
+        cls: Any = None
+        if base[1] in ctx[2]["params"]:
+            cls = self._alias_param_class(ctx[2]["params"].index(base[1]), ctx)
+        if cls is None:
+            cls = ctx[2]["classes"].get(base[1])
+        if cls is None or cls not in self._class_layouts:
+            return None
+        for field in self._class_layouts[cls]["fields"]:
+            if field[0] == value[2]:
+                if self._detach_is_container(field[1]):
+                    return field[1]
+                return None
+        return None
+
+    def _detach_call_kind(self, value: Any, ctx: list) -> Any:
+        """the typed container kind the answer of `value` (a call of a
+        function of this module) has, when its signature says so; None
+        for every other value"""
+        if not (isinstance(value, (list, tuple)) and len(value) >= 2 and value[0] == "call"):
+            return None
+        func = value[1]
+        if not (self._alias_is_name(func) and func[1] in self.function_defs):
+            return self._detach_method_kind(func, ctx)
+        if func[1] in ctx[2]["local"]:
+            return None
+        return self._detach_ret_kind(func[1])
+
+    def _detach_method_kind(self, func: Any, ctx: list) -> Any:
+        """the typed container kind the answer of `recv.m()` has when the
+        receiver is an instance of a class this walk can name (a
+        parameter's class, a class written in an annotation or of a
+        constructor call) and the method's signature says so; None for
+        every other method call"""
+        if not (
+            isinstance(func, (list, tuple))
+            and len(func) >= 3
+            and func[0] == "attribute"
+            and self._alias_is_name(func[1])
+        ):
+            return None
+        cls: Any = None
+        if func[1][1] in ctx[2]["params"]:
+            cls = self._alias_param_class(ctx[2]["params"].index(func[1][1]), ctx)
+        if cls is None:
+            cls = ctx[2]["classes"].get(func[1][1])
+        if cls is None or cls not in self._class_layouts:
+            return None
+        target = self._class_layouts[cls]["methods"].get(func[2])
+        if target is None or target not in self.function_defs:
+            return None
+        kind = self._detach_ret_kind(target)
+        if kind in RAWLIST_KINDS or kind in RAWDICT_KINDS:
+            return kind
+        return None
+
+    def _detach_ret_kind(self, fname: str) -> Any:
+        """a function's result kind as the call compiler will see it"""
+        static = self.static_funcs.get(fname)
+        if static is not None:
+            return static[1]
+        if fname in self._inferred_sigs:
+            return self._inferred_sigs[fname][1]
+        kind: Any = None
+        func_def = self.function_defs[fname]
+        if len(func_def) > 5:
+            kind = self._annotation_kind(func_def[5])
+        return kind
 
     def _alias_mutate_target(self, node: Any, ctx: list) -> None:
         """the container written by `node[i] = v`, `del node[i]`,
         `node.mutating_method()`: the object behind a name, a field, or
         an object this walk cannot place"""
         if self._alias_is_name(node):
-            self._alias_mutate_tags(self._alias_tags_of(node[1], ctx), ctx)
+            self._alias_mutate_tags(self._alias_tags_of(node[1], ctx), ctx, node[1], False)
             return
         if (
             isinstance(node, (list, tuple))
@@ -10118,8 +10674,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             and node[0] == "attribute"
         ):
             base_tags = self._alias_value_tags(node[1], ctx)
+            # the change goes through the instance's name (what keeps a
+            # copy of a typed container it was given is followed there)
             self._alias_mutate_tags(
-                self._alias_field_tags(base_tags, node[2], ctx), ctx
+                self._alias_field_tags(base_tags, node[2], ctx), ctx,
+                self._alias_root_name(node), False,
             )
             if not self._alias_is_name(node[1]):
                 self._alias_expr(node[1], ctx)
@@ -10132,7 +10691,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             # xs[i] = v / xs[i] += v changes the container behind the
             # base; the element it addresses is only read, so is the key
             self._alias_mutate_tags(
-                self._alias_value_tags(node[1], ctx), ctx
+                self._alias_value_tags(node[1], ctx), ctx,
+                node[1][1] if self._alias_is_name(node[1]) else None, False,
             )
             if not self._alias_is_name(node[1]):
                 self._alias_expr(node[1], ctx)
@@ -10141,6 +10701,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         # a target this walk cannot place (a call's answer, an element):
         # whatever it changes, it cannot say
         ctx[1]["unk"] = True
+        self._detach_note(ctx, "k", None, None, None)
         self._alias_expr(node, ctx)
 
     def _alias_aug_rebinds(self, target: Any, ctx: list) -> bool:
@@ -10179,35 +10740,55 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         for name in outer:
             inner[name] = outer[name]
         ctx[0] = inner
+        ctx[3][0] += 1
+        self._detach_note(ctx, "[", None, None, None)
         for gen in node[2]:
-            iterable = gen[1]
-            if not self._alias_is_name(iterable):
-                self._alias_expr(iterable, ctx)
-            names: List[str] = []
-            _bound_names(gen[0], names)
-            elem_tags = self._alias_element_tags(iterable, ctx)
-            for name in names:
-                inner[name] = elem_tags
+            self._alias_iterate(gen[0], gen[1], inner, ctx)
             for cond in gen[2]:
                 self._alias_expr(cond, ctx)
         if node[0] == "dict_comp":
-            self._alias_stored_arg(node[1][0], ctx)
-            self._alias_stored_arg(node[1][1], ctx)
+            self._alias_stored_arg(node[1][0], ctx, None)
+            self._alias_stored_arg(node[1][1], ctx, None)
         else:
-            self._alias_stored_arg(node[1], ctx)
+            self._alias_stored_arg(node[1], ctx, None)
+        self._detach_note(ctx, "]", None, None, None)
+        ctx[3][0] -= 1
         ctx[0] = outer
         for name in inner:
             self._alias_add_tags(name, inner[name], ctx)
 
+    def _alias_iterate(
+        self, target: Any, iterable: Any, scope: Dict[str, Any], ctx: list
+    ) -> None:
+        """`for target in iterable` (a loop, a comprehension's clause):
+        the targets are its elements. A literal iterable keeps what its
+        name elements are (the copies of the typed containers among
+        them) in the targets; otherwise the targets' values come out of
+        the names the iterable is read from"""
+        names: List[str] = []
+        _bound_names(target, names)
+        literal = self._alias_is_literal(iterable) and iterable[0] != "dict"
+        if not literal and not self._alias_is_name(iterable):
+            self._alias_expr(iterable, ctx)
+        elem_tags = self._alias_element_tags(iterable, ctx)
+        for name in names:
+            scope[name] = elem_tags
+            self._detach_note(ctx, "r", name, None, None)
+        self._detach_note(ctx, "f", None, self._alias_flows(iterable, ctx), target)
+        if literal:
+            # after the targets are bound: the elements are kept by them
+            self._alias_literal(iterable, ctx, names)
+
     def _alias_pass(self, arg: Any, index: int, entries: list, ctx: list) -> None:
         """argument `index` of a call to a user function: its reads, and
-        what its value refers to"""
+        what its value refers to (the third slot is the argument's name
+        for the detached-alias check; the closure reads two)"""
         if self._alias_is_name(arg):
             tags = self._alias_tags_of(arg[1], ctx)
-        else:
-            self._alias_expr(arg, ctx)
-            tags = self._alias_value_tags(arg, ctx)
-        entries.append([index, tags])
+            entries.append([index, tags, arg[1]])
+            return
+        self._alias_expr(arg, ctx)
+        entries.append([index, self._alias_value_tags(arg, ctx), None])
 
     def _alias_user_call(
         self, callee: str, args: Any, kwargs: Any, skip: int, ctx: list
@@ -10227,7 +10808,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             if pair[0] in params:
                 self._alias_pass(pair[1], params.index(pair[0]), entries, ctx)
             else:
-                self._alias_stored_arg(pair[1], ctx)
+                self._alias_stored_arg(pair[1], ctx, None)
         self._alias_site(callee, entries, ctx)
 
     def _alias_unknown_call(self, args: Any, kwargs: Any, ctx: list) -> None:
@@ -10235,33 +10816,102 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         method of a receiver whose class is unknown): every tracked
         argument may be kept and changed, and so may anything else"""
         ctx[1]["unk"] = True
+        self._detach_note(ctx, "k", None, None, None)
         for arg in args:
-            self._alias_stored_arg(arg, ctx)
+            self._alias_stored_arg(arg, ctx, None)
         for pair in kwargs:
             if isinstance(pair, (list, tuple)) and len(pair) >= 2:
-                self._alias_stored_arg(pair[1], ctx)
+                self._alias_stored_arg(pair[1], ctx, None)
 
-    def _alias_ctor_call(self, args: Any, kwargs: Any, ctx: list) -> None:
+    def _alias_ctor_call(
+        self, cls: str, args: Any, kwargs: Any, ctx: list, holder: Any
+    ) -> None:
         """a record constructor: the arguments land in the fields of a
         fresh instance. A parameter stored there is not an escape this
         walk refuses: a typed field cannot hold a dynamic object, so the
         copy is the conversion every such field makes, the function
         changed nothing, and what the program does later to either of the
         two is the field's own detachment. Anything else an argument
-        refers to may be changed through the instance"""
-        for arg in args:
-            self._alias_ctor_arg(arg, ctx)
-        for pair in kwargs:
-            if isinstance(pair, (list, tuple)) and len(pair) >= 2:
-                self._alias_ctor_arg(pair[1], ctx)
+        refers to may be changed through the instance. A typed container
+        that lands in a field which is not a typed container's is kept
+        there as a detached copy: by the names the instance is bound to
+        (`holder`), or by an instance this scope gives away. A binding
+        reads the arguments first and notes what they keep after it is
+        bound (_alias_binds_ctor)"""
+        holder = [] if holder is None else holder
+        self._alias_ctor_reads(cls, args, kwargs, ctx, holder)
+        self._alias_ctor_keeps(cls, args, kwargs, ctx, holder)
 
-    def _alias_ctor_arg(self, node: Any, ctx: list) -> None:
+    def _alias_ctor_reads(
+        self, cls: str, args: Any, kwargs: Any, ctx: list, holder: Any
+    ) -> None:
+        """the constructor's arguments, in order: their reads, what may
+        be changed through the instance they refer to, and a typed
+        container FIELD stored in one of its fields that is not a typed
+        container's (`holder`: see _alias_field_kept)"""
+        fields = self._class_layouts[cls]["fields"]
+        index = 0
+        while index < len(args):
+            kind = fields[index][1] if index < len(fields) else None
+            self._alias_ctor_arg(args[index], ctx, holder, kind)
+            index += 1
+        for pair in kwargs:
+            if not (isinstance(pair, (list, tuple)) and len(pair) >= 2):
+                continue
+            kind: Any = None
+            for field in fields:
+                if field[0] == pair[0]:
+                    kind = field[1]
+            self._alias_ctor_arg(pair[1], ctx, holder, kind)
+
+    def _alias_ctor_keeps(
+        self, cls: str, args: Any, kwargs: Any, ctx: list, holder: Any
+    ) -> None:
+        """the typed containers among the constructor's arguments that
+        land in a field which is not a typed container's: each is kept as
+        a detached copy by `holder`"""
+        fields = self._class_layouts[cls]["fields"]
+        index = 0
+        while index < len(args):
+            kind = fields[index][1] if index < len(fields) else None
+            self._alias_ctor_keep(args[index], ctx, kind, holder)
+            index += 1
+        for pair in kwargs:
+            if not (isinstance(pair, (list, tuple)) and len(pair) >= 2):
+                continue
+            kind: Any = None
+            for field in fields:
+                if field[0] == pair[0]:
+                    kind = field[1]
+            self._alias_ctor_keep(pair[1], ctx, kind, holder)
+
+    def _alias_ctor_keep(
+        self, node: Any, ctx: list, kind: Any, holder: Any
+    ) -> None:
+        """the constructor's argument that lands in the field: like any
+        name stored in a dynamic container, it is kept by `holder` (the
+        detached-alias check reads whether it is a typed container)"""
+        if not self._alias_is_name(node) or self._detach_is_container(kind):
+            # a typed container field keeps a typed container as it is
+            return
+        self._detach_note(
+            ctx, "s", node[1], self._alias_tags_of(node[1], ctx),
+            [] if holder is None else holder,
+        )
+
+    def _alias_ctor_arg(
+        self, node: Any, ctx: list, holder: Any, kind: Any
+    ) -> None:
         if self._alias_is_name(node):
             for tag in self._alias_tags_of(node[1], ctx):
                 if tag[0] != "p":
-                    self._alias_mutate_tags([tag], ctx)
+                    self._alias_mutate_tags([tag], ctx, node[1], False)
             return
-        self._alias_expr(node, ctx)
+        if self._detach_is_container(kind) or not self._alias_field_kept(
+            node, ctx, holder
+        ):
+            # a typed container field keeps a typed container as it is
+            self._alias_expr(node, ctx)
 
     def _alias_method(self, func: Any, args: Any, kwargs: Any, ctx: list) -> None:
         """`recv.m(args)`: a method of a class this walk can name is a
@@ -10279,7 +10929,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             if cls is not None and cls in self._class_layouts:
                 target = self._class_layouts[cls]["methods"].get(name)
         if target is not None and target in self.function_defs:
-            entries: List[Any] = [[0, recv_tags]]
+            entries: List[Any] = [[0, recv_tags, recv[1] if self._alias_is_name(recv) else None]]
             index = 0
             while index < len(args):
                 self._alias_pass(args[index], index + 1, entries, ctx)
@@ -10291,31 +10941,42 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 if pair[0] in params:
                     self._alias_pass(pair[1], params.index(pair[0]), entries, ctx)
                 else:
-                    self._alias_stored_arg(pair[1], ctx)
+                    self._alias_stored_arg(pair[1], ctx, None)
             self._alias_site(target, entries, ctx)
             return
         user_named = self._alias_user_method(name)
         reads_recv = name in _ALIAS_READ_METHODS and not user_named
         if recv_tags is not None:
             if not reads_recv:
-                self._alias_mutate_tags(recv_tags, ctx)
+                self._alias_mutate_tags(recv_tags, ctx, recv[1], False)
         elif reads_recv:
             self._alias_expr(recv, ctx)
         else:
             self._alias_mutate_target(recv, ctx)
         reads_args = name in _ALIAS_READ_ARG_METHODS and not user_named
+        # an argument a builtin method stores in its receiver is kept by
+        # the receiver (`xs.append(v)`); a literal argument is kept by
+        # what it is bound to, so has no holder here
+        holders: Any = None
+        if (
+            recv_tags is not None
+            and name in _ALIAS_STORE_ARG_METHODS
+            and not user_named
+            and self._alias_is_name(recv)
+        ):
+            holders = [recv[1]]
         for arg in args:
             if reads_args:
                 self._alias_expr(arg, ctx)
             else:
-                self._alias_stored_arg(arg, ctx)
+                self._alias_stored_arg(arg, ctx, holders)
         for pair in kwargs:
             if not (isinstance(pair, (list, tuple)) and len(pair) >= 2):
                 continue
             if reads_args:
                 self._alias_expr(pair[1], ctx)
             else:
-                self._alias_stored_arg(pair[1], ctx)
+                self._alias_stored_arg(pair[1], ctx, None)
 
     def _alias_user_method(self, name: str) -> bool:
         """does a class of this module define a method called `name`?
@@ -10347,7 +11008,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                         self._alias_expr(pair[1], ctx)
                 return
             if fname in self._class_layouts:
-                self._alias_ctor_call(args, kwargs, ctx)
+                self._alias_ctor_call(fname, args, kwargs, ctx, None)
                 return
             self._alias_unknown_call(args, kwargs, ctx)
             return
@@ -10366,6 +11027,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         (a field, an element): touched here, in the walk's order"""
         if len(tags) > 0:
             ctx[1]["ev"].append(["t", list(tags)])
+            self._detach_note(ctx, "t", None, list(tags), None)
 
     def _alias_expr(self, node: Any, ctx: list) -> None:
         """an expression evaluated for its value: every tracked name in
@@ -10389,14 +11051,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         if tag == "call":
             self._alias_call(node, ctx)
             return
-        if tag in ("list", "tuple", "set"):
-            for elem in node[1]:
-                self._alias_stored_arg(elem, ctx)
-            return
-        if tag == "dict":
-            for pair in node[1]:
-                self._alias_stored_arg(pair[0], ctx)
-                self._alias_stored_arg(pair[1], ctx)
+        if tag in ("list", "tuple", "set", "dict"):
+            self._alias_literal(node, ctx, None)
             return
         if tag in ("list_comp", "dict_comp", "set_comp"):
             self._alias_comp(node, ctx)
@@ -10478,9 +11134,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 return
             if isinstance(target, (list, tuple)) and len(target) >= 3 and target[0] == "attribute":
                 # obj.f = value rebinds the field (no container changes
-                # in place); the value is kept by the instance
+                # in place); the value is kept by the instance - unless the
+                # field is a typed container's, which keeps it as it is
                 self._alias_expr(target, ctx)
-                self._alias_stored_arg(st[2], ctx)
+                self._alias_stored_arg(st[2], ctx, self._alias_kept_by(target, ctx))
                 return
             self._alias_expr(st, ctx)
             return
@@ -10495,9 +11152,18 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 if self._alias_aug_rebinds(st[1], ctx):
                     # x += v stores a NEW object in x: from here on x is
                     # no more what it was
-                    self._alias_set_tags(st[1], [], ctx)
+                    self._alias_set_tags(st[1], [], ctx, None)
+                elif self._alias_is_name(st[1]):
+                    # The walk counts a typed container as extended in
+                    # place (the alias-call closure keeps that change);
+                    # every Silu plane re-binds the NAME to a new list,
+                    # typed or dynamic - a new binding for the
+                    # detached-alias check
+                    self._alias_mutate_tags(
+                        self._alias_tags_of(st[1][1], ctx), ctx, None, True
+                    )
+                    self._detach_note(ctx, "r", st[1][1], None, None)
                 else:
-                    # xs += [x] extends a typed list in place
                     self._alias_mutate_target(st[1], ctx)
             return
         if op == "attribute_aug_assign":
@@ -10511,7 +11177,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         if op == "subscript_assign":
             # CPython's order: the value, the container, the key
             if len(st) >= 4:
-                self._alias_stored_arg(st[3], ctx)
+                self._alias_stored_arg(
+                    st[3], ctx, self._alias_target_base(st[1])
+                )
                 self._alias_mutate_target(st[1], ctx)
                 self._alias_expr(st[2], ctx)
             return
@@ -10559,7 +11227,26 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             return
         if op == "return":
             if len(st) > 1 and st[1] is not None:
-                self._alias_stored_arg(st[1], ctx)
+                # the detached-alias check looks at what is answered (the
+                # answer of a function of the dynamic ABI is a copy: see
+                # _detach_return) before the value is noted as kept
+                if self._alias_is_name(st[1]):
+                    self._detach_note(
+                        ctx, "v", None, self._alias_tags_of(st[1][1], ctx),
+                        [st[1], None],
+                    )
+                elif (
+                    isinstance(st[1], (list, tuple))
+                    and len(st[1]) >= 3
+                    and st[1][0] == "attribute"
+                ):
+                    self._alias_expr(st[1], ctx)
+                    self._detach_note(
+                        ctx, "v", None, [],
+                        [st[1], self._detach_field_kind(st[1], ctx)],
+                    )
+                    return
+                self._alias_stored_arg(st[1], ctx, None)
             return
         if op == "raise":
             # the exception's arguments are printed, nothing keeps them
@@ -10572,7 +11259,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         ):
             return
         if op == "func_def":
-            self._alias_unknown_node(st, ctx)
+            # the module's own code: a definition runs nothing (its
+            # body is another scope's walk); inside a function body it is
+            # a construct that walk cannot read
+            if ctx[2]["fname"] is not None:
+                self._alias_unknown_node(st, ctx)
             return
         self._alias_expr(st, ctx)
 
@@ -10580,6 +11271,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         """a, b = value: a tuple literal hands each target what its
         element refers to; anything else unpacks into unknown elements"""
         tags_per: Any = None
+        src_per: Any = None
         if (
             isinstance(value, (list, tuple))
             and len(value) >= 2
@@ -10587,44 +11279,57 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             and len(value[1]) == len(targets)
         ):
             tags_per = []
+            src_per = []
             for elem in value[1]:
                 if self._alias_is_name(elem):
                     tags_per.append(self._alias_tags_of(elem[1], ctx))
+                    src_per.append([elem[1], None, None, False])
                 else:
-                    self._alias_expr(elem, ctx)
+                    self._alias_stored_arg(elem, ctx, None)
                     tags_per.append([("u", None)])
+                    src_per.append([
+                        None, self._detach_value_kind(elem, ctx),
+                        self._detach_value_what(elem, ctx),
+                        self._alias_is_fresh(elem, ctx),
+                    ])
         else:
             self._alias_expr(value, ctx)
         index = 0
         while index < len(targets):
-            if tags_per is None:
-                self._alias_set_tags(targets[index], [("u", None)], ctx)
+            if tags_per is None or src_per is None:
+                self._alias_set_tags(targets[index], [("u", None)], ctx, None)
+                self._detach_note(
+                    ctx, "f", None, self._alias_flows(value, ctx), targets[index]
+                )
             else:
-                self._alias_set_tags(targets[index], tags_per[index], ctx)
+                self._alias_set_tags(targets[index], tags_per[index], ctx, src_per[index])
+                self._detach_note(
+                    ctx, "f", None,
+                    self._alias_flows(value[1][index], ctx), targets[index]
+                )
             index += 1
 
     def _alias_for(self, st: Any, ctx: list) -> None:
         """for target in iterable: the target names are the elements
         inside the body, and after it (the last one)"""
-        iterable = st[2]
-        if not self._alias_is_name(iterable):
-            self._alias_expr(iterable, ctx)
-        names: List[str] = []
-        _bound_names(st[1], names)
-        elem_tags = self._alias_element_tags(iterable, ctx)
         outer = ctx[0]
         inner: Dict[str, Any] = {}
         for name in outer:
             inner[name] = outer[name]
-        for name in names:
-            inner[name] = elem_tags
+        self._alias_iterate(st[1], st[2], inner, ctx)
         ctx[0] = inner
         # the body twice: a touch before a change in it comes after
         # that change in the next round
+        ctx[3][0] += 1
+        self._detach_note(ctx, "[", None, None, None)
         self._alias_scan(st[3], ctx)
+        self._detach_note(ctx, "]", None, None, None)
+        self._detach_note(ctx, "[", None, None, None)
         self._alias_scan(st[3], ctx)
+        self._detach_note(ctx, "]", None, None, None)
         if len(st) > 4:
             self._alias_scan(st[4], ctx)
+        ctx[3][0] -= 1
         ctx[0] = outer
         for name in inner:
             self._alias_add_tags(name, inner[name], ctx)
@@ -10665,14 +11370,27 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             for name in captures:
                 if subject_tags is None or len(subject_tags) == 0:
                     inner[name] = []
+                    self._detach_note(ctx, "r", name, None, None)
                 elif self._alias_whole_capture(case[1], name):
                     inner[name] = list(subject_tags)
+                    # `case y:` binds the subject's own object: with a
+                    # name as the subject the check knows which
+                    self._detach_note(
+                        ctx, "b", None, list(subject_tags),
+                        [name, [st[1][1], None, None, False]],
+                    )
+                    self._detach_note(ctx, "f", None, [st[1][1]], name)
                 else:
                     inner[name] = [("u", None)]
+                    self._detach_note(ctx, "r", name, None, None)
             ctx[0] = inner
             if case[2] is not None:
                 self._alias_expr(case[2], ctx)
+            ctx[3][0] += 1
+            self._detach_note(ctx, "[", None, None, None)
             self._alias_scan(case[3], ctx)
+            self._detach_note(ctx, "]", None, None, None)
+            ctx[3][0] -= 1
             ctx[0] = outer
             for name in inner:
                 self._alias_add_tags(name, inner[name], ctx)
@@ -10692,6 +11410,927 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     self._alias_expr(arg, ctx)
             return
         self._alias_expr(value, ctx)
+
+    # ---- detached aliases ----
+    # (see the comment above the class). A name of the dynamic
+    # representation that is assigned a typed container some other name,
+    # parameter or field still holds gets a detached COPY. The scope's
+    # walk (_detach_note) is replayed in order with, for every copy, its
+    # source and two flags: CHANGED - the copy was changed in place; STALE
+    # - its source was changed in place after the copy was made. A read
+    # of a stale copy, and a read of the source of a changed copy, answer
+    # a state the other name never saw: refused there, naming the names.
+    # Everything else - a copy only read, a source changed after its
+    # copy's last read, a copy re-bound before anything changed - is what
+    # the program says. A typed container NAME of the scope is one object
+    # per binding (a number of its own, which its typed aliases share);
+    # a parameter, a module-level name and an instance field of a typed
+    # kind are what the walk's provenances say. A copy this scope cannot
+    # place any more (stored, returned, handed to a callee that may keep
+    # it) may be changed by any later change through a dynamic name; one
+    # whose source it cannot place (a call's answer) may be any typed
+    # container the later statements touch.
+
+    def _detach_is_container(self, kind: Any) -> bool:
+        return kind in RAWLIST_KINDS or kind in RAWDICT_KINDS
+
+    def _detach_annos(self, stmts: Any, kinds: Dict[str, Any], classes: Dict[str, str]) -> None:
+        """the annotations of a scope, collected before it is converted:
+        the kinds of its ann_assign targets and the instance names (the
+        class written in their annotation)"""
+        for stmt in stmts if isinstance(stmts, (list, tuple)) else []:
+            if not isinstance(stmt, (list, tuple)) or not stmt:
+                continue
+            op = stmt[0]
+            if op == "ann_assign" and isinstance(stmt[1], str) and len(stmt) >= 4:
+                ann = stmt[3]
+                if (
+                    isinstance(ann, (list, tuple)) and len(ann) >= 2
+                    and ann[0] == "name" and ann[1] in self._class_layouts
+                ):
+                    classes[stmt[1]] = ann[1]
+                kind = self._annotation_kind(ann)
+                if kind:
+                    kinds[stmt[1]] = kind
+            elif (
+                op == "assign" and isinstance(stmt[1], str) and len(stmt) >= 3
+                and isinstance(stmt[2], (list, tuple)) and len(stmt[2]) >= 2
+                and stmt[2][0] == "call"
+                and isinstance(stmt[2][1], (list, tuple)) and len(stmt[2][1]) >= 2
+                and stmt[2][1][0] == "name"
+                and stmt[2][1][1] in self._class_layouts
+            ):
+                # `h = Box(...)`: an instance of that class
+                classes[stmt[1]] = stmt[2][1][1]
+            elif (
+                op == "assign" and isinstance(stmt[1], str) and len(stmt) >= 3
+                and isinstance(stmt[2], (list, tuple)) and len(stmt[2]) >= 2
+                and stmt[2][0] == "call"
+                and isinstance(stmt[2][1], (list, tuple)) and len(stmt[2][1]) >= 2
+                and stmt[2][1][0] == "name"
+                and stmt[2][1][1] in self._call_ret_class
+            ):
+                # `h = make_box()`: a function the signature inference
+                # recorded to answer an instance of a class
+                classes[stmt[1]] = self._call_ret_class[stmt[2][1][1]]
+            elif op == "if" and len(stmt) >= 4:
+                self._detach_annos(stmt[2], kinds, classes)
+                self._detach_annos(stmt[3], kinds, classes)
+            elif op == "while" and len(stmt) >= 3:
+                self._detach_annos(stmt[2], kinds, classes)
+            elif op == "for" and len(stmt) >= 4:
+                self._detach_annos(stmt[3], kinds, classes)
+                if len(stmt) > 4:
+                    self._detach_annos(stmt[4], kinds, classes)
+            elif op == "match" and len(stmt) >= 3:
+                for case in stmt[2] if isinstance(stmt[2], (list, tuple)) else []:
+                    if (
+                        isinstance(case, (list, tuple)) and len(case) >= 4
+                        and case[0] == "match_case"
+                    ):
+                        self._detach_annos(case[3], kinds, classes)
+
+    def _detach_classes(self, fname: Any) -> Dict[str, str]:
+        """name -> the class written in its annotation, in the scope
+        `fname` (None: the module's own code): the instance names a
+        typed container field is read from"""
+        classes: Dict[str, str] = {}
+        stmts = self._module_stmt_list if fname is None else self.function_defs[fname][3]
+        if fname is not None:
+            for name in self._detach_module_classes:
+                classes[name] = self._detach_module_classes[name]
+        self._detach_annos(stmts, {}, classes)
+        if fname is not None:
+            func_def = self.function_defs[fname]
+            anns = func_def[4] if len(func_def) > 4 else ()
+            for index, pname in enumerate(func_def[2]):
+                own: Optional[str] = None
+                if index == 0:
+                    own = self._method_class.get(fname)
+                if own is None and index < len(anns):
+                    ann = anns[index]
+                    if (
+                        isinstance(ann, (list, tuple)) and len(ann) >= 2
+                        and ann[0] == "name" and ann[1] in self._class_layouts
+                    ):
+                        own = ann[1]
+                if own is not None:
+                    classes[pname] = own
+        return classes
+
+    def _detach_table(self, fname: Any, inferred: Dict[str, str]) -> Dict[str, Any]:
+        """name -> kind in the scope `fname` (None: the module's own
+        code). A name the scope binds itself has the scope's kind - its
+        parameter kind, its annotation, or the kind inferred for it - and
+        is dynamic (None) with none of them, whatever a module-level name
+        of the same name holds; a name it does not bind keeps the
+        module-level kind."""
+        table: Dict[str, Any] = {}
+        if fname is not None:
+            for name in self._detach_module_table:
+                table[name] = self._detach_module_table[name]
+        stmts = self._module_stmt_list if fname is None else self.function_defs[fname][3]
+        bound: List[str] = []
+        _locals_of(stmts, bound)
+        for name in bound:
+            table[name] = None
+        self._detach_annos(stmts, table, {})
+        if fname is not None:
+            func_def = self.function_defs[fname]
+            params = func_def[2]
+            kinds: List[Any] = []
+            static = self.static_funcs.get(fname)
+            if static is not None:
+                kinds = list(static[0])
+            elif fname in self._dyn_func_kinds:
+                kinds = list(self._dyn_func_kinds[fname])
+            elif fname in self._inferred_sigs:
+                kinds = list(self._inferred_sigs[fname][0])
+            else:
+                kinds = self._dynamic_param_kinds(func_def)
+            while len(kinds) < len(params):
+                kinds.append(OBJ)
+            for index, pname in enumerate(params):
+                table[pname] = kinds[index]
+        for name in inferred:
+            table[name] = inferred[name]
+        return table
+
+    def _detach_noun(self, kind: Any) -> str:
+        return "dict" if kind in RAWDICT_KINDS else "list"
+
+    def _detach_ids(self, st: Dict[str, Any], name: Any, tags: Any) -> List[Any]:
+        """what an event may refer to: the walk's provenances, and every
+        object the typed container name it goes through may hold"""
+        ids: List[Any] = list(tags) if tags else []
+        if name is not None and name in st["grp"]:
+            for one in st["grp"][name]:
+                ids.append(("n", one))
+        return ids
+
+    def _detach_share(
+        self, rec: Dict[str, Any], ids: List[Any], wild: bool
+    ) -> bool:
+        """may the object an event refers to be the source of this copy?
+        An unknown provenance matches a copy this scope may have lost
+        (escaped), and one whose source other code reaches too (a
+        module-level name, a parameter, an instance field) - unless
+        `wild` says otherwise (a copy a container of this scope keeps is
+        reached through names, see _detach_change)"""
+        if rec["unknown"]:
+            return True
+        for one in ids:
+            if one in rec["src"]:
+                return True
+            if wild and one == ("u", None) and (rec["escaped"] or rec["open"]):
+                return True
+        return False
+
+    def _detach_release(self, st: Dict[str, Any], rec: Dict[str, Any], name: str) -> None:
+        """the name no longer holds the copy. A copy nothing changed and
+        nobody else holds is gone for good; a changed one lives on in the
+        check: its source differs from what the program says from here on"""
+        kept: List[str] = []
+        for one in rec["names"]:
+            if one != name:
+                kept.append(one)
+        rec["names"] = kept
+        # (a copy somebody else keeps may still be changed and read)
+        if not rec["changed"] and not rec["escaped"] and len(rec["names"]) == 0:
+            rec["dead"] = True
+
+    def _detach_bind(self, st: Dict[str, Any], note: list) -> None:
+        """a binding: a typed container name takes its object (and shares
+        it with the typed name it is assigned from); a dynamic name
+        assigned a typed container some other name, parameter or field
+        still holds gets a detached copy"""
+        target = note[3][0]
+        vname = note[3][1][0]
+        vkind = note[3][1][1]
+        # a container this scope made itself (a literal, a builtin's
+        # answer): only its own names reach it
+        fresh = len(note[3][1]) > 3 and note[3][1][3] is True
+        top = note[4] == 0
+        names: List[str] = []
+        _bound_names(target, names)
+        src: List[Any] = []
+        unknown = False
+        open_: bool = False
+        noun = "list"
+        what = ""
+        if vname is not None:
+            kind = st["table"].get(vname)
+            if self._detach_is_container(kind):
+                src = self._detach_ids(st, vname, note[2])
+                noun = self._detach_noun(kind)
+                what = "'" + vname + "'"
+        elif vkind is not None and self._detach_is_container(vkind):
+            # a call's answer, or a typed container field of an instance
+            for tag in note[2] if note[2] else []:
+                if tag[0] == "k":
+                    src.append(tag)
+            noun = self._detach_noun(vkind)
+            what = note[3][1][2]
+            if len(src) == 0:
+                # this scope cannot say whose instance the field is
+                src = [("u", None)]
+                unknown = True
+        for tag in src:
+            if tag[0] in ("g", "k", "p"):
+                open_ = True
+        for name in names:
+            # what it held before (a copy, or a name a copy flows
+            # through) it holds no more; a flow note may say otherwise
+            st["suspect"].pop(name, None)
+            if top:
+                old = st["byname"].pop(name, None)
+                if old is not None:
+                    self._detach_release(st, old, name)
+            if self._detach_is_container(st["table"].get(name)):
+                # a typed container name: one object from this binding on
+                groups: List[Any] = []
+                if vname is not None and vname in st["grp"] and name != vname:
+                    for one in st["grp"][vname]:
+                        groups.append(one)
+                else:
+                    st["n"] += 1
+                    groups.append(st["n"])
+                    st["own"][st["n"]] = fresh
+                # from this binding to the end of the statement list it is
+                # in, the name holds this object (a list it may or may not
+                # have run through keeps the union afterwards)
+                st["grp"][name] = groups
+                continue
+            if len(src) == 0:
+                continue
+            if vname is not None and vname in st["byname"]:
+                # c = b: b's own box, not another copy
+                rec = st["byname"][vname]
+                if name not in rec["names"]:
+                    rec["names"].append(name)
+                st["byname"][name] = rec
+                continue
+            if not top and name in st["byname"]:
+                # bound on one path only: on the other the name still
+                # holds the copy it had
+                continue
+            st["n"] += 1
+            rec = {
+                "id": st["n"], "src": src, "names": [name], "changed": False,
+                "stale": False, "escaped": False, "dead": False,
+                "unknown": unknown, "open": open_, "noun": noun,
+                "what": what, "who": name, "holder": None,
+                "srcn": [vname] if vname is not None else [],
+            }
+            st["copies"].append(rec)
+            st["byname"][name] = rec
+
+    def _detach_rebind(self, st: Dict[str, Any], note: list) -> None:
+        """the name is re-bound to something the check does not follow (a
+        loop target, a capture, `x += v`)"""
+        name = note[1]
+        top = note[4] == 0
+        if top:
+            st["suspect"].pop(name, None)
+            rec = st["byname"].pop(name, None)
+            if rec is not None:
+                self._detach_release(st, rec, name)
+        if self._detach_is_container(st["table"].get(name)):
+            st["n"] += 1
+            st["grp"][name] = [st["n"]]
+
+    def _detach_refuse(self, rec: Dict[str, Any], why: str, name: Any) -> None:
+        """the refusal, naming the names: which name (or container) got
+        the copy, of what, and what the program does that the copy would
+        not follow"""
+        noun = rec["noun"]
+        through = ""
+        if (
+            name is not None and name != rec["who"]
+            and name not in rec["srcn"]
+        ):
+            through = " (through '" + name + "')"
+        if rec["holder"] is not None:
+            kept = "the dynamic name '" + rec["holder"][0] + "'"
+            if why == "changed-read":
+                # the copy was changed; the source is read
+                deed = (
+                    "the program changes that copy in place" + through
+                    + " and then reads " + rec["what"]
+                )
+            else:
+                # the source was changed; the copy is read
+                deed = (
+                    "the program changes " + rec["what"] + " in place and "
+                    "then reads that copy" + through
+                )
+            raise NotImplementedError(
+                "cannot compile the keeping of " + rec["what"] + " (a typed "
+                + noun + ") through " + kept + ": it would hold a detached "
+                "COPY of the " + noun + " - " + deed + ", and they would not "
+                "be one object. Keep the " + noun + " in names of its typed "
+                "kind (they share the " + noun + "), or change it through "
+                "one name only"
+            )
+        if why == "changed-read":
+            # the copy was changed; the source is read through `name`
+            # (None: something this walk cannot place)
+            deed = (
+                "the program changes '" + rec["who"] + "' in place"
+                + through + " and then reads "
+                + (rec["what"] if rec["what"].startswith("the field") else (
+                    ("'" + name + "'") if name is not None else rec["what"]))
+            )
+        else:
+            # the source was changed; the copy is read through `name`
+            deed = (
+                "the program changes " + rec["what"] + " in place and "
+                "then reads '" + rec["who"] + "'" + through
+            )
+        raise NotImplementedError(
+            "cannot compile the assignment of " + rec["what"] + " (a typed "
+            + noun + ") to the name '" + rec["who"] + "': '" + rec["who"]
+            + "' is assigned a value of another kind as well, so it is of "
+            "the dynamic representation and would hold a detached COPY of "
+            "the " + noun + " - " + deed + ", and the two names would not "
+            "be one object. Give '" + rec["who"] + "' one kind (a name of "
+            "the typed kind shares the " + noun + "), or change the "
+            + noun + " through one name only"
+        )
+
+    def _detach_flow(self, st: Dict[str, Any], note: list) -> None:
+        """a binding whose value may come out of other names (an alias, an
+        element of what they are, a function's answer out of them, a new
+        container built from them): what a copy those names hold may be
+        reached through the names bound here"""
+        records: List[Any] = []
+        for name in note[2] if note[2] else []:
+            rec = st["byname"].get(name)
+            if rec is not None and rec not in records:
+                records.append(rec)
+            for more in st["suspect"].get(name, []):
+                if more not in records:
+                    records.append(more)
+        names: List[str] = []
+        _bound_names(note[3], names)
+        for name in names:
+            if len(records) == 0:
+                st["suspect"].pop(name, None)
+            else:
+                st["suspect"][name] = list(records)
+
+    def _detach_keep(self, st: Dict[str, Any], note: list) -> None:
+        """a typed container NAME is kept by a dynamic container of this
+        scope (`note[3]`: the container's names; an instance the scope
+        makes: none; a typed container field of a known class: ("field",
+        names, field, kind)): it holds a detached copy, reached through
+        the container, through what comes out of it, and through what
+        its copies are kept in"""
+        name = note[1]
+        holder = note[3]
+        field: Any = None
+        if (
+            isinstance(holder, (list, tuple))
+            and len(holder) == 4
+            and holder[0] == "field"
+            and isinstance(holder[1], (list, tuple))
+        ):
+            # stored into a field of an instance of a class the walk can
+            # name: a typed container goes into a typed container field
+            # as it is (one object, as between two typed names) - any
+            # other field, and a dynamic value, make a copy
+            field = holder[2]
+            kind = holder[3]
+            holder = holder[1]
+            if (
+                kind is not None
+                and name is not None
+                and self._detach_is_container(st["table"].get(name))
+            ):
+                return
+        if name is None:
+            # a typed container FIELD of an instance, stored in a dynamic
+            # place (_alias_field_kept): [instance, field, kind]
+            tags = note[2]
+            if (
+                isinstance(holder, (list, tuple))
+                and isinstance(tags, (list, tuple))
+                and len(tags) == 3
+                and isinstance(tags[0], str)
+            ):
+                self._detach_field_store(tags, holder)
+            return
+        if st["fname"] is not None and isinstance(holder, (list, tuple)):
+            # kept by a container, a field or an instance of this scope
+            # (None: handed to a callee this walk cannot look into, or
+            # answered - _detach_return looks at that)
+            for tag in note[2] if note[2] else []:
+                self._detach_shared_keep(st, tag, holder, field)
+        if not holder:
+            return
+        if not self._detach_is_container(st["table"].get(name)):
+            # the name holds no typed container itself: what copies it
+            # may reach flow on into the container
+            held = st["suspect"].get(name, [])
+            for one in holder:
+                mine = st["suspect"].setdefault(one, [])
+                for rec in held:
+                    if rec not in mine:
+                        mine.append(rec)
+            return
+        st["n"] += 1
+        rec = {
+            "id": st["n"], "src": self._detach_ids(st, name, note[2]),
+            "names": [], "changed": False, "stale": False, "escaped": True,
+            "dead": False, "unknown": False, "open": True,
+            "noun": self._detach_noun(st["table"][name]),
+            "what": "'" + name + "'", "who": name, "holder": holder,
+            "srcn": [name],
+        }
+        st["copies"].append(rec)
+        for one in holder:
+            st["suspect"].setdefault(one, []).append(rec)
+        # the container is somebody else now: its object lives on
+        for one in st["grp"].get(name, []):
+            st["own"][one] = False
+
+    def _detach_shared(self, st: Dict[str, Any], tag: Any) -> Any:
+        """a typed container somebody else reaches as well as the
+        function being checked: [its kind, how a refusal names it]. Its
+        parameter, a module-level name, or a typed container field of an
+        instance (whoever holds the instance reaches it); None for every
+        other provenance"""
+        if tag[0] == "k":
+            return [tag[1], "a typed container field of an instance"]
+        if tag[0] == "p":
+            params = _params_of(self.function_defs[st["fname"]][2])
+            if tag[1] >= len(params):
+                return None
+            name = params[tag[1]]
+        elif tag[0] == "g":
+            name = tag[1]
+        else:
+            return None
+        kind = st["table"].get(name)
+        if self._detach_is_container(kind):
+            return [kind, name]
+        return None
+
+    def _detach_shared_keep(
+        self, st: Dict[str, Any], tag: Any, holder: Any, field: Any
+    ) -> None:
+        """in a function: a typed container somebody else reaches as well
+        (a parameter's, a module-level name's) is kept by a dynamic
+        container, a field or an instance the function makes. What keeps
+        it holds a detached COPY, and it lives on after the call beside
+        the one the caller holds: a change made to one would not reach
+        the other"""
+        shared = self._detach_shared(st, tag)
+        if shared is None:
+            return
+        kind = shared[0]
+        noun = self._detach_noun(kind)
+        if tag[0] == "k":
+            whose = shared[1]
+        elif shared[1] in _params_of(self.function_defs[st["fname"]][2]):
+            whose = "its parameter '" + shared[1] + "'"
+        else:
+            whose = "the module-level name '" + shared[1] + "'"
+        if field is not None:
+            where = "in the field '" + field + "' of the dynamic name '" + holder[0] + "'"
+        elif holder:
+            where = "in the dynamic name '" + holder[0] + "'"
+        else:
+            where = "in an instance it makes"
+        raise NotImplementedError(
+            "cannot compile the function '" + st["fname"] + "': it keeps "
+            + whose + " (a typed " + noun + ") " + where + " - what keeps "
+            "it would hold a detached COPY of the " + noun + ", which "
+            "lives on after the call beside the " + noun + " the caller "
+            "holds, and a change made to one would not reach the other. "
+            "Keep the " + noun + " in names of its typed kind (they share "
+            "the " + noun + ")"
+        )
+
+    def _detach_return(self, st: Dict[str, Any], note: list, fname: Any) -> None:
+        """`return value` in a function of the dynamic ABI: its answer is
+        a detached copy of a typed container. Of one that lives on after
+        the call (a module-level name, an instance field, a container
+        this scope kept somewhere else) or of a copy a name holds, the
+        caller would not have what the program says it has"""
+        if fname is None:
+            return
+        value = note[3][0]
+        kind = note[3][1]
+        if self._alias_is_name(value):
+            name = value[1]
+            kind = st["table"].get(name)
+            if not self._detach_is_container(kind):
+                rec = st["byname"].get(name)
+                if rec is not None and not rec["dead"]:
+                    raise NotImplementedError(
+                        "cannot compile the return of '" + name + "' from "
+                        "the function '" + fname + "': '" + name + "' holds "
+                        "a detached COPY of the " + rec["noun"] + " "
+                        + rec["what"] + " - the caller would get the copy, "
+                        "not the " + rec["noun"] + " the program says it "
+                        "gets. Give '" + name + "' one kind (a name of the "
+                        "typed kind shares the " + rec["noun"] + ")"
+                    )
+                return
+            if self._detach_ret_kind(fname) in RAWLIST_KINDS or self._detach_ret_kind(fname) in RAWDICT_KINDS:
+                # a typed ABI: the answer is the container itself - and a
+                # detached copy of it that a container or an instance of
+                # this scope keeps would be a second one
+                self._detach_return_kept(st, name, note[2], fname)
+                return
+            for tag in note[2] if note[2] else []:
+                if tag[0] == "p":
+                    # a parameter's copy is the alias-call check's: it is
+                    # put back after the call there
+                    return
+            what = "'" + name + "'"
+            own = True
+            groups = st["grp"].get(name, [])
+            if len(groups) == 0:
+                own = False
+            for one in groups:
+                if st["own"].get(one, False) is not True:
+                    own = False
+            if own:
+                return
+        elif self._detach_is_container(kind):
+            if self._detach_ret_kind(fname) in RAWLIST_KINDS or self._detach_ret_kind(fname) in RAWDICT_KINDS:
+                # a typed ABI: the answer is the container itself (a copy
+                # of it kept in a dynamic place of this scope is refused
+                # by _alias_field_kept and the shared-keep rule)
+                return
+            what = "the field '" + value[2] + "' of an instance"
+        else:
+            return
+        noun = self._detach_noun(kind)
+        raise NotImplementedError(
+            "cannot compile the return of " + what + " (a typed " + noun
+            + ") from the function '" + fname + "': '" + fname + "' is of "
+            "the dynamic ABI, so its answer would be a detached COPY of "
+            "the " + noun + " - it lives on after the call, and a change "
+            "made to the copy would not reach it (nor one made to it the "
+            "copy). Give '" + fname + "' a typed return annotation (a "
+            "function answering a typed " + noun + " shares the " + noun
+            + "), or return a " + noun + " only '" + fname + "' made"
+        )
+
+    def _detach_return_kept(
+        self, st: Dict[str, Any], name: str, tags: Any, fname: Any
+    ) -> None:
+        """`return name` from a function of the typed ABI answers the
+        container itself. A detached copy of it kept by a container, an
+        instance or somebody else this scope handed it to is a second
+        object: what the program does to one would not reach the other"""
+        ids = self._detach_ids(st, name, tags)
+        for rec in st["copies"]:
+            if rec["dead"]:
+                continue
+            if rec["holder"] is None and not rec["escaped"]:
+                continue
+            if not self._detach_share(rec, ids, False):
+                continue
+            if rec["holder"] is not None:
+                kept = "the dynamic name '" + rec["holder"][0] + "'"
+            else:
+                kept = "a callee, or a container this walk cannot place"
+            raise NotImplementedError(
+                "cannot compile the return of '" + name + "' from the "
+                "function '" + fname + "': '" + fname + "' answers the "
+                + rec["noun"] + " itself, and " + kept + " keeps a "
+                "detached COPY of " + rec["what"] + " - they would not be "
+                "one object after the call. Keep the " + rec["noun"] + " in "
+                "names of its typed kind (they share the " + rec["noun"] + ")"
+            )
+
+    def _detach_field_store(self, tags: Any, holder: Any) -> None:
+        """a typed container FIELD of an instance is stored in a dynamic
+        container or field: a detached copy of what whoever holds the
+        instance reaches too, and the check has no name to follow it by"""
+        noun = self._detach_noun(tags[2])
+        if holder:
+            where = "in the dynamic name '" + holder[0] + "'"
+        else:
+            where = "in an instance it makes"
+        raise NotImplementedError(
+            "cannot compile the storing of the field '" + tags[1] + "' of '"
+            + tags[0] + "' (a typed " + noun + ") " + where + ": it would "
+            "hold a detached COPY of the " + noun + " - beside the one the "
+            "instance holds, and a change made to one would not reach the "
+            "other. Keep the " + noun + " in names of its typed kind (they "
+            "share the " + noun + ")"
+        )
+
+    def _detach_touch(self, st: Dict[str, Any], name: Any, tags: Any) -> None:
+        """something is read through `name` (None: a field, an element)"""
+        rec = st["byname"].get(name) if name is not None else None
+        if rec is not None:
+            if rec["stale"]:
+                self._detach_refuse(rec, "stale-read", name)
+            return
+        reached = st["suspect"].get(name, []) if name is not None else []
+        # a copy reached through this name (an element of a container
+        # that keeps it...): read when its source moved on
+        for rec in reached:
+            if not rec["dead"] and rec["stale"]:
+                self._detach_refuse(rec, "stale-read", name)
+        ids = self._detach_ids(st, name, tags)
+        for rec in st["copies"]:
+            if rec["dead"] or rec in reached:
+                continue
+            if rec["changed"] or (
+                rec["stale"] and rec["escaped"] and rec["holder"] is None
+            ):
+                # (a typed source is read through typed names only: an
+                # unknown provenance is never one)
+                if self._detach_share(rec, ids, rec["holder"] is None):
+                    self._detach_refuse(
+                        rec, "changed-read" if rec["changed"] else "stale-read",
+                        name,
+                    )
+
+    def _detach_change_copy(self, st: Dict[str, Any], rec: Dict[str, Any]) -> None:
+        """the copy is changed in place: its source no longer is what the
+        program says, and so every other copy of that source is stale"""
+        rec["changed"] = True
+        for other in st["copies"]:
+            if other is rec or other["dead"]:
+                continue
+            if other["unknown"] or rec["unknown"]:
+                other["stale"] = True
+                continue
+            for tag in rec["src"]:
+                if tag in other["src"]:
+                    other["stale"] = True
+                    break
+
+    def _detach_change(
+        self, st: Dict[str, Any], name: Any, tags: Any, fname: Any
+    ) -> None:
+        """something is changed in place through `name` (None: a field,
+        an element, a target the walk cannot place)"""
+        rec = st["byname"].get(name) if name is not None else None
+        if rec is not None:
+            self._detach_change_copy(st, rec)
+            return
+        if name is not None:
+            for rec in st["live_src"].get(name, []):
+                self._detach_live_change(st, fname, rec, name)
+        elif fname is not None:
+            # what it changes cannot be placed: any copy the module left
+            # behind may be reached by it
+            self._detach_live_anything(st, fname)
+        # a change through a name a copy is reached by (an element of
+        # a container that keeps it...) changes that copy
+        reached = st["suspect"].get(name, []) if name is not None else []
+        for rec in reached:
+            if rec["dead"]:
+                continue
+            if rec in st["live"]:
+                self._detach_live_change(st, fname, rec, rec["who"])
+            self._detach_change_copy(st, rec)
+        ids = self._detach_ids(st, name, tags)
+        # a change through a dynamic name, or of something this walk
+        # cannot place, may reach a copy this scope has lost
+        loose = name is None or not self._detach_is_container(st["table"].get(name))
+        for rec in st["copies"]:
+            if rec["dead"] or rec in reached:
+                continue
+            # a copy a container keeps is reached through that container's
+            # names (above) or by something this walk cannot place - a
+            # change through any other dynamic name is not a change of it
+            if self._detach_share(rec, ids, name is None or rec["holder"] is None):
+                if name is None and rec["holder"] is not None:
+                    # through an element of what keeps it (this walk
+                    # cannot say whose): the copy may be the one that
+                    # moved on - the other copies of its source are stale
+                    # then, and its source no longer is what they hold
+                    self._detach_change_copy(st, rec)
+                rec["stale"] = True
+            elif rec["escaped"] and loose and rec["holder"] is None:
+                rec["changed"] = True
+
+    def _detach_store(self, st: Dict[str, Any], note: list) -> None:
+        """the value of a name is kept by somebody else (stored, returned,
+        handed to a callee that may keep it): a copy is out of this
+        check's reach from here on; anything else was read"""
+        rec = st["byname"].get(note[1])
+        self._detach_keep(st, note)
+        if rec is not None:
+            rec["escaped"] = True
+            return
+        # kept by somebody else: a typed container of this scope is not
+        # only its own from here on
+        for one in st["grp"].get(note[1], []) if note[1] is not None else []:
+            st["own"][one] = False
+        self._detach_touch(st, note[1], note[2])
+
+    def _detach_anything(self, st: Dict[str, Any], fname: Any) -> None:
+        """something ran that may change any object it can reach"""
+        if fname is not None:
+            self._detach_live_anything(st, fname)
+        for rec in st["copies"]:
+            if rec["dead"]:
+                continue
+            if rec["escaped"]:
+                rec["changed"] = True
+            if rec["unknown"] or rec["open"]:
+                rec["stale"] = True
+
+    def _detach_call(self, st: Dict[str, Any], note: list) -> None:
+        """a call of a function of this module: what the callee does to
+        the object of each argument, and what it changes or reads
+        anywhere it runs (its alias-call summary)"""
+        callee = note[3][0]
+        entries = note[3][1]
+        crec = self._alias_effects(callee)
+        for passed in entries:
+            index = passed[0]
+            tags = passed[1]
+            argname = passed[2] if len(passed) > 2 else None
+            rec = st["byname"].get(argname) if argname is not None else None
+            if index in crec["mut"]:
+                self._detach_change(st, argname, tags, st["fname"])
+            else:
+                if rec is not None and (index in crec["esc"] or crec["unk"]):
+                    rec["escaped"] = True
+                # the callee at least received the value: it was read
+                self._detach_touch(st, argname, tags)
+        for tag in crec["fg"]:
+            self._detach_change(
+                st, tag[1] if tag[0] == "g" else None, [tag], st["fname"]
+            )
+        for tag in crec["tg"]:
+            self._detach_touch(st, tag[1] if tag[0] == "g" else None, [tag])
+        if crec["chg"] or crec["unk"]:
+            self._detach_anything(st, st["fname"])
+
+    def _detach_check(self, fname: Any, inferred: Dict[str, str]) -> None:
+        """Refuse, before the scope `fname` (None: the module's own code)
+        emits anything, the detached copies the program would see. The
+        scope's walk is replayed in order (_detach_note); the module's
+        table of name kinds is kept for the functions converted after it."""
+        if fname is None:
+            if self._detach_notes is None:
+                rec = {
+                    "mut": {}, "esc": {}, "fg": {}, "fu": False, "unk": False,
+                    "ev": [], "tg": {}, "hz": {}, "dv": [],
+                }
+                bound: List[str] = []
+                _locals_of(self._module_stmt_list, bound)
+                local: Dict[str, bool] = {}
+                for name in bound:
+                    local[name] = True
+                info = {
+                    "fname": None, "params": [], "local": local, "kinds": [],
+                    "anns": (), "cls": None, "classes": self._detach_module_classes,
+                }
+                self._alias_scan(self._module_stmt_list, [{}, rec, info, [0]])
+                self._detach_notes = rec["dv"]
+            notes = self._detach_notes
+        else:
+            notes = self._alias_rec(fname)["dv"]
+        table = self._detach_table(fname, inferred)
+        if fname is None:
+            self._detach_module_table = table
+        st: Dict[str, Any] = {
+            "table": table, "copies": [], "byname": {}, "grp": {}, "n": 0,
+            "suspect": {}, "own": {}, "live": [], "live_src": {},
+            "fname": fname, "blocks": [],
+        }
+        if fname is not None:
+            self._detach_live(st, fname)
+        for note in notes:
+            kind = note[0]
+            if kind == "b":
+                self._detach_bind(st, note)
+            elif kind == "r":
+                self._detach_rebind(st, note)
+            elif kind == "t":
+                self._detach_touch(st, note[1], note[2])
+            elif kind == "m":
+                self._detach_change(st, note[1], note[2], fname)
+            elif kind == "s":
+                self._detach_store(st, note)
+            elif kind == "c":
+                self._detach_call(st, note)
+            elif kind == "k":
+                self._detach_anything(st, fname)
+            elif kind == "f":
+                self._detach_flow(st, note)
+            elif kind == "v":
+                self._detach_return(st, note, fname)
+            elif kind == "[":
+                self._detach_block_open(st)
+            elif kind == "]":
+                self._detach_block_close(st)
+        if fname is None:
+            self._detach_module_end(st)
+
+    def _detach_block_open(self, st: Dict[str, Any]) -> None:
+        """a nested statement list begins: the objects the typed container
+        names hold are its own inside (a name it re-binds holds the new
+        object from there whether or not the list runs again)"""
+        outer: Dict[Any, Any] = {}
+        for name in st["grp"]:
+            outer[name] = list(st["grp"][name])
+        st["blocks"].append(outer)
+
+    def _detach_block_close(self, st: Dict[str, Any]) -> None:
+        """... and ends: a name may now hold what it held before, or what
+        the list bound it to"""
+        inner = st["grp"]
+        st["grp"] = st["blocks"].pop()
+        for name in inner:
+            have = st["grp"].get(name)
+            if have is None:
+                st["grp"][name] = inner[name]
+                continue
+            for one in inner[name]:
+                if one not in have:
+                    have.append(one)
+
+    def _detach_module_end(self, st: Dict[str, Any]) -> None:
+        """the module's own code is done. A detached copy one of its names
+        still holds, or one of its containers keeps, lives on into every
+        call that follows: each function's check starts from it
+        (_detach_live)"""
+        live: List[Any] = []
+        for rec in st["copies"]:
+            if not rec["dead"]:
+                live.append(rec)
+        self._detach_module_live = live
+
+    def _detach_live(self, st: Dict[str, Any], fname: Any) -> None:
+        """the detached copies the module-level names hold as this
+        function's check starts: reached through their names (and the
+        containers keeping them); their sources are known by name"""
+        live = self._detach_module_live
+        if live is None:
+            return
+        for rec in live:
+            st["live"].append(rec)
+            for name in rec["names"]:
+                st["suspect"].setdefault(name, []).append(rec)
+            for name in rec["holder"] if rec["holder"] is not None else []:
+                st["suspect"].setdefault(name, []).append(rec)
+            for name in rec["srcn"]:
+                st["live_src"].setdefault(name, []).append(rec)
+
+    def _detach_live_change(
+        self, st: Dict[str, Any], fname: Any, rec: Dict[str, Any], name: Any
+    ) -> None:
+        """a function changes in place a detached copy the module's code
+        left behind, or its source: whatever reads the other one
+        afterwards - here or in any other function - would not see one
+        object"""
+        noun = rec["noun"]
+        kept = "the name '" + rec["names"][0] + "'" if len(rec["names"]) > 0 else (
+            "the dynamic name '" + rec["holder"][0] + "'")
+        what = rec["what"]
+        if name is not None and name in rec["srcn"]:
+            raise NotImplementedError(
+                "cannot compile the change of '" + name + "' in the "
+                "function '" + fname + "': " + kept + " holds a detached "
+                "COPY of the " + noun + " " + what + " - a change made to "
+                + what + " would not reach it, and they would not be one "
+                "object afterwards. Keep the " + noun + " in names of its "
+                "typed kind (they share the " + noun + "), or change it "
+                "through one name only"
+            )
+        raise NotImplementedError(
+            "cannot compile the change of '" + rec["who"] + "' in the "
+            "function '" + fname + "': " + kept + " holds a detached COPY "
+            "of the " + noun + " " + what + " - a change made to the copy "
+            "would not reach " + what + ", and they would not be one "
+            "object afterwards. Keep the " + noun + " in names of its "
+            "typed kind (they share the " + noun + "), or change it "
+            "through one name only"
+        )
+
+    def _detach_live_anything(self, st: Dict[str, Any], fname: Any) -> None:
+        """something this walk cannot look into runs in a function while
+        the module's names hold detached copies: it may change any of
+        them or their sources"""
+        if len(st["live"]) == 0:
+            return
+        rec = st["live"][0]
+        kept = "the name '" + rec["names"][0] + "'" if len(rec["names"]) > 0 else (
+            "the dynamic name '" + rec["holder"][0] + "'")
+        raise NotImplementedError(
+            "cannot compile the function '" + fname + "': something in it "
+            "may change any object it reaches, and " + kept + " holds a "
+            "detached COPY of the " + rec["noun"] + " " + rec["what"]
+            + " - a change made to one of them would not reach the other. "
+            "Keep the " + rec["noun"] + " in names of its typed kind "
+            "(they share the " + rec["noun"] + "), or change it through "
+            "one name only"
+        )
 
     # ---- the call sites: does this argument need the copy-back? ----
 
@@ -14352,6 +15991,37 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         return None
 
     # ================== conservative kind inference ==================
+    def _method_of(
+        self, func: Any, annotations: Dict[str, str],
+        candidates: Dict[str, Optional[str]],
+    ) -> Optional[str]:
+        """the function behind `recv.m()` when recv is a name bound to an
+        instance of a class of this module that defines the method (the
+        instance's class: the name's kind, its annotation, or the
+        constructor call it is bound to - see _infer_assign_kinds)"""
+        recv = func[1]
+        if not (
+            isinstance(recv, (list, tuple))
+            and len(recv) >= 2
+            and recv[0] == "name"
+            and isinstance(recv[1], str)
+        ):
+            return None
+        kind = annotations.get(recv[1])
+        if kind is None:
+            kind = candidates.get(recv[1])
+        cls: Any = None
+        if _is_inst(kind):
+            cls = _kind_cls(kind)
+        elif self._scope_class_names is not None:
+            cls = self._scope_class_names.get(recv[1])
+        if cls is None or cls not in self._class_layouts:
+            return None
+        target = self._class_layouts[cls]["methods"].get(func[2])
+        if target is None or target not in self.function_defs:
+            return None
+        return target
+
     def _resolve_kind(
         self,
         node: Any,
@@ -14429,6 +16099,21 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 # see them too (g-#10: x = chr(65) boxed while the rs
                 # plane used a str slot)
                 return RAWSTR
+            if (
+                isinstance(callee, list)
+                and len(callee) >= 3
+                and callee[0] == "attribute"
+                and callee[2] not in ("to_str", "join")
+            ):
+                # `recv.m()` where recv is an instance of a class of this
+                # module: a typed container the method answers is shared
+                # by the name bound to it (one of the dynamic
+                # representation would hold a detached COPY)
+                target = self._method_of(callee, annotations, candidates)
+                if target is not None and target in func_ret:
+                    kind = func_ret[target]
+                    if kind in RAWLIST_KINDS or kind in RAWDICT_KINDS:
+                        return kind
             if (
                 isinstance(callee, list)
                 and len(callee) >= 3
@@ -14618,6 +16303,19 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             if ret_kind:
                 func_ret[func_name] = ret_kind
 
+        # the instance names of this scope: what tells a method call's
+        # class (_method_of)
+        classes: Dict[str, str] = {}
+        if param_kinds is not None:
+            if not self._detach_module_classes:
+                self._detach_annos(
+                    self._module_stmt_list, {}, self._detach_module_classes
+                )
+            for name in self._detach_module_classes:
+                classes[name] = self._detach_module_classes[name]
+        self._detach_annos(stmts, {}, classes)
+        self._scope_class_names = classes
+
         self._walk_assign_kinds(stmts, annotations, candidates, func_ret)
 
         resolved: Dict[str, str] = {}
@@ -14630,7 +16328,12 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
     def _add_kind_candidate(self, name: str, kind: Optional[str], annotations: Dict[str, str], candidates: Dict[str, Optional[str]]):
         if name in annotations:
             return  # declared kind always wins
-        if kind not in (I64, F64, I1, RAWSTR, RAWLIST_S, JSON):
+        # a typed container is a raw kind like the scalars: a name whose
+        # every assignment yields one and the same typed list or dict
+        # takes that kind and shares the object (a name of the dynamic
+        # representation would hold a detached COPY of it, see the
+        # detached-alias check below). list[str] always was inferable
+        if kind not in (I64, F64, I1, RAWSTR, RAWLIST_S, JSON) and kind not in RAWLIST_KINDS and kind not in RAWDICT_KINDS:
             kind = None
         if name not in candidates:
             candidates[name] = kind
@@ -14639,6 +16342,31 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
 
 
     def _walk_assign_kinds(self, stmt_list: list, annotations: Dict[str, str], candidates: Dict[str, Optional[str]], func_ret: Dict[str, str]) -> bool:
+        """the assignment walk of one scope (see _infer_assign_kinds);
+        `mixed` collects the names a tuple / chained assignment binds to
+        something that is not a typed container"""
+        mixed: Dict[str, bool] = {}
+        result = self._walk_assign_kinds_in(stmt_list, annotations, candidates, func_ret, mixed)
+        for name in mixed:
+            if self._detach_is_container(candidates.get(name)):
+                # a typed container by one assignment, something else by
+                # another: no one raw kind
+                candidates[name] = None
+        return result
+
+    def _add_tuple_candidate(
+        self, name: str, kind: Optional[str], annotations: Dict[str, str],
+        candidates: Dict[str, Optional[str]], mixed: Dict[str, bool],
+    ) -> None:
+        """a, b = x, y and b = c = expr: a typed container element makes
+        its target a name of that kind (it shares the container); any
+        other element leaves the name as this walk always left it"""
+        if self._detach_is_container(kind):
+            self._add_kind_candidate(name, kind, annotations, candidates)
+        else:
+            mixed[name] = True
+
+    def _walk_assign_kinds_in(self, stmt_list: list, annotations: Dict[str, str], candidates: Dict[str, Optional[str]], func_ret: Dict[str, str], mixed: Dict[str, bool]) -> bool:
         def is_range_call(iter_node: Any) -> bool:
             return (
                 isinstance(iter_node, list)
@@ -14686,6 +16414,15 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                         # the in-place str aug is `+=` only (`s *= n`
                         # takes the dynamic slot)
                         result = None
+                    elif current in (RAWLIST_I, RAWLIST_S) and stmt[2] == "+=":
+                        # `xs += [x]` on a name of a typed int or str list
+                        # answers a list of the same kind, so the name keeps
+                        # its kind (the aug re-binds the name, as on every
+                        # plane). A typed float list has no way back from
+                        # that answer (`cannot unbox into rawlist_f64`):
+                        # it takes the general resolution, and the name
+                        # becomes dynamic
+                        result = current
                     else:
                         result = self._resolve_kind(
                             [stmt[2][:-1], ["name", target_name], stmt[3]],
@@ -14738,12 +16475,69 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                             self._add_kind_candidate(
                                 tname, None, annotations, candidates
                             )
-                self._walk_assign_kinds(stmt[3], annotations, candidates, func_ret)
+                self._walk_assign_kinds_in(stmt[3], annotations, candidates, func_ret, mixed)
+            elif op == "tuple_assign" and len(stmt) >= 3:
+                # a, b = x, y: a tuple literal hands every target name its
+                # element's kind; any other right-hand side (a name, a
+                # call) unpacks at run time, and its elements are dynamic
+                targets = stmt[1]
+                value = stmt[2]
+                per: Optional[List[Optional[str]]] = None
+                if (
+                    isinstance(targets, (list, tuple))
+                    and isinstance(value, (list, tuple))
+                    and len(value) >= 2
+                    and value[0] == "tuple"
+                    and isinstance(value[1], (list, tuple))
+                    and len(value[1]) == len(targets)
+                ):
+                    per = [
+                        self._resolve_kind(e, annotations, candidates, func_ret)
+                        for e in value[1]
+                    ]
+                for index, one in enumerate(targets if isinstance(targets, (list, tuple)) else []):
+                    if not isinstance(one, str):
+                        continue
+                    self._add_tuple_candidate(
+                        one, per[index] if per is not None else None,
+                        annotations, candidates, mixed,
+                    )
+            elif op == "multi_assign" and len(stmt) >= 2:
+                # b = c = expr: one value, and every name target takes its
+                # kind (a tuple target of the chain unpacks at run time)
+                subs = stmt[1] if isinstance(stmt[1], (list, tuple)) else []
+                rhs = None
+                for sub in subs:
+                    if (
+                        isinstance(sub, (list, tuple))
+                        and len(sub) >= 3
+                        and sub[0] in ("assign", "tuple_assign")
+                    ):
+                        rhs = sub[2]
+                        break
+                kind = (
+                    self._resolve_kind(rhs, annotations, candidates, func_ret)
+                    if rhs is not None else None
+                )
+                for sub in subs:
+                    if not (isinstance(sub, (list, tuple)) and len(sub) >= 3):
+                        continue
+                    if sub[0] == "assign" and isinstance(sub[1], str):
+                        self._add_tuple_candidate(
+                            sub[1], kind, annotations, candidates, mixed
+                        )
+                    elif sub[0] == "tuple_assign" and isinstance(sub[1], (list, tuple)):
+                        # (a, b) = c = expr: the tuple unpacks at run time
+                        for one in sub[1]:
+                            if isinstance(one, str):
+                                self._add_tuple_candidate(
+                                    one, None, annotations, candidates, mixed
+                                )
             elif op == "if" and len(stmt) >= 4:
-                self._walk_assign_kinds(stmt[2], annotations, candidates, func_ret)
-                self._walk_assign_kinds(stmt[3], annotations, candidates, func_ret)
+                self._walk_assign_kinds_in(stmt[2], annotations, candidates, func_ret, mixed)
+                self._walk_assign_kinds_in(stmt[3], annotations, candidates, func_ret, mixed)
             elif op == "while" and len(stmt) >= 3:
-                self._walk_assign_kinds(stmt[2], annotations, candidates, func_ret)
+                self._walk_assign_kinds_in(stmt[2], annotations, candidates, func_ret, mixed)
             # func_def bodies are separate scopes; other statements
             # introduce no assignments in this scope
 
@@ -17378,6 +19172,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     }[ret_kind]
                     self.current_builder.ret(zero)
 
+        # after the body: a call the alias-call check refuses says so first
+        self._detach_check(func_def[1], self._inferred_kinds)
         self.current_function = old_function
         self.current_builder = old_builder
         self.variables = old_variables
@@ -17528,6 +19324,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             null_val = ir.const_(ir.PointerType(self.pyobj.pyobj_type), None)
             self.current_builder.ret(null_val)
 
+        # after the body: a call the alias-call check refuses says so first
+        self._detach_check(func_def[1], self._inferred_kinds)
         self.current_function = old_function
         self.current_builder = old_builder
         self.variables = old_variables
@@ -17591,6 +19389,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 body,
                 None,
             )
+            self._detach_module_classes = self._detach_classes(None)
             self._declare_module_flags(body)
             for stmt in body:
                 if self.current_builder.block.is_terminated:
@@ -17605,6 +19404,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                         self.current_function.append_basic_block("mod_dead")
                     )
                 self._convert_statement_scoped(stmt, skip_func_defs)
+            # after the statements: a call the alias-call check refuses
+            # (its copy-back, its second-time rules) says so first, and
+            # the walk meets the module's names with their final kinds
+            self._detach_check(None, self._inferred_kinds)
             return (OBJ, null_obj)
 
         if op == "funcref":
@@ -18413,7 +20216,14 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                         evaluated.append(tv)
                     for index, target in enumerate(targets):
                         tv = evaluated[index]
-                        kind = self.var_kinds.get(target, OBJ)
+                        kind = self.var_kinds.get(target)
+                        if kind is None and target not in self.var_kinds:
+                            # an unannotated target: raw storage only when
+                            # the pre-pass proved every assignment yields
+                            # one same kind (a typed container arrived
+                            # here as a boxed COPY, detached from its
+                            # source)
+                            kind = self._inferred_kinds.get(target) or OBJ
                         if kind == RAWSTR and tv[0] == RAWSTR:
                             self._declare_var(target, kind)
                             self._store_rawstr(target, tv[1])

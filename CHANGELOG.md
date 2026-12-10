@@ -5,6 +5,70 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Converter: a typed container bound to a name is one object, not a copy
+(`silu/typed_codegen.py`, its self-hosted twin regenerated, and the
+Rust oracle `reference/rust/src/bin/silu-conv.rs`; the 36 corpus `.ll`
+files, the battery's programs and 92 programs of `examples/`,
+`benchmarks/`, `selfhost/`, `wasm/examples/` and `tools/irvm/probes/`
+are byte-identical). On the compiled planes `a: list[int] = [1, 2];
+b = a; b[0] = 9; print(a)` printed `[1, 2]` where CPython, the
+reference interpreter, ir2c and the wasm backend print `[9, 2]`: `b`
+was of the dynamic representation and held a boxed copy. The same for
+every typed list and dict, and wherever a typed container reached an
+unannotated name - a function's answer (`b = make()` with
+`-> list[int]`, a method's `b = box.get()`), the loop variable of a
+literal, a tuple assignment.
+- A name whose every assignment yields one and the same typed list or
+  dict takes that kind: `b = a` is a load and a store of the pointer,
+  and `b` is a global of the typed representation
+  (`@"b" = global i8* null`). `list[str]` always was inferable; the
+  tuple and the chained assignment (`b, c = a, a2`, `b = c = a`) are
+  inferred the same way for typed containers only - a scalar target of
+  such an assignment is left as it was.
+- A name assigned a typed container and a value of another kind as well
+  stays dynamic, so its first binding is a copy. The converter now
+  follows every detached copy a scope makes - held by a dynamic name,
+  kept by a dynamic container, by a loop variable of a literal, by a
+  constructor argument, by an instance field - and compiles it only
+  when the program cannot see it. It refuses, naming the names, when
+  the copy or its source is changed in place and the other one is read
+  afterwards (`b = a; b[0] = 9; print(a)` on a dynamic `b`), and when
+  a copy the module's own code left behind lives on into a function
+  that changes one of the two.
+- A function must not keep a typed container that somebody else reaches
+  as well - its parameter, a module-level name, a typed container field
+  of an instance - in a dynamic container, a field or an instance it
+  makes: `def keep(a: list[int]): xs.append(a)` used to leave a stale
+  `xs[0]` behind after `a` changed (16 probe shapes printed the copy).
+  Refused by name in the function, harmless or not.
+- A typed container field of an instance stored directly in a dynamic
+  place (`xs.append(c.v)`) is refused: the copy has no name to be
+  followed by. A typed container goes into a typed container FIELD as
+  it is, and a method of the typed ABI answers such a field itself
+  (`b = box.get()`): one object.
+- A function of the dynamic ABI answers a typed container only when the
+  function made it; its parameter, a module-level name, a field, or a
+  container a copy of which is kept somewhere is refused: the answer
+  would be a copy.
+The Rust oracle mirrors the alias and every refusal its walk reaches,
+and refuses by name where its own analysis stops. Two shapes it used to
+compile WRONG, older than this work (proven on the oracle built from
+the previous commit) and met by these probes, are refused by name too:
+a method called on a typed container field of an instance
+(`self.v.append(x)`, `c.v.append(7)`) and a loop over one
+(`for x in c.v:`) - its method dispatch read such a field as a str
+field (`AttributeError: 'str' object has no attribute 'append'`, a loop
+that ran zero times).
+What changes and is not a wrong answer: a `list[str]` alias `b += [5]`
+now raises `TypeError: expected str` at run time, as the annotated
+`b: list[str]` does (the baseline printed `['x', 'y'] ['x', 'y', 5]`,
+because `b` was a dynamic copy); a `list[float]` alias that is changed
+in place before `+=` is refused (for `list[int]` and `list[str]` the
+same shape is right).
+Tests: `tests/test_wave8_alias_assign.py` (371: both typed planes,
+values from CPython at test time / the interpreter for record classes,
+real ASan, structural assertions, oracle bytes). Probe families of 470
+programs: pybuild, siluc1 and the oracle 0 wrong answers.
 Scope: a name a function rebinds is never the module's object - the
 Rust oracle's root fix, and the three places of the Python planes with
 the same root (`reference/rust/src/bin/silu-conv.rs`,

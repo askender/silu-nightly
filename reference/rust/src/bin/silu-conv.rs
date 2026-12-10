@@ -379,6 +379,7 @@ fn dct_slot(n: &str) -> String {
 /// The typed container KIND of an expression: a list or dict NAME, or a
 /// list / dict field of a typed instance. None for everything else (a
 /// str, an instance, Json, a call).
+#[derive(Clone, PartialEq)]
 enum ContKind { List(String), Dict(String, String) }
 
 fn container_kind(rhs: &Val) -> Option<ContKind> {
@@ -397,18 +398,36 @@ fn container_kind(rhs: &Val) -> Option<ContKind> {
     }
     if rhs.head() == "attribute" && rhs.get(1).head() == "name" {
         let cls = fn_ty_of(&rhs.get(1).get(1).str_of())?;
-        let fld = rhs.get(2).str_of();
-        let fty = class_fields(&cls)?
-            .into_iter().find(|(f, _)| f == &fld).map(|(_, t)| t)?;
-        if let Some(el) = fty.strip_prefix("list:") {
-            return Some(ContKind::List(
-                if el == "Json" { "json".to_string() } else { el.to_string() }));
-        }
-        if let Some(kv) = fty.strip_prefix("dict:") {
-            let mut parts = kv.splitn(2, ':');
-            return Some(ContKind::Dict(parts.next().unwrap_or("").to_string(),
-                                       parts.next().unwrap_or("").to_string()));
-        }
+        return field_kind(&cls, &rhs.get(2).str_of());
+    }
+    None
+}
+
+/// the typed container kind of a list / dict FIELD `cls.fld` of an
+/// instance class (its annotation is `list:<elem>` / `dict:<key>:<val>`)
+fn field_kind(cls: &str, fld: &str) -> Option<ContKind> {
+    let fty = class_fields(cls)?
+        .into_iter().find(|(f, _)| f == fld).map(|(_, t)| t)?;
+    if let Some(el) = fty.strip_prefix("list:") {
+        return Some(ContKind::List(
+            if el == "Json" { "json".to_string() } else { el.to_string() }));
+    }
+    if let Some(kv) = fty.strip_prefix("dict:") {
+        let mut parts = kv.splitn(2, ':');
+        return Some(ContKind::Dict(parts.next().unwrap_or("").to_string(),
+                                   parts.next().unwrap_or("").to_string()));
+    }
+    None
+}
+
+/// `container_kind`, and for a FIELD also of an instance that is not a
+/// function local: a base name that is a module-level instance
+/// (GLOBAL_TY) - `b = h.items` at module level
+fn field_container_kind(rhs: &Val) -> Option<ContKind> {
+    if let Some(k) = container_kind(rhs) { return Some(k); }
+    if rhs.head() == "attribute" && rhs.get(1).head() == "name" {
+        let cls = global_ty_of(&rhs.get(1).get(1).str_of())?;
+        return field_kind(&cls, &rhs.get(2).str_of());
     }
     None
 }
@@ -457,6 +476,615 @@ fn box_container_expr(b: &mut FnB, rhs: &Val, r: &str) -> Option<String> {
             Some(format!("%\"{}\"", c))
         }
     }
+}
+
+/// The refusal of a detached copy, the head both of its forms share. A
+/// typed container bound to a name of the dynamic representation is a
+/// COPY there (the Python planes: `_box`): the two names are not one
+/// object. The Python planes compile the copy when nothing can see it -
+/// it is only read, or re-bound before anything changes - and refuse
+/// otherwise; this oracle has no such analysis, so it refuses every
+/// one, in the Python planes' own words and naming the names.
+fn detach_head(rhs: &Val, kind: &ContKind, name: &str) -> String {
+    let noun = match kind {
+        ContKind::List(_) => "list",
+        ContKind::Dict(..) => "dict",
+    };
+    let what = if rhs.head() == "attribute" {
+        format!("the field '{}' of an instance", rhs.get(2).str_of())
+    } else {
+        format!("'{}'", rhs.get(1).str_of())
+    };
+    format!(
+        "cannot compile the assignment of {} (a typed {}) to the name '{}': ",
+        what, noun, name)
+}
+
+const DETACH_UNSEEN: &str =
+    " - this oracle has no analysis that proves the copy unseen";
+
+/// ... into a name of the dynamic representation
+fn detach_bail(rhs: &Val, kind: &ContKind, name: &str) -> String {
+    let noun = match kind {
+        ContKind::List(_) => "list",
+        ContKind::Dict(..) => "dict",
+    };
+    format!("{}it is of the dynamic representation and would hold a detached COPY of the {}{}",
+            detach_head(rhs, kind, name), noun, DETACH_UNSEEN)
+}
+
+/// ... the alias name is then assigned a value of another kind, so it
+/// is of the dynamic representation and its first binding was a copy
+fn detach_rebind_bail(source: &str, kind: &ContKind, name: &str) -> String {
+    let noun = match kind {
+        ContKind::List(_) => "list",
+        ContKind::Dict(..) => "dict",
+    };
+    let head = format!(
+        "cannot compile the assignment of '{}' (a typed {}) to the name '{}': ",
+        source, noun, name);
+    format!("{}'{}' is assigned a value of another kind as well, so it is of the \
+             dynamic representation and would hold a detached COPY of the {}{}",
+            head, name, noun, DETACH_UNSEEN)
+}
+
+/// A typed container NAME kept by the dynamic world is a detached COPY
+/// there: as an element of a container literal (`for b in [a]`,
+/// `xs = [a]`), as a value stored into a dynamic container (`xs[0] = a`,
+/// `xs.append(a)`). The Python planes follow such a copy (`_detach_*`)
+/// and refuse when the program can see it. This oracle follows it the
+/// crude way - by names, over the statements that follow in the same
+/// scope: once anything of the dynamic side may have changed in place,
+/// the source must not be read; once the source is changed in place,
+/// the name that keeps the copy must not be read. A copy the module's
+/// own code keeps lives on into every call: a function that reaches it
+/// is refused.
+#[derive(Clone)]
+struct Kept {
+    holder: String,
+    source: String,
+    copy_changed: bool,
+    source_changed: bool,
+    module: bool,
+    // the name IS the copy (a loop target over a literal), not a
+    // container keeping it: a change through it is a change of the copy
+    is_copy: bool,
+}
+
+thread_local! {
+    static KEPT: RefCell<Vec<Kept>> = const { RefCell::new(Vec::new()) };
+}
+
+const KEPT_MUTATORS: &[&str] = &[
+    "append", "extend", "insert", "pop", "remove", "clear", "add", "discard",
+    "update", "setdefault", "push", "sort", "reverse", "__setitem__",
+    "__delitem__",
+];
+
+fn kept_noun(source: &str) -> &'static str {
+    if let Some(ContKind::Dict(..)) = container_kind(&Val::List(vec![
+        Val::Str("name".into()), Val::Str(source.into())])) { "dict" } else { "list" }
+}
+
+/// builtins that only read their arguments (every other callee may
+/// change what it reaches through them)
+const KEPT_READ_CALLEES: &[&str] = &[
+    "print", "len", "str", "repr", "isinstance", "sorted", "list", "tuple",
+    "set", "dict", "zip", "enumerate", "sum", "min", "max", "any", "all",
+    "bool", "int", "float", "input", "range", "chr", "ord", "fmt",
+    "json_tag", "json_int", "json_float", "json_bool", "json_str", "json_free",
+];
+
+/// in a function: a typed container somebody else reaches as well - the
+/// function's parameter, or a module-level name - kept by a dynamic
+/// container, a field or an instance. The Python planes refuse it by name
+/// (`_detach_shared_keep`): what keeps it holds a detached COPY, and it
+/// lives on after the call beside the one the caller holds. This oracle
+/// has no analysis that follows the copy there, so it refuses too.
+fn shared_keep_bail(holder: &str, source: &str) {
+    if !IN_FN.with(|v| *v.borrow()) { return; }
+    let param = FN_PARAM_NAMES.with(|p| p.borrow().iter().any(|x| x == source));
+    let module_level = !has_fn_slot(source)
+        && (LST_SLOTS.with(|t| t.borrow().iter().any(|f| f == source))
+            || DCT_SLOTS.with(|t| t.borrow().iter().any(|f| f == source)));
+    if !(param || module_level) { return; }
+    let fname = CUR_FN.with(|f| f.borrow().clone());
+    let noun = kept_noun(source);
+    let whose = if param { format!("its parameter '{}'", source) }
+        else { format!("the module-level name '{}'", source) };
+    bail(&format!(
+        "cannot convert the function '{}': it keeps {} (a typed {}) in the dynamic \
+         name '{}' - what keeps it would hold a detached COPY of the {}, which lives \
+         on after the call beside the {} the caller holds. This oracle has no \
+         analysis that follows the copy there", fname, whose, noun, holder, noun, noun));
+}
+
+/// note a copy: the dynamic name `holder` keeps the typed container `source`
+/// (it IS the copy for a loop target over a literal)
+fn kept_add(holder: &str, source: &str, is_copy: bool) {
+    let module = !IN_FN.with(|v| *v.borrow());
+    if !module { shared_keep_bail(holder, source); }
+    KEPT.with(|k| {
+        let mut k = k.borrow_mut();
+        if k.iter().any(|r| r.holder == holder && r.source == source) { return; }
+        k.push(Kept {
+            holder: holder.to_string(), source: source.to_string(),
+            copy_changed: false, source_changed: false, module, is_copy,
+        });
+    });
+}
+
+/// every name an expression tree reads
+fn kept_names(node: &Val, out: &mut Vec<String>) {
+    if let Val::List(v) = node {
+        if node.head() == "name" {
+            if let Some(Val::Str(n)) = v.get(1) { out.push(n.clone()); }
+        }
+        for c in v { kept_names(c, out); }
+    }
+}
+
+/// the name at the bottom of a subscript / attribute chain
+fn kept_root(node: &Val) -> Option<String> {
+    match node.head() {
+        "name" => Some(node.get(1).str_of()),
+        "subscript" | "attribute" => kept_root(&node.get(1)),
+        _ => None,
+    }
+}
+
+/// the typed container NAMES a container literal keeps (those of the
+/// literals nested in it included)
+fn literal_kept_names(lit: &Val, out: &mut Vec<String>) {
+    let mut elems: Vec<Val> = Vec::new();
+    if lit.head() == "dict" {
+        for pair in lit.get(1).items() {
+            if pair.items().len() >= 2 { elems.push(pair.items()[1].clone()); }
+        }
+    } else {
+        elems = lit.get(1).items();
+    }
+    for el in elems {
+        if el.head() == "name" && container_kind(&el).is_some() {
+            let name = el.get(1).str_of();
+            if !out.contains(&name) { out.push(name); }
+        } else if matches!(el.head(), "list" | "tuple" | "set" | "dict") {
+            literal_kept_names(&el, out);
+        }
+    }
+}
+
+/// something is read through `name`
+fn kept_read(name: &str) {
+    let in_fn = IN_FN.with(|v| *v.borrow());
+    let hit = KEPT.with(|k| {
+        let mut out = String::new();
+        for rec in k.borrow().iter() {
+            if rec.copy_changed && name == rec.source {
+                out = format!(
+                    "cannot compile the read of '{}': the dynamic name '{}' holds a \
+                     detached COPY of the typed {} '{}' - something of the dynamic \
+                     side was changed in place before, and the two would not be \
+                     one object. This oracle cannot follow the copy closer",
+                    rec.source, rec.holder, kept_noun(&rec.source), rec.source);
+                break;
+            }
+            if rec.source_changed && name == rec.holder {
+                out = format!(
+                    "cannot compile the read of '{}': it holds a detached COPY of \
+                     the typed {} '{}', which was changed in place before, and \
+                     the two would not be one object. This oracle cannot follow \
+                     the copy closer",
+                    rec.holder, kept_noun(&rec.source), rec.source);
+                break;
+            }
+            if rec.module && in_fn && (name == rec.holder || name == rec.source) {
+                out = format!(
+                    "cannot compile the use of '{}' in a function: the module-level \
+                     name '{}' holds a detached COPY of the typed {} '{}' - a \
+                     function may change one of them in place, and they would not \
+                     be one object. This oracle cannot follow the copy closer",
+                    name, rec.holder, kept_noun(&rec.source), rec.source);
+                break;
+            }
+        }
+        out
+    });
+    if !hit.is_empty() { bail(&hit); }
+}
+
+/// something is changed in place through the name `root`
+fn kept_mutate(root: &str) {
+    let in_fn = IN_FN.with(|v| *v.borrow());
+    let typed = container_kind(&Val::List(vec![
+        Val::Str("name".into()), Val::Str(root.into())])).is_some();
+    let hit = KEPT.with(|k| {
+        let mut out = String::new();
+        for rec in k.borrow_mut().iter_mut() {
+            if rec.module && in_fn {
+                out = format!(
+                    "cannot compile the change of '{}' in a function: the \
+                     module-level name '{}' holds a detached COPY of the typed {} \
+                     '{}' - a change made to one of them would not reach the other. \
+                     This oracle cannot follow the copy closer",
+                    root, rec.holder, kept_noun(&rec.source), rec.source);
+                break;
+            }
+            if root == rec.source {
+                rec.source_changed = true;
+            } else if rec.is_copy && root == rec.holder {
+                rec.copy_changed = true;
+            } else if root != rec.holder && !typed {
+                // (a structural change of the keeper replaces elements, it
+                // changes none; a typed container's elements are scalars)
+                rec.copy_changed = true;
+            }
+        }
+        out
+    });
+    if !hit.is_empty() { bail(&hit); }
+}
+
+/// the callee may change the elements of the name it is handed
+fn kept_handled(node: &Val) {
+    let mut names = Vec::new();
+    kept_names(node, &mut names);
+    KEPT.with(|k| {
+        for rec in k.borrow_mut().iter_mut() {
+            if names.contains(&rec.holder) { rec.copy_changed = true; }
+        }
+    });
+}
+
+fn kept_scan_expr(node: &Val) {
+    let mut names = Vec::new();
+    kept_names(node, &mut names);
+    for name in names { kept_read(&name); }
+}
+
+/// one statement's own expressions, in the program's order (the
+/// statement lists nested in it are scanned where they are converted)
+fn kept_scan(st: &Val) {
+    let head = st.head();
+    let kids = st.items();
+    match head {
+        "assign" | "ann_assign" => kept_scan_expr(&st.get(2)),
+        "aug_assign" => {
+            if kids.len() >= 4 { kept_scan_expr(&st.get(3)); }
+            if let Some(root) = kept_root(&st.get(1)) {
+                if st.get(1).head() == "subscript" { kept_mutate(&root); }
+            }
+        }
+        "subscript_assign" | "subscript_aug_assign" => {
+            if head == "subscript_assign" { kept_scan_expr(&st.get(3)); }
+            if let Some(root) = kept_root(&st.get(1)) { kept_mutate(&root); }
+            kept_scan_expr(&st.get(2));
+            if head == "subscript_aug_assign" && kids.len() >= 5 {
+                kept_scan_expr(&st.get(4));
+            }
+        }
+        "delete" => {
+            if let Some(root) = kept_root(&st.get(1)) { kept_mutate(&root); }
+            if kids.len() >= 3 { kept_scan_expr(&st.get(2)); }
+        }
+        "attribute_aug_assign" | "attribute_assign" => {
+            for c in kids.iter().skip(1) { kept_scan_expr(c); }
+        }
+        "if" | "while" => kept_scan_expr(&st.get(1)),
+        "for" => kept_scan_expr(&st.get(2)),
+        "match" => kept_scan_expr(&st.get(1)),
+        "return" | "raise" => {
+            if kids.len() > 1 { kept_scan_expr(&st.get(1)); }
+        }
+        "call" => {
+            let func = st.get(1);
+            let args = st.get(2).items();
+            // the arguments are read first, in any call
+            for arg in &args { kept_scan_expr(arg); }
+            if func.head() == "attribute" && kids.len() >= 3 {
+                let mname = func.get(2).str_of();
+                match kept_root(&func.get(1)) {
+                    Some(root) => {
+                        if KEPT_MUTATORS.contains(&mname.as_str()) {
+                            kept_mutate(&root);
+                        } else if !alias_is_function(&mname) {
+                            // a builtin method of a dynamic receiver may
+                            // change what it reaches
+                            kept_handled(&func.get(1));
+                        }
+                    }
+                    None => kept_handled(&func.get(1)),
+                }
+                for arg in &args { kept_handled(arg); }
+            } else if func.head() == "name"
+                && !KEPT_READ_CALLEES.contains(&func.get(1).str_of().as_str()) {
+                // a function of the program, or a callee this oracle cannot
+                // look into: it may change what it reaches through its
+                // arguments
+                for arg in &args { kept_handled(arg); }
+            }
+        }
+        _ => { for c in kids.iter().skip(1) { kept_scan_expr(c); } }
+    }
+}
+
+/// `name.field` where the name is an instance of a class this oracle can
+/// name (a function's parameter or local, a module-level instance) and
+/// the field is a typed container's: (name, field)
+fn typed_field_of(e: &Val) -> Option<(String, String)> {
+    if e.head() != "attribute" || e.get(1).head() != "name" { return None; }
+    let base = e.get(1).get(1).str_of();
+    let cls = fn_ty_of(&base).or_else(|| {
+        if has_fn_slot(&base) { None } else { global_ty_of(&base) } })?;
+    let fld = e.get(2).str_of();
+    field_kind(&cls, &fld).map(|_| (base, fld))
+}
+
+/// A method called on a typed container FIELD of an instance
+/// (`self.v.push(x)`, `c.v.append(7)`): this oracle's method dispatch
+/// reads such a field as a str field and emits code that fails at run
+/// time (`AttributeError: 'str' object has no attribute 'append'`).
+/// Older than the detached-alias work, found by its probes; refused by
+/// name until the dispatch is fixed.
+fn typed_field_call_scan(node: &Val) {
+    if let Val::List(v) = node {
+        if node.head() == "call" && v.len() >= 2 && v[1].head() == "attribute" {
+            if let Some((base, fld)) = typed_field_of(&v[1].get(1)) {
+                bail(&format!(
+                    "cannot compile the call of the method '{}' on the field '{}' of '{}' \
+                     (a typed container): this oracle reads such a field as a str field, and \
+                     would emit code that fails at run time", v[1].get(2).str_of(), fld, base));
+            }
+        }
+        for c in v { typed_field_call_scan(c); }
+    }
+}
+
+/// `C(a)` with `a` a typed container NAME landing in a field that is not
+/// a typed container's: the field would hold a detached COPY of the
+/// container, and the caller keeps the container itself under its own
+/// name (the Python planes' detached-alias check follows or refuses it).
+/// This oracle cannot follow a copy into an instance: refused by name.
+fn ctor_keep_scan(node: &Val) {
+    if let Val::List(v) = node {
+        if node.head() == "call" && v.len() >= 2 && v[1].head() == "name" {
+            let cls = v[1].get(1).str_of();
+            if let Some(fields) = class_fields(&cls) {
+                let mut pairs: Vec<(usize, Val)> = Vec::new();
+                for (i, arg) in node.get(2).items().into_iter().enumerate() {
+                    pairs.push((i, arg));
+                }
+                for pair in node.get(3).items() {
+                    let kids = pair.items();
+                    if kids.len() >= 2 {
+                        let key = kids[0].str_of();
+                        if let Some(i) = fields.iter().position(|(f, _)| *f == key) {
+                            pairs.push((i, kids[1].clone()));
+                        }
+                    }
+                }
+                for (i, arg) in pairs {
+                    if container_kind(&arg).is_some()
+                        && fields.get(i).and_then(|(f, _)| field_kind(&cls, f)).is_none() {
+                        bail(&format!(
+                            "cannot compile the constructor call of '{}': its argument '{}' (a \
+                             typed {}) would land in the field '{}' - not a typed container's - \
+                             as a detached COPY, beside the {} the caller holds. This oracle \
+                             cannot follow the copy into the instance",
+                            cls, arg.get(1).str_of(), kept_noun(&arg.get(1).str_of()),
+                            fields[i].0, kept_noun(&arg.get(1).str_of())));
+                    }
+                }
+            }
+        }
+        for c in v { ctor_keep_scan(c); }
+    }
+}
+
+/// A typed container FIELD of an instance (`c.v`, `self.items`) stored
+/// in a dynamic container or field: a detached copy of what whoever
+/// holds the instance reaches too. The Python planes refuse it by name
+/// (`_detach_field_store`: the field has no name of its own to follow
+/// the copy by); this oracle cannot follow it either.
+fn field_stored_bail(v: &Val) {
+    // (a NAME of a typed container is the name-based follow's: kept_add)
+    if v.head() != "attribute" { return; }
+    if let Some(kind) = field_container_kind(v) {
+        let noun = match kind {
+            ContKind::List(_) => "list",
+            ContKind::Dict(..) => "dict",
+        };
+        bail(&format!(
+            "cannot compile the storing of the field '{}' of '{}' (a typed {}): it \
+             would land in the dynamic side as a detached COPY, beside the one the \
+             instance holds. This oracle has no name to follow the copy by",
+            v.get(2).str_of(), v.get(1).get(1).str_of(), noun));
+    }
+}
+
+/// the typed container fields a container literal keeps
+fn field_stored_lit(lit: &Val) {
+    let elems: Vec<Val> = if lit.head() == "dict" {
+        lit.get(1).items().iter()
+            .filter(|p| p.items().len() >= 2).map(|p| p.items()[1].clone()).collect()
+    } else { lit.get(1).items() };
+    for el in &elems {
+        if el.head() == "attribute" { field_stored_bail(el); }
+        else if matches!(el.head(), "list" | "tuple" | "set" | "dict") { field_stored_lit(el); }
+    }
+}
+
+/// The statement shapes a copy is kept by. `return` of a typed container
+/// that lives on is refused at once: the copy would be the function's
+/// answer.
+fn detach_keep_check(st: &Val) {
+    let head = st.head();
+    if head == "func_def" || head == "class_def" || head == "enum_def" {
+        // converted with the function's own registries (convert_func)
+        return;
+    }
+    typed_field_call_scan(st);
+    ctor_keep_scan(st);
+    if head == "subscript_assign" { field_stored_bail(&st.get(3)); }
+    if head == "subscript_assign" || head == "for" {
+        let v = if head == "for" { st.get(2) } else { st.get(3) };
+        if matches!(v.head(), "list" | "tuple" | "set" | "dict") { field_stored_lit(&v); }
+    }
+    if head == "assign" || head == "ann_assign" {
+        let target = st.get(1);
+        let value = st.get(2);
+        if let Val::Str(name) = target {
+            let mut kept = Vec::new();
+            if matches!(value.head(), "list" | "tuple" | "set" | "dict") {
+                field_stored_lit(&value);
+                literal_kept_names(&value, &mut kept);
+            } else if matches!(value.head(), "list_comp" | "set_comp" | "dict_comp") {
+                for gen in value.get(2).items() {
+                    let iterable = gen.items().get(1).cloned().unwrap_or(Val::Null);
+                    if matches!(iterable.head(), "list" | "tuple" | "set") {
+                        field_stored_lit(&iterable);
+                        literal_kept_names(&iterable, &mut kept);
+                    }
+                }
+            }
+            for source in kept { kept_add(&name, &source, false); }
+            return;
+        }
+        if target.head() == "attribute" && container_kind(&value).is_some() {
+            // the typed container field of a class this oracle can name
+            // keeps the container itself; any other field is of the
+            // dynamic representation and keeps a copy
+            let base = target.get(1);
+            let cls = expr_class(&base).or_else(|| {
+                if base.head() == "name" { global_ty_of(&base.get(1).str_of()) } else { None }
+            });
+            let typed = cls.and_then(|c| field_kind(&c, &target.get(2).str_of())).is_some();
+            if !typed {
+                field_stored_bail(&value);
+                let field = base.get(1).str_of();
+                let source = value.get(1).str_of();
+                if base.head() == "name" && !source.is_empty() {
+                    kept_add(&base.get(1).str_of(), &source, false);
+                } else {
+                    bail(&format!(
+                        "cannot compile the store of a typed container in the field \
+                         '{}' of an instance this oracle cannot name: the dynamic \
+                         side would hold a detached COPY", field));
+                }
+            }
+        }
+        return;
+    }
+    if head == "subscript_assign" {
+        let value = st.get(3);
+        if container_kind(&value).is_some() {
+            match kept_root(&st.get(1)) {
+                Some(holder) => kept_add(&holder, &value.get(1).str_of(), false),
+                None => bail(&format!(
+                    "cannot compile the store of a typed container in something this \
+                     oracle cannot name: the dynamic side would hold a detached COPY")),
+            }
+        }
+        return;
+    }
+    if head == "for" {
+        let iterable = st.get(2);
+        if let Some((base, fld)) = typed_field_of(&iterable) {
+            // the same misread as a method receiver (typed_field_call_scan):
+            // the loop ran zero times
+            bail(&format!(
+                "cannot compile the loop over the field '{}' of '{}' (a typed container): \
+                 this oracle reads such a field as a str field, and the loop would run zero \
+                 times", fld, base));
+        }
+        if matches!(iterable.head(), "list" | "tuple" | "set") {
+            let mut kept = Vec::new();
+            literal_kept_names(&iterable, &mut kept);
+            if !kept.is_empty() {
+                let mut names = Vec::new();
+                bound_names(&st.get(1), &mut names);
+                for holder in names {
+                    for source in &kept { kept_add(&holder, source, true); }
+                }
+            }
+        }
+        return;
+    }
+    if head == "return" {
+        let value = st.get(1);
+        if value.head() == "name" {
+            let bn = value.get(1).str_of();
+            let module_level = !has_fn_slot(&bn)
+                && (LST_SLOTS.with(|t| t.borrow().iter().any(|f| f == &bn))
+                    || DCT_SLOTS.with(|t| t.borrow().iter().any(|f| f == &bn)));
+            if module_level {
+                bail(&format!(
+                    "cannot compile the return of '{}' (a typed {}): '{}' lives on \
+                     after the call, and the answer of a function of the dynamic ABI \
+                     is a detached COPY of it - this oracle has no analysis that \
+                     proves the copy unseen", bn, kept_noun(&bn), bn));
+            }
+        } else if field_container_kind(&value).is_some() {
+            bail(&format!(
+                "cannot compile the return of the field '{}' of an instance (a typed \
+                 container): it lives on after the call, and the answer of a function \
+                 of the dynamic ABI is a detached COPY of it - this oracle has no \
+                 analysis that proves the copy unseen", value.get(2).str_of()));
+        }
+        return;
+    }
+    if head == "call" && st.get(1).head() == "attribute" && st.items().len() >= 3 {
+        // xs.append(a) / d.setdefault(k, a) / xs.extend([a]): a receiver
+        // that is not a typed container keeps the argument
+        let func = st.get(1);
+        let mname = func.get(2).str_of();
+        if KEPT_MUTATORS.contains(&mname.as_str())
+            && container_kind(&func.get(1)).is_none() {
+            for arg in st.get(2).items() {
+                let mut kept = Vec::new();
+                if container_kind(&arg).is_some() {
+                    kept.push(arg.get(1).str_of());
+                } else if matches!(arg.head(), "list" | "tuple" | "set" | "dict") {
+                    field_stored_lit(&arg);
+                    literal_kept_names(&arg, &mut kept);
+                }
+                field_stored_bail(&arg);
+                if kept.is_empty() { continue; }
+                match kept_root(&func.get(1)) {
+                    Some(holder) => {
+                        for source in kept { kept_add(&holder, &source, false); }
+                    },
+                    None => bail(&format!(
+                        "cannot compile the store of a typed container through {}() \
+                         on a receiver this oracle cannot name: the dynamic side \
+                         would hold a detached COPY", mname)),
+                }
+            }
+        }
+    }
+}
+
+/// the typed container KIND a NAME is registered as: its function-local
+/// registration first, then the module's
+fn bound_container_kind(name: &str) -> Option<ContKind> {
+    if FN_L.with(|t| t.borrow().iter().any(|(k, _)| k == name)) {
+        return Some(ContKind::List(lst_elem_ty(name)));
+    }
+    if FN_D.with(|t| t.borrow().iter().any(|k| k == name)) {
+        return Some(ContKind::Dict(dct_key_ty(name), dct_val_ty(name)));
+    }
+    if LST_SLOTS.with(|t| t.borrow().iter().any(|x| x == name)) {
+        return Some(ContKind::List(lst_elem_ty(name)));
+    }
+    if DCT_SLOTS.with(|t| t.borrow().iter().any(|x| x == name)) {
+        return Some(ContKind::Dict(dct_key_ty(name), dct_val_ty(name)));
+    }
+    None
+}
+
+/// is `v` a typed container (a value of the typed representation)?
+fn is_typed_container(v: &Typed) -> bool {
+    matches!(v, Typed::Inst(_))
 }
 
 // name resolution: function locals shadow module globals
@@ -1677,6 +2305,10 @@ thread_local! {
     static FN_TY: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
     // module-level instance globals: name -> class (g2 probe)
     static GLOBAL_TY: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+    // names first bound by `b = a` (a typed container NAME): (name, source, kind).
+    // Re-bound to another kind the name is dynamic in the Python planes
+    // and its first binding a detached copy - refused there; here too
+    static ALIAS_SLOTS: RefCell<Vec<(String, String, ContKind)>> = const { RefCell::new(Vec::new()) };
     static FN_S: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) }; // local strs
     static FN_SBUF: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) }; // local strbufs
 }
@@ -1736,6 +2368,7 @@ struct ModuleNames {
     pyobjs: Vec<String>,
     global_ty: Vec<(String, String)>,
     list_elem: Vec<(String, String)>,
+    aliases: Vec<(String, String, ContKind)>,
 }
 
 fn module_names() -> ModuleNames {
@@ -1750,6 +2383,7 @@ fn module_names() -> ModuleNames {
         pyobjs: PY_SLOTS.with(|t| t.borrow().clone()),
         global_ty: GLOBAL_TY.with(|t| t.borrow().clone()),
         list_elem: LST_ELEM.with(|t| t.borrow().clone()),
+        aliases: ALIAS_SLOTS.with(|t| t.borrow().clone()),
     }
 }
 
@@ -1764,6 +2398,7 @@ fn restore_module_names(m: ModuleNames) {
     PY_SLOTS.with(|t| *t.borrow_mut() = m.pyobjs);
     GLOBAL_TY.with(|t| *t.borrow_mut() = m.global_ty);
     LST_ELEM.with(|t| *t.borrow_mut() = m.list_elem);
+    ALIAS_SLOTS.with(|t| *t.borrow_mut() = m.aliases);
 }
 
 thread_local! {
@@ -3546,6 +4181,10 @@ fn conv_assign(b: &mut FnB, st: &Val) {
     } else if is_py(&name) && !shadow {
         let fs = F_SLOTS.with(|f| f.borrow().clone());
         let v = eval_mod(b, &rhs, &fs);
+        let dk = container_kind(&rhs);
+        if let (true, Some(k)) = (is_typed_container(&v), dk.as_ref()) {
+            bail(&detach_bail(&rhs, k, &name));
+        }
         let r = to_pyobj(b, v);
         revive_comp_dead(&name);
         set_py_kind(&name, infer_py_kind(&rhs));
@@ -3556,6 +4195,13 @@ fn conv_assign(b: &mut FnB, st: &Val) {
         // instance local store by storage type
         let fs = F_SLOTS.with(|f| f.borrow().clone());
         let v = eval_mod(b, &rhs, &fs);
+        // a typed container NAME into an instance slot: not an instance
+        // (the Python planes refuse it or hold a detached copy) - never
+        // its pointer in the instance slot
+        let dk = container_kind(&rhs);
+        if let (true, Some(k)) = (is_typed_container(&v), dk.as_ref()) {
+            bail(&detach_bail(&rhs, k, &name));
+        }
         let stor = inst_stor(&name).unwrap_or_else(|| "i64".into());
         match (v, stor.as_str()) {
             (Typed::Inst(r), "i8*") => {
@@ -3730,16 +4376,24 @@ fn conv_assign(b: &mut FnB, st: &Val) {
         SLICE_NO_COPY.with(|c| *c.borrow_mut() = slice_init);
         let v = eval_mod(b, &rhs, &fs);
         SLICE_NO_COPY.with(|c| *c.borrow_mut() = false);
-        // a typed list or dict value binds a pyobj name (the Python
-        // plane's _box): `y = xs`, `y = d`, `y = h.words`. It used to fall
-        // into the str-valued declaration below - the container pointer
-        // was read as a string (len() answered 0 or the pointer's bytes,
-        // a function-local name aborted in rawstr_free)
+        // a typed list or dict NAME bound to a plain name is that container
+        // itself: the Python planes give an unannotated name the typed
+        // kind when its assignments all yield one (it shares the object).
+        // A typed container FIELD bound to a dynamic name would be a
+        // detached copy there - refused unless nothing can see the copy;
+        // this oracle has no such analysis and refuses by name. (A typed
+        // container value used to bind a pyobj name, the Python plane's
+        // _box: the container pointer was read as a string by the
+        // declaration below)
         let v = match &v {
             Typed::Inst(r) => {
-                let list_str = matches!(container_kind(&rhs),
-                    Some(ContKind::List(a)) if a == "str");
-                if list_str { v } else {
+                let ck = field_container_kind(&rhs);
+                if let Some(k) = ck.as_ref() {
+                    if rhs.head() != "name" {
+                        bail(&detach_bail(&rhs, k, &name));
+                    }
+                }
+                if ck.is_some() { v } else {
                     match box_container_expr(b, &rhs, r) {
                         Some(obj) => Typed::Pyo(obj),
                         None => v,
@@ -3925,25 +4579,58 @@ fn conv_assign(b: &mut FnB, st: &Val) {
                     }
                     return;
                 }
-                if matches!(container_kind(&rhs),
-                            Some(ContKind::List(a)) if a == "str") {
-                    // `y = words`: another list[str] name over the SAME
-                    // raw list (the Python plane keeps RAWLIST_S raw; the
-                    // other container kinds box). The str-valued
-                    // declaration below used to take it - the list header
-                    // was read as a string (len() answered 0)
-                    if IN_FN.with(|v| *v.borrow()) {
-                        FN_ALLOCAS.with(|f| f.borrow_mut()
-                            .push((name.clone(), "list".into())));
-                        FN_L.with(|l| l.borrow_mut()
-                            .push((name.clone(), "str".into())));
-                    } else {
-                        tail_push(format!("@\"{}\" = global i8* null", name));
-                        LST_SLOTS.with(|t| t.borrow_mut().push(name.clone()));
-                        LST_ELEM.with(|e| e.borrow_mut()
-                            .push((name.clone(), "str".into())));
+                if let Some(kind) = container_kind(&rhs) {
+                    // `b = a`: a typed list or dict NAME bound to a plain
+                    // name is that container itself - an alias over the
+                    // SAME raw list / dict (the Python plane gives an
+                    // unannotated name the typed kind when its
+                    // assignments all yield one). Every family this
+                    // oracle can read; an instance list it cannot. (The
+                    // str-valued declaration below used to take a list -
+                    // its header was read as a string, len() answered 0)
+                    if let ContKind::List(a) = &kind {
+                        if a != "int" && a != "float" && a != "str" && a != "json" {
+                            bail(&format!("list[{}] name bound to a plain name", a));
+                        }
                     }
-                    let slot = if IN_FN.with(|v| *v.borrow()) {
+                    let in_fn = IN_FN.with(|v| *v.borrow());
+                    ALIAS_SLOTS.with(|t| t.borrow_mut().push(
+                        (name.clone(), rhs.get(1).str_of(), kind.clone())));
+                    match &kind {
+                        ContKind::List(a) => {
+                            if in_fn {
+                                FN_ALLOCAS.with(|f| f.borrow_mut()
+                                    .push((name.clone(), "list".into())));
+                                FN_L.with(|l| l.borrow_mut()
+                                    .push((name.clone(), a.clone())));
+                            } else {
+                                tail_push(format!("@\"{}\" = global i8* null", name));
+                                LST_SLOTS.with(|t| t.borrow_mut().push(name.clone()));
+                                LST_ELEM.with(|e| e.borrow_mut()
+                                    .push((name.clone(), a.clone())));
+                            }
+                        }
+                        ContKind::Dict(k, vt) => {
+                            if in_fn {
+                                FN_ALLOCAS.with(|f| f.borrow_mut()
+                                    .push((name.clone(), "list".into())));
+                                DCT_SLOTS.with(|t| t.borrow_mut().push(name.clone()));
+                                DCT_KEYS.with(|m| m.borrow_mut()
+                                    .push((name.clone(), k.clone())));
+                                DCT_VALS.with(|m| m.borrow_mut()
+                                    .push((name.clone(), vt.clone())));
+                                FN_D.with(|f| f.borrow_mut().push(name.clone()));
+                            } else {
+                                DCT_SLOTS.with(|t| t.borrow_mut().push(name.clone()));
+                                DCT_KEYS.with(|m| m.borrow_mut()
+                                    .push((name.clone(), k.clone())));
+                                DCT_VALS.with(|m| m.borrow_mut()
+                                    .push((name.clone(), vt.clone())));
+                                tail_push(format!("@\"{}\" = global i8* null", name));
+                            }
+                        }
+                    }
+                    let slot = if in_fn {
                         format!("%\"{}\"", name) } else { format!("@\"{}\"", name) };
                     b.silent();
                     b.line(format!("  store i8* {}, i8** {}", r, slot));
@@ -4088,6 +4775,12 @@ fn conv_assign(b: &mut FnB, st: &Val) {
             let fs = F_SLOTS.with(|f| f.borrow().clone());
             let was_char1 = rhs.head() == "subscript" && rhs.get(2).head() != "slice";
             let v = eval_mod(b, &rhs, &fs);
+            // a typed container NAME into a str slot: a detached copy in
+            // the Python planes (refused unless unseen) - never a string
+            let dk = container_kind(&rhs);
+            if let (true, Some(k)) = (is_typed_container(&v), dk.as_ref()) {
+                bail(&detach_bail(&rhs, k, &name));
+            }
             refuse_instance_operand(&rhs, "str slot assignment");
             let r = to_raw_alias(b, v, rhs.head() == "name" || borrows_dict_entry(&rhs));
             if was_char1 { b.silent(); }
@@ -4123,6 +4816,33 @@ fn conv_assign(b: &mut FnB, st: &Val) {
         }
         if LST_SLOTS.with(|t| t.borrow().iter().any(|x| x == &name))
             || DCT_SLOTS.with(|t| t.borrow().iter().any(|x| x == &name)) {
+            // `b = a2`: a typed container NAME re-bound to another name
+            // of the very same kind is that container itself again (the
+            // Python planes: the name keeps its kind, the store shares
+            // the object); anything else into it is refused
+            if let Some(kind) = container_kind(&rhs) {
+                let mine = bound_container_kind(&name);
+                if mine.as_ref() == Some(&kind) {
+                    let fs = F_SLOTS.with(|f| f.borrow().clone());
+                    let v = eval_mod(b, &rhs, &fs);
+                    let Typed::Inst(r) = v else { bail("alias rebind type") };
+                    let slot = match kind {
+                        ContKind::List(_) => lst_slot(&name),
+                        ContKind::Dict(..) => dct_slot(&name),
+                    };
+                    b.silent();
+                    b.line(format!("  store i8* {}, i8** {}", r, slot));
+                    return;
+                }
+                bail(&format!(
+                    "the container name '{}' is re-bound to another kind", name));
+            }
+            // `b = a` then `b = 5`: the alias name takes a value of
+            // another kind (the Python planes' detached-copy refusal)
+            if let Some((_, source, kind)) = ALIAS_SLOTS.with(|t| t.borrow().iter()
+                    .find(|(k, _, _)| k == &name).cloned()) {
+                bail(&detach_rebind_bail(&source, &kind, &name));
+            }
             bail("assign to container");
         }
         if rhs.head() == "list" && !rhs.get(1).items().is_empty()
@@ -4186,12 +4906,37 @@ fn conv_assign(b: &mut FnB, st: &Val) {
                 return;
             }
         }
+        // a typed container name with only a function-local registration
+        // (FN_L / FN_D; it is in no module registry): re-bound to a name
+        // of the same kind it aliases that object
+        if let Some(kind) = container_kind(&rhs) {
+            if let Some(mine) = bound_container_kind(&name) {
+                if mine != kind {
+                    bail(&format!(
+                        "the container name '{}' is re-bound to another kind", name));
+                }
+                let fs = F_SLOTS.with(|f| f.borrow().clone());
+                let v = eval_mod(b, &rhs, &fs);
+                let Typed::Inst(r) = v else { bail("alias rebind type") };
+                let slot = match kind {
+                    ContKind::List(_) => lst_slot(&name),
+                    ContKind::Dict(..) => dct_slot(&name),
+                };
+                b.silent();
+                b.line(format!("  store i8* {}, i8** {}", r, slot));
+                return;
+            }
+        }
         let fs = F_SLOTS.with(|f| f.borrow().clone());
         let v = eval_mod(b, &rhs, &fs);
         if PY_SLOTS.with(|t| t.borrow().iter().any(|x| x == &name)) {
             // an object-annotated slot rides the pyobj domain: the rhs
             // boxes via to_pyobj (const str -> create_str identity, an
             // int -> create_int - w2's re-assignment)
+            let dk = container_kind(&rhs);
+            if let (true, Some(k)) = (is_typed_container(&v), dk.as_ref()) {
+                bail(&detach_bail(&rhs, k, &name));
+            }
             let r = to_pyobj(b, v);
             revive_comp_dead(&name);
             set_py_kind(&name, infer_py_kind(&rhs));
@@ -4221,6 +4966,12 @@ fn conv_assign(b: &mut FnB, st: &Val) {
             b.silent();
             b.line(format!("  store double {}, double* @\"{}\"", r, name));
             return;
+        }
+        let dk = container_kind(&rhs);
+        if let (true, Some(k)) = (is_typed_container(&v), dk.as_ref()) {
+            // `b = 5` then `b = a`: no raw slot of another kind can hold
+            // it and a dynamic one would be a detached copy
+            bail(&detach_bail(&rhs, k, &name));
         }
         let Typed::I64(r) = v else { bail("assign type") };
         match declared_global_ty(&name).as_deref() {
@@ -5393,6 +6144,8 @@ fn conv_block(b: &mut FnB, stmts: &[Val], loops: &mut Vec<String>) -> bool {
     while i < stmts.len() {
         let st = stmts[i].clone();
         if !matches!(st, Val::List(_)) { i += 1; continue; }
+        detach_keep_check(&st);
+        if KEPT.with(|k| !k.borrow().is_empty()) { kept_scan(&st); }
         match st.head() {
             "line" => { b.line_store(st.get(1).int_of()); }
             "ann_assign" => { conv_ann_assign(b, &st); }
@@ -7775,6 +8528,15 @@ fn convert_func(fd: &Val) -> String {
     let mut dyn_targets: Vec<String> = Vec::new();
     collect_dyn_for(&body, &fn_locals, &pyobj_params, &mut dyn_targets);
     DYN_FOR_TARGETS.with(|t| *t.borrow_mut() = dyn_targets);
+
+    // copies the module's own code keeps are visible here (kept_read);
+    // a function's own end with it
+    let saved_kept: Vec<Kept> = KEPT.with(|k| {
+        let mut k = k.borrow_mut();
+        let own = k.iter().filter(|r| !r.module).cloned().collect();
+        k.retain(|r| r.module);
+        own
+    });
     FN_I.with(|f| *f.borrow_mut() = Vec::new());
     FN_F.with(|f| *f.borrow_mut() = Vec::new());
     FN_L.with(|f| *f.borrow_mut() = Vec::new());
@@ -8102,6 +8864,9 @@ fn convert_func(fd: &Val) -> String {
     FN_PY_KIND.with(|f| *f.borrow_mut() = Vec::new());
     FN_REBOUND.with(|r| *r.borrow_mut() = Vec::new());
     restore_module_names(saved_names);
+    KEPT.with(|k| {
+        *k.borrow_mut() = saved_kept;
+    });
 
     // allocas: LOCALS reversed first, then PARAMS reversed (spectral)
     let mut alloca_lines = String::new();

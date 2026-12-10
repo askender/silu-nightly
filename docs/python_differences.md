@@ -116,6 +116,15 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
 - **list / dict / 实例是引用语义**（`b = a` 共享），与 CPython 一致；
   rawstr 槽是 Rust-String 式所有权（`t = s` 拷贝，观测上与 CPython 的
   不可变 str 一致）。
+  - 编译平面上带类型的容器（`a: list[int]`、`dict[str, int]`…）绑定到
+    未注解名字也是同一个对象（2026-12-10 起）：`b = a; b[0] = 9` 让 `a`
+    也变，函数的答案（`b = make()`）、元组赋值、链式赋值同理。动态列表
+    的元素位置放不下带类型容器的引用（`for b in [a]`、`xs = [a]`），
+    一个既拿过 typed 容器又拿过别的种类的名字也只能存副本：这种副本
+    被程序看见时（副本或它的源被原地改、之后另一边又被读）编译期点名
+    拒绝，不答一个陈旧的副本；只读的照常编译。实例的 typed 容器字段
+    直接存进动态位置（`xs.append(c.v)`）同样点名拒绝；先接进带类型的
+    名字（`t: list[int] = c.v`）是同一个对象。
 - **dict 键序是插入序**，与 CPython 一致（`.items()` / `.keys()` /
   `.values()` / `print(d)` 同序）。
 - **循环中改容器**（2026-11-26 起，行为与 CPython 3.12 实测对齐）：

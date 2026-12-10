@@ -4,7 +4,7 @@
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
 > **换客户端第一站 = §四 顶部（2026-12-10，夜间第 7 轮已收口、第 8 轮进行中）**：
-> 已全部推 `nightly main`（47 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> 已全部推 `nightly main`（48 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
 > `ll` 36/36×2、前缀快照 `const_prefix.ll` 557,270 B / `tagged_prefix.ll` 8,881 B、探针电池
 > 445×6=2,670 格零发现，35 `parity` / 7 `panicmsg` 基线。GitHub CI：`d39b995`、`9832a35`、
 > `5b633ce` 绿（最后一个在单 runner 上跑了 64 分钟）；其间与 `05fd45d` 的红见下面"CI 更正"；
@@ -96,8 +96,8 @@
 > ②**已落地：ir2c 的动态列表 → typed 形参**（`wave8-ir2c-handoff`，§四）：原来被调方 `append`，调用方仍答 `[]`
 >   （探针 `/tmp/wave7_alias_rev/base/b_d2t.si`；`b_d2t_set`、typed→动态、dict、str 列表都对；
 >   ir2c 吃前端 IR，独立于转换器的别名分析）。
-> ③**赋值别名**（`wave8-alias-assign`，在修）：见第 7 轮 ①的余项；要求语料 `.ll` 用户代码逐字节
->   不变，做不到就只让"经它被改过的名字"取 typed 容器种类。
+> ③**已落地：赋值别名**（`wave8-alias-assign`，§四首条）：见第 7 轮 ①的余项；语料 `.ll` 用户代码、
+>   电池 276 个程序、92 个示例/基准/自举源逐字节不变。
 > ④**已落地：神谕容器派发的根治 + Python 平面同根因三处**（`wave8-oracle-root`，§四首条）：函数体内每处按名字查模块级
 >   typed 注册表的派发先问函数自己的槽（`_forget_module_bindings` 的同一条规则），根治后撤
 >   `ee95000` 的整函数拒绝（验收探针 `/tmp/wave7_alias_rev/sn1–sn26.si`；神谕与 siluc1 逐字节
@@ -124,8 +124,8 @@
 >   字符串按 repr 输出；循环里覆盖 dict 的值），R2（被导入模块的 `__name__`）写成文档化的既定边界；其余按根因排队，等在飞的四个代理交付后再派（同文件冲突）：
 >   **崩溃**：C1 函数名被赋值重绑定后调用（siluc/siluc1 SIGBUS；已落地，点名拒绝）、C2 用户函数叫 `sum`（三个 .ll
 >   平面段错误：调用点按内建名分派）、C3 内建 `sum` 重绑定后调用、C4 模块变量叫 `main`（SIGBUS；
->   已并入 ⑤）；**静默错答案**：S1 `print(list[str])` 不转义、S2 模块级条件函数定义"最后一个 def
->   胜出"、S3 记录类 list/dict 字段读写都是拷贝、S5/S6 内建名重绑定/用户函数与内建同名、S8 None
+>   已并入 ⑤）；**静默错答案**：S1 `print(list[str])` 不转义（已落地）、S2 模块级条件函数定义"最后一个 def
+>   胜出"、S3 记录类 list/dict 字段读写都是拷贝（已落地：别名或点名拒绝）、S5/S6 内建名重绑定/用户函数与内建同名、S8 None
 >   键打印不出、S9 `(1, 2).append(3)` 生效、S10 `find` 空针越界、S11 `"".isalpha()` 为真、S12 bytes
 >   字面量当 str、S13 int 键与 float 键不等价、S14 先用后定义被接受、S15 `chr(0xD800)`、S16 set
 >   并交差；**坏码**：B1 模块级 `raise` 之后还有语句（非法 IR）、ir2c 的 B2 类名撞 C 标识符、B3
@@ -1889,6 +1889,50 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **typed 容器绑定到名字是同一个对象，不是副本（2026-12-10，夜间第 8 轮 `wave8-alias-assign`；36 语料 `.ll`
+  用户代码逐字节不变、电池 276 程序 `.ll` 逐字节不变）**：`a: list[int] = [1, 2]; b = a; b[0] = 9; print(a)` 在
+  pybuild/siluc1 上答 `[1, 2]`（CPython、参考解释器、ir2c、wasm 都答 `[9, 2]`）——`b` 是动态表示，存的是装箱副本
+  （`rawlist_to_pylist`）。根因：`_add_kind_candidate` 只许未注解名字取 int/float/bool/str/list[str]/Json，带类型的
+  list[int]/list[float]/dict 落到未注解名字上一律走 `_box`。同一处转换还出现在：函数答案 `b = make()`（`-> list[int]`）、
+  方法答案 `b = box.get()`、字面量的循环变量、元组赋值。
+  **修法**：①**名字的种类**——每次赋值都产出同一种 typed list/dict 的未注解名字取该种类（`b = a` 是一次 load + 一次
+  store，`@"b" = global i8* null`）；元组/链式赋值只对 typed 容器元素推断，标量目标行为不变（否则 4 个电池程序字节会变）。
+  ②**脱钩副本追踪器**（`_detach_*`，复用 wave7 的 `_alias_*` 遍历）：名字被赋过 typed 容器又被赋过别的种类 → 仍是动态名，
+  第一次绑定是副本；追踪器按程序顺序重放每个作用域的笔记（`b` 绑定 / `r` 重绑 / `t` 读 / `m` 原地改 / `s` 被别人持有 /
+  `c` 调用 / `f` 流入 / `v` return / `[` `]` 嵌套语句表），**副本或其源被原地改、之后另一边又被读**才拒绝（点名名字、
+  说明是哪一步）；模块层留下的活副本进入之后的每个函数（`_detach_module_live`）。只读、或改之前就重绑的副本照常编译。
+  ③**函数内"别人也够得到"的 typed 容器不许被动态一侧持有**：形参、模块级 typed 名字、实例的 typed 容器字段，存进动态容器
+  / 字段 / 自己 new 的实例 → 在函数里点名拒绝（`cannot compile the function 'keep': it keeps its parameter 'a' ...`）。
+  探针实测这一族原先在 pybuild/siluc1 上有 **16 个形状答错**（`def keep(a: list[int]): xs.append(a)` 之后改 `a` 再读
+  `xs[0]`、`self.f = a`、`C(a)`、`return ys`、嵌套调用……）。④typed 容器**直接**存进动态位置的字段读（`xs.append(c.v)`）
+  点名拒绝（副本没有名字可跟）；先进 typed 名字（`t: list[int] = c.v`）由追踪器跟。⑤typed 容器存进**typed 字段**不是副本
+  （自举转换器 `self.assigned = b` 就是这形状，曾被误当成副本而拒绝）；typed ABI 的方法 return 这种字段是同一个对象。
+  ⑥动态 ABI 的函数只许 return 自己造的 typed 容器。⑦typed 名字的 `+=` 规则只对 list[int] / list[str] 保留别名
+  （否则 list[float] 的 `b = a; b += [3.5]` 被拒 `cannot unbox into rawlist_f64`，而基线能编）。
+  **Rust 神谕**：别名逐字节镜像；上面的拒绝按名字 bail；另有两个**早于本轮**的错字节形状（用上一个提交的神谕二进制
+  实证）改为点名拒绝——实例的 typed 容器字段上调方法（`self.v.append(x)`、`c.v.append(7)`：运行期
+  `AttributeError: 'str' object has no attribute 'append'`）、`for x in c.v:`（循环跑零次）。落地时与神谕根治
+  （`wave8-oracle-root`）在 `convert_func` 入口有一处冲突：模块注册表快照按根治那条排在 `collect_dyn_for` 之前，
+  副本追踪的 `saved_kept` 留在原位。
+  **门禁**：`tests/test_wave8_alias_assign.py`（371 项：两个 typed 平面、CPython 现场期望值、记录类用解释器、真 ASan、
+  结构断言、神谕逐字节/同拒）。探针 7 族 470 个：pybuild/siluc1/神谕 0 个错答案。主会话独立探针 31 + 8 个
+  （`/tmp/wave8_alias_land/`：别名 24 个形状全部等于解释器；6 个会被看穿的副本形状点名拒绝；记录类 typed 字段 8 个
+  形状——`b = c.v` 后改 → 点名拒绝，其余等于解释器）；**两树编译扫描** 92 个程序（examples / benchmarks / selfhost /
+  wasm examples / irvm probes）`siluc1` 输出逐字节相同。
+  **行为变化（不是错答案）**：list[str] 别名 `b += [5]` 运行期 `TypeError: expected str`（与注解的 `b: list[str]`
+  一致；基线打印 `['x', 'y'] ['x', 'y', 5]`，因为 `b` 是动态副本）；list[float] 别名在 `+=` 之前被改 → 拒绝
+  （list[int] / list[str] 的同一形状是对的）；条件重绑（`b = a; if c: b = [1, 2]; b[0] = 9`）保守拒绝，有 5 个
+  基线上碰巧答对的探针因此变成拒绝。
+  **仍开着**：`b = a; b += [5]` 在所有 Silu 平面（含参考解释器）重绑名字——语言级既定；typed-ABI 函数答 dict / list[float]
+  仍调不了（既有 `cannot unbox into rawdict_ii`，响亮；`def f(d: dict[str, int]): e = d` 的 `cannot unbox into
+  rawdict_si` 基线即有）；字面量的循环变量 / 动态列表元素位置放不下 typed 容器的引用（要变成别名得给运行时加一种
+  引用 typed 容器的盒子，是新特性）；实例 typed 字段读进未注解名字再改是拒绝而不是别名；函数内 typed 局部量存进实例的
+  **动态**字段后，再经该字段原地改、又读源名字——保守拒绝；神谕对够不到的形状一律按自己的字母表 bail（`print instance`、
+  `local list literal elem`、`subscript_assign base`…），typed 字段上的方法调用与循环现在点名拒绝而不是错字节（派发未修）。
+  **教训**：(a) "typed → 动态"的每一处转换都是一个副本，**跨调用边界的**（函数把形参存进模块级容器）模块层重放看不见
+  ——探针要按"谁在调用之后还够得到"来写，不能只按单作用域写；(b) 判"是不是副本"先问运行时到底发没发生装箱：
+  typed 字段存 typed 值是指针直存，当成副本会误拒自举转换器；(c) 神谕也会错字节——用上一个提交的源码另建一份基线
+  二进制（`git archive HEAD reference/rust | tar -x` + `cargo build`）对拍，才能分清"本轮引入"与"早就有"。
 - [x] **神谕"容器派发查错注册表"根治 + Python 平面同根因三处（2026-12-10，wave8-oracle-root，
   `reference/rust/src/bin/silu-conv.rs`、`silu/typed_codegen.py`、`silu/typed_call.py`、孪生重
   生成；语料 36 个 .ll 三平面字节不变）**：`ee95000` 的整函数拒绝**已撤**。
