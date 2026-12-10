@@ -171,8 +171,6 @@ const REFUSE_PROBES = [
   // the entry: a main() the backend cannot call exactly
   ["main_takes_args", "def main(n):\n    print(n)\n    return 0\n", "main() takes 1 argument(s); the program entry calls it with none"],
   ["main_annotated_arg", "def main(n: int) -> int:\n    return n\n", "main() takes 1 argument(s); the program entry calls it with none"],
-  ["main_answers_bool", "def main():\n    return True\n", "main() answers a bool"],
-  ["main_answers_comparison", "def main():\n    return 1 < 2\n", "main() answers a bool"],
   ["main_rebound", "def main():\n    print(1)\n    return 0\n\nmain = 5\n", "the name main is bound again at module level"],
   ["main_in_if", "c = 1\nif c:\n    def main():\n        return 0\n", "main is defined inside a control-flow statement at module level"],
   ["main_answers_record", "class Rec:\n    x: int\n\ndef main():\n    return Rec(1)\n", "cannot tell from a record pointer"],
@@ -282,6 +280,12 @@ const ENTRY_PROBES = [
   ["main_answers_str", 'def main():\n    print("s")\n    return "x"\n'],
   ["main_answers_float", "def main():\n    print(1.5)\n    return 1.5\n"],
   ["main_answers_none", "def main():\n    print(None)\n    return None\n"],
+  // a bool answer is the exit code on every plane: True is 1, False 0
+  ["main_answers_bool", "def main():\n    return True\n"],
+  ["main_answers_false", "def main():\n    return False\n"],
+  ["main_answers_comparison", "def main():\n    return 1 < 2\n"],
+  ["main_answers_annotated_bool", "def main() -> bool:\n    print(1)\n    return True\n"],
+  ["main_answers_a_bool_variable", "def main():\n    flag = 3 > 2\n    return flag\n"],
 ];
 
 let entryPass = 0;

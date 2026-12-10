@@ -125,21 +125,20 @@
 # as on the native planes - main() is called with no arguments when the
 # module's top level defines it (a module that calls main() itself runs
 # it once more). Its int answer is the process exit code, the low 8
-# bits the OS reports (`return -1` exits 255, `return 256` exits 0);
-# anything else it answers (no return, None, a float, a str, a
-# container) exits 0. $silu_main answers that code as its i64 result;
-# a module without main answers nothing, as before. main() is refused
-# with the program when it cannot be called exactly: it takes
-# parameters; it answers a bool (the reference planes disagree: the
-# interpreter and the C backend exit 1 for True, the typed planes 0);
-# the module binds the name main again at module level (or main is
-# defined inside a control-flow statement there, where only a top-level
-# definition becomes a function); or, with a class in the program, it
-# answers something that is not an int by construction (int literal,
-# len(), arithmetic over them) - a record is an opaque pointer in an
-# i64 slot, the same kind "i" as an int. A construct inside main's body
-# this backend cannot lower traps where it runs, as it does in any
-# other function.
+# bits the OS reports (`return -1` exits 255, `return 256` exits 0); a
+# bool answer is 1 or 0 (True is 1, on every plane); anything else it
+# answers (no return, None, a float, a str, a container) exits 0.
+# $silu_main answers that code as its i64 result; a module without main
+# answers nothing, as before. main() is refused with the program when
+# it cannot be called exactly: it takes parameters; the module binds
+# the name main again at module level (or main is defined inside a
+# control-flow statement there, where only a top-level definition
+# becomes a function); or, with a class in the program, it answers
+# something that is not an int by construction (int literal, len(),
+# arithmetic over them) - a record is an opaque pointer in an i64 slot,
+# the same kind "i" as an int. A construct inside main's body this
+# backend cannot lower traps where it runs, as it does in any other
+# function.
 # LOUD traps (unreachable) where they run - never a silent zero: any
 # statement or expression not listed here (del, assert, raise, with,
 # try, comprehensions, f-strings, lambdas, ternaries, chained
@@ -5725,8 +5724,9 @@ def emit_entry(sub: Gen, stmts: JValue) -> int:
     # code main() runs with no arguments (a module that calls main()
     # itself runs it once more). Its int answer is the process exit
     # code - the low 8 bits the OS reports, so `return -1` exits 255
-    # and `return 256` exits 0 - and anything else it answers (None, a
-    # float, a str, a container) exits 0. A main this backend cannot
+    # and `return 256` exits 0 - a bool answer is 1 or 0, and anything
+    # else it answers (None, a float, a str, a container) exits 0. A
+    # main this backend cannot
     # call exactly refuses the program here, before any WAT is printed:
     # the entry is never skipped in silence. Answers 1 when $silu_main
     # ends with that exit code (it then has a result; a module without
@@ -5756,10 +5756,10 @@ def emit_entry(sub: Gen, stmts: JValue) -> int:
         # function, another function, an int - is not tracked here
         refuse(sub, "the name main is bound again at module level; which object it names after the module code is not tracked here")
     if FUNCS[mi].rtype == "b":
-        # the reference planes disagree: the interpreter and the C
-        # backend exit 1 for True, the typed planes 0
-        refuse(sub, "main() answers a bool; the reference planes disagree on the exit code (the interpreter exits 1 for True, the typed planes 0)")
-    if FUNCS[mi].rtype == "i":
+        # a bool answer is 1 or 0, as on the native planes and in the
+        # interpreter (the function answers it in its i64)
+        sub.emit("(i64.and (call $main) (i64.const 1))")
+    elif FUNCS[mi].rtype == "i":
         if len(CNAMES) > 0 and returns_int_by_syntax(FUNCS[mi].body) == 0:
             # "i" is also the kind of a record, an opaque pointer in an
             # i64 slot: with a class in the program only an answer that

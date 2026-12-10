@@ -4,7 +4,7 @@
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
 > **换客户端第一站 = §四 顶部（2026-12-10，夜间第 7 轮已收口、第 8 轮进行中）**：
-> 已全部推 `nightly main`（46 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> 已全部推 `nightly main`（47 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
 > `ll` 36/36×2、前缀快照 `const_prefix.ll` 557,270 B / `tagged_prefix.ll` 8,881 B、探针电池
 > 445×6=2,670 格零发现，35 `parity` / 7 `panicmsg` 基线。GitHub CI：`d39b995`、`9832a35`、
 > `5b633ce` 绿（最后一个在单 runner 上跑了 64 分钟）；其间与 `05fd45d` 的红见下面"CI 更正"；
@@ -91,7 +91,7 @@
 >   入口语义（解释器实测，探针 `/tmp/wave7_alias_rev/wt/w1–w14.si`）：模块级语句按序执行，然后
 >   无参调用 `main`，返回值决定退出码（见 ⑤）；`def main(n)` → `Runtime Error: main() missing 1
 >   required argument(s): n`、rc=1。主会话复核：25 个"返回值 → 退出码"形状里 wasm 与解释器
->   逐项一致 20 个（含动态 int 的真值），5 个是设计内的 bool 拒绝；w1–w14 一致 11 个，
+>   逐项一致 20 个（含动态 int 的真值），5 个是 bool 拒绝（`wave8-wasm-bool` 落地后 25 个全一致）；w1–w14 一致 11 个，
 >   w12（`def main(n)`）是编译期响亮拒绝。
 > ②**已落地：ir2c 的动态列表 → typed 形参**（`wave8-ir2c-handoff`，§四）：原来被调方 `append`，调用方仍答 `[]`
 >   （探针 `/tmp/wave7_alias_rev/base/b_d2t.si`；`b_d2t_set`、typed→动态、dict、str 列表都对；
@@ -115,7 +115,7 @@
 >   只认 i32/i64（`silu/silu_ir_to_llvm.py` 的 `convert` 末尾、神谕 `walk_module`），其余 `ret i32 0`。
 >   探针 `/tmp/wave8_main_repro/shapes/s1–s25.si`。顺带：`def main(n)` 在 pybuild 上是内部异常文本
 >   `list index out of range`；模块变量叫 `main` 而没有 def 时合法程序被拒 `Error building: main`。
->   落地后 wasm 后端撤掉"main 返回 bool"的拒绝（参照平面届时一致）。
+>   wasm 后端"main 返回 bool"的拒绝已撤（`wave8-wasm-bool`：bool 是退出码 1 / 0，入口探针 9 → 14）。
 > ⑥**语法构造族矩阵差分扫描已出报告**（`wave8-sweep`，只读）：17 族 1,740 个程序 + 两轮跟进
 >   530 个，interpret / pybuild / siluc / siluc1 / ir2c 对拍真 CPython，**36 条经单独重跑复核的
 >   发现**（4 个崩溃根因、9 条与 `docs/python_differences.md` 现有文字相反、2 条参考解释器自己的
@@ -2182,8 +2182,9 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   `(drop (call $main)) (i64.const 0)`；`$silu_main` 仅在模块定义了 main 时带 `(result i64)`
   （示例 30 + 基准 25 个程序前后 `cmp` 逐字节相同）。模块自己调用 main 就跑两次（w5：`1\n1\n`）。
   **编译期拒绝**（`wasm_backend refuse: …`，exit 3，不出 WAT）：①main 带形参（w12/m18）；
-  ②main 返回 bool——**参照平面不一致**（`return True`：解释器与 C 后端退出 1，pybuild / siluc1 /
-  Rust 神谕退出 0；m04/m05/m16/f8），不猜；③模块级再次绑定名字 main（m22/g12；native 也是构建
+  ②main 返回 bool（当时参照平面不一致、不猜；`wave8-wasm-bool` 起 typed 平面按运行期的值作答，
+  五个平面一致：bool 是退出码 1 / 0，`emit_entry` 发射 `(i64.and (call $main) (i64.const 1))`，
+  两条拒绝探针改入入口探针并加三条——True / False / 比较 / `-> bool` / bool 变量，共 14 条）；③模块级再次绑定名字 main（m22/g12；native 也是构建
   失败）；④main 定义在模块级控制流语句体内（m14/f6/g11——后端只把顶层 def 登记成函数，原来
   静默跳过）；⑤程序里有类而 main 的返回值不是"构造上必为 int"（整数字面量、`len()`、其算术）——
   **记录是 i64 槽里的指针，与 int 同为 kind "i"，第一版把记录地址的低 8 位当成了退出码**

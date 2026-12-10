@@ -325,9 +325,11 @@ The wasm backend (`selfhost/wasm_backend.si`) runs the program's entry.
 After the module's statements `$silu_main` calls `main()` with no
 arguments, as the native planes do, and its int answer is the process
 exit code - the low 8 bits the OS reports, so `return -1` exits 255
-and `return 256` exits 0. Anything else main answers (no return
-statement, None, a float, a str, a container) exits 0, and a module
-that calls `main()` itself runs it twice. The backend used to run the
+and `return 256` exits 0. A bool answer is 1 or 0 (`True` is 1, as on
+the native planes and in the interpreter; the backend refused a bool
+main while those planes disagreed on it). Anything else main answers
+(no return statement, None, a float, a str, a container) exits 0, and
+a module that calls `main()` itself runs it twice. The backend used to run the
 module statements only: `def main(): print(1); return 3` printed
 nothing and exited 0 where the interpreter and a native build print
 `1` and exit 3, and no gate noticed - every `wasm/examples/*.si` was
@@ -335,9 +337,7 @@ a script without main. A module without main still emits byte-identical
 WAT (the 30 examples and 25 benchmarks, compared before and after). A
 main the backend cannot call exactly is a compile-time refusal
 (`wasm_backend refuse: <reason> (line N)`, exit 3, no WAT): one that
-takes parameters; one that answers a bool (the reference planes
-disagree: the interpreter and the C backend exit 1 for `True`, the
-typed planes exit 0); one whose name the module binds again at module
+takes parameters; one whose name the module binds again at module
 level; one defined inside a control-flow statement at module level
 (only a top-level definition becomes a function there); and, when the
 program defines a class, one whose answer is not an int by
