@@ -4,9 +4,9 @@
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
 > **换客户端第一站 = §四 顶部（2026-12-10，夜间第 7 轮已收口、第 8 轮进行中）**：
-> 已全部推 `nightly main`（49 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
-> `ll` 36/36×2、前缀快照 `const_prefix.ll` 557,270 B / `tagged_prefix.ll` 8,881 B、探针电池
-> 445×6=2,670 格零发现，35 `parity` / 7 `panicmsg` 基线。GitHub CI：`d39b995`、`9832a35`、
+> 已全部推 `nightly main`（50 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> `ll` 36/36×2、前缀快照 `const_prefix.ll` 565,157 B / `tagged_prefix.ll` 8,881 B、探针电池
+> 445×6=2,670 格零发现，32 `parity` / 7 `panicmsg` 基线。GitHub CI：`d39b995`、`9832a35`、
 > `5b633ce` 绿（最后一个在单 runner 上跑了 64 分钟）；其间与 `05fd45d` 的红见下面"CI 更正"；
 > `b7467d3` 起 fast 层分两片并行，`a5cd43c`、`ee95000`（33 + 25 分钟）、`6d8d964`（36 + 24）、
 > `6afcadb`（36 + 36）、`4068280`（31 + 29）两片都绿（单 runner 时 64 分钟），`67f6db9` 绿；更新的结论以
@@ -1889,7 +1889,58 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
-- **wasm 后端第三轮：被调名按词法解析 + str 谓词 + 构造扫描（2026-12-10，
+- [x] **共享运行时三族静默错答案：find 族 start/end、元组上的 list 方法、动态 dict 数值键（2026-12-10，夜间第 9 轮
+  `wave9-runtime`；语料 36 个 `.ll` 仅 `selfhost_silu_fe.ll` 的 42 行把元组构造器的 `list_append` 换名
+  `pyobj_push`，其余 35 个逐字节不变；前缀快照 557,270 → 565,157 B；电池 parity 35 → 32、cells 507 与
+  panicmsg 7 不变）**
+  ①**find/rfind/index/startswith/endswith 的 start/end**：两个转换器各自在内联处钳制边界、把**字节偏移**交给
+  运行时——钳制丢了 `start > end`，空针按字节偏移作答：`"hello".find("", 6)` 答 5、`find("", 3, 1)` 答 3（CPython
+  都是 −1）、`"".find("", 1)` 答 0、`"aéb".find("", 3)` 答 4（字节数）、`"hello".index("", 6)` 不抛；Rust 神谕的
+  那份内联钳制把未封顶的 end 传给 `rawutf8_cp_offset`，越界读（`rfind("", 0, 100)` 答 103）。
+  **修法**：规则只写一处——`rawstr_adjust_range`（CPython ADJUST_INDICES，按码点：负值从尾数、end 钳进 [0, len]、
+  **start 只钳下限**）+ `rawstr_cp_bounds`（一次有界扫描把码点窗口变成字节窗口，读之前先判缓冲区尾；空针答窗口
+  起点 find / 终点 rfind；答案一律绝对码点下标）。调用点原样传 start/end（缺省 end = 码点长度），神谕镜像调用；
+  `rawutf8_cp_offset` 从此没有调用者，已从前缀退役（可达性表：262 个运行时函数、257 个可达、余 5 个正是
+  allowlist）。穷举 113,302 行（8 串 × 12 针 × typed 槽/object 槽/未注解形参 × 全部窗口）pybuild/siluc1 =
+  CPython；常量版 14,976 行神谕 .ll 与 siluc1 逐字节、神谕二进制输出 = CPython。
+  ②**元组上的 list 方法**：`list_append` 既是 `.append` 的方法垫片又是元组的构造原语（门放行 list/set/tuple）——
+  `t = (1, 2); t.append(3)` 打印 `(1, 2, 3)`（两个转换器平面 + 神谕同错），`s = {1, 2}; s.append(3)` 同理；
+  `t.count(1)`/`t.index(2)` 编译不过。**修法**：构造原语独立成 `pyobj_push`（不设门），`list_append` 只当 list
+  的方法；count/index 放行 tuple（未命中 `ValueError: tuple.index(x): x not in tuple`）；下标赋值/删除给出 CPython
+  的 TypeError 文案（删除原来是门给的 `AttributeError: 'tuple' object has no attribute '__delitem__'`）。
+  `t + (3,)`、`t * 2`、下标、迭代、`tuple(...)`、`items()` 的 pair 不变。
+  ③**动态 dict 数值键**：float 键的哈希取位模式 → `{1: "a"} == {1.0: "a"}` False、`d[1.0] = "b"` 变两个键、
+  `{1.0: "a"}[1]` 抛、`get(1.0)` 答 None；而且小的整数值 float 全落进同一个桶（double 位模式的低位全 0），
+  满表上的 float 查找退化成线性扫描。**修法**：整数值且落在 i64 内的 float 按整数哈希（`pyobj_float_is_int`
+  读 IEEE-754 位：无分配、无浮点指令、无浮点常量；2^63 与 −1e19 在外、−2^63 在内）；容器成员比较改用 CPython 的
+  `PyObject_RichCompareBool`（`pyobj_same_or_eq`：同一对象先答相等）——dict 探测、list/tuple 的 count/index、
+  dict 相等、set 的 discard/subset，以及 list/tuple/set 的 `in` 扫描。`nan in [nan]`、`{nan: 1}[nan]` 与
+  CPython 一致，`nan == nan` 仍是 False、另一个 nan 是另一个键。typed dict 的键种类检查未动。穷举 3,888 行
+  （27 个 int × 48 个 float × 两种插入序 × in/==/get/赋值）pybuild/siluc1 各余 4 行，全是既有的 typed `==`（见下）。
+  **计时**（默认构建 = 运行时对象 + 用户对象；交错跑 7 次取中位数；测时 loadavg 5.5–7.0 / 10 核）：`benchmarks/dict`
+  2.6 → 2.5 ms、`benchmarks/str_methods` 2.5 → 2.3 ms（进程启动为主，两次测量互差 ±7%）；动态 dict int 键
+  60 万次 34.5 → 34.3 ms；同程序加 float 探测 209 → 38 ms；带窗口的 find/startswith 40 万次 50.0 → 38.6 ms；
+  动态 list 的 `in` 30 万次 19.9 → 19.4 ms。
+  **仍开着（响亮，不答错）**：`extend`/`remove`/`sort`/切片赋值对动态值一律编译期拒绝（t2 即此）；
+  list/tuple 上的 `.index(x, start[, end])` 被派进 str 路径（`must be str, not int`）；`rindex` 不支持；
+  `del x[i]` 在 list/dict/tuple 之外的接收者上仍是门给的 `AttributeError … '__delitem__'`（CPython 是
+  `TypeError: 'str' object doesn't support item deletion`）；`KeyError` 文案不带键。
+  **顺带发现（未修，建议另立项）**：(a) typed 平面 int 与 float 槽的 `==`/`in` 在 2^53 以上有损
+  （`-4611686018427387904.0 == -4611686018427387903` 答 True，pybuild/siluc1/神谕同错；
+  `silu/typed_expr.py::_typed_compare` 的 float 提升）；(b) Rust 神谕的 nan：模块级 float 名字定型成 double、每次读
+  新建盒子 → `nan in {nan: 1}` KeyError、`{nan: 1, nan: 2}` 两个键（神谕自身设计）；(c) dict 字面量求值序：py 平面
+  先造值盒、后造键盒，神谕与 CPython 先造键盒（有副作用时可见，如 `{f(): g()}`）；(d) ir2c 仍是这三族的旧行为
+  （协调者修前探针 f1：ir2c 答 `5 -1 5`），wasm 后端未测。
+  **教训**：(a) 方法垫片与构造原语共用一个函数时，收紧接收者门会拒掉合法程序——先找全"把它当原语用"的调用点；
+  (b) 钳制/窗口规则不能让两个转换器和神谕各写一遍，写进运行时一处、调用点原样传参（神谕那份内联钳制曾越界读）；
+  (c) 发射器里新建的 builder 局部量名字要以 `builder` 结尾（压平器只认 `BUILDER_RECV` / `*builder`，否则自举平面
+  报 `no method 'icmp_signed'`）；(d) 被压平的发射器里能用位运算判定的浮点性质不要写浮点常量/浮点指令
+  （`pyobj_float_is_int` 只读位）；(e) "空针答 start/end" 的 start 不封顶是 CPython 规则的一部分
+  （`"hello".find("", 6)` 是 −1 而不是 5），规则以 CPython 实测为准、不靠摘要；(f) 改掉最后一个调用者会让
+  `test_runtime_reachability` 变红——死函数直接退役（`rawutf8_cp_offset`），不要往 allowlist 里加；
+  (g) `tools/probe_battery.py --update-baseline` 会把别处早已变了的拒绝文案一并刷新，基线只需要删条目时手改
+  JSON（本轮 `git diff` 1 行增 10 行删）。
+- [x] - **wasm 后端第三轮：被调名按词法解析 + str 谓词 + 构造扫描（2026-12-10，
   `wave9-wasm`；已落地）**：`selfhost/wasm_backend.si`
   以前每个内建只凭名字胜出——`def str(n) -> int` 答内建的文本、`def range(n)`
   不改循环、`def g(len): return len([1, 2])` 量的是列表。现在调用点的被调名

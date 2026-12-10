@@ -2397,17 +2397,24 @@ class PyobjRuntimeMixin:
         # create_list() is built in _create_pyobj_constructors so that
         # pyobj_add (list concatenation) can reference it.
 
-        # PyObject* list_append(PyObject* list, PyObject* item)
+        # PObj* pyobj_push(PObj* box, PObj* item) - the BUILDERS' append:
+        # one more element on a list-structured box its caller is
+        # constructing - a tuple (create_tuple, then a push per
+        # element), a set (pyobj_set_add), the pair boxes of
+        # dict.items(), a list. The three tags 4/8/9 = list, set, tuple
+        # share the {len, cap, items} struct and this body. No receiver
+        # gate: the caller made the box and knows its tag. This is not
+        # the `.append()` method - that is list_append, whose receiver
+        # gate refuses a tuple or a set the way CPython does (the
+        # method map used to lead here: t.append(3) changed the tuple,
+        # s.append(3) changed a set, both with exit code 0).
         append_fn_ty = ir.FunctionType(pyobj_ptr, [pyobj_ptr, pyobj_ptr], False)
-        self.list_append = ir.func_(self.module, append_fn_ty, 'list_append')
-        entry = self.list_append.append_basic_block("entry")
-        grow_block = self.list_append.append_basic_block("grow")
-        do_append_block = self.list_append.append_basic_block("do_append")
+        self.pyobj_push = ir.func_(self.module, append_fn_ty, 'pyobj_push')
+        entry = self.pyobj_push.append_basic_block("entry")
+        grow_block = self.pyobj_push.append_basic_block("grow")
+        do_append_block = self.pyobj_push.append_basic_block("do_append")
         builder = ir.builder_(entry)
-        list_arg, item_arg = self.list_append.args
-        # tags 4/8/9 = list, set, tuple: the three list-structured boxes
-        # share this append (set.add and tuple construction call it too)
-        self._require_tag(builder, list_arg, (1 << 4) | (1 << 8) | (1 << 9), "append")
+        list_arg, item_arg = self.pyobj_push.args
         struct_ptr = self._load_list_struct(builder, list_arg)
         length = builder.load(builder.gep(struct_ptr, [zero32, zero32]))
         capacity = builder.load(builder.gep(struct_ptr, [zero32, one32]))
@@ -2425,8 +2432,8 @@ class PyobjRuntimeMixin:
             self.malloc, [builder.mul(new_capacity, ir.const_(i64, 8))]
         )
         has_old = builder.icmp_signed(">", capacity, zero64)
-        copy_block = self.list_append.append_basic_block("grow_copy")
-        after_copy_block = self.list_append.append_basic_block("grow_after_copy")
+        copy_block = self.pyobj_push.append_basic_block("grow_copy")
+        after_copy_block = self.pyobj_push.append_basic_block("grow_after_copy")
         builder.cbranch(has_old, copy_block, after_copy_block)
 
         builder.position_at_end(copy_block)
@@ -2460,6 +2467,17 @@ class PyobjRuntimeMixin:
             builder.gep(struct_ptr, [zero32, zero32]),
         )
         builder.ret(list_arg)
+
+        # PyObject* list_append(PyObject* list, PyObject* item) -
+        # xs.append(x) on a dynamic receiver, and the list literal
+        # builder (create_list, then an append per element). Lists only:
+        # a tuple or a set receiver is CPython's AttributeError, from
+        # the receiver gate. Builders of those boxes call pyobj_push.
+        self.list_append = ir.func_(self.module, append_fn_ty, 'list_append')
+        builder = ir.builder_(self.list_append.append_basic_block("entry"))
+        list_arg, item_arg = self.list_append.args
+        self._require_tag(builder, list_arg, 1 << 4, "append")
+        builder.ret(builder.call(self.pyobj_push, [list_arg, item_arg]))
 
         # i64 list_length(PyObject* list) - raw length helper
         self.list_length = ir.func_(
@@ -2653,7 +2671,7 @@ class PyobjRuntimeMixin:
         # and a None box dereferenced null.
         # private code point walkers (self-contained on purpose: this
         # creator runs during base __init__, before the rawstr family
-        # defines rawutf8_cp_count / rawutf8_cp_offset)
+        # defines rawutf8_cp_count)
         self.pyobj_utf8_cp_count = ir.func_(
             self.module, ir.FunctionType(ir.IntType(64), [i8p, i64], False),
             'pyobj_utf8_cp_count',
@@ -3088,17 +3106,124 @@ class PyobjRuntimeMixin:
         fe_phi.add_incoming(inst_eq, fe_inst)
         jb.ret(fe_phi)
 
+        # i1 pyobj_float_is_int(i64 bits) - whether the IEEE-754 double
+        # whose bits are given is an INTEGER inside i64: the hash of a
+        # float key (pyobj_hash) and the comparison of a float with an
+        # int (pyobj_deep_eq) both need it. Decided on the bits alone -
+        # no float instruction, no float constant of the kind the flat
+        # twin renders differently. The biased exponent E of a value
+        # >= 1 gives e = E - 1023, which must be <= 62 (-2**63 alone,
+        # INT64_MIN, has e == 63); a value with
+        # e >= 52 is a multiple of 2 ** (e - 52), an integer by its
+        # exponent alone, and below that the fraction - the low
+        # 52 - e mantissa bits - must be zero. A zero mantissa with
+        # E == 0 is +-0.0 (the integer 0). +-1.5, +-inf, nan and the
+        # integers beyond i64 answer no.
+        self.pyobj_float_is_int = ir.func_(
+            self.module, ir.FunctionType(ir.IntType(1), [i64], False),
+            'pyobj_float_is_int',
+        )
+        fi_fn = self.pyobj_float_is_int
+        fi_builder = ir.builder_(fi_fn.append_basic_block("entry"))
+        (fi_bits,) = fi_fn.args
+        fi_exponent = fi_builder.and_(
+            fi_builder.lshr(fi_bits, ir.const_(i64, 52)),
+            ir.const_(i64, 0x7FF),
+        )
+        fi_mantissa = fi_builder.and_(fi_bits, ir.const_(i64, 0x000FFFFFFFFFFFFF))
+        fi_is_zero = fi_builder.and_(
+            fi_builder.icmp_signed("==", fi_exponent, zero64),
+            fi_builder.icmp_signed("==", fi_mantissa, zero64),
+        )
+        fi_unbiased = fi_builder.sub(fi_exponent, ir.const_(i64, 1023))
+        # i64 holds -2**63 but not 2**63: the exponent bound is 62, and
+        # the exponent 63 belongs to a value inside i64 only when it is
+        # negative with a zero mantissa (exactly -2**63; -1e19 has the
+        # same exponent and lies below INT64_MIN)
+        fi_negative = fi_builder.icmp_signed("<", fi_bits, zero64)
+        fi_min_int = fi_builder.and_(
+            fi_builder.and_(
+                fi_negative,
+                fi_builder.icmp_signed("==", fi_unbiased, ir.const_(i64, 63)),
+            ),
+            fi_builder.icmp_signed("==", fi_mantissa, zero64),
+        )
+        fi_magnitude_fits = fi_builder.or_(
+            fi_builder.icmp_signed("<=", fi_unbiased, ir.const_(i64, 62)),
+            fi_min_int,
+        )
+        fi_fits = fi_builder.and_(
+            fi_builder.icmp_signed(">=", fi_unbiased, zero64),
+            fi_magnitude_fits,
+        )
+        # the exponent that still has a fraction is capped at 52 (the
+        # shift count stays inside i64: a shift of 64 or more is
+        # poison), and a value that does not fit never consults the
+        # fraction test
+        fi_small = fi_builder.icmp_signed("<=", fi_unbiased, ir.const_(i64, 52))
+        fi_frac_exp = fi_builder.select(
+            fi_small, fi_unbiased, ir.const_(i64, 52)
+        )
+        fi_frac_bits = fi_builder.select(
+            fi_fits, fi_builder.sub(ir.const_(i64, 52), fi_frac_exp), zero64
+        )
+        fi_frac_mask = fi_builder.sub(
+            fi_builder.shl(one64, fi_frac_bits), one64
+        )
+        fi_integral = fi_builder.and_(
+            fi_fits,
+            fi_builder.icmp_signed(
+                "==", fi_builder.and_(fi_mantissa, fi_frac_mask), zero64
+            ),
+        )
+        fi_builder.ret(fi_builder.or_(fi_integral, fi_is_zero))
+
         # i1 pyobj_deep_eq(PyObject* a, PyObject* b) - structural equality
-        # numeric: value compare (int/bool/float mix); str: memcmp;
+        # numeric: value compare (int/bool/float mix - two floats as
+        # doubles, a float against an int exactly); str: memcmp;
         # list: recursive pairwise compare; dict: pyobj_dict_eq (the
         # tag-5 pair used to fall through to `false`, so no two dicts
         # were ever equal - not even d == d); function boxes:
         # pyobj_fn_eq
+        # (declared first: pyobj_same_or_eq, built between the
+        # declaration and the body, calls it, and its list arm calls
+        # pyobj_same_or_eq back)
         self.pyobj_deep_eq = ir.func_(
             self.module,
             ir.FunctionType(ir.IntType(1), [pyobj_ptr, pyobj_ptr], False), 'pyobj_deep_eq',
 
         )
+
+        # i1 pyobj_same_or_eq(PyObject* a, PyObject* b) - the comparison
+        # a CONTAINER makes between a member and a probe: CPython's
+        # PyObject_RichCompareBool, which answers "equal" for one and
+        # the same object before it compares values. This is what makes
+        # a nan usable as a dict key (nan in {nan: 1} is True,
+        # d[nan] = 2 replaces the value, another nan is another key)
+        # and what `[nan] == [nan]` True, where the == OPERATOR
+        # (pyobj_deep_eq from typed_expr, pyobj_cmp) has no such
+        # shortcut: nan == nan is False in Python. Every membership
+        # of the runtime goes through here - dict keys (the probe) and
+        # values, list and tuple elements, count/index, in, set
+        # membership.
+        self.pyobj_same_or_eq = ir.func_(
+            self.module,
+            ir.FunctionType(ir.IntType(1), [pyobj_ptr, pyobj_ptr], False), 'pyobj_same_or_eq',
+        )
+        se_fn = self.pyobj_same_or_eq
+        # (a `*builder` name: the flat twin knows a builder by it)
+        se_builder = ir.builder_(se_fn.append_basic_block("entry"))
+        se_a, se_other = se_fn.args
+        se_same = se_fn.append_basic_block("same")
+        se_cmp = se_fn.append_basic_block("cmp")
+        se_builder.cbranch(
+            se_builder.icmp_signed("==", se_a, se_other), se_same, se_cmp
+        )
+        se_builder.position_at_end(se_same)
+        se_builder.ret(ir.const_(ir.IntType(1), 1))
+        se_builder.position_at_end(se_cmp)
+        se_builder.ret(se_builder.call(self.pyobj_deep_eq, [se_a, se_other]))
+
         entry = self.pyobj_deep_eq.append_basic_block("entry")
         dispatch_block = self.pyobj_deep_eq.append_basic_block("dispatch")
         num_check_block = self.pyobj_deep_eq.append_basic_block("num_check")
@@ -3148,16 +3273,53 @@ class PyobjRuntimeMixin:
         builder.cbranch(is_num_tag, num_check_block, str_check_block)
 
         builder.position_at_end(num_check_block)
-        either_float = builder.or_(
-            builder.icmp_signed("==", tag_a, ir.const_(i32, 1)),
-            builder.icmp_signed("==", tag_b, ir.const_(i32, 1)),
+        a_is_float = builder.icmp_signed("==", tag_a, ir.const_(i32, 1))
+        b_is_float = builder.icmp_signed("==", tag_b, ir.const_(i32, 1))
+        either_float = builder.or_(a_is_float, b_is_float)
+        both_float = builder.and_(a_is_float, b_is_float)
+        num_float_gate = self.pyobj_deep_eq.append_basic_block("num_float_gate")
+        num_mixed_block = self.pyobj_deep_eq.append_basic_block("num_mixed")
+        num_as_int_block = self.pyobj_deep_eq.append_basic_block(
+            "num_float_as_int"
         )
-        builder.cbranch(either_float, num_float_block, num_int_block)
+        builder.cbranch(either_float, num_float_gate, num_int_block)
+
+        builder.position_at_end(num_float_gate)
+        builder.cbranch(both_float, num_float_block, num_mixed_block)
 
         builder.position_at_end(num_float_block)
         left_f64 = self._load_number_as_f64(builder, arg_a)
         right_f64 = self._load_number_as_f64(builder, arg_b)
         builder.ret(builder.fcmp_ordered("==", left_f64, right_f64))
+
+        # A float against an int or a bool compares EXACTLY, the way
+        # CPython compares them: the float is an integer inside i64
+        # (pyobj_float_is_int) and its integer equals the other side.
+        # Turning the int into a double first, as this block used to,
+        # rounds away everything past 2**53: 2**53 + 1 == 2**53.0
+        # answered True and INT64_MAX == 2.0 ** 63 too, and through the
+        # dict probe that made two unequal keys one.
+        builder.position_at_end(num_mixed_block)
+        payload_a = builder.load(builder.gep(arg_a, [zero32, one32]))
+        payload_b = builder.load(builder.gep(arg_b, [zero32, one32]))
+        float_payload = builder.select(a_is_float, payload_a, payload_b)
+        float_bits = builder.load(
+            builder.bitcast(float_payload, ir.PointerType(i64))
+        )
+        builder.cbranch(
+            builder.call(self.pyobj_float_is_int, [float_bits]),
+            num_as_int_block, false_block,
+        )
+
+        builder.position_at_end(num_as_int_block)
+        float_value = builder.load(builder.bitcast(float_payload, ir.PointerType(ir.DoubleType())))
+        int_payload = builder.select(a_is_float, payload_b, payload_a)
+        int_value = builder.load(
+            builder.bitcast(int_payload, ir.PointerType(i64))
+        )
+        builder.ret(
+            builder.icmp_signed("==", builder.fptosi(float_value, i64), int_value)
+        )
 
         builder.position_at_end(num_int_block)
         left_i64 = self._load_number_as_i64(builder, arg_a)
@@ -3254,7 +3416,8 @@ class PyobjRuntimeMixin:
         builder.position_at_end(inner)
         item_a = builder.load(builder.gep(items_a, [current]))
         item_b = builder.load(builder.gep(items_b, [current]))
-        items_equal = builder.call(self.pyobj_deep_eq, [item_a, item_b])
+        # a member against a member: one and the same object is equal
+        items_equal = builder.call(self.pyobj_same_or_eq, [item_a, item_b])
         differ = builder.not_(items_equal)
         set_diff = self.pyobj_deep_eq.append_basic_block("deep_set_diff")
         keep_going = self.pyobj_deep_eq.append_basic_block("deep_next")
@@ -3311,7 +3474,7 @@ class PyobjRuntimeMixin:
         b.position_at_end(lc_body)
         lc_ea = b.load(b.gep(lc_items_a, [lc_i]))
         lc_eb = b.load(b.gep(lc_items_b, [lc_i]))
-        lc_eq = b.call(self.pyobj_deep_eq, [lc_ea, lc_eb])
+        lc_eq = b.call(self.pyobj_same_or_eq, [lc_ea, lc_eb])
         lc_neq = self.pyobj_list_cmp.append_basic_block("lc_neq")
         b.cbranch(lc_eq, lc_step, lc_neq)
 
@@ -3500,7 +3663,8 @@ class PyobjRuntimeMixin:
         )
         builder = ir.builder_(self.list_count.append_basic_block("entry"))
         list_arg, item_arg = self.list_count.args
-        self._require_tag(builder, list_arg, 1 << 4, "count")
+        # tags 4 and 9 (list, tuple): tuple.count is list.count
+        self._require_tag(builder, list_arg, (1 << 4) | (1 << 9), "count")
         struct_ptr, length, items = self._list_parts(
             builder, self.list_count, list_arg, "cnt"
         )
@@ -3510,7 +3674,7 @@ class PyobjRuntimeMixin:
             builder, self.list_count, "cnt", zero64, length
         )
         candidate = builder.load(builder.gep(items, [builder.load(idx_ptr)]))
-        is_match = builder.call(self.pyobj_deep_eq, [candidate, item_arg])
+        is_match = builder.call(self.pyobj_same_or_eq, [candidate, item_arg])
         acc_block = self.list_count.append_basic_block("cnt_acc")
         next_block = self.list_count.append_basic_block("cnt_next")
         builder.cbranch(is_match, acc_block, next_block)
@@ -3664,9 +3828,12 @@ class PyobjRuntimeMixin:
         )
 
         # PObj* pyobj_count_dispatch(PObj* obj, PObj* item) - .count()
-        # with one ABI. The method map bound `count` to list_count
-        # outright: on a str receiver list_count read the string box as
-        # a list and segfaulted.
+        # with one ABI, by receiver tag: a str counts substrings, a
+        # list or a tuple counts equal elements. The method map bound
+        # `count` to list_count outright: on a str receiver list_count
+        # read the string box as a list and segfaulted; the gate below
+        # then admitted the str and the list only, so a tuple receiver
+        # died with an AttributeError for a method CPython's tuple has.
         self.pyobj_count_dispatch = ir.func_(
             self.module,
             ir.FunctionType(pyobj_ptr, [pyobj_ptr, pyobj_ptr], False),
@@ -3680,7 +3847,9 @@ class PyobjRuntimeMixin:
         b = ir.builder_(cd_entry)
         cd_obj, cd_item = self.pyobj_count_dispatch.args
         # a null box (None) read its tag through the null pointer
-        self._require_tag(b, cd_obj, (1 << 2) | (1 << 4), "count")
+        self._require_tag(
+            b, cd_obj, (1 << 2) | (1 << 4) | (1 << 9), "count"
+        )
         cd_tag = b.load(b.gep(cd_obj, [zero32, zero32]))
         b.cbranch(
             b.icmp_signed("==", cd_tag, ir.const_(i32, 2)), cd_str, cd_list
@@ -3688,9 +3857,10 @@ class PyobjRuntimeMixin:
         b.position_at_end(cd_str)
         b.ret(b.call(self.str_count, [cd_obj, cd_item]))
         b.position_at_end(cd_list)
-        b.cbranch(
-            b.icmp_signed("==", cd_tag, ir.const_(i32, 4)), cd_ok, cd_bad
-        )
+        # a tuple counts its elements exactly as a list does
+        cd_is_list = b.icmp_signed("==", cd_tag, ir.const_(i32, 4))
+        cd_is_tuple = b.icmp_signed("==", cd_tag, ir.const_(i32, 9))
+        b.cbranch(b.or_(cd_is_list, cd_is_tuple), cd_ok, cd_bad)
         b.position_at_end(cd_ok)
         b.ret(b.call(self.list_count, [cd_obj, cd_item]))
         b.position_at_end(cd_bad)
@@ -3708,7 +3878,8 @@ class PyobjRuntimeMixin:
         )
         li_b = ir.builder_(self.list_index.append_basic_block("entry"))
         li_list, li_item = self.list_index.args
-        self._require_tag(li_b, li_list, 1 << 4, "index")
+        # tags 4 and 9 (list, tuple): the element search of both
+        self._require_tag(li_b, li_list, (1 << 4) | (1 << 9), "index")
         li_struct, li_len, li_items = self._list_parts(
             li_b, self.list_index, li_list, "idx"
         )
@@ -3719,7 +3890,7 @@ class PyobjRuntimeMixin:
             ir.const_(ir.IntType(64), 0), li_len,
         )
         li_cand = li_b.load(li_b.gep(li_items, [li_b.load(li_idx)]))
-        li_match = li_b.call(self.pyobj_deep_eq, [li_cand, li_item])
+        li_match = li_b.call(self.pyobj_same_or_eq, [li_cand, li_item])
         li_hit = self.list_index.append_basic_block("lidx_hit")
         li_next = self.list_index.append_basic_block("lidx_next")
         li_b.cbranch(li_match, li_hit, li_next)
@@ -3736,8 +3907,9 @@ class PyobjRuntimeMixin:
         # PObj* pyobj_index_dispatch(PObj* obj, PObj* item) - .index()
         # with one ABI, by receiver tag: a str searches substrings
         # (CPython's str.index: the code point position, ValueError on a
-        # miss), a list its elements (ValueError on a miss too - the
-        # bare list_index answers -1), anything else is CPython's
+        # miss), a list or a tuple its elements (ValueError on a miss
+        # too - the bare list_index answers -1; CPython names the
+        # receiver's type in the text), anything else is CPython's
         # AttributeError. The method map bound `index` to list_index
         # outright: a dynamic str (`s = pick(n)`) reached the element
         # loop, which read the string box as a list (SIGSEGV).
@@ -3763,9 +3935,15 @@ class PyobjRuntimeMixin:
             ix_str, ix_other)
         b.position_at_end(ix_other)
         ix_list = ix_fn.append_basic_block("ix_list")
+        ix_tuple_gate = ix_fn.append_basic_block("ix_tuple_gate")
         b.cbranch(
             b.icmp_signed("==", ix_tag, ir.const_(i32, 4)),
-            ix_list, bad)
+            ix_list, ix_tuple_gate)
+        b.position_at_end(ix_tuple_gate)
+        ix_tuple = ix_fn.append_basic_block("ix_tuple")
+        b.cbranch(
+            b.icmp_signed("==", ix_tag, ir.const_(i32, 9)),
+            ix_tuple, bad)
         b.position_at_end(bad)
         # mask 0: no tag passes - this is the gate's own AttributeError
         # with the receiver's type name
@@ -3797,6 +3975,19 @@ class PyobjRuntimeMixin:
             "ValueError: list.index(x): x not in list", b))
         b.position_at_end(ix_ret)
         b.ret(ix_lfound)
+        b.position_at_end(ix_tuple)
+        # the same element search; CPython's miss names the tuple
+        ix_tfound = b.call(self.list_index, [ix_obj, ix_item])
+        ix_tpos = self._load_number_as_i64(b, ix_tfound)
+        ix_tmiss = ix_fn.append_basic_block("ix_tmiss")
+        ix_tret = ix_fn.append_basic_block("ix_tret")
+        b.cbranch(
+            b.icmp_signed("<", ix_tpos, ir.const_(i64, 0)), ix_tmiss, ix_tret)
+        b.position_at_end(ix_tmiss)
+        self._emit_panic(b, self._create_global_string_with_builder(
+            "ValueError: tuple.index(x): x not in tuple", b))
+        b.position_at_end(ix_tret)
+        b.ret(ix_tfound)
         self._create_generic_iter_runtime()
 
     def _create_dict_projection_rt(self, name: str, mode: int):
@@ -3833,9 +4024,9 @@ class PyobjRuntimeMixin:
         b.position_at_end(live_blk)
         if mode == 0:
             pair = b.call(self.create_tuple, [])
-            b.call(self.list_append, [pair, key])
-            b.call(self.list_append, [pair, val])
-            b.call(self.list_append, [out, pair])
+            b.call(self.pyobj_push, [pair, key])
+            b.call(self.pyobj_push, [pair, val])
+            b.call(self.pyobj_push, [out, pair])
         else:
             b.call(self.list_append, [out, key if mode == 1 else val])
         b.branch(step_blk)
@@ -3879,7 +4070,10 @@ class PyobjRuntimeMixin:
         pyobj_null = ir.const_(pyobj_ptr, None)
 
 
-        # i64 pyobj_hash(PyObject* obj)
+        # i64 pyobj_hash(PyObject* obj) - the hash of a dict/set key.
+        # An int or a bool is its value (the default arm reads either
+        # payload); an integral float inside i64 is the same number, so
+        # the numerically equal keys 1, 1.0 and True share one hash.
         self.pyobj_hash = ir.func_(
             self.module, ir.FunctionType(i64, [pyobj_ptr], False), 'pyobj_hash'
         )
@@ -3916,13 +4110,27 @@ class PyobjRuntimeMixin:
         builder.position_at_end(float_case)
         data = builder.load(builder.gep(obj_arg, [zero32, one32]))
         bits = builder.load(builder.bitcast(data, ir.PointerType(i64)))
-        # -0.0 must hash like 0.0 (they compare equal); the signed form
-        # keeps the literal inside i64 (the .si plane wraps out-of-range
-        # hex to the same bits but renders them differently)
-        neg_zero = builder.icmp_signed(
-            "==", bits, ir.const_(i64, -9223372036854775808)
+        # A float key equals the int and the bool of the same value
+        # (1 == 1.0 == True), and equal keys have to hash alike: a float
+        # with an integral value inside i64 hashes as that integer -
+        # the hash of the int key above (pyobj_float_is_int decides).
+        # It used to hash as its raw bits, so {1: "a"} never found 1.0
+        # and d[1.0] = ... added a second key. Every other float (a
+        # fraction, +-inf, nan, an integer beyond i64 - which no int
+        # equals) keeps its bits: two equal ones have the same bits.
+        int_hash_blk = self.pyobj_hash.append_basic_block("hash_float_int")
+        bits_blk = self.pyobj_hash.append_basic_block("hash_float_bits")
+        is_int = builder.call(self.pyobj_float_is_int, [bits])
+        builder.cbranch(is_int, int_hash_blk, bits_blk)
+
+        builder.position_at_end(int_hash_blk)
+        as_double = builder.load(
+            builder.bitcast(data, ir.PointerType(ir.DoubleType()))
         )
-        builder.ret(builder.select(neg_zero, zero64, bits))
+        builder.ret(builder.fptosi(as_double, i64))
+
+        builder.position_at_end(bits_blk)
+        builder.ret(bits)
 
         builder.position_at_end(str_case)
         data = builder.load(builder.gep(obj_arg, [zero32, one32]))
@@ -4089,7 +4297,7 @@ class PyobjRuntimeMixin:
         builder.position_at_end(probe_hit)
         entry_ptr = builder.gep(entries, [zero32, builder.sub(table_val, one64)])
         entry_key = builder.load(builder.gep(entry_ptr, [zero32, zero32]))
-        same = builder.call(self.pyobj_deep_eq, [entry_key, key_arg])
+        same = builder.call(self.pyobj_same_or_eq, [entry_key, key_arg])
         match_block = self.dict_find_probe.append_basic_block("probe_match")
         builder.cbranch(same, match_block, probe_step)
 
@@ -4292,7 +4500,7 @@ class PyobjRuntimeMixin:
         de_entry_b = b.gep(parts_b[5], [zero32, de_found])
         de_value_b = b.load(b.gep(de_entry_b, [zero32, one32]))
         b.cbranch(
-            b.call(self.pyobj_deep_eq, [de_value_a, de_value_b]),
+            b.call(self.pyobj_same_or_eq, [de_value_a, de_value_b]),
             de_step_block, de_false_block,
         )
 
@@ -4589,7 +4797,13 @@ class PyobjRuntimeMixin:
         elem = builder.load(builder.gep(items, [idx]))
         eq_pyobj = builder.call(self.pyobj_cmp["=="], [elem, item_arg])
         eq_val = self._load_number_as_i64(builder, eq_pyobj)
-        is_eq = builder.icmp_signed("!=", eq_val, zero64)
+        # a member is found when it IS the needle (CPython compares by
+        # identity first: nan in [nan] is True), else when it compares
+        # equal
+        is_eq = builder.or_(
+            builder.icmp_signed("==", elem, item_arg),
+            builder.icmp_signed("!=", eq_val, zero64),
+        )
         builder.cbranch(is_eq, list_hit, list_step)
 
         builder.position_at_end(list_hit)
@@ -4692,7 +4906,7 @@ class PyobjRuntimeMixin:
         # mirror list_get: gep steps pointer-sized slots (result stays
         # PObj**), the load is the element pointer
         sd_elem = b.load(b.gep(sd_items, [sd_i_phi]))
-        sd_eq = b.call(self.pyobj_deep_eq, [sd_elem, sd_item])
+        sd_eq = b.call(self.pyobj_same_or_eq, [sd_elem, sd_item])
         sd_next = self.pyobj_set_discard.append_basic_block("sd_next")
         b.cbranch(sd_eq, sd_shift, sd_next)
         b.position_at_end(sd_next)
@@ -4738,7 +4952,7 @@ class PyobjRuntimeMixin:
         sa_present = b.call(self.pyobj_contains, [sa_set, sa_item])
         b.cbranch(sa_present, sa_done, sa_add)
         b.position_at_end(sa_add)
-        b.call(self.list_append, [sa_set, sa_item])
+        b.call(self.pyobj_push, [sa_set, sa_item])
         b.branch(sa_done)
         b.position_at_end(sa_done)
         b.ret(sa_set)
@@ -6068,10 +6282,18 @@ class PyobjRuntimeMixin:
         builder.ret_void()
 
         builder.position_at_end(error_block)
-        error_msg = self._create_global_string_with_builder(
-            "TypeError: object does not support item assignment", builder
-        )
-        self._emit_panic(builder, error_msg)
+        # CPython names the receiver's type: t[0] = 9 on a tuple is
+        # `TypeError: 'tuple' object does not support item assignment`
+        # (the text used to say "object", whichever box it was)
+        builder.call(self.pyobj_panic_fmt, [
+            obj_arg,
+            self._create_global_string_with_builder(
+                "TypeError: '%s' object does not support item assignment",
+                builder,
+            ),
+            self._create_global_string_with_builder("", builder),
+        ])
+        builder.unreachable()
 
         # void pyobj_clear(PyObject* obj) - clear() for lists and dicts
         self.pyobj_clear = ir.func_(
@@ -7165,7 +7387,7 @@ class PyobjRuntimeMixin:
         b.cbranch(b.icmp_signed("<", j_cur, b_len), ss_ib, ss_miss)
         b.position_at_end(ss_ib)
         b_elem = b.load(b.gep(b_items, [j_cur]))
-        eq_i1 = b.call(self.pyobj_deep_eq, [a_elem, b_elem])
+        eq_i1 = b.call(self.pyobj_same_or_eq, [a_elem, b_elem])
         b.cbranch(eq_i1, ss_ostep, ss_istep)
         b.position_at_end(ss_istep)
         b.store(b.add(j_cur, ir.const_(i64, 1)), j_ptr)

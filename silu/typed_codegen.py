@@ -1734,7 +1734,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         obj[key]` with one ABI: a list receiver deletes by index
         (IndexError outside 0..len-1, negative indices count from the
         end), a dict receiver goes to dict_pop with a null default
-        (KeyError on a miss, CPython's del), anything else is a
+        (KeyError on a miss, CPython's del), a tuple receiver is
+        CPython's `TypeError: 'tuple' object doesn't support item
+        deletion` (the receiver gate alone answered an AttributeError
+        for an attribute CPython never names), anything else is a
         TypeError. `del l[i]` on a dynamic list used to run dict_pop on
         the list box - a SIGSEGV."""
         pyobj_ptr = ir.PointerType(self.pyobj.pyobj_type)
@@ -1749,12 +1752,16 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         list_blk = fn.append_basic_block("list_case")
         dict_gate = fn.append_basic_block("dict_gate")
         dict_blk = fn.append_basic_block("dict_case")
+        tuple_gate = fn.append_basic_block("tuple_gate")
+        tuple_blk = fn.append_basic_block("tuple_case")
         other_blk = fn.append_basic_block("unsupported")
         b = ir.builder_(entry)
         obj_arg, key_arg = fn.args
         zero32 = ir.const_(i32, 0)
         null_obj = ir.const_(pyobj_ptr, None)
-        self._require_tag(b, obj_arg, (1 << 4) | (1 << 5), "__delitem__")
+        self._require_tag(
+            b, obj_arg, (1 << 4) | (1 << 5) | (1 << 9), "__delitem__"
+        )
         tag = b.load(b.gep(obj_arg, [zero32, zero32]))
         b.cbranch(
             b.icmp_signed("==", tag, ir.const_(i32, 4)), list_blk, dict_gate
@@ -1762,8 +1769,23 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
 
         b.position_at_end(dict_gate)
         b.cbranch(
-            b.icmp_signed("==", tag, ir.const_(i32, 5)), dict_blk, other_blk
+            b.icmp_signed("==", tag, ir.const_(i32, 5)), dict_blk, tuple_gate
         )
+
+        b.position_at_end(tuple_gate)
+        b.cbranch(
+            b.icmp_signed("==", tag, ir.const_(i32, 9)), tuple_blk, other_blk
+        )
+
+        b.position_at_end(tuple_blk)
+        b.call(self.pyobj_panic_fmt, [
+            obj_arg,
+            self._create_global_string_with_builder(
+                "TypeError: '%s' object doesn't support item deletion", b
+            ),
+            self._create_global_string_with_builder("", b),
+        ])
+        b.unreachable()
 
         b.position_at_end(dict_blk)
         b.call(self.dict_pop, [obj_arg, key_arg, null_obj])
@@ -3865,8 +3887,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         )
 
         # ---- cp-offset side cache ----------------------------------
-        # A non-ASCII rawstr pays O(i) per rawutf8_cp_offset call (the
-        # walk restarts at byte 0), which made per-char loops O(n^2).
+        # A non-ASCII rawstr paid O(i) per code point offset walk (it
+        # restarted at byte 0 - rawutf8_cp_offset, retired 2026-12-10
+        # once the find family stopped calling it), which made per-char
+        # loops O(n^2).
         # The side table caches each string's full codepoint->byte
         # offset array, keyed by the rawstr STRUCT pointer and
         # validated by (len, cp):
@@ -4479,41 +4503,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         zero64 = ir.const_(i64, 0)
         one64 = ir.const_(i64, 1)
 
-
-        # i64 rawutf8_cp_offset(i8* data, i64 cp_index) - byte offset of
-        # the cp_index-th code point (callers clamp cp_index, so the
-        # walk always stays inside the buffer)
-        self.rawutf8_cp_offset = ir.func_(
-            self.module, ir.FunctionType(i64, [i8p, i64], False), 'rawutf8_cp_offset',
-
-        )
-        entry = self.rawutf8_cp_offset.append_basic_block("entry")
-        scan_cond = self.rawutf8_cp_offset.append_basic_block("off_cond")
-        scan_body = self.rawutf8_cp_offset.append_basic_block("off_body")
-        scan_done = self.rawutf8_cp_offset.append_basic_block("off_done")
-        builder = ir.builder_(entry)
-        data_arg, cp_index_arg = self.rawutf8_cp_offset.args
-        off_ptr = builder.alloca(i64, None, 'cpo_off')
-        seen_ptr = builder.alloca(i64, None, 'cpo_seen')
-        builder.store(zero64, off_ptr)
-        builder.store(zero64, seen_ptr)
-        builder.branch(scan_cond)
-
-        builder.position_at_end(scan_cond)
-        seen = builder.load(seen_ptr)
-        more = builder.icmp_signed("<", seen, cp_index_arg)
-        builder.cbranch(more, scan_body, scan_done)
-
-        builder.position_at_end(scan_body)
-        off = builder.load(off_ptr)
-        lead = builder.load(builder.gep(data_arg, [off]))
-        seq = self._emit_seq_len(builder, lead)
-        builder.store(builder.add(off, seq), off_ptr)
-        builder.store(builder.add(seen, one64), seen_ptr)
-        builder.branch(scan_cond)
-
-        builder.position_at_end(scan_done)
-        builder.ret(builder.load(off_ptr))
+        # (rawutf8_cp_offset - the byte offset of the i-th code point,
+        # a walk from byte 0 - stood here until 2026-12-10. The find
+        # family was its last caller; it computes its window through
+        # rawstr_cp_bounds now, and a walk every caller has to clamp
+        # itself is where the oracle read past the buffer.)
 
         # i1 rawstr_at_eq_cstr(i8* s, i64 index, i8* cdata, i64 clen) -
         # s[index] == "<const>" without materializing the character:
@@ -8890,30 +8884,149 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
 
     def _emit_str_range_helpers(self):
         """find/rfind/index/startswith/endswith with CPython's start/end
-        arguments. All byte ranges arrive CLAMPED (the converter applies
-        the negative-index and beyond-length rules against cp_len), so
-        these walk [lo, hi) with no bounds drama: matches start only at
-        code point boundaries ((byte & 0xC0) != 0x80 - a memcmp hit in
-        the middle of a multi-byte char is not a Python match), and the
-        answers are ABSOLUTE code point indexes, the same coordinate
-        system as 1-arg find."""
+        arguments. The call sites pass the arguments as given, in code
+        points (an omitted end arrives as the string's code point
+        length) and the clamp rules live here, once, for every caller:
+        the converters used to clamp inline and hand over byte offsets,
+        which lost `start > end` ("hello".find("", 6) answered 5) and
+        answered an empty needle with its byte offset (a code point
+        index off by the multi-byte characters before it).
+        rawstr_adjust_range is CPython's ADJUST_INDICES, rawstr_cp_bounds
+        turns the window into bytes in one bounded walk. Matches start
+        only at code point boundaries ((byte & 0xC0) != 0x80 - a memcmp
+        hit in the middle of a multi-byte char is not a Python match),
+        and the answers are ABSOLUTE code point indexes, the same
+        coordinate system as 1-arg find."""
         i32 = ir.IntType(32)
         i64 = ir.IntType(64)
+        i8 = ir.IntType(8)
+        i1 = ir.IntType(1)
         i8p = ir.PointerType(ir.IntType(8))
         zero64 = ir.const_(i64, 0)
         one64 = ir.const_(i64, 1)
-        i32 = ir.IntType(32)
-        i64 = ir.IntType(64)
-        i8p = ir.PointerType(ir.IntType(8))
-        zero64 = ir.const_(i64, 0)
-        one64 = ir.const_(i64, 1)
+        pair = ir.LiteralStructType([i64, i64])
 
-        # (rawutf8_cp_count already exists - declared at init with the
-        # same predicate walk; the find/rfind hit blocks reuse it to
-        # answer ABSOLUTE code point indexes)
+        # {i64, i64} rawstr_adjust_range(i8* s, i64 start, i64 end) -
+        # CPython's ADJUST_INDICES over code points: a negative bound
+        # counts from the end; then end clamps into [0, len] and start
+        # at 0. start is NOT capped at len: `start > end` is the
+        # searchers' "not found", and it keeps a start AT the length
+        # apart from one beyond it ("hello".find("", 5) == 5,
+        # "hello".find("", 6) == -1).
+        fn = ir.func_(
+            self.module, ir.FunctionType(pair, [i8p, i64, i64], False),
+            'rawstr_adjust_range',
+        )
+        b = ir.builder_(fn.append_basic_block("entry"))
+        s_arg, start_arg, end_arg = fn.args
+        s_struct = b.bitcast(s_arg, ir.PointerType(self.rawstr_struct_type))
+        cp = _rawstr_load_cp(b, s_struct)
+        end_negative = b.icmp_signed("<", end_arg, zero64)
+        end_from_end = b.select(end_negative, b.add(end_arg, cp), end_arg)
+        end_below = b.icmp_signed("<", end_from_end, zero64)
+        end_zero = b.select(end_below, zero64, end_from_end)
+        end_above = b.icmp_signed(">", end_zero, cp)
+        end = b.select(end_above, cp, end_zero)
+        start_negative = b.icmp_signed("<", start_arg, zero64)
+        start_from_end = b.select(
+            start_negative, b.add(start_arg, cp), start_arg
+        )
+        start_below = b.icmp_signed("<", start_from_end, zero64)
+        start = b.select(start_below, zero64, start_from_end)
+        window = ir.const_(pair, ir.Undefined)
+        window = b.insert_value(window, start, 0)
+        window = b.insert_value(window, end, 1)
+        b.ret(window)
+        self.rawstr_adjust_range = fn
 
-        # i64 rawstr_find_range(i8* s, i8* nd, i64 nl, i64 lo, i64 hi)
-        # i64 rawstr_rfind_range(...) - the same walk, rightmost match
+        # {i64, i64} rawstr_cp_bounds(i8* s, i64 from, i64 to) - the byte
+        # offsets that delimit the code point window s[from:to], for
+        # 0 <= from <= to <= len(s) in code points. ONE bounded walk
+        # with the count's own predicate ((byte & 0xC0) != 0x80): it
+        # counts lead bytes up to the to-th code point AND skips that
+        # code point's continuation bytes (a window that ends on a
+        # multi-byte character ends after its last byte), and it tests
+        # the buffer end before it reads a byte, so it never reads
+        # data[len]. An ASCII string (bytes == code points) is the
+        # window itself. No allocation and no side cache: the search
+        # path is hot.
+        fn = ir.func_(
+            self.module, ir.FunctionType(pair, [i8p, i64, i64], False),
+            'rawstr_cp_bounds',
+        )
+        entry = fn.append_basic_block("entry")
+        ascii_block = fn.append_basic_block("cb_ascii")
+        cond = fn.append_basic_block("cb_cond")
+        guard = fn.append_basic_block("cb_guard")
+        body = fn.append_basic_block("cb_body")
+        done = fn.append_basic_block("cb_done")
+        b = ir.builder_(entry)
+        s_arg, from_arg, to_arg = fn.args
+        s_struct = b.bitcast(s_arg, ir.PointerType(self.rawstr_struct_type))
+        s_len = _rawstr_load_len(b, s_struct)
+        is_ascii = b.icmp_signed("==", s_len, _rawstr_load_cp(b, s_struct))
+        s_data = _rawstr_load_data(b, s_struct)
+        # the cursor allocas live in ENTRY: an alloca in a loop block
+        # re-executes every iteration
+        byte_ptr = b.alloca(i64, None, 'cb_byte')
+        seen_ptr = b.alloca(i64, None, 'cb_seen')
+        lo_ptr = b.alloca(i64, None, 'cb_lo')
+        b.store(zero64, byte_ptr)
+        b.store(zero64, seen_ptr)
+        b.store(zero64, lo_ptr)
+        b.cbranch(is_ascii, ascii_block, cond)
+
+        b.position_at_end(ascii_block)
+        window = ir.const_(pair, ir.Undefined)
+        window = b.insert_value(window, from_arg, 0)
+        window = b.insert_value(window, to_arg, 1)
+        b.ret(window)
+
+        b.position_at_end(cond)
+        cur = b.load(byte_ptr)
+        in_buffer = b.icmp_signed("<", cur, s_len)
+        b.cbranch(in_buffer, guard, done)
+
+        b.position_at_end(guard)
+        byte = b.load(b.gep(s_data, [cur]))
+        is_lead = b.icmp_signed(
+            "!=",
+            b.and_(byte, ir.const_(i8, 0xC0)),
+            ir.const_(i8, 0x80),
+        )
+        seen = b.load(seen_ptr)
+        counting = b.icmp_signed("<", seen, to_arg)
+        # a byte past the to-th lead byte belongs to the window while
+        # it continues that code point
+        b.cbranch(b.or_(counting, b.not_(is_lead)), body, done)
+
+        b.position_at_end(body)
+        # the byte the walk stands on is the from-th code point's
+        b.store(
+            b.select(
+                b.icmp_signed("==", seen, from_arg), cur, b.load(lo_ptr)
+            ),
+            lo_ptr,
+        )
+        b.store(b.select(is_lead, b.add(seen, one64), seen), seen_ptr)
+        b.store(b.add(cur, one64), byte_ptr)
+        b.branch(cond)
+
+        b.position_at_end(done)
+        # an empty window (from == to) never stood on its start, which
+        # is the byte the walk ends on
+        hi = b.load(byte_ptr)
+        empty_window = b.icmp_signed("==", from_arg, to_arg)
+        lo = b.select(empty_window, hi, b.load(lo_ptr))
+        window = ir.const_(pair, ir.Undefined)
+        window = b.insert_value(window, lo, 0)
+        window = b.insert_value(window, hi, 1)
+        b.ret(window)
+        self.rawstr_cp_bounds = fn
+
+        # i64 rawstr_find_range(i8* s, i8* nd, i64 nl, i64 start, i64 end)
+        # i64 rawstr_rfind_range(...) - CPython's s.find(sub, start, end)
+        # and s.rfind: the leftmost / rightmost match inside the window
         made = {}
         for name, reverse in (("rawstr_find_range", False),
                               ("rawstr_rfind_range", True)):
@@ -8924,7 +9037,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             )
             made[name] = fn
             entry = fn.append_basic_block("entry")
+            window_blk = fn.append_basic_block("fr_window")
             empty_check = fn.append_basic_block("fr_empty")
+            init_blk = fn.append_basic_block("fr_init")
             cond = fn.append_basic_block("fr_cond")
             body = fn.append_basic_block("fr_body")
             boundary = fn.append_basic_block("fr_boundary")
@@ -8932,28 +9047,38 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             advance = fn.append_basic_block("fr_advance")
             not_found = fn.append_basic_block("fr_not_found")
             b = ir.builder_(entry)
-            s_arg, nd_arg, nl_arg, lo_arg, hi_arg = fn.args
-            s_struct = b.bitcast(s_arg, ir.PointerType(
-                self.rawstr_struct_type))
-            s_data = _rawstr_load_data(b, s_struct)
+            s_arg, nd_arg, nl_arg, start_arg, end_arg = fn.args
+            range_val = b.call(
+                self.rawstr_adjust_range, [s_arg, start_arg, end_arg]
+            )
+            from_cp = b.extract_value(range_val, 0)
+            to_cp = b.extract_value(range_val, 1)
             # the cursor alloca lives in ENTRY: an alloca in the loop
             # block re-executes every iteration and the re-initialized
             # store made the walk infinite (the 60s ASan timeout)
             b_ptr = b.alloca(i64, None, 'fr_b')
-            # an empty needle answers lo (find) / hi (rfind) - CPython:
-            # "abc".find("", 1) == 1, "abc".rfind("", 1) == 3
+            # CPython: start > end finds nothing, whatever the needle
+            inverted = b.icmp_signed(">", from_cp, to_cp)
+            b.cbranch(inverted, not_found, window_blk)
+
+            b.position_at_end(window_blk)
+            b.cbranch(b.icmp_signed("==", nl_arg, zero64), empty_check, init_blk)
+
+            b.position_at_end(empty_check)
+            # an empty needle is found at the start (find) or the end
+            # (rfind) of the window - CPython: "abc".find("", 1) == 1,
+            # "abc".rfind("", 1) == 3
+            b.ret(to_cp if reverse else from_cp)
+
+            b.position_at_end(init_blk)
+            bounds = b.call(self.rawstr_cp_bounds, [s_arg, from_cp, to_cp])
+            lo_arg = b.extract_value(bounds, 0)
+            hi_arg = b.extract_value(bounds, 1)
             if not reverse:
                 b.store(lo_arg, b_ptr)
-                b.cbranch(b.icmp_signed("==", nl_arg, zero64),
-                          empty_check, cond)
-                b.position_at_end(empty_check)
-                b.ret(lo_arg)
             else:
                 b.store(b.sub(hi_arg, nl_arg), b_ptr)
-                b.cbranch(b.icmp_signed("==", nl_arg, zero64),
-                          empty_check, cond)
-                b.position_at_end(empty_check)
-                b.ret(hi_arg)
+            b.branch(cond)
 
             b.position_at_end(cond)
             if not reverse:
@@ -8967,6 +9092,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 b.cbranch(more, body, not_found)
 
             b.position_at_end(body)
+            s_struct = b.bitcast(
+                s_arg, ir.PointerType(self.rawstr_struct_type)
+            )
+            s_data = _rawstr_load_data(b, s_struct)
             cur = b.load(b_ptr)
             is_lead = b.icmp_signed(
                 "!=",
@@ -8997,49 +9126,56 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             b.branch(cond)
 
             b.position_at_end(not_found)
-            neg1 = ir.const_(i64, -1)
-            b.ret(neg1)
+            b.ret(ir.const_(i64, -1))
         self.rawstr_find_range = made["rawstr_find_range"]
         self.rawstr_rfind_range = made["rawstr_rfind_range"]
 
-        # i1 rawstr_starts_range(i8* s, i8* pd, i64 pl, i64 lo, i64 hi)
-        # i1 rawstr_ends_range(...) - CPython's s[start:end] affix test
+        # i1 rawstr_starts_range(i8* s, i8* pd, i64 pl, i64 start, i64 end)
+        # i1 rawstr_ends_range(...) - CPython's s[start:end].startswith(p)
+        # and .endswith: the needle (pl is its BYTE length) must fit the
+        # window's byte span, the prefix sits on the window's first byte
+        # and the suffix ends on its last. An inverted window fits
+        # nothing ("hello".startswith("", 6) is False, ...("", 5) is True).
         made2 = {}
         for name, at_end in (("rawstr_starts_range", False),
                              ("rawstr_ends_range", True)):
             fn = ir.func_(
                 self.module,
-                ir.FunctionType(ir.IntType(1), [i8p, i8p, i64, i64, i64],
-                                False),
+                ir.FunctionType(i1, [i8p, i8p, i64, i64, i64], False),
                 name,
             )
             made2[name] = fn
             entry = fn.append_basic_block("entry")
-            cmp_blk = fn.append_basic_block("sr_cmp")
+            window_blk = fn.append_basic_block("sr_window")
+            fits_blk = fn.append_basic_block("sr_fits")
             no_blk = fn.append_basic_block("sr_no")
             b = ir.builder_(entry)
-            s_arg, pd_arg, pl_arg, lo_arg, hi_arg = fn.args
-            s_struct = b.bitcast(s_arg, ir.PointerType(
-                self.rawstr_struct_type))
+            s_arg, pd_arg, pl_arg, start_arg, end_arg = fn.args
+            range_val = b.call(
+                self.rawstr_adjust_range, [s_arg, start_arg, end_arg]
+            )
+            from_cp = b.extract_value(range_val, 0)
+            to_cp = b.extract_value(range_val, 1)
+            inverted = b.icmp_signed(">", from_cp, to_cp)
+            b.cbranch(inverted, no_blk, window_blk)
+
+            b.position_at_end(window_blk)
+            bounds = b.call(self.rawstr_cp_bounds, [s_arg, from_cp, to_cp])
+            lo_arg = b.extract_value(bounds, 0)
+            hi_arg = b.extract_value(bounds, 1)
+            fits = b.icmp_signed("<=", pl_arg, b.sub(hi_arg, lo_arg))
+            b.cbranch(fits, fits_blk, no_blk)
+
+            b.position_at_end(fits_blk)
+            s_struct = b.bitcast(
+                s_arg, ir.PointerType(self.rawstr_struct_type)
+            )
             s_data = _rawstr_load_data(b, s_struct)
-            # the compare offset is a pure entry-block value; the branch
-            # terminates entry, so nothing may be emitted after it
             if not at_end:
                 at_off = lo_arg
-                fits = b.icmp_signed(
-                    "<=", b.add(lo_arg, pl_arg), hi_arg
-                )
             else:
+                # the affix ends exactly at the window's last code point
                 at_off = b.sub(hi_arg, pl_arg)
-                # ... the affix ends exactly at hi, fits inside
-                # [lo, hi), and never reads before the buffer start
-                fits = b.and_(
-                    b.icmp_signed(">=", hi_arg, pl_arg),
-                    b.icmp_signed(">=", b.sub(hi_arg, pl_arg), lo_arg),
-                )
-            b.cbranch(fits, cmp_blk, no_blk)
-
-            b.position_at_end(cmp_blk)
             cmp_r = b.call(self.memcmp, [
                 b.gep(s_data, [at_off]), pd_arg, pl_arg
             ])
@@ -9047,7 +9183,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             b.ret(eq)
 
             b.position_at_end(no_blk)
-            b.ret(ir.const_(ir.IntType(1), 0))
+            b.ret(ir.const_(i1, 0))
         self.rawstr_starts_range = made2["rawstr_starts_range"]
         self.rawstr_ends_range = made2["rawstr_ends_range"]
 
@@ -14862,15 +14998,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         if method_name in ("find", "rfind", "index",
                            "startswith", "endswith") and 2 <= len(args_node) <= 3:
             # CPython's start/end arguments - s.find(sub, start[, end])
+            # on the range runtime, which applies the clamp rules and
             # answers the ABSOLUTE code point index (the coordinate
-            # system len(s)/s[i] share), so the byte window is computed
-            # through rawutf8_cp_offset after CPython's clamping rules:
-            # negatives count from the end, then clamp at 0; beyond-
-            # length clamps at cp_len (the walk itself caps at byte_len)
+            # system len(s)/s[i] share)
             data, length, arg_temp = self._rawstr_append_operand(args_node[0])
-            lo_byte, hi_byte, range_temps = self._emit_byte_range(
-                args_node[1:], s_ptr
-            )
+            start, end = self._emit_search_range(args_node[1:], s_ptr)
             if method_name == "find":
                 fn = self.rawstr_find_range
             elif method_name == "rfind":
@@ -14882,11 +15014,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             else:
                 fn = self.rawstr_find_range
             result = self.current_builder.call(
-                fn, [s_ptr, data, length, lo_byte, hi_byte]
+                fn, [s_ptr, data, length, start, end]
             )
-            for rt in range_temps:
-                if rt is not None:
-                    self.current_builder.call(self.rawstr_free, [rt])
             if arg_temp is not None:
                 self.current_builder.call(self.rawstr_free, [arg_temp])
             if method_name == "index":
@@ -15092,54 +15221,24 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         )
         return _rawstr_load_cp(self.current_builder, s_struct)
 
-    def _clamp_cp_byte(self, node: Any, s_struct: Any, data: Any,
-                       cplen: Any, none_cp: Any) -> Any:
-        """One start/end argument -> a byte offset. Negatives count
-        from the end then clamp at 0; beyond-length clamps at cp_len
-        (rawutf8_cp_offset's walk caps at byte_len); None is `none_cp`
-        (0 for a start, cp_len for an end). A method, not a nested
-        def: the flat twin rejects closure captures."""
-        b = self.current_builder
-        v, _ = self._index_argument(node, none_cp, None)
-        neg = b.icmp_signed("<", v, ir.const_(ir.IntType(64), 0))
-        v = b.select(neg, b.add(v, cplen), v)
-        v = b.select(
-            b.icmp_signed("<", v, ir.const_(ir.IntType(64), 0)),
-            ir.const_(ir.IntType(64), 0),
-            v,
-        )
-        # cap at cp_len BEFORE the walk: rawutf8_cp_offset's contract is
-        # "callers clamp cp_index" and a beyond-length start (find with
-        # start=9 on an 8-cp string) walked past the buffer - the ASan
-        # gate caught it on the multibyte pin the day it landed
-        v = b.select(
-            b.icmp_signed(">", v, cplen),
-            cplen,
-            v,
-        )
-        return b.call(self.rawutf8_cp_offset, [data, v])
-
-    def _emit_byte_range(self, args: list, s_ptr: Any):
-        """(lo_byte, hi_byte, temps) for CPython's start/end arguments.
-        With no end argument hi is the string's byte length."""
-        b = self.current_builder
-        s_struct = b.bitcast(s_ptr, ir.PointerType(self.rawstr_struct_type))
-        blen = _rawstr_load_len(b, s_struct)
-        cplen = b.load(
-            b.gep(
-                s_struct,
-                [ir.const_(ir.IntType(32), 0), ir.const_(ir.IntType(32), 3)],
-            )
-        )
-        data = _rawstr_load_data(b, s_struct)
-        lo = self._clamp_cp_byte(
-            args[0], s_struct, data, cplen, ir.const_(ir.IntType(64), 0))
-        hi = (
-            self._clamp_cp_byte(args[1], s_struct, data, cplen, cplen)
-            if len(args) > 1
-            else blen
-        )
-        return lo, hi, []
+    def _emit_search_range(self, args: list, s_ptr: Any):
+        """(start, end) of a str search - the arguments CPython's find,
+        rfind, index, startswith and endswith read, in code points and
+        exactly as given: the range runtime applies the clamp rules
+        (rawstr_adjust_range), so the call site computes nothing. The
+        converters used to clamp here and hand over byte offsets, which
+        lost `start > end` ("hello".find("", 6) answered 5); the Rust
+        oracle's copy of that clamp walked past the buffer on an end
+        beyond the length. None is 0 as a start; None or an omitted end
+        is the string's code point length, loaded only when passed."""
+        start = self._index_argument(
+            args[0], ir.const_(ir.IntType(64), 0), None
+        )[0]
+        if len(args) > 1:
+            end = self._index_argument(args[1], None, s_ptr)[0]
+        else:
+            end = self._open_bound(None, s_ptr)
+        return start, end
 
     def _rawstr_stack_view(self, data_ptr: Any, byte_len: Any):
         """A stack rawstr struct pointing at borrowed bytes - heap-free
@@ -20113,8 +20212,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             tuple_obj = self.current_builder.call(self.create_tuple, [])
             for elem_node in node[1] if len(node) > 1 else []:
                 elem = self._convert_node(elem_node)
+                # pyobj_push, not list_append: the box is a tuple and
+                # list_append's receiver gate admits lists only
                 self.current_builder.call(
-                    self.list_append, [tuple_obj, self._box(elem)]
+                    self.pyobj_push, [tuple_obj, self._box(elem)]
                 )
             return (OBJ, tuple_obj)
 
@@ -24318,8 +24419,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             else:
                 val_box = self._box((I64, val_bits))
             pair_obj = b.call(self.create_tuple, [])
-            b.call(self.list_append, [pair_obj, key_box])
-            b.call(self.list_append, [pair_obj, val_box])
+            b.call(self.pyobj_push, [pair_obj, key_box])
+            b.call(self.pyobj_push, [pair_obj, val_box])
             self._bind_loop_var(t_first, (OBJ, pair_obj))
         elif t_shape == "unpack_mismatch":
             msg = self._create_global_string_with_builder(
@@ -24489,8 +24590,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         elif t_shape == "pair":
             val_obj = b.load(b.gep(entry_ptr, [zero32, one32]))
             pair_obj = b.call(self.create_tuple, [])
-            b.call(self.list_append, [pair_obj, key_obj])
-            b.call(self.list_append, [pair_obj, val_obj])
+            b.call(self.pyobj_push, [pair_obj, key_obj])
+            b.call(self.pyobj_push, [pair_obj, val_obj])
             self._bind_loop_var(t_first, (OBJ, pair_obj))
         elif t_shape == "unpack_mismatch":
             msg = self._create_global_string_with_builder(

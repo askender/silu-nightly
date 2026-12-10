@@ -886,6 +886,19 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   没有这个属性），**不要** `isinstance(x.type, ir.IntType)`（文本层的
   IntType 是工厂函数）。`_field_slot` 曾因第一种写法在自举平面上
   把裸 i64 当指针用了一个月。
+- **构造原语 ≠ 方法垫片（2026-12-10）**：`pyobj_push` 是"往刚造出的盒子里装元素"的构造原语，不设门；
+  `list_append` / `pyobj_set_add` 是方法，入口先 `_require_tag`。给某个方法收紧接收者门之前，先找出把它当
+  构造原语用的调用点（元组字面量、`tuple(...)`/`list(...)` 构造器、`dict.items()` 的 pair——py 的
+  `typed_codegen.py`/`typed_call.py` 与 Rust 神谕的字面量臂），换成 `pyobj_push`，否则合法程序被门拒。
+- **容器成员比较 = 同一对象或相等**：凡是"容器拿一个成员和一个探针比"的路径（dict 探测、list/tuple 的
+  count/index、dict 相等、set 运算、`in` 扫描）用 `pyobj_same_or_eq`（或内联"指针相等 or pyobj_eq"），不用
+  `pyobj_deep_eq`——nan 靠同一性作键/成员；`==` 运算符仍是 `pyobj_deep_eq`。数值键的哈希：整数值 float 与 int
+  同哈希（`pyobj_float_is_int` → `fptosi`），新增"给键算哈希"的路径时同一条规则。
+- **带窗口/范围的内建，规则进运行时**：调用点按书写原样传参，钳制规则只写在一个运行时函数里（find 族 =
+  `rawstr_adjust_range` + `rawstr_cp_bounds`）；两个转换器与神谕都不得各自内联重写规则（神谕那份内联钳制曾
+  越界读）。发射器里新建的 builder 局部量名字以 `builder` 结尾（压平器只认 `BUILDER_RECV`/`*builder`）；能位运算
+  判定的浮点性质不要写浮点常量（孪生渲染不同）。改 `pyobj_runtime.py` / `typed_*.py` 后的重建链不变：
+  `ensure_siluc()` → `tools/regen_rust_prefix.py` → `cargo build`。
 
 ## 已知坑
 

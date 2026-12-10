@@ -1666,7 +1666,10 @@ class TypedCallMixin:
             elif is_set_ctor:
                 b.call(self.pyobj_set_add, [out, key])
             else:
-                b.call(self.list_append, [out, key])
+                # list(...) and tuple(...) alike: a builder filling the
+                # box it made (list_append's receiver gate is the
+                # method's - lists only)
+                b.call(self.pyobj_push, [out, key])
             b.store(b.add(cur, ir.const_(ir.IntType(64), 1)), idx_ptr)
             b.branch(cond)
             b.position_at_end(done)

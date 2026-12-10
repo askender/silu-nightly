@@ -5,6 +5,90 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Runtime: three families of silent wrong answers in the shared runtime
+(`silu/pyobj_runtime.py`; the string range helpers are emitted from
+`silu/typed_codegen.py`, where the rest of the string runtime lives; the
+self-hosted twin regenerated; the Rust oracle's find call site mirrored in
+`reference/rust/src/bin/silu-conv.rs`; prefix snapshots 557,270 -> 565,157
+B). Of the 36 corpus `.ll` files 35 are byte-identical; in
+`selfhost_silu_fe.ll` 42 lines rename the builder a tuple is made with
+(`list_append` -> `pyobj_push`) and nothing else changes.
+- `find`, `rfind`, `index`, `startswith` and `endswith` with `start` and
+  `end` follow CPython on both converter planes and on the oracle. Both
+  converters clamped the two bounds inline, each in its own words, and
+  handed the runtime BYTE offsets: the clamp lost `start > end` and an
+  empty needle was answered with its byte offset - `"hello".find("", 6)`
+  printed 5 and `"hello".find("", 3, 1)` printed 3 where CPython prints
+  -1, `"".find("", 1)` printed 0, `"a\u00e9b".find("", 3)` printed 4 (a
+  byte count), and `"hello".index("", 6)` did not raise; the oracle's copy
+  of the clamp read past the end of the string (`"hello".rfind("", 0, 100)`
+  printed 103). The call sites now pass the two bounds as written, in code
+  points, and the rules live once in the runtime: `rawstr_adjust_range` is
+  CPython's ADJUST_INDICES (a negative bound counts from the end, `end`
+  clamps into `[0, len]`, `start` clamps at 0 only), `rawstr_cp_bounds`
+  turns the window into bytes in one bounded walk that tests the buffer
+  end before it reads. An empty needle is found at the start of the window
+  (`find`) or its end (`rfind`), and every answer is an absolute code
+  point index. `rawutf8_cp_offset`, the walk the call sites clamped into,
+  has no caller left and is gone. An exhaustive program of 113,302 printed
+  lines (eight strings from empty to four-byte characters, twelve needles,
+  every window, typed and dynamic receivers) is CPython's on both planes;
+  the constant-argument version the oracle can write (14,976 lines) gives
+  a module byte-identical to the twin's.
+- The methods of a list on a tuple fail like CPython, and the two a tuple
+  has work. `list_append` was the `.append` method and the primitive
+  tuples are built with - its receiver gate admitted lists, sets and
+  tuples: `t = (1, 2); t.append(3)` printed `(1, 2, 3)` on both planes
+  and on the oracle, `s = {1, 2}; s.append(3)` did the same to a set, and
+  `t.count(1)` / `t.index(2)` did not compile. The builder is its own
+  function now, `pyobj_push`, which trusts its caller; `list_append` is
+  the method of a list; `count` and `index` admit a tuple
+  (`ValueError: tuple.index(x): x not in tuple`); item assignment and
+  deletion say what CPython says (`TypeError: 'tuple' object does not
+  support item assignment`, `TypeError: 'tuple' object doesn't support
+  item deletion` - the deletion was an AttributeError naming
+  `__delitem__`). `t + (3,)`, `t * 2`, indexing, iteration, `tuple(...)`
+  and the `items()` pairs are unchanged. `extend`, `remove`, `sort` and
+  slice assignment remain a compile-time refusal on every dynamic
+  receiver - loud, not a wrong answer.
+- Equal numbers are one key of a dynamic dict, as in CPython. The hash
+  of a float key was its bit pattern, so `{1: "a"} == {1.0: "a"}` was
+  False, `d[1.0] = "b"` on `{1: "a"}` made a second entry, `{1.0: "a"}[1]`
+  failed and `d.get(1.0)` answered None - and every small integral float
+  hashed to one bucket. A float whose value is an integer inside i64 is
+  now hashed as that integer (`pyobj_float_is_int` reads the IEEE-754
+  bits: no allocation, no float instruction; `2 ** 63` and `-1e19` are
+  outside, `-2 ** 63` is in), so `1`, `1.0` and `True` find one entry and
+  the key inserted first is the one kept. And the comparison a container
+  makes between a member and a probe is CPython's
+  PyObject_RichCompareBool - equal for one and the same object before it
+  compares values - where the dict probe, `count`/`index` of a list or a
+  tuple, dict equality, the set operations and the `in` scan of a list, a
+  tuple and a set used the plain `==`: `nan in [nan]` and `{nan: 1}[nan]`
+  answer as in CPython while `nan == nan` stays False and another nan is
+  another key. 3,884 of the 3,888 lines of an exhaustive program (27
+  integers x 48 floats, both insertion orders, `in` / `==` / `get` /
+  store) are CPython's on both planes; the other four are a typed `==`
+  between an int and a float beyond 2 ** 53, older than this round.
+- Timings of the default build (runtime object + user object,
+  interleaved runs, medians of 7; load average 5.5-7.0 on 10 cores):
+  `benchmarks/dict` 2.6 -> 2.5 ms, `benchmarks/str_methods` 2.5 -> 2.3
+  ms (process start-up dominates both; two runs differ by +-7 % either
+  way); a dynamic dict with int keys (600,000 operations) 34.5 -> 34.3
+  ms; the same with float probes 209 -> 38 ms; `find`/`startswith` with a
+  window (400,000 calls) 50.0 -> 38.6 ms; `in` over a dynamic list
+  (300,000) 19.9 -> 19.4 ms.
+- Found on the way, not changed: a typed `int` and `float` compare
+  lossily beyond 2 ** 53 on both planes and on the oracle
+  (`-4611686018427387904.0 == -4611686018427387903` is True;
+  `silu/typed_expr.py::_typed_compare` promotes the int to a double); the
+  oracle gives every read of a module-level float name a new box, so a
+  nan is never found by identity there; a dict literal makes the Python
+  plane create the value box before the key box where the oracle (and
+  CPython) create the key box first.
+  fails five cases on main itself (2744198: its oracle refuses `return z`
+  of a typed container by name, and main's own binary refuses the five
+  programs the same way; the tests were not told).
 The wasm backend (`selfhost/wasm_backend.si`) looks a call's callee up
 by the name's lexical scope, answers the str predicates, and traps or
 refuses where it used to answer a few shapes wrongly.

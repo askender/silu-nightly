@@ -9687,7 +9687,12 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
             // tuples are their own tag-9 box (list struct, tuple
             // semantics): the runtime reads the tag for print/repr/==,
             // so create_tuple is what keeps print((1, 2)) as (1, 2)
-            let ctor = if e.head() == "tuple" { "create_tuple" } else { "create_list" };
+            let is_tuple = e.head() == "tuple";
+            let ctor = if is_tuple { "create_tuple" } else { "create_list" };
+            // a tuple is filled through the builders' primitive:
+            // list_append is the `.append()` METHOD (the py twin's
+            // method map), whose receiver gate admits lists only
+            let push = if is_tuple { "pyobj_push" } else { "list_append" };
             let c = b.nx();
             b.line(format!("  %\"{}\" = call {{i32, i8*}}* @\"{}\"()", c, ctor));
             for el in e.get(1).items() {
@@ -9695,8 +9700,8 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                 let ev = to_pyobj_expr(b, &el, ev);
                 let ap = b.nx();
                 b.line(format!(
-                    "  %\"{}\" = call {{i32, i8*}}* @\"list_append\"({{i32, i8*}}* %\"{}\", {{i32, i8*}}* {})",
-                    ap, c, ev));
+                    "  %\"{}\" = call {{i32, i8*}}* @\"{}\"({{i32, i8*}}* %\"{}\", {{i32, i8*}}* {})",
+                    ap, push, c, ev));
             }
             Typed::Pyo(format!("%\"{}\"", c))
         }
@@ -10836,105 +10841,39 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                         || mname == "endswith")
                         && args.len() >= 2 && args.len() <= 3
                     {
-                        // CPython's start/end arguments: negatives count
-                        // from the end then clamp at 0, cp->byte through
-                        // rawutf8_cp_offset, and the range runtime answers
-                        // the ABSOLUTE cp index (the py twin's
-                        // _emit_str_range_helpers)
+                        // CPython's start/end arguments: the call hands
+                        // them to the range runtime as given, in CODE
+                        // POINTS (an omitted end is the string's code
+                        // point length) - the py twin's _emit_search_range.
+                        // The clamp rules live in the runtime
+                        // (rawstr_adjust_range), once for every caller: a
+                        // copy of them here used to hand over byte
+                        // offsets, which lost `start > end`
+                        // ("hello".find("", 6) answered 5), and walked
+                        // past the buffer on an end beyond the length
+                        // (the uncapped end went to rawutf8_cp_offset).
                         let (dtext, ltext) = emit_rawstr_append_data(
                             b, &args[0], slot_i, slot_f, fslots);
-                        let st = b.nx();
-                        b.line(format!(
-                            "  %\"{}\" = bitcast i8* {} to {{i64, i64, i8*, i64}}*",
-                            st, s_ptr));
-                        let gd = b.nx();
-                        b.line(format!(
-                            "  %\"{}\" = getelementptr {{i64, i64, i8*, i64}}, {{i64, i64, i8*, i64}}* %\"{}\", i32 0, i32 2",
-                            gd, st));
-                        let dat = b.nx();
-                        b.line(format!(
-                            "  %\"{}\" = load i8*, i8** %\"{}\"", dat, gd));
-                        let gc = b.nx();
-                        b.line(format!(
-                            "  %\"{}\" = getelementptr {{i64, i64, i8*, i64}}, {{i64, i64, i8*, i64}}* %\"{}\", i32 0, i32 3",
-                            gc, st));
-                        let cpl = b.nx();
-                        b.line(format!(
-                            "  %\"{}\" = load i64, i64* %\"{}\"", cpl, gc));
                         let sv = eval_expr(b, &args[1], slot_i, slot_f, fslots);
                         let Typed::I64(sraw) = sv else { bail("find start type") };
-                        let neg1 = b.nx();
-                        b.line(format!(
-                            "  %\"{}\" = icmp slt i64 {}, 0", neg1, sraw));
-                        let adj = b.nx();
-                        b.line(format!(
-                            "  %\"{}\" = add i64 {}, %\"{}\"", adj, sraw, cpl));
-                        let s0 = b.nx();
-                        b.line(format!(
-                            "  %\"{}\" = select i1 %\"{}\", i64 %\"{}\", i64 {}",
-                            s0, neg1, adj, sraw));
-                        let neg2 = b.nx();
-                        b.line(format!(
-                            "  %\"{}\" = icmp slt i64 %\"{}\", 0", neg2, s0));
-                        let s1 = b.nx();
-                        b.line(format!(
-                            "  %\"{}\" = select i1 %\"{}\", i64 0, i64 %\"{}\"",
-                            s1, neg2, s0));
-                        // cap at cp_len: rawutf8_cp_offset's walk trusts
-                        // the caller's clamp (the ASan gate caught the
-                        // beyond-length start walking past the buffer)
-                        let scap = b.nx();
-                        b.line(format!(
-                            "  %\"{}\" = icmp sgt i64 %\"{}\", %\"{}\"", scap, s1, cpl));
-                        let s2 = b.nx();
-                        b.line(format!(
-                            "  %\"{}\" = select i1 %\"{}\", i64 %\"{}\", i64 %\"{}\"",
-                            s2, scap, cpl, s1));
-                        let lo = b.nx();
-                        b.line(format!(
-                            "  %\"{}\" = call i64 @\"rawutf8_cp_offset\"(i8* %\"{}\", i64 %\"{}\")",
-                            lo, dat, s2));
-                        let hi = if args.len() == 3 {
+                        let etext = if args.len() == 3 {
                             let ev = eval_expr(b, &args[2], slot_i, slot_f, fslots);
                             let Typed::I64(eraw) = ev else { bail("find end type") };
-                            let eneg = b.nx();
-                            b.line(format!(
-                                "  %\"{}\" = icmp slt i64 {}, 0", eneg, eraw));
-                            let eadj = b.nx();
-                            b.line(format!(
-                                "  %\"{}\" = add i64 {}, %\"{}\"", eadj, eraw, cpl));
-                            let e0 = b.nx();
-                            b.line(format!(
-                                "  %\"{}\" = select i1 %\"{}\", i64 %\"{}\", i64 {}",
-                                e0, eneg, eadj, eraw));
-                            let eneg2 = b.nx();
-                            b.line(format!(
-                                "  %\"{}\" = icmp slt i64 %\"{}\", 0", eneg2, e0));
-                            let e1 = b.nx();
-                            b.line(format!(
-                                "  %\"{}\" = select i1 %\"{}\", i64 0, i64 %\"{}\"",
-                                e1, eneg2, e0));
-                            let ecap = b.nx();
-                            b.line(format!(
-                                "  %\"{}\" = icmp sgt i64 %\"{}\", %\"{}\"", ecap, e1, cpl));
-                            let e2 = b.nx();
-                            b.line(format!(
-                                "  %\"{}\" = select i1 %\"{}\", i64 %\"{}\", i64 %\"{}\"",
-                                e2, ecap, cpl, e1));
-                            let eoff = b.nx();
-                            b.line(format!(
-                                "  %\"{}\" = call i64 @\"rawutf8_cp_offset\"(i8* %\"{}\", i64 %\"{}\")",
-                                eoff, dat, e1));
-                            eoff
+                            eraw
                         } else {
-                            let g0 = b.nx();
+                            let st = b.nx();
                             b.line(format!(
-                                "  %\"{}\" = getelementptr {{i64, i64, i8*, i64}}, {{i64, i64, i8*, i64}}* %\"{}\", i32 0, i32 0",
-                                g0, st));
-                            let bl = b.nx();
+                                "  %\"{}\" = bitcast i8* {} to {{i64, i64, i8*, i64}}*",
+                                st, s_ptr));
+                            let gc = b.nx();
                             b.line(format!(
-                                "  %\"{}\" = load i64, i64* %\"{}\"", bl, g0));
-                            bl
+                                "  %\"{}\" = getelementptr {{i64, i64, i8*, i64}}, {{i64, i64, i8*, i64}}* %\"{}\", i32 0, i32 3",
+                                gc, st));
+                            let cpl = b.nx();
+                            b.line(format!(
+                                "  %\"{}\" = load i64, i64* %\"{}\"",
+                                cpl, gc));
+                            format!("%\"{}\"", cpl)
                         };
                         let fr = match mname.as_str() {
                             "find" => "rawstr_find_range",
@@ -10950,8 +10889,8 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                         };
                         let c = b.nx();
                         b.line(format!(
-                            "  %\"{}\" = call {} @\"{}\"(i8* {}, i8* {}, i64 {}, i64 %\"{}\", i64 %\"{}\")",
-                            c, rty, fr, s_ptr, dtext, ltext, lo, hi));
+                            "  %\"{}\" = call {} @\"{}\"(i8* {}, i8* {}, i64 {}, i64 {}, i64 {})",
+                            c, rty, fr, s_ptr, dtext, ltext, sraw, etext));
                         if owned {
                             b.silent();
                             b.line(format!(

@@ -105,6 +105,17 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
   超界钳制、答案为绝对码点下标——与 CPython 一致（此前编译平面
   静默截断多余参数）。ir2c 的 C 后端同样支持（typed 与动态接收者；
   2026-12-07 重写起）。
+  - 钳制规则自 2026-12-10 起是 CPython 的全部规则（规则只写在运行时
+    `rawstr_adjust_range` 一处）：`end` 钳进 `[0, len]`、`start` 只钳
+    下限，**`start > end` 找不到**（`find`/`rfind` 答 `-1`、`index`
+    抛 `ValueError: substring not found`、两个 affix 答 `False`）；空针
+    答 `start`（`find`）或 `end`（`rfind`）——`"hello".find("", 5)` 是
+    `5`、`"hello".find("", 6)` 是 `-1`、`"hello".rfind("", 0, 100)` 是
+    `5`。此前两个转换器把 `start` 封顶到长度、把空针答成字节偏移
+    （`"aéb".find("", 3)` 答 `4`），`index` 在这些窗口里不抛。
+    **残余**：ir2c 仍是旧规则（`"hello".find("", 6)` 答 `5`）；
+    list/tuple 上的 `.index(x, start[, end])` 在编译平面被派进 str
+    路径而响亮拒绝。
 - 支持的核心面（三平面与 CPython 一致）：`split(sep)`（字面分隔、
   保留空字段）、`split()` 空白合并、`join`、`count`、`replace`（非空
   针）、1 参 `find`/`rfind`/`index`、1 参 `startswith`/`endswith`、
@@ -129,6 +140,15 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
     名字（`t: list[int] = c.v`）是同一个对象。
 - **dict 键序是插入序**，与 CPython 一致（`.items()` / `.keys()` /
   `.values()` / `print(d)` 同序）。
+- **动态 dict 的数值键（2026-12-10 起，与 CPython 一致）**：数值相等
+  的键是同一个键——`{1: "a"} == {1.0: "a"}`，`1.0 in d`、`d[True]`、
+  `d.get(1.0)`、`d.pop(1.0, ...)` 都找到 int `1` 那一项（保留先插入
+  的键对象）；整数值的 float 按其整数哈希。`nan` 靠同一性：
+  `nan in [nan]`、`{nan: 1}[nan]` 为真/找到，而 `nan == nan` 仍是
+  `False`、另一个 `nan` 是另一个键。带 `dict[int, int]` 这类注解的
+  typed dict 的键种类检查不变（非整数值的 float 键是类型错误）。
+  `KeyError` 的文案与 CPython 不同（`KeyError: key not found`，
+  不带键）。
 - **循环中改容器**（2026-11-26 起，行为与 CPython 3.12 实测对齐）：
   - 循环体对正在迭代的 dict 插入/删除/`pop`/`clear`，下一步循环头
     panic `RuntimeError`。**设计决定（2026-11-27 用户确认保留）**：
@@ -147,6 +167,14 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
   `(1, 2) == [1, 2]` 为 `False`。此前 tuple 与 list 共用 tag-4 盒，
   repr 打 `[...]`、跨类型相等误答 True。`str(t)` 与 `repr(t)` 均与
   CPython 一致；残余：rs 神谕对 tuple 的下标/切片响亮 bail。
+  `t.count(x)` / `t.index(x)`（2026-12-10 起；未命中
+  `ValueError: tuple.index(x): x not in tuple`）一致；list 的其余方法
+  与下标赋值、`del t[i]` 在 tuple 上是 CPython 同文案的运行期错误
+  （`AttributeError: 'tuple' object has no attribute 'append'`、
+  `TypeError: 'tuple' object does not support item assignment`、
+  `TypeError: 'tuple' object doesn't support item deletion`；此前
+  `t.append(3)` 静默把元组当 list 追加，`count`/`index` 被拒）。
+  `extend` / `remove` / `sort` 对任何动态值仍是编译期拒绝（见下）。
 - **set**：`len` / `in` / `add` / `discard` / 并交差可用（配
   `sorted(list(s))` 比较）；`print(s)` / `str(s)` / `repr(s)` 输出
   `set()`（空集）与 `{a, b}`（2026-12-04 起与 CPython 格式一致）。

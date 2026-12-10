@@ -2039,9 +2039,6 @@
     "call/str_method_on_dynamic_list/parity": {
       "why": "a str method on a dynamic (pyobj) receiver: py calls the method-map shim (str.startswith(obj, arg); the receiver gate is the shim's first instruction), rs's str-family arm emits its own gate call (pyobj_require_tag, the method-name global comes first) and the boxed round-trip - two lowerings of one call; both stop with the same AttributeError (calls.patch)"
     },
-    "call/valid_forms_near_the_boundary/parity": {
-      "why": "str.join of a list literal: py frees the separator's rawstr temporary after the call (P9 temp tracking), rs never ported the tracking (AGENTS.md: 语料无该形状) - same output"
-    },
     "dyn/int64_min_floordiv_minus_one/parity": {
       "why": "parameter inference: dm(a: object, b: object) -> object is called with int arguments only - py types its parameters and return from the call sites (raw i64(i64, i64), alwaysinline), rs keeps them boxed ({i32, i8*}*) - py's is the typed code, rs runs correctly boxed; the typed function d and the rest of the module are identical (same class as func/early_return/parity)"
     },
@@ -2094,13 +2091,7 @@
       "why": "print of a str-valued expression: py prints the box (pyobj_print), rs unpacks it (pystr_to_rawstr, header loads, printf %.*s) - same output, a shape py does not emit"
     },
     "pin/match/str_find_args_dynamic/parity": {
-      "why": "find/rfind/startswith/endswith with start/end: the same clamp, the rawstr header loads in another order (py blen, clen, data up front; rs data, clen, blen last) and rs writes `select i1` with one space where the module writes `select  i1`; `d = get()`: py frees the old buffer of the module-level str global before the store (load + rawstr_free), rs only stores"
-    },
-    "pin/match/str_find_args_multibyte/parity": {
-      "why": "find/rfind/startswith/endswith with start/end: the same clamp, the rawstr header loads in another order (py blen, clen, data up front; rs data, clen, blen last) and rs writes `select i1` with one space where the module writes `select  i1`"
-    },
-    "pin/match/str_find_start_end_args/parity": {
-      "why": "find/rfind/startswith/endswith with start/end: the same clamp, the rawstr header loads in another order (py blen, clen, data up front; rs data, clen, blen last) and rs writes `select i1` with one space where the module writes `select  i1`"
+      "why": "the store `d = get()` into a module-level rawstr global: py frees the old value before it stores (load + rawstr_free), rs stores without freeing (rawstr_free skips a null or pooled block: same output). The find/rfind/startswith calls with start/end agree since the clamp rules moved into the runtime (2026-12-10); their slot numbers differ by the two lines of that free"
     },
     "pin/match/str_list_literal_to_dynamic_callee/parity": {
       "why": "`for x in xs` over the list[str] parameter of a dynamic-ABI callee: rs declares the range counter (`riter_idx`) before the loop target's slot, py after it, so every later slot number is one higher in py - the same instructions; the literal at the call site (pylist_to_rawlist_str) is identical"
