@@ -3339,10 +3339,13 @@ entry:
   %".11" = getelementptr {i32, i8*}, {i32, i8*}* %".7", i32 0, i32 1
   %".12" = load i8*, i8** %".11"
   %".13" = icmp eq i64 %".10", 0
-  br i1 %".13", label %"pred_ret", label %"pred_loop"
+  br i1 %".13", label %"pred_false", label %"pred_loop"
 pred_ret:
   %".35" = call {i32, i8*}* @"create_bool"(i1 1)
   ret {i32, i8*}* %".35"
+pred_false:
+  %".29" = call {i32, i8*}* @"create_bool"(i1 0)
+  ret {i32, i8*}* %".29"
 pred_loop:
   %"pred_i" = alloca i64
   store i64 0, i64* %"pred_i"
@@ -3361,9 +3364,6 @@ pred_body:
   %".26" = or i1 %".25", 0
   %".27" = or i1 0, %".26"
   br i1 %".27", label %"pred_step", label %"pred_false"
-pred_false:
-  %".29" = call {i32, i8*}* @"create_bool"(i1 0)
-  ret {i32, i8*}* %".29"
 pred_step:
   %".31" = load i64, i64* %"pred_i"
   %".32" = add i64 %".31", 1
@@ -3386,10 +3386,13 @@ entry:
   %".11" = getelementptr {i32, i8*}, {i32, i8*}* %".7", i32 0, i32 1
   %".12" = load i8*, i8** %".11"
   %".13" = icmp eq i64 %".10", 0
-  br i1 %".13", label %"pred_ret", label %"pred_loop"
+  br i1 %".13", label %"pred_false", label %"pred_loop"
 pred_ret:
   %".40" = call {i32, i8*}* @"create_bool"(i1 1)
   ret {i32, i8*}* %".40"
+pred_false:
+  %".34" = call {i32, i8*}* @"create_bool"(i1 0)
+  ret {i32, i8*}* %".34"
 pred_loop:
   %"pred_i" = alloca i64
   store i64 0, i64* %"pred_i"
@@ -3413,9 +3416,6 @@ pred_body:
   %".31" = or i1 %".30", 0
   %".32" = or i1 %".27", %".31"
   br i1 %".32", label %"pred_step", label %"pred_false"
-pred_false:
-  %".34" = call {i32, i8*}* @"create_bool"(i1 0)
-  ret {i32, i8*}* %".34"
 pred_step:
   %".36" = load i64, i64* %"pred_i"
   %".37" = add i64 %".36", 1
@@ -3438,10 +3438,13 @@ entry:
   %".11" = getelementptr {i32, i8*}, {i32, i8*}* %".7", i32 0, i32 1
   %".12" = load i8*, i8** %".11"
   %".13" = icmp eq i64 %".10", 0
-  br i1 %".13", label %"pred_ret", label %"pred_loop"
+  br i1 %".13", label %"pred_false", label %"pred_loop"
 pred_ret:
   %".42" = call {i32, i8*}* @"create_bool"(i1 1)
   ret {i32, i8*}* %".42"
+pred_false:
+  %".36" = call {i32, i8*}* @"create_bool"(i1 0)
+  ret {i32, i8*}* %".36"
 pred_loop:
   %"pred_i" = alloca i64
   store i64 0, i64* %"pred_i"
@@ -3467,9 +3470,6 @@ pred_body:
   %".33" = icmp eq i8 %".22", 13
   %".34" = or i1 %".32", %".33"
   br i1 %".34", label %"pred_step", label %"pred_false"
-pred_false:
-  %".36" = call {i32, i8*}* @"create_bool"(i1 0)
-  ret {i32, i8*}* %".36"
 pred_step:
   %".38" = load i64, i64* %"pred_i"
   %".39" = add i64 %".38", 1

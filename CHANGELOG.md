@@ -5,6 +5,23 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Runtime: the string predicates of an empty string on a boxed value
+answer False (`silu/pyobj_runtime.py`, `_emit_str_pred`; runtime snapshot
+556,554 -> 556,560 B, the corpus `.ll` files byte-identical in user
+code). `"".isalpha()`, `"".isspace()` and `"".isdigit()` printed True on
+both converter planes whenever the string was a dynamic value - a loop
+variable over `object` slots, an element of a dynamic list, a dict
+value: the emitter sent the empty case to the block that answers True,
+under a docstring saying "empty -> False". A typed `str` slot was right
+(it has its own emitters). The empty case now goes to the False block.
+`docs/python_differences.md` records what stays of these three
+predicates: they classify ASCII exactly and non-ASCII text by rule of
+thumb, and the two paths of one compiler disagree - a letter to a typed
+`str` slot, none of the three to a boxed value and to the C backend
+(which also refuses `isspace`); the interpreter follows CPython. Found
+by a 2,270-program construct sweep against CPython. New
+`tests/test_wave8_pred_empty.py` (31 tests and 8 strict xfails for that
+boundary; 18 of the tests are red on the previous runtime).
 Reference interpreter: a star item in a sequence pattern matches as it
 does in CPython (`silu/interpreter.py`). `case [a, *b]` never matched a
 subject with another length than the pattern's item count - the star

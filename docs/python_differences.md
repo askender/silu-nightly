@@ -74,6 +74,15 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
 - **`strip()` / `lstrip()` / `rstrip()` 只剥 ASCII 空白**；编译平面
   还不支持 `strip(chars)` 带参与独立的 `lstrip`/`rstrip`（响亮拒绝；
   解释器全部支持）。
+- **`isalpha()` / `isspace()` / `isdigit()` 只对 ASCII 准确**，非 ASCII
+  文本的答案还随路径不同（编译平面内部就不一致）：typed `str` 槽把非
+  ASCII 一律当"字母"（`"é".isalpha()` 对，但 `"٥".isdigit()`、
+  `"\u00a0".isspace()` 答 False、`"·".isalpha()` 答 True）；动态值
+  （`object` 槽、未注解形参）与 C 后端（ir2c）一律答 False
+  （`"é".isalpha()` 也答 False），C 后端还不支持 `isspace`（响亮拒绝）；
+  解释器按 CPython（完整 Unicode）。Unicode 字符类别表待裁决，同
+  `upper()`/`lower()`。空串一律答 False（2026-12-10 起；此前编译平面上
+  动态值的 `"".isalpha()` / `"".isspace()` / `"".isdigit()` 答 True）。
 - **`replace("", x)`**：四平面均与 CPython 一致在每个码点边界交错插入
   （2026-11-28 起修复）。
 - f-string：基本插值 `f"hi {name} {1 + 2}"` 及容器插值三平面一致；**格式

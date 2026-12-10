@@ -735,15 +735,17 @@ class PyobjRuntimeMixin:
         chars = builder.load(builder.gep(str_struct, [zero32, one32]))
         empty = builder.icmp_signed("==", length, zero64)
         ret_bool = func.append_basic_block("pred_ret")
+        # an empty string answers False: it has no character of the
+        # class (the empty case used to jump to the True block)
+        false_block = func.append_basic_block("pred_false")
         loop = func.append_basic_block("pred_loop")
-        builder.cbranch(empty, ret_bool, loop)
+        builder.cbranch(empty, false_block, loop)
 
         builder.position_at_end(loop)
         idx_ptr = builder.alloca(i64, None, 'pred_i')
         builder.store(zero64, idx_ptr)
         cond = func.append_basic_block("pred_cond")
         body = func.append_basic_block("pred_body")
-        false_block = func.append_basic_block("pred_false")
         step = func.append_basic_block("pred_step")
         builder.branch(cond)
 

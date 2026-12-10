@@ -4,8 +4,8 @@
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
 > **换客户端第一站 = §四 顶部（2026-12-10，夜间第 7 轮已收口、第 8 轮进行中）**：
-> 已全部推 `nightly main`（43 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
-> `ll` 36/36×2、前缀快照 `const_prefix.ll` 556,554 B / `tagged_prefix.ll` 8,881 B、探针电池
+> 已全部推 `nightly main`（44 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> `ll` 36/36×2、前缀快照 `const_prefix.ll` 556,560 B / `tagged_prefix.ll` 8,881 B、探针电池
 > 445×6=2,670 格零发现，35 `parity` / 7 `panicmsg` 基线。GitHub CI：`d39b995`、`9832a35`、
 > `5b633ce` 绿（最后一个在单 runner 上跑了 64 分钟）；其间与 `05fd45d` 的红见下面"CI 更正"；
 > `b7467d3` 起 fast 层分两片并行，`a5cd43c`、`ee95000`（33 + 25 分钟）、`6d8d964`（36 + 24）、
@@ -118,9 +118,9 @@
 > ⑥**语法构造族矩阵差分扫描已出报告**（`wave8-sweep`，只读）：17 族 1,740 个程序 + 两轮跟进
 >   530 个，interpret / pybuild / siluc / siluc1 / ir2c 对拍真 CPython，**36 条经单独重跑复核的
 >   发现**（4 个崩溃根因、9 条与 `docs/python_differences.md` 现有文字相反、2 条参考解释器自己的
->   错答案），复现 `/tmp/wave8_sweep/repro/`、报告 `/tmp/wave8_sweep/REPORT.md`。已落地四条，见 §四
->   前四条（解释器的星号序列模式；模块级 `raise` 之后的语句；打印容器里的字符串按 repr 输出；
->   循环里覆盖 dict 的值），R2（被导入模块的 `__name__`）写成文档化的既定边界；其余按根因排队，等在飞的四个代理交付后再派（同文件冲突）：
+>   错答案），复现 `/tmp/wave8_sweep/repro/`、报告 `/tmp/wave8_sweep/REPORT.md`。已落地五条，见 §四
+>   前五条（动态值上的空串谓词；解释器的星号序列模式；模块级 `raise` 之后的语句；打印容器里的
+>   字符串按 repr 输出；循环里覆盖 dict 的值），R2（被导入模块的 `__name__`）写成文档化的既定边界；其余按根因排队，等在飞的四个代理交付后再派（同文件冲突）：
 >   **崩溃**：C1 函数名被赋值重绑定后调用（siluc/siluc1 SIGBUS）、C2 用户函数叫 `sum`（三个 .ll
 >   平面段错误：调用点按内建名分派）、C3 内建 `sum` 重绑定后调用、C4 模块变量叫 `main`（SIGBUS；
 >   已并入 ⑤）；**静默错答案**：S1 `print(list[str])` 不转义、S2 模块级条件函数定义"最后一个 def
@@ -1888,7 +1888,22 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
-- [x] **参考解释器：序列模式里的星号项按 CPython 匹配——已落地（2026-12-10，夜间第 8 轮；只动
+- [x] **动态值上的空串谓词答 False——已落地（2026-12-10，夜间第 8 轮；只动 `silu/pyobj_runtime.py` 的
+  `_emit_str_pred` 一处分支，前缀 556,554 → 556,560 B）**：构造族扫描（文件头 ⑥）的 S11 空串部分——
+  pybuild / siluc1 上动态值的 `"".isalpha()` / `"".isspace()` / `"".isdigit()` 一律答 True（循环变量、
+  `s: object = ""`、动态列表元素、dict 的值）；CPython、解释器答 False。**根因**：动态层谓词的发射器
+  把空串引到返回 True 的块，而它自己的文档字符串写着 "empty -> False"（typed `str` 槽走另一套发射器，
+  一直是对的）。**修法**：空串分支改指向 False 块。新钉 `tests/test_wave8_pred_empty.py`（31 项 + 8 项
+  strict xfail）；旧运行时上 18 项红。
+  **同一族里写成文档化的既定边界**（`docs/python_differences.md` §2，实测）：三个谓词只对 ASCII 准确，
+  非 ASCII 文本的答案随路径不同——**同一个编译器内部就不一致**：typed `str` 槽把非 ASCII 一律当"字母"
+  （`"é".isalpha()` 对；`"٥".isdigit()`、`"\\u00a0".isspace()` 答 False、`"·".isalpha()` 答 True）；
+  动态值（`object` 槽、未注解形参）的发射器范围是纯 ASCII，非 ASCII 一律答 False（`"é".isalpha()`
+  也 False）；C 后端同动态路径且不支持 `isspace`；解释器按 CPython。根治需要 Unicode 字符类别表，
+  与 `upper()`/`lower()` 是同一类裁决项（**待用户裁决**）。wasm 后端对这三个方法一律不支持（响亮）。
+  **教训**：⑱量"某路径的行为"之前先确认探针真的走到了那条路径——`s = "é"` 与 `for s in [...]` 都被
+  推断成 typed `str`，第一版文档据此把"非 ASCII 当字母"错记成动态路径的行为；`object` 槽经函数返回值
+  填充才是真正的动态接收者。- [x] **参考解释器：序列模式里的星号项按 CPython 匹配——已落地（2026-12-10，夜间第 8 轮；只动
   `silu/interpreter.py` 的 `_match_ast_pattern`）**：构造族扫描（文件头 ⑥）的 R1——`case [a, *b]` 对
   `[1, 2, 3]` 落到 `case _`，CPython 绑定 `a = 1`、`b = [2, 3]`；12 个变体里 8 个错（`[*b, a]`、
   `[a, *b, c]`、元组主题、带守卫、函数内）。参考平面自己答错会让 `silu verify` 误报。**根因**：
