@@ -7325,6 +7325,250 @@ fn reject_unbound_calls(v: &Val) {
     }
 }
 
+// A module variable's LLVM global is named after its source name, and
+// the functions of the module live in the same symbol namespace - the
+// py twin's _module_name_clashes (silu/silu_ir_to_llvm.py), over the
+// same IR, with the same refusals and the same rename. A module
+// variable `main` (no `def main`) took the entry point's own symbol
+// (the binary died calling into the data segment): the variable is
+// renamed here, before anything reads the tree. A module-level binding
+// of a function name (`def f() ...` then `f = 5`) made the function's
+// definition vanish: refused by name.
+const MODULE_MAIN: &str = "__silu_main_var";
+const REBIND_TEXT: &str = "a function name cannot be rebound by an assignment: '";
+const MODULE_MAIN_TEXT: &str = "the module variable 'main' can only be bound by a plain assignment of a literal here: the program entry owns the name main, and a value that may be a function would be called by the interpreter";
+const MAIN_CALL_TEXT: &str = "a call of main() written in the program: its call sites are not renamed here, so it would call the program entry itself";
+
+// every function symbol of the module: the top-level definitions, the
+// methods (Class__method) - nested ones arrive hoisted
+fn function_symbols(stmts: &[Val], class: Option<&str>, out: &mut Vec<String>) {
+    for st in stmts {
+        let head = st.head();
+        if head == "func_def" {
+            let name = st.get(1).str_of();
+            out.push(match class {
+                Some(c) => format!("{}__{}", c, name),
+                None => name,
+            });
+        } else if head == "class_def" {
+            function_symbols(&st.get(3).items(), Some(&st.get(1).str_of()), out);
+        } else if head != "lambda" && head != "module" && head != "class_def" {
+            // a definition inside one of the module's own blocks
+            for part in st.items() {
+                if matches!(part, Val::List(_)) {
+                    function_symbols(&[part.clone()], class, out);
+                }
+            }
+        }
+    }
+}
+
+// (name, form, value) of every name the MODULE scope binds: an
+// assignment target, a tuple unpack, an augmented assignment's name, a
+// for or comprehension target, a match capture, an except name. The
+// bodies of functions, lambdas and classes bind their own scopes and
+// are not entered; every other nested list is walked.
+fn module_bindings(node: &Val, sink: &mut Vec<(String, &'static str, Val)>) {
+    let items = match node { Val::List(v) => v, _ => return };
+    if items.is_empty() { return; }
+    let head = node.head();
+    if head.is_empty() {
+        // not a node: a statement list, a generator (target, iterable,
+        // conditions), a pair
+        if items.len() == 3 && items[0].head() == "name" {
+            sink.push((items[0].get(1).str_of(), "iter", Val::Null));
+        }
+        for child in items { module_bindings(child, sink); }
+        return;
+    }
+    if head == "func_def" || head == "lambda" || head == "class_def" { return; }
+    let name_of = |v: &Val| matches!(v, Val::Str(_));
+    if items.len() < 3 { return; }
+    if (head == "assign" || head == "ann_assign") && name_of(&items[1]) {
+        sink.push((items[1].str_of(), "store", items[2].clone()));
+    } else if head == "tuple_assign" {
+        for name in items[1].items() {
+            if name_of(&name) { sink.push((name.str_of(), "unpack", Val::Null)); }
+        }
+    } else if head == "aug_assign" && items[1].head() == "name" {
+        sink.push((items[1].get(1).str_of(), "aug", Val::Null));
+    } else if head == "for" {
+        binding_target(&items[1], "iter", sink);
+    } else if head == "match_star" && name_of(&items[1]) {
+        sink.push((items[1].str_of(), "capture", Val::Null));
+    } else if (head == "match_as" || head == "except") && name_of(&items[2]) {
+        sink.push((items[2].str_of(), "capture", Val::Null));
+    }
+    for child in items.iter().skip(1) { module_bindings(child, sink); }
+}
+
+// the names a for target binds: a plain name, a name node, a tuple of
+// either (`tuple_unpack` and its names)
+fn binding_target(target: &Val, form: &'static str,
+                  sink: &mut Vec<(String, &'static str, Val)>) {
+    match target {
+        Val::Str(_) => sink.push((target.str_of(), form, Val::Null)),
+        Val::List(parts) if !parts.is_empty() => {
+            if parts[0].head() == "name" && parts.len() >= 2 {
+                sink.push((parts[1].str_of(), form, Val::Null));
+            } else if let Val::Str(_) = parts[0] {
+                for part in parts.iter().skip(1) { binding_target(part, form, sink); }
+            } else {
+                for part in parts { binding_target(part, form, sink); }
+            }
+        }
+        _ => {}
+    }
+}
+
+// a constant, a container of constants, a negated constant
+fn literal_value(node: &Val) -> bool {
+    let items = match node { Val::List(v) => v, _ => return false };
+    if items.is_empty() { return false; }
+    let head = node.head();
+    if head == "const" { return true; }
+    if (head == "list" || head == "set" || head == "tuple") && items.len() == 2 {
+        return items[1].items().iter().all(literal_value);
+    }
+    if head == "dict" && items.len() == 2 {
+        return items[1].items().iter().all(|pair| {
+            let p = pair.items();
+            p.len() == 2 && literal_value(&p[0]) && literal_value(&p[1])
+        });
+    }
+    (head == "-" || head == "+") && items.len() == 2 && literal_value(&items[1])
+}
+
+// whether a module-level binding of the variable `main` can be renamed
+// safely: the interpreter calls whatever the name `main` holds at the
+// end and these planes only call a `def main`, so a value that may be a
+// function would leave them exiting 0 where it calls
+fn literal_binding(form: &str, value: &Val) -> bool {
+    if form == "aug" { return true; }
+    if form != "store" { return false; }
+    matches!(value, Val::Null) || literal_value(value)
+}
+
+// rewrite the identifier `main` to __silu_main_var wherever it names a
+// variable: every name node and every string operand, in the module's
+// own statements and in every function. Left alone: constant payloads,
+// attribute names, the keyword names of a record's constructor (they
+// are the field names), the names of functions and classes, imports.
+fn rename_module_main(node: &mut Val, classes: &[String]) {
+    let head = node.head().to_string();
+    let items = match node { Val::List(v) => v, _ => return };
+    if items.is_empty() { return; }
+    // a list that is not a node (a parameter list, a keyword name and
+    // its value): no IR node kind is called `main`
+    if head.is_empty() || head == "main" {
+        rename_from(items, 0, classes);
+        return;
+    }
+    if head == "const" || head == "import" || head == "from_import"
+        || head == "c_extern" {
+        return;
+    }
+    if head == "attribute" {
+        if items.len() > 1 { rename_module_main(&mut items[1], classes); }
+        return;
+    }
+    if head == "class_def" {
+        // the class's own names (fields, members) stay; its methods are
+        // function scopes
+        for child in items.iter_mut().skip(1) {
+            if let Val::List(stmts) = child {
+                for stmt in stmts.iter_mut() {
+                    if stmt.head() == "func_def" { rename_module_main(stmt, classes); }
+                }
+            }
+        }
+        return;
+    }
+    if head == "call" && is_ctor_call(items, classes) {
+        rename_module_main(&mut items[1], classes);
+        rename_module_main(&mut items[2], classes);
+        if let Val::List(pairs) = &mut items[3] {
+            for pair in pairs.iter_mut() {
+                let p = match pair { Val::List(p) if p.len() == 2 => p, _ => continue };
+                rename_module_main(&mut p[1], classes);
+            }
+        }
+        return;
+    }
+    rename_from(items, if head == "func_def" { 2 } else { 1 }, classes);
+}
+
+// a call of a record's constructor: `C(...)` under the name of a class
+// of the module (the keyword names name its fields)
+fn is_ctor_call(items: &[Val], classes: &[String]) -> bool {
+    items.len() >= 4 && items[1].head() == "name"
+        && classes.contains(&items[1].get(1).str_of())
+}
+
+fn rename_from(items: &mut Vec<Val>, start: usize, classes: &[String]) {
+    for child in items.iter_mut().skip(start) {
+        match child {
+            Val::Str(s) if s == "main" => *child = Val::Str(MODULE_MAIN.into()),
+            Val::List(_) => rename_module_main(child, classes),
+            _ => {}
+        }
+    }
+}
+
+// the names of the module's record classes: their constructors are
+// called under the class's name
+fn class_names(node: &Val, out: &mut Vec<String>) {
+    let items = match node { Val::List(v) => v, _ => return };
+    if items.is_empty() { return; }
+    if node.head() == "class_def" {
+        if let Val::Str(_) = items[1] { out.push(items[1].str_of()); }
+    }
+    for child in items {
+        if let Val::List(_) = child { class_names(child, out); }
+    }
+}
+
+// whether the program writes a call of the function `name` (a `name`
+// node as the callee of a call node, anywhere in the tree)
+fn calls_function(node: &Val, name: &str) -> bool {
+    let items = match node { Val::List(v) => v, _ => return false };
+    if items.len() >= 3 && node.head() == "call" && items[1].head() == "name"
+        && items[1].get(1).str_of() == name {
+        return true;
+    }
+    items.iter().any(|c| calls_function(c, name))
+}
+
+fn module_name_clashes(stmts: &mut Vec<Val>) {
+    let mut bound = Vec::new();
+    for st in stmts.iter() { module_bindings(st, &mut bound); }
+    let mut funcs = Vec::new();
+    function_symbols(stmts, None, &mut funcs);
+    for (name, _form, _value) in &bound {
+        if funcs.contains(name) {
+            bail(&format!("{}{}'", REBIND_TEXT, name));
+        }
+    }
+    // the user main is emitted under __silu_user_main and this converter
+    // does not rename the call sites the program writes: `main()` there
+    // was a call of the entry point itself (the binary died) - the
+    // Python planes rename them (_rename_main_callsites). Refused until
+    // that pass is mirrored
+    if funcs.iter().any(|f| f == "main")
+        && stmts.iter().any(|st| calls_function(st, "main")) {
+        bail(MAIN_CALL_TEXT);
+    }
+    if !bound.iter().any(|b| b.0 == "main") { return; }
+    for (name, form, value) in &bound {
+        if name == "main" && !literal_binding(form, value) {
+            bail(MODULE_MAIN_TEXT);
+        }
+    }
+    let mut classes = Vec::new();
+    for st in stmts.iter() { class_names(st, &mut classes); }
+    for st in stmts.iter_mut() { rename_module_main(st, &classes); }
+}
+
 fn walk_module(stmts: &[Val]) -> Vec<Val> {
     let mut b = FnB::new(1); // .1 = main ret slot
     let mut loops: Vec<String> = Vec::new();
@@ -7336,10 +7580,18 @@ fn walk_module(stmts: &[Val]) -> Vec<Val> {
         st.head() == "func_def" && st.get(1).str_of() == "main"
     });
     if has_user_main {
-        let main_rty = FN_SIGS.with(|m| m.borrow().iter()
+        let (main_atys, main_rty) = FN_SIGS.with(|m| m.borrow().iter()
             .find(|(k, _, _)| k == "main")
-            .map(|(_, _, r)| r.clone()))
-            .unwrap_or_else(|| "int".into());
+            .map(|(_, a, r)| (a.clone(), r.clone()))
+            .unwrap_or_else(|| (Vec::new(), "int".into())));
+        // the entry calls main with no argument, so a main that takes
+        // one can never run - the Python plane refuses it by name (the
+        // interpreter raises at run time)
+        if !main_atys.is_empty() {
+            bail(&format!(
+                "main() takes {} argument(s); the program entry calls it with none",
+                main_atys.len()));
+        }
         let rll = rty_to_ll(&main_rty);
         let c = b.nx();
         b.line(format!(
@@ -7349,6 +7601,23 @@ fn walk_module(stmts: &[Val]) -> Vec<Val> {
             b.line(format!("  %\"{}\" = trunc i64 %\"{}\" to i32", t, c));
             b.silent();
             b.line(format!("  ret i32 %\"{}\"", t));
+        } else if main_rty == "bool" {
+            // main's answer is the process exit code: a bool is 0 or 1
+            // (the py twin's zext)
+            let z = b.nx();
+            b.line(format!("  %\"{}\" = zext i1 %\"{}\" to i32", z, c));
+            b.silent();
+            b.line(format!("  ret i32 %\"{}\"", z));
+        } else if main_rty == "pyobj" || main_rty == "none" {
+            // a boxed answer is read at run time: an int box is the
+            // code, a bool box is 0 or 1, every other box and None are
+            // 0 (pyobj_exit_code, the py twin's entry emission)
+            let e = b.nx();
+            b.line(format!(
+                "  %\"{}\" = call i32 @\"pyobj_exit_code\"({{i32, i8*}}* %\"{}\")",
+                e, c));
+            b.silent();
+            b.line(format!("  ret i32 %\"{}\"", e));
         } else {
             b.silent();
             b.line("  ret i32 0".into());
@@ -16426,7 +16695,11 @@ fn main() {
         std::process::exit(1);
     }
     let module = parse_json(&String::from_utf8_lossy(&ir.stdout));
-    let stmts = module.get(1).items();
+    let mut stmts = module.get(1).items();
+    // a module-level binding of a function name, a module variable
+    // `main`: refused / renamed before anything reads the tree (the py
+    // twin does the same first)
+    module_name_clashes(&mut stmts);
 
     // Json / tagged-union detection: any annotation mentioning the Json
     // type (return, param, local, list/dict element) pulls in the tagged

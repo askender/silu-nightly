@@ -250,6 +250,47 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
   的文件内联进同一个全局环境，被导入的文件里读 `__name__` 得到的也是
   `__main__`（CPython 是模块名），它写的 `if __name__ == "__main__":`
   守卫因此在解释器上会执行。
+- **程序入口 `main` 与退出码**（2026-12-10 起三个 typed 平面与 Rust 神谕
+  一致；规则以 `silu interpret` 为准，CPython 不会自己调用 main）：模块
+  语句按顺序执行完，入口再**无参调用** `main()`，返回值是进程退出码——
+  int 取低 8 位（`return -1` 是 255、`return 300` 是 44），`True` 是 1
+  （bool 是 int），`None` / `False` / float / str / 容器 / 实例 / 函数都是 0。
+  模块代码自己写的 `main()` 调用照常执行，入口的那一次仍会再调用一遍
+  （模块层显式调用 `main()` 的程序，`main` 运行两次）。
+  编译平面按**运行期的值**作答：`def main(): return fib(7)` 退出码 13
+  （此前无注解 main 的装箱返回值与 `-> bool` 一律答 0）。
+  - `def main(n)`：编译期拒绝
+    `main() takes 1 argument(s); the program entry calls it with none`
+    （入口只能无参调用它；此前 Python 平面构建时崩、siluc1 的二进制打印
+    None）。解释器在运行期报错。
+  - **模块变量叫 `main`**（没有 `def main`）：`main = 5`、`main = [1, 2]`、
+    `main = "hello"`、`main = 1.5` 之后 `print(main)` 打印值、退出 0，入口
+    什么也不调用。编译平面在 IR 里把这个变量改名为 `__silu_main_var`
+    （入口符号 `main` 留给程序入口，与用户函数 `main` 改名为
+    `__silu_user_main` 同一类处理；此前 pybuild 拒绝且文案只有 `main`，
+    siluc 的二进制 SIGBUS）。函数里的同名局部量、同名形参/关键字、同名
+    字段与方法都不受影响（记录类构造器的关键字实参是字段名，也不改名）。
+    因此它只能由**字面量的普通赋值**（含容器
+    字面量、负数字面量）与增强赋值绑定；其它绑定形式编译期拒绝
+    `the module variable 'main' can only be bound by a plain assignment of
+    a literal here: ...`——`main = x`、`main = g`、`main = g()`，以及
+    for 目标、推导式目标、元组解包（解释器会调用 `main` 当时持有的
+    可调用值，这些平面只调用 `def main`）。已知瑕疵：可能未绑定就读的
+    报错文案里出现的是改名后的名字
+    （`name '__silu_main_var' is not defined`）。
+  - **模块级赋值重绑定函数名**（`def f() -> int: ...` 之后 `f = 5`）：
+    编译期拒绝
+    `a function name cannot be rebound by an assignment: 'f'`（含 `def main`
+    之后再 `main = 5`；赋值在 def 之前或之后、带注解、增强赋值、for
+    目标、元组解包都算）。CPython 在调用处抛
+    `TypeError: 'int' object is not callable`，解释器答 5。函数内的同名
+    局部量、与**方法**同名的模块变量不受影响。
+  - 仍开着（同一根因：模块变量槽的 LLVM 符号就是源码名）：模块变量取了
+    **运行时符号**的名字（`printf = 5`、`malloc = 5`、`create_int = 5`、
+    `exit = 5`、`silu_true = 5`）时 pybuild 以光名字拒绝、神谕的 .ll 被
+    clang 拒绝、siluc1 不拒绝——用到的程序段错误。C 后端 ir2c 对
+    `-> object: return 7` / `return True` 仍答 0，并拒绝
+    `def main(): return None`。
 
 ## 6. 语句与控制流
 

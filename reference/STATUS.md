@@ -4,12 +4,12 @@
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
 > **换客户端第一站 = §四 顶部（2026-12-10，夜间第 7 轮已收口、第 8 轮进行中）**：
-> 已全部推 `nightly main`（44 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
-> `ll` 36/36×2、前缀快照 `const_prefix.ll` 556,560 B / `tagged_prefix.ll` 8,881 B、探针电池
+> 已全部推 `nightly main`（45 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> `ll` 36/36×2、前缀快照 `const_prefix.ll` 557,270 B / `tagged_prefix.ll` 8,881 B、探针电池
 > 445×6=2,670 格零发现，35 `parity` / 7 `panicmsg` 基线。GitHub CI：`d39b995`、`9832a35`、
 > `5b633ce` 绿（最后一个在单 runner 上跑了 64 分钟）；其间与 `05fd45d` 的红见下面"CI 更正"；
 > `b7467d3` 起 fast 层分两片并行，`a5cd43c`、`ee95000`（33 + 25 分钟）、`6d8d964`（36 + 24）、
-> `6afcadb`（36 + 36）、`4068280`（31 + 29）两片都绿（单 runner 时 64 分钟）；更新的结论以
+> `6afcadb`（36 + 36）、`4068280`（31 + 29）两片都绿（单 runner 时 64 分钟），`67f6db9` 绿；更新的结论以
 > `gh run list -R askender/silu-nightly --limit 3` 为准）：
 > - 第 1–4 波（18 笔，`4af99fe..7aab417`）已全部推 `nightly main` 且 CI 绿。
 > - 第 5 波已落地（6 笔，`483100a..e788398`）：①`wave5-typed-slots`（`483100a`）；
@@ -108,7 +108,7 @@
 >   CPython/解释器/神谕/ir2c/wasm 打印 `2`，pybuild/siluc1 运行期 `TypeError: expected str`、rc=1
 >   （`v: float = 1.5` 的同形是合法程序被错拒 `object of type 'float' has no len()`）。同一代理修
 >   （只动 `_infer_function_signatures` / `_resolve_kind`，避开 alias-assign 的改动面）。
-> ⑤**程序入口的退出码**（`wave8-exit-code`，02:50 派出，在修）：typed 三平面上未注解 / `-> object`
+> ⑤**已落地：程序入口的退出码 + 两个与函数符号相撞的模块级名字**（`wave8-exit-code`，§四首条）：typed 三平面上未注解 / `-> object`
 >   的 main 返回**装箱值**（未注解函数调用、`len()`、模块全局、`x + 1`）与 `-> bool` 返回 True
 >   一律退出 0——解释器与 ir2c 给真值（`return fib(7)` → 13；`return True` → 1）。根因：入口发射
 >   只认 i32/i64（`silu/silu_ir_to_llvm.py` 的 `convert` 末尾、神谕 `walk_module`），其余 `ret i32 0`。
@@ -121,7 +121,7 @@
 >   错答案），复现 `/tmp/wave8_sweep/repro/`、报告 `/tmp/wave8_sweep/REPORT.md`。已落地五条，见 §四
 >   前五条（动态值上的空串谓词；解释器的星号序列模式；模块级 `raise` 之后的语句；打印容器里的
 >   字符串按 repr 输出；循环里覆盖 dict 的值），R2（被导入模块的 `__name__`）写成文档化的既定边界；其余按根因排队，等在飞的四个代理交付后再派（同文件冲突）：
->   **崩溃**：C1 函数名被赋值重绑定后调用（siluc/siluc1 SIGBUS）、C2 用户函数叫 `sum`（三个 .ll
+>   **崩溃**：C1 函数名被赋值重绑定后调用（siluc/siluc1 SIGBUS；已落地，点名拒绝）、C2 用户函数叫 `sum`（三个 .ll
 >   平面段错误：调用点按内建名分派）、C3 内建 `sum` 重绑定后调用、C4 模块变量叫 `main`（SIGBUS；
 >   已并入 ⑤）；**静默错答案**：S1 `print(list[str])` 不转义、S2 模块级条件函数定义"最后一个 def
 >   胜出"、S3 记录类 list/dict 字段读写都是拷贝、S5/S6 内建名重绑定/用户函数与内建同名、S8 None
@@ -131,8 +131,8 @@
 >   同名函数定义两次；**ir2c**：I1 非 BMP 码点、I2 整数溢出回绕、I3 `chr`/`ord` 不校验、I4 列表
 >   装箱是拷贝、I5 `r = xs.append(2)` 丢调用、I6 `abs(-0.0)`、I7 dict 循环无看门狗、I8
 >   `SystemExit(str)` 退出码是垃圾值；**参考平面**：R1 解释器星号序列模式永不匹配、R2 被导入
->   模块的 `__name__` 是 `__main__`；**待用户裁决**：`main()` 入口约定没有任何用户文档（显式
->   `main()` 跑两遍、返回值即退出码）。
+>   模块的 `__name__` 是 `__main__`；**待用户裁决**：`main()` 入口约定（显式 `main()` 跑两遍、返回值即退出码）——2026-12-10 起
+>   写进了 `docs/python_differences.md` §5，约定本身是否要改仍由用户裁决。
 > **操作数矩阵已基本清空**（主树 `8d037c5`：动态 2,360 / typed 2,783 程序，`/tmp/wave7_repro/
 > kind_matrix2.py`、`typed_matrix.py`，`KM_PLANES=interp,pybuild`）：除 None 操作数外的剩余项
 > 全部归入上面的 ④ 与"其余线索"。
@@ -1888,6 +1888,73 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **程序入口的退出码 + 两个模块级名字与函数符号相撞（2026-12-10，夜间第 8 轮
+  `wave8-exit-code`；36 语料 `.ll` 用户代码逐字节不变；前缀 556,560 → 557,270 B，
+  +710 B 恰是新函数 `pyobj_exit_code`）**：
+  ①**入口按运行期的值作答**：`convert`（`silu/silu_ir_to_llvm.py`）与神谕 `walk_module`
+  的入口只认 i64 返回——无注解 main 的装箱返回值（`def main(): return fib(7)` 退出码 0，
+  解释器 13；`return len(xs)`、`return x` 同错）与 `-> bool: return True`（0）都被丢掉。
+  现在 bool 返回 `zext` 到 i32，装箱返回经运行时函数 `pyobj_exit_code`（NULL 盒 0、int 盒
+  取值、bool 盒 0/1、其它盒 0——按运行期的值读，类型只在运行期才知道也对）；int 返回保持
+  `trunc`，float / str / 容器 / 实例保持 `ret i32 0`。
+  ②**`def main(n)` 点名拒绝**：入口无参调用它——Python 平面在调用处崩（`list index out of
+  range`）、siluc1 与神谕发出缺一个实参的调用（siluc1 的二进制打印 None）。三个编译
+  平面同文案拒绝 `main() takes N argument(s); the program entry calls it with none`
+  （与 wasm 后端同一句话）；解释器仍在运行期报错。
+  ③**模块变量叫 `main`（没有 `def main`）**：模块变量槽的 LLVM 符号就是源码名，`main = 5`
+  让 `@main` 只剩数据、没有 `define`——pybuild 拒绝且文案只有 `main`，siluc1 与神谕的
+  模块被 C 启动代码调进数据段（SIGBUS，零输出）。现在在 IR 里改名为 `__silu_main_var`
+  （`_module_name_clashes`：名字节点与字符串操作数全改，函数内的读与绑定也改；同名字段与
+  方法不受影响），与用户函数 `main` → `__silu_user_main` 同一类处理。解释器在模块末尾调用
+  `main` 当时持有的值，这些平面只调用 `def main`，所以它只能由**字面量的普通赋值**与
+  增强赋值绑定；`main = g`、`main = x`、`main = g()`、for 目标、推导式目标、元组解包
+  一律点名拒绝。
+  ④**函数名被模块级赋值重绑定**（`def f() ...` 之后 `f = 5`）：赋值占了函数的符号，函数
+  定义整个消失，`f()` 跳进数据（siluc1 SIGBUS；CPython 在调用处 `TypeError`）。三个编译
+  平面 + 神谕同文案拒绝 `a function name cannot be rebound by an assignment: 'f'`
+  （def 前后、带注解、增强赋值、for 目标、元组解包、链式赋值、推导式目标都算；`def main`
+  之后再 `main = 5` 报 `'main'`）。函数内的同名局部量、与**方法**同名的模块变量、
+  被提升改名的嵌套函数不受影响。
+  ⑤**神谕对"程序自己调用 `main()`"点名拒绝**（主会话复核时发现，主线同样复现）：神谕把
+  用户 `main` 发射成 `@__silu_user_main`，却没改写程序里写出的调用点——模块层或函数内的
+  `main()` 都是对入口自身的调用，二进制 SIGSEGV。Python 平面有 `_rename_main_callsites`、
+  与解释器一致（入口再调一次，`main` 跑两遍）。现在 `module_name_clashes` 里点名拒绝，
+  根治（镜像 `_rename_main_callsites`）留给下一波。
+  **Rust 神谕镜像**：入口发射逐槽一致（`pyobj_exit_code` 调用占 `call` 之后的一个匿名
+  槽）；`module_name_clashes` 是同一个 pass（`function_symbols` 含类方法的 mangling），
+  在 Json 检测之前跑。37 个探针（`/tmp/wave8_exit_code/probes`）上神谕与 siluc1 的 `.ll`：
+  基线 32 一致 / 4 分歧 → 31 一致 / 3 分歧 / 2 个两边同文案拒绝。
+  **门禁**：`tests/test_wave8_entry_exit_code.py`（605 项：两个 typed 平面对参考解释器、
+  神谕字节、真 ASan 覆盖每个盒 tag、结构断言）；`tests/test_asan_reachers.py` 加
+  `pyobj_exit_code` 的到达程序；`tools/gates.sh --no-pytest` 全绿（电池 445 探针 × 6 平面
+  0 findings；parity 35 / panicmsg 7 基线不变）。主会话独立探针 61 个（入口形状、
+  `def main(n)`、模块变量 `main` 的 20 个形状、函数名重绑定 18 个形状；
+  `/tmp/wave8_exit_land/`）：pybuild 与 siluc1 逐格一致，入口与模块变量形状全部等于
+  解释器。
+  **主会话落地时的一处修正**：交付稿写"同名关键字不受改名影响"，实测记录类构造器的
+  关键字 `C(main=5)` 也被改名、被拒为 `unexpected keyword argument '__silu_main_var'`
+  ——两个孪生补上"构造器调用的关键字是字段名，不改名"（`_class_names` /
+  `_is_ctor_call`）并钉进测试。
+  **仍开着**：(a) 同一根因的其余部分——模块变量取了**运行时 / libc 符号**的名字
+  （`printf = 5`、`malloc = 5`、`create_int = 5`、`exit = 5`、`silu_true = 5`）：pybuild 以
+  光名字拒绝（`Error building x.si: malloc`）、神谕的 .ll 被 clang 拒（`redefinition of
+  global '@malloc'`）、siluc1 **不拒绝**——符号被用到时二进制 SIGBUS；根治要在
+  `_declare_var` 给变量槽一个私有符号映射（`typed_codegen.py` + 神谕约 200 处拼写点）。
+  (b) 模块变量 `main` 可能未绑定就读的报错文案里是改名后的名字
+  （`name '__silu_main_var' is not defined`）。(c) ir2c：`-> object: return 7` / `return
+  True` 答 0、`def main(): return None` 被拒；对被重绑定的函数名它照解释器答 5（不拒绝）。
+  (d) 神谕：模块级 `if` 里的 `def main` 它看不见（`if True: def main(): return 6` 答退出码
+  0）；自己的签名推断（`return len(xs)` 它当 int 返回、siluc1 当装箱）。(e) 模块层先调用
+  后 `def main`（`main()` 在 `def main` 之前）：pybuild / siluc1 / ir2c 照跑（打两行 11、
+  退出 0）、解释器 NameError。(f) 模块层 `return` / `raise` 作末条语句且另有 `def main`：
+  Python 平面以**空文案**拒绝、siluc1 对 `return` 空文案拒绝而对 `raise` 照跑。
+  **教训**：(1) 入口语义的参照是 `silu interpret`，不是 CPython（它不调用 main）——期望值
+  现场取自解释器；(2) 模块变量槽、函数、运行时函数、libc 符号在同一个 LLVM 命名空间里，
+  凡是"用户可取的名字"都要按这个视角审；(3) 测试表跨表 id 必须唯一——两张表的
+  `augmented` 撞名让 fixture 的字典把程序换成了另一个，表现成"解释器瞬态答错"，差分
+  脚本先怀疑自己的表；(4) 自举子集里类属性对实例不可见，常量放模块层；神谕的
+  `Val::head()` 是节点自己的头；(5) 文档里"不受影响"的每一类名字都要有探针——
+  参数、关键字、字段、方法、构造器关键字各是一类。
 - [x] **动态值上的空串谓词答 False——已落地（2026-12-10，夜间第 8 轮；只动 `silu/pyobj_runtime.py` 的
   `_emit_str_pred` 一处分支，前缀 556,554 → 556,560 B）**：构造族扫描（文件头 ⑥）的 S11 空串部分——
   pybuild / siluc1 上动态值的 `"".isalpha()` / `"".isspace()` / `"".isdigit()` 一律答 True（循环变量、
@@ -1903,7 +1970,8 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   与 `upper()`/`lower()` 是同一类裁决项（**待用户裁决**）。wasm 后端对这三个方法一律不支持（响亮）。
   **教训**：⑱量"某路径的行为"之前先确认探针真的走到了那条路径——`s = "é"` 与 `for s in [...]` 都被
   推断成 typed `str`，第一版文档据此把"非 ASCII 当字母"错记成动态路径的行为；`object` 槽经函数返回值
-  填充才是真正的动态接收者。- [x] **参考解释器：序列模式里的星号项按 CPython 匹配——已落地（2026-12-10，夜间第 8 轮；只动
+  填充才是真正的动态接收者。
+- [x] **参考解释器：序列模式里的星号项按 CPython 匹配——已落地（2026-12-10，夜间第 8 轮；只动
   `silu/interpreter.py` 的 `_match_ast_pattern`）**：构造族扫描（文件头 ⑥）的 R1——`case [a, *b]` 对
   `[1, 2, 3]` 落到 `case _`，CPython 绑定 `a = 1`、`b = [2, 3]`；12 个变体里 8 个错（`[*b, a]`、
   `[a, *b, c]`、元组主题、带守卫、函数内）。参考平面自己答错会让 `silu verify` 误报。**根因**：
@@ -1918,7 +1986,8 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   `__main__`，它写的 `if __name__ == "__main__":` 守卫会执行；根治要在导入内联时把被导入文件的
   `__name__` 替换成模块名常量，三份前端孪生都得同改（编译平面目前对 `__name__` 一律响亮拒绝），
   留待后续。同一张表里 `match` 一行原先写解释器是"完整模式匹配"，按实际支持面改写
-  （映射模式响亮拒绝；编译平面动态主题不支持序列模式；或模式自举前端解析期拒绝）。- [x] **模块级 `raise` 之后还有语句：不再产出非法 IR——已落地（2026-12-10，夜间第 8 轮；只动
+  （映射模式响亮拒绝；编译平面动态主题不支持序列模式；或模式自举前端解析期拒绝）。
+- [x] **模块级 `raise` 之后还有语句：不再产出非法 IR——已落地（2026-12-10，夜间第 8 轮；只动
   `silu/typed_codegen.py` 的 `_convert_node_scoped` 模块分支与基类 `silu/silu_ir_to_llvm.py` 的同一条
   循环，各 +6 行；`raise` 是最后一条语句的程序 `.ll` 逐字节不变）**：构造族扫描（文件头 ⑥）的 B1——
   `print("start"); raise ValueError("v"); print("unreachable")` 在 pybuild / siluc1 / siluc 上被 clang 拒
@@ -1933,7 +2002,8 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   程序 × 两个转换器平面 + "`main` 的任何基本块里终结指令之后没有指令"的结构断言）；旧转换器上 16 项红。
   **教训**：⑰"块终结后 `break`"是函数体与循环体的规矩（后面的语句直接不转换），模块体不能照搬——
   模块级语句有**登记**副作用（类、入口），跳过会让本来能编译的程序编译不了；正确做法是继续转换
-  但放进不可达块。- [x] **打印容器里的字符串按 repr 输出——已落地（2026-12-10，夜间第 8 轮；只动 `silu/pyobj_runtime.py`
+  但放进不可达块。
+- [x] **打印容器里的字符串按 repr 输出——已落地（2026-12-10，夜间第 8 轮；只动 `silu/pyobj_runtime.py`
   （外加 `silu/silu_ir_to_llvm.py` 的 `__init__` 一行惰性属性），前缀 550,730 → 556,554 B，语料用户代码
   字节不变）**：`print(["it's", "a\nb"])` 在 pybuild / siluc1 上打印 `['it's', 'a` + 真换行 + `b']`
   （CPython `["it's", 'a\nb']`）；构造族扫描（文件头 ⑥）的 S1。12 个形状里 11 个错：typed `list[str]`、

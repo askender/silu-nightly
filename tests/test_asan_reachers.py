@@ -188,6 +188,16 @@ REACHERS = [
      "    return pos[0]\n\n"
      'print(skip("abc", [0]), skip("abc", [5]))\n',
      b"", ("rawlist_get",)),
+    # the program entry reads main's boxed answer through
+    # pyobj_exit_code at run time. The int box 3328 (fib(7) * 256) keeps
+    # the exit code 0 these runs require; the other boxes (None, a bool,
+    # a float, a str, the containers, an instance, a function) and the
+    # non-zero codes run under the sanitizer in test_wave8_entry_exit_code
+    ("entry_exit_code",
+     "def fib(n):\n    if n < 2:\n        return n\n"
+     "    return fib(n - 1) + fib(n - 2)\n\n"
+     "def main():\n    print(fib(7))\n    return fib(7) * 256\n",
+     b"", ("pyobj_exit_code",)),
 ]
 
 # The one program that SHOULD reach pyobj_fn_self - a bound method

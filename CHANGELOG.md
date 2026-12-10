@@ -5,6 +5,61 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Entry & exit code: the program entry answers by the value `main()`
+returns, and two module-level names no longer collide with a function
+symbol (`silu/silu_ir_to_llvm.py`, a new runtime function
+`pyobj_exit_code` in `silu/pyobj_runtime.py`, the Rust oracle
+`reference/rust/src/bin/silu-conv.rs`; the 36 corpus `.ll` files are
+byte-identical in user code; runtime snapshot 556,560 -> 557,270 B, the
+new function). The rule is the reference interpreter's (CPython never
+calls main): after the module's statements the entry calls `main()`
+with no argument and its answer is the exit code - an int is the low 8
+bits, `True` is 1, anything else is 0.
+- A boxed answer was dropped. `def main(): return fib(7)` (an
+  unannotated main; `return len(xs)` or `return x` likewise) exited 0
+  where the reference interpreter exits 13, and `-> bool: return True`
+  exited 0. The entry now reads the answer at run time: a bool is
+  `zext`-ed to i32, a box goes through `pyobj_exit_code` (a null box is
+  0, an int box is its value, a bool box is 0 or 1, any other box is
+  0). An int answer keeps its `trunc`; a float, a str, a container or an
+  instance keeps `ret i32 0`.
+- `def main(n)`: the Python plane died in the call (`list index out of
+  range`), siluc1 and the oracle emitted a call with a missing argument
+  (siluc1's binary printed None). Every compile plane refuses the
+  program by name: `main() takes N argument(s); the program entry calls
+  it with none`.
+- A module variable named `main` (no `def main`) took the entry point's
+  own symbol: `main = 5` + `print(main)` was refused by pybuild with the
+  bare text `main`, and siluc1's binary died with SIGBUS. The variable
+  is renamed to `__silu_main_var` in the IR - every read and every
+  binding of the identifier, inside functions too, the way a user
+  `def main` takes `__silu_user_main` (a parameter of a function of
+  that name is renamed with its keyword, so the function stays
+  consistent; a field, a method and a record constructor's keyword of
+  that name are untouched). It may be assigned a literal and augmented;
+  any other binding (`main = g`, `main = x`, a for, a comprehension or
+  a tuple target) is refused by name: the interpreter calls whatever
+  `main` holds when the module ends, these planes only call a `def main`.
+- A function name rebound by a module-level assignment (`def f() ...`
+  then `f = 5`) made the function's definition vanish and `f()` jumped
+  into the data: refused by name, `a function name cannot be rebound by
+  an assignment: 'f'`.
+The Rust oracle emits the entry slot by slot like siluc1 and runs the
+same name pass. It refuses a program that calls `main()` itself (`a
+call of main() written in the program: its call sites are not renamed
+here, so it would call the program entry itself`): it does not rename
+those call sites, and they were a call of the entry point itself - the
+binary died with SIGSEGV on `main()` at module level as on `main()`
+inside a function. The Python planes rename them and answer like the
+interpreter (the entry calls main once more, so it runs twice).
+New gate `tests/test_wave8_entry_exit_code.py`: 605 tests, expected
+values from the reference interpreter at test time, both typed planes,
+oracle bytes, real ASan for every box tag, structural assertions.
+Still open: a module variable that takes the name of a runtime or libc
+symbol (`printf = 5`) is the same collision - pybuild refuses with the
+bare name, siluc1 builds a binary that dies when the symbol is used;
+and the ir2c C backend answers 0 for `-> object: return 7` and
+`return True`.
 Runtime: the string predicates of an empty string on a boxed value
 answer False (`silu/pyobj_runtime.py`, `_emit_str_pred`; runtime snapshot
 556,554 -> 556,560 B, the corpus `.ll` files byte-identical in user

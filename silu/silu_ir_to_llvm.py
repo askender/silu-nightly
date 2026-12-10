@@ -108,6 +108,19 @@ def _floor_div_apply(builder, left_val, right_val):
     return builder.add(q, adj_val)
 
 
+# A module variable `main` takes this name in the IR (see
+# SiluToLLVMConverter._module_name_clashes); module-level constants
+# because the flattened Silu twin carries those, not class attributes
+_MODULE_MAIN = "__silu_main_var"
+# the words of the two refusals (the Rust oracle's are the same)
+_REBIND_TEXT = "a function name cannot be rebound by an assignment: '"
+_MODULE_MAIN_TEXT = (
+    "the module variable 'main' can only be bound by a plain assignment of a "
+    "literal here: the program entry owns the name main, and a value that may "
+    "be a function would be called by the interpreter"
+)
+
+
 def _is_numeric_tag(builder, tag):
     """True if the tag is int (0), float (1), or bool (3)."""
     i32 = ir.IntType(32)
@@ -402,6 +415,7 @@ class SiluToLLVMConverter(PyobjRuntimeMixin):
             self._rename_main_callsites(ir_data)
         else:
             self._renamed_user_main = False
+        self._module_name_clashes(ir_data)
 
         # Second pass: create function declarations
         self._create_function_declarations()
@@ -420,22 +434,54 @@ class SiluToLLVMConverter(PyobjRuntimeMixin):
         # Convert IR (skip function definitions in main)
         self._convert_toplevel(ir_data)
 
-        # A user main() becomes the program body
+        # a module variable named `main` was renamed above (_module_name_
+        # clashes): a binding of it that the rename did not see would
+        # declare the slot under the entry point's own symbol again
+        if self._renamed_module_main and "main" in self.variables:
+            raise TypeError(_MODULE_MAIN_TEXT)
+
+        # A user main() becomes the program body, and its return value
+        # is the process exit code - the reference interpreter's rule:
+        # an int is the code, True is 1, anything else is 0. The entry
+        # used to read an int answer only and answered 0 for every
+        # other type: a boxed one (`def main(): return fib(7)` exited 0
+        # where the interpreter exits 13) and a bool one (`-> bool:
+        # return True` exited 0) were both dropped.
         if self._renamed_user_main:
             user_fn = self.functions.get("__silu_user_main") or (
                 self.static_funcs.get("__silu_user_main", (None, None, None))[2]
             )
             if user_fn is not None:
+                if len(user_fn.args):
+                    # the entry calls main with no argument, so a main
+                    # that takes one can never run (the interpreter
+                    # raises at run time) - refused here, by name
+                    raise TypeError(
+                        f"main() takes {len(user_fn.args)} argument(s); "
+                        "the program entry calls it with none"
+                    )
                 result = self.current_builder.call(user_fn, [])
-                if result.type == ir.IntType(32):
+                rty = result.type
+                if rty == ir.IntType(32):
                     self.current_builder.ret(result)
-                elif result.type == ir.IntType(64):
+                elif rty == ir.IntType(64):
                     self.current_builder.ret(
                         self.current_builder.trunc(result, ir.IntType(32))
                     )
-                else:
-                    if not self.current_builder.block.is_terminated:
-                        self.current_builder.ret(ir.const_(ir.IntType(32), 0))
+                elif not self.current_builder.block.is_terminated:
+                    # a bool answer is 0 or 1, a boxed one is read at
+                    # run time (an int box is the code, a bool box is 0
+                    # or 1, every other box and None are 0); a float, a
+                    # str, a container or an instance is 0
+                    if rty == ir.IntType(1):
+                        code = self.current_builder.zext(result, ir.IntType(32))
+                    elif rty == ir.PointerType(self.pyobj.pyobj_type):
+                        code = self.current_builder.call(
+                            self.pyobj_exit_code, [result]
+                        )
+                    else:
+                        code = ir.const_(ir.IntType(32), 0)
+                    self.current_builder.ret(code)
             else:
                 if not self.current_builder.block.is_terminated:
                     self.current_builder.ret(ir.const_(ir.IntType(32), 0))
@@ -468,6 +514,217 @@ class SiluToLLVMConverter(PyobjRuntimeMixin):
         elif isinstance(node, tuple):
             for child in node:
                 self._rename_main_callsites(child)
+
+    # A module variable's LLVM global is named after its source name,
+    # and the functions of the module live in the same symbol
+    # namespace. A module variable `main` (no `def main`) therefore
+    # took the entry point's own symbol - the Python plane refused with
+    # `Error building x.si: main`, siluc1 built a module with `@main`
+    # as data and no `define`: the C runtime called into the data
+    # segment (SIGBUS). The interpreter prints the value and exits 0.
+    # The variable now takes a private name the way a user `def main`
+    # takes `__silu_user_main` (_rename_module_main), and the same
+    # collision with a user function (`def f() ...` then `f = 5`: the
+    # function's definition vanished and `f()` jumped into its data) is
+    # refused by name - the typed planes bind a function name for the
+    # whole module (CPython: `f()` raises TypeError there).
+    def _module_name_clashes(self, ir_data):
+        """Refuse a module-level binding of a function name; rename a
+        module variable `main` to _MODULE_MAIN. Runs before anything is
+        declared or converted; the Rust oracle runs the same pass over
+        the same IR (module_name_clashes) and must refuse and rename
+        the same nodes."""
+        bound = []
+        self._module_bindings(ir_data, bound)
+        self._renamed_module_main = False
+        has_main = False
+        for item in bound:
+            if item[0] == "main":
+                has_main = True
+            if item[0] in self.function_defs or (
+                item[0] == "main" and self._renamed_user_main
+            ):
+                name = "main" if item[0] in ("main", "__silu_user_main") else item[0]
+                raise TypeError(
+                    _REBIND_TEXT + name + "'"
+                )
+        if not has_main:
+            return
+        for item in bound:
+            if item[0] == "main" and not self._literal_binding(item):
+                raise TypeError(_MODULE_MAIN_TEXT)
+        classes = []
+        self._class_names(ir_data, classes)
+        self._rename_module_main(ir_data, classes)
+        self._renamed_module_main = True
+
+    def _module_bindings(self, node, sink):
+        """Append (name, form, value) for every name the MODULE scope
+        binds: an assignment target, a tuple unpack, an augmented
+        assignment's name, a for or comprehension target, a match
+        capture, an except name. (An import binds no module slot: a
+        resolved one is inlined before the IR, any other is inert.)
+        The bodies of functions, lambdas and classes bind their own
+        scopes and are not entered; every other nested list is walked
+        (the bodies of the module's own if / while / for / match / try
+        statements)."""
+        if not isinstance(node, list) or len(node) == 0:
+            return
+        head = node[0]
+        if not isinstance(head, str):
+            # a list that is not a node: a statement list, a generator
+            # (target, iterable, conditions), a pair
+            if len(node) == 3 and isinstance(node[0], list) and len(node[0]) == 2 \
+                    and node[0][0] == "name":
+                sink.append((node[0][1], "iter", None))
+            for child in node:
+                self._module_bindings(child, sink)
+            return
+        if head in ("func_def", "lambda", "class_def"):
+            return
+        if head in ("assign", "ann_assign") and isinstance(node[1], str):
+            sink.append((node[1], "store", node[2]))
+        elif head == "tuple_assign" and isinstance(node[1], (list, tuple)):
+            for name in node[1]:
+                if isinstance(name, str):
+                    sink.append((name, "unpack", None))
+        elif head == "aug_assign" and isinstance(node[1], list) \
+                and len(node[1]) == 2 and node[1][0] == "name":
+            sink.append((node[1][1], "aug", None))
+        elif head == "for":
+            self._binding_target(node[1], "iter", sink)
+        elif head == "match_star" and isinstance(node[1], str):
+            sink.append((node[1], "capture", None))
+        elif head in ("match_as", "except") and len(node) >= 3 \
+                and isinstance(node[2], str):
+            sink.append((node[2], "capture", None))
+        for child in node[1:]:
+            self._module_bindings(child, sink)
+
+    def _binding_target(self, target, form, sink):
+        """The names a for target binds: a plain name, or a tuple of
+        names / name nodes (`tuple_unpack`)."""
+        if isinstance(target, str):
+            sink.append((target, form, None))
+        elif isinstance(target, (list, tuple)) and len(target) >= 1:
+            if target[0] == "name":
+                sink.append((target[1], form, None))
+            elif isinstance(target[0], str):
+                # `tuple_unpack` and its names
+                for part in target[1:]:
+                    self._binding_target(part, form, sink)
+            else:
+                for part in target:
+                    self._binding_target(part, form, sink)
+
+    def _literal_binding(self, item):
+        """Whether a module-level binding of the variable `main` can be
+        renamed safely. The interpreter calls whatever the module name
+        `main` holds at the end, and these planes only call a `def
+        main`: a value that may be a function would leave them exiting
+        0 where it calls. So `main` may be assigned a literal (a
+        constant, a container of constants, a negated constant) and
+        augmented; any other binding is refused."""
+        form = item[1]
+        if form == "aug":
+            return True
+        if form != "store":
+            return False
+        return self._literal_value(item[2]) or item[2] is None
+
+    def _literal_value(self, node):
+        if not isinstance(node, (list, tuple)) or len(node) == 0:
+            return False
+        head = node[0]
+        if head == "const":
+            return True
+        if head in ("list", "set", "tuple") and len(node) == 2:
+            ok = True
+            for child in node[1]:
+                if not self._literal_value(child):
+                    ok = False
+            return ok
+        if head == "dict" and len(node) == 2:
+            ok = True
+            for pair in node[1]:
+                if not (isinstance(pair, (list, tuple)) and len(pair) == 2
+                        and self._literal_value(pair[0])
+                        and self._literal_value(pair[1])):
+                    ok = False
+            return ok
+        return head in ("-", "+") and len(node) == 2 and self._literal_value(node[1])
+
+    def _class_names(self, node, sink):
+        """Append the name of every record class of the module: its
+        constructor is called under the class's name."""
+        if not isinstance(node, list) or len(node) == 0:
+            return
+        if node[0] == "class_def" and node[1] not in sink:
+            sink.append(node[1])
+        for child in node:
+            if isinstance(child, (list, tuple)):
+                self._class_names(child, sink)
+
+    def _rename_module_main(self, node, classes):
+        """Rewrite the identifier `main` to _MODULE_MAIN wherever it
+        names a variable: every name node and every string operand -
+        the binding positions (assignment targets, parameters, keyword
+        names, captures) and the reads alike, in the module's own
+        statements and in every function, so a function that binds
+        `main` itself keeps one consistent local. Left alone: constant
+        payloads, attribute names (a field or method called main), the
+        keyword names of a record's constructor (they are the field
+        names), the names of functions and classes, import statements
+        (a binding of `main` there was refused above)."""
+        if not isinstance(node, list) or len(node) == 0:
+            return
+        head = node[0]
+        if not isinstance(head, str) or head == "main":
+            # a list that is not a node - a parameter list, a keyword
+            # name and its value. No IR node kind is called `main`, so a
+            # first element `main` is the identifier itself
+            self._rename_module_main_from(node, 0, classes)
+            return
+        if head in ("const", "attribute", "import", "from_import", "c_extern"):
+            if head == "attribute":
+                self._rename_module_main(node[1], classes)
+            return
+        if head == "class_def":
+            # the class's own names (fields, members) stay; its methods
+            # are function scopes
+            for child in node[1:]:
+                if isinstance(child, (list, tuple)):
+                    for stmt in child:
+                        if isinstance(stmt, list) and len(stmt) >= 1 \
+                                and stmt[0] == "func_def":
+                            self._rename_module_main(stmt, classes)
+            return
+        if head == "call" and self._is_ctor_call(node, classes):
+            self._rename_module_main(node[1], classes)
+            self._rename_module_main(node[2], classes)
+            for pair in node[3]:
+                self._rename_module_main(pair[1], classes)
+            return
+        self._rename_module_main_from(node, 2 if head == "func_def" else 1, classes)
+
+    def _is_ctor_call(self, node, classes):
+        """A call of a record's constructor: `C(...)` under the name of
+        a class of the module (the keyword names name its fields)."""
+        callee = node[1]
+        return (len(node) >= 4 and isinstance(callee, (list, tuple))
+                and len(callee) == 2 and callee[0] == "name"
+                and callee[1] in classes)
+
+    def _rename_module_main_from(self, node, start, classes):
+        i = start
+        while i < len(node):
+            child = node[i]
+            if isinstance(child, str):
+                if child == "main":
+                    node[i] = _MODULE_MAIN
+            else:
+                self._rename_module_main(child, classes)
+            i += 1
 
     def _collect_function_defs(self, node):
         """Collect function definitions from IR tree."""

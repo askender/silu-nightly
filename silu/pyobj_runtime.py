@@ -7657,6 +7657,38 @@ class PyobjRuntimeMixin:
         b.position_at_end(ia2_ok)
         b.ret_void()
 
+        # i32 pyobj_exit_code(PObj* value) - the process exit code of a
+        # program whose main() answered the boxed `value`: an int is the
+        # code and True is 1 (a bool is an int in Python); None, False,
+        # a float, a str, a container, an instance or a function is 0 -
+        # what the reference interpreter does with main's answer. The
+        # entry point answered 0 for every boxed return, so
+        # `def main(): return fib(7)` exited 0 where the interpreter
+        # exits 13. The null test comes before the tag word is read, and
+        # the payload is read for int and bool boxes only (both carry an
+        # i64) - never through a box of another tag. Only the low 32
+        # bits fit an i32; the process keeps the low 8.
+        self.pyobj_exit_code = ir.func_(
+            self.module, ir.FunctionType(i32, [pyobj_ptr], False),
+            'pyobj_exit_code',
+        )
+        fn = self.pyobj_exit_code
+        b = ir.builder_(fn.append_basic_block("entry"))
+        obj = fn.args[0]
+        ec_have = fn.append_basic_block("exit_code_have")
+        ec_num = fn.append_basic_block("exit_code_number")
+        ec_zero = fn.append_basic_block("exit_code_zero")
+        b.cbranch(b.icmp_signed("!=", obj, null_obj), ec_have, ec_zero)
+        b.position_at_end(ec_have)
+        tag = b.load(b.gep(obj, [zero32, zero32]))
+        b.cbranch(self._tag_is_intish(b, tag), ec_num, ec_zero)
+        b.position_at_end(ec_num)
+        payload = b.load(b.gep(obj, [zero32, ir.const_(i32, 1)]))
+        value = b.load(b.bitcast(payload, ir.PointerType(i64)))
+        b.ret(b.trunc(value, i32))
+        b.position_at_end(ec_zero)
+        b.ret(ir.const_(i32, 0))
+
     def _str_arg(self, builder, arg):
         """First instruction of a str shim for each of its str
         arguments (see pyobj_str_arg)."""

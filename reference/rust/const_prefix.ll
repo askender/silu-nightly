@@ -2105,6 +2105,29 @@ int_arg_ok:
 }
 
 @"str.TypeError_3a_20_27_25s_27_20object_20cannot_20be_20interpreted_20as_20an_20integer" = constant [59 x i8] c"TypeError: '%s' object cannot be interpreted as an integer\00"
+define i32 @"pyobj_exit_code"({i32, i8*}* %".1")
+{
+entry:
+  %".3" = icmp ne {i32, i8*}* %".1", null
+  br i1 %".3", label %"exit_code_have", label %"exit_code_zero"
+exit_code_have:
+  %".5" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 0
+  %".6" = load i32, i32* %".5"
+  %".7" = icmp eq i32 %".6", 0
+  %".8" = icmp eq i32 %".6", 3
+  %".9" = or i1 %".7", %".8"
+  br i1 %".9", label %"exit_code_number", label %"exit_code_zero"
+exit_code_number:
+  %".11" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 1
+  %".12" = load i8*, i8** %".11"
+  %".13" = bitcast i8* %".12" to i64*
+  %".14" = load i64, i64* %".13"
+  %".15" = trunc i64 %".14" to i32
+  ret i32 %".15"
+exit_code_zero:
+  ret i32 0
+}
+
 define {i32, i8*}* @"list_append"({i32, i8*}* %".1", {i32, i8*}* %".2")
 {
 entry:
