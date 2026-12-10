@@ -1,0 +1,32 @@
+# x in xs evaluates x first, then the container (CPython's order);
+# not in is its negation. Fresh temporaries of the backend never share
+# a name with a local of the program (t1, t2, ... are legal names).
+def f() -> int:
+    print("f")
+    return 2
+
+
+def g() -> list[int]:
+    print("g")
+    return [1, 2]
+
+
+def bump(c: int) -> int:
+    # inside a function a bool name that takes int arithmetic is an int
+    # from then on, as on the typed planes
+    flag = True
+    if c:
+        flag = 5
+    flag += 1
+    return flag
+
+
+print(f() in g())
+print(f() not in g())
+xs = [3, 5]
+t1 = 1
+t2 = 2
+t3 = t1 + t2
+t4 = t3 * t1
+print(t1, t2, t3, t4, t3 in xs, t4 not in xs)
+print(bump(0), bump(1))

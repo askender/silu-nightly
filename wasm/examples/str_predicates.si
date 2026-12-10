@@ -1,0 +1,13 @@
+# The str predicates and str() of the two word constants, as on the typed
+# planes: True when the str is non-empty and every character qualifies.
+# ASCII is precise; a non-ASCII code point is a letter, never a digit or
+# whitespace (upper()/lower() share the boundary - no Unicode table yet).
+print("abc".isalpha(), "a1".isalpha(), "".isalpha(), "AbC".isalpha())
+print(" ".isspace(), " a ".isspace(), "".isspace())
+print("123".isdigit(), "12a".isdigit(), "1.5".isdigit(), "".isdigit())
+s = "x7"
+print(s.isalpha(), s.isdigit(), s.isspace())
+print(str(True), str(False), str(None), str(7), str(2.5), str("s"))
+print(float(True), str(1 < 2))
+x = None
+print(str(x))

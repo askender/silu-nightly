@@ -1,0 +1,33 @@
+# A call's plain-name callee is looked up lexically, as CPython does: a
+# parameter or local of the function the call is written in, then a
+# function the module defines, then the builtin. (Every builtin used to
+# win by its name alone.)
+def twice(n: int) -> int:
+    return n * 2
+
+
+def str(n: int) -> int:
+    # a module function named like the builtin: a call of str reaches it
+    return n + 40
+
+
+def range(n: int) -> list[int]:
+    # ... and a for loop over range runs on what this one answers
+    return [n, n + 1, n + 2]
+
+
+def measure(len) -> int:
+    # inside this function the name is the parameter, never the builtin
+    # or a module function (the program does not call measure)
+    return 7
+
+
+print(twice(21))
+print(str(2))
+for x in range(5):
+    print(x)
+print(measure(0))
+print(len([1, 2, 3]), len("abc"))
+y = print(1)
+print(y)
+print(str(3) + 1, float(), len("abc"))

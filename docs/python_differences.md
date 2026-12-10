@@ -80,7 +80,9 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
   `"\u00a0".isspace()` 答 False、`"·".isalpha()` 答 True）；动态值
   （`object` 槽、未注解形参）与 C 后端（ir2c）一律答 False
   （`"é".isalpha()` 也答 False），C 后端还不支持 `isspace`（响亮拒绝）；
-  解释器按 CPython（完整 Unicode）。Unicode 字符类别表待裁决，同
+  wasm 后端与 typed `str` 槽同一规则（2026-12-10 起；此前三个谓词在
+  wasm 平面都是响亮 trap）；解释器按 CPython（完整 Unicode）。Unicode
+  字符类别表待裁决，同
   `upper()`/`lower()`。空串一律答 False（2026-12-10 起；此前编译平面上
   动态值的 `"".isalpha()` / `"".isspace()` / `"".isdigit()` 答 True）。
 - **`replace("", x)`**：四平面均与 CPython 一致在每个码点边界交错插入
@@ -293,7 +295,9 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
     之后再 `main = 5`；赋值在 def 之前或之后、带注解、增强赋值、for
     目标、元组解包都算）。CPython 在调用处抛
     `TypeError: 'int' object is not callable`，解释器答 5。函数内的同名
-    局部量、与**方法**同名的模块变量不受影响。
+    局部量、与**方法**同名的模块变量不受影响。wasm 后端同样编译期拒绝
+    （同一句文案，`wasm_backend refuse:` 前缀）；模块级同名函数定义两次
+    在 wasm 后端也是编译期拒绝。
   - 仍开着（同一根因：模块变量槽的 LLVM 符号就是源码名）：模块变量取了
     **运行时符号**的名字（`printf = 5`、`malloc = 5`、`create_int = 5`、
     `exit = 5`、`silu_true = 5`）时 pybuild 以光名字拒绝、神谕的 .ll 被

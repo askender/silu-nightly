@@ -58,6 +58,9 @@ const INTERP_LOUD = new Set(["wasm/examples/floats.si", "wasm/examples/lists.si"
   "wasm/examples/tuple_print.si", "wasm/examples/for_str.si",
   "wasm/examples/dict_shapes.si", "wasm/examples/none_values.si",
   "wasm/examples/late_globals.si", "wasm/examples/for_reuse_kinds.si",
+  // str methods, strs in containers, floats: outside the int-only subset
+  "wasm/examples/str_predicates.si", "wasm/examples/callee_lexical.si",
+  "wasm/examples/membership_order.si",
   // the program entry: Silu calls main() after the module code. The
   // int-only ir_interp runs the module statements only, so it refuses
   // a program that defines main() (it used to skip main() in silence,

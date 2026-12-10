@@ -40,17 +40,65 @@
 # - evaluation order is CPython's: c[k] = v evaluates v, c, k in that
 #   order; c[k] op= v reads the current value before v; append
 #   evaluates its receiver before its argument; each operand once
+# - a call's plain-name callee is looked up LEXICALLY, as CPython does:
+#   (1) a parameter or local of the function the call is written in -
+#   never a function here, so the call is a TypeError once its
+#   arguments ran (def g(len): return len([1, 2]); g(f) with f a module
+#   function); (2) a function the module defines - before any builtin of
+#   that name (def str(n) -> int answers 42; a def range(n) makes the
+#   for loop run over what it answers); (3) the builtin, unless the
+#   module binds the name as a VARIABLE, which is read at run time off
+#   $def.<name>: the builtin while the module has not bound it, a
+#   TypeError after (`print(len("ab")); len = 5` prints 2).
+#   (Every builtin used to win by its name alone.) A function's name is
+#   never a module variable here: a module assignment to it, before or
+#   after the def, is a compile-time refusal (6) - as on the typed planes.
+#   Builtins and methods check their argument count: len(), len(a, b),
+#   "a".upper(1), d.get(), xs.append(1, 2), a keyword argument to a user
+#   function, fewer arguments than parameters are TypeErrors - the
+#   arguments evaluate, in order, then the statement traps. print in an
+#   expression is the same builtin and answers None; every other call
+#   statement is the expression's own lowering with its value dropped
+#   (len(x); input(); "a".upper(); d.get(k)); input(prompt) writes the
+#   prompt before it reads; str() is "", str(True) / str(False) are
+#   "True" / "False", str(None) is "None", float() is 0.0
+# - a function is callable only once its def statement ran, as in
+#   CPython: a call written before the definition - in a module statement
+#   that precedes it, or in a function whose body can run from such a
+#   statement (late_defs: where each definition stands, and from which
+#   module statement each function is reachable) - looks the callee up
+#   first and traps there (NameError) until the definition sets
+#   $fn.<name>. A program with no such call has neither the test nor the
+#   global; a call before the def of a function named like a builtin is
+#   a compile-time refusal (8)
 # - truthiness by kind (emit_truth): a str by its code points, a
 #   container by its length, a float by != 0.0; and/or answer the
 #   operand that decided them when all operands share one kind (a
 #   mix is 0/1 in a condition and a trap as a value)
 # - list equality is by content (floats by value: 0.0 equals -0.0), `in`
-#   on a list[str] by element text, xs + ys concatenates and xs * n
+#   (and its negation `not in`) on a list[str] by element text, xs + ys
+#   concatenates and xs * n
 #   repeats into a fresh list. An EMPTY list literal takes the kind of
 #   the other operand ([] + ["a"] is a list[str]; words == [] asks the
 #   length). A list against anything that is not a list, or a str
 #   against a value of another known kind, is never equal - both
-#   operands still run, once, in order
+#   operands still run, once, in order. `x in xs` evaluates x before xs
+#   (CPython's order: f() in g(); it was the container first). A needle
+#   of a kind that is no element of the container (1 in ["a"],
+#   None in [0], "a" in [1.0], 1 in {"a": 2}) is never equal: False once
+#   both operands ran (1 in ["a"] answered False by reading address 1,
+#   None in [0] answered True). A float among ints, which CPython
+#   compares by value, and a needle of unknown kind trap there.
+# - str equality, str order and the dict hash walk by byte LENGTH
+#   ($str_eq / $str_lt / $ds_hash): a str may hold a NUL byte (an
+#   escaped NUL in a literal, a line of input), and the old walk to the
+#   first NUL made "a<NUL>b" equal "a" and collapsed three dict keys
+#   into one
+# - s.isalpha() / s.isspace() / s.isdigit() answer what the typed planes
+#   answer for a str slot: True when the str is non-empty and every byte
+#   qualifies. ASCII is precise; a byte >= 0x80 (a non-ASCII code point)
+#   is a letter, and never a digit or whitespace - the documented
+#   boundary of upper()/lower() (a Unicode category table is pending)
 # - slices take any step; bounds are clamped per direction; an explicit
 #   None bound is an absent one
 # - the operand kinds are checked where a value is used, each a trap
@@ -103,11 +151,34 @@
 #   literal loop binds nothing; inside a function int/bool share one
 #   slot); (2) a module-level ann_assign naming a module variable that
 #   already has a different registered kind (one wasm global, one shape);
-#   (3) a main() this backend cannot call exactly - see THE ENTRY below.
+#   (3) a main() this backend cannot call exactly - see THE ENTRY below;
+#   (4) a function, a builtin or a class read as a VALUE ('f' as a
+#   value): there are no function values here, and a name that is not a
+#   variable would have named a local nobody declared; (5) a parameter
+#   or local named rv ($rv is every function's return slot: declared
+#   twice, the module wat2wasm refused it); (6) a function's name bound
+#   by a module assignment or a loop target - `a function name cannot be
+#   rebound by an assignment`, the typed planes' own refusal: `f = 5`
+#   after the def made every later call reach the function where CPython
+#   raises TypeError, and before the def it trapped where CPython calls
+#   it; (7) a function defined twice at module level (a call reaches
+#   whichever definition ran last; both went out under one name - the
+#   module wat2wasm said `redefinition of function`); (8) a call of a
+#   function named like a builtin, written before its definition (there
+#   the name is the builtin until the def runs).
+# - the runtime a program alone needs follows RT_FUNCS only when the
+#   program uses it (the str predicates' $str_is): a program that does
+#   not keeps the WAT it always had, byte for byte
 # - a module variable rebound (without annotation) to another kind traps
 #   (one wasm global, one shape); .append on a known non-list receiver,
 #   arithmetic on a str or container operand, x / 0, an int power with a
 #   negative exponent, and input() at EOF trap
+# - fresh temporaries are named $t<n>, skipping every number a name of
+#   the program spells (reserve_program_names): a source local `t3` and
+#   the backend's third temporary used to be one wasm local (a wrong
+#   answer, or a type the assembler refused). Inside a function a bool
+#   name takes int arithmetic and is an int from then on (b += 1 printed
+#   2, as on the typed planes); on a module bool it traps
 # - the shape of an open (empty-literal) container is settled by the
 #   first store that can decide it, in source order: a store under a
 #   constant-false condition decides nothing, a rebinding to a
@@ -118,7 +189,10 @@
 # Statements: assign/ann_assign/aug_assign, if, while, for over range/
 # list/dict/str (continue runs the step), tuple assignment, call, print
 # (sep=/end=/flush=), return, break, continue, pass, match (int cases
-# through br_table, record narrowing), class_def (fields only).
+# through br_table, record narrowing by tag with plain captures - a
+# value pattern P(x=1) or a nested one traps where it is tested),
+# class_def (fields only). Methods: upper / lower / isalpha / isspace /
+# isdigit on a str, get on a dict, append on a list.
 # Module-level variables become wasm globals (global.get/set): functions
 # read them, and same-name assignments inside a function stay local.
 # THE ENTRY ($silu_main): the module's statements run in order, then -
@@ -130,20 +204,24 @@
 # answers (no return, None, a float, a str, a container) exits 0.
 # $silu_main answers that code as its i64 result; a module without main
 # answers nothing, as before. main() is refused with the program when
-# it cannot be called exactly: it takes parameters; the module binds
-# the name main again at module level (or main is defined inside a
-# control-flow statement there, where only a top-level definition
-# becomes a function); or, with a class in the program, it answers
-# something that is not an int by construction (int literal, len(),
-# arithmetic over them) - a record is an opaque pointer in an i64 slot,
-# the same kind "i" as an int. A construct inside main's body this
-# backend cannot lower traps where it runs, as it does in any other
-# function.
+# it cannot be called exactly: it takes parameters; it answers,
+# with a class in the program, something that is not an int by
+# construction (int literal, len(), arithmetic over them) - a record is
+# an opaque pointer in an i64 slot, the same kind "i" as an int. A
+# construct inside main's body this backend cannot lower traps where it
+# runs, as it does in any other function. Any OTHER function defined
+# inside a control-flow statement at module level is refused by name
+# when the program calls it: only a definition on the module's top level
+# becomes a function here, and one in an if body would exist whatever
+# the branch did - a call of the name would trap where CPython reaches
+# the function, or never reach the builtin it meant. A definition nobody
+# calls binds a name nothing reads: it is skipped, as dead as it is.
 # LOUD traps (unreachable) where they run - never a silent zero: any
 # statement or expression not listed here (del, assert, raise, with,
 # try, comprehensions, f-strings, lambdas, ternaries, chained
 # comparisons, tuples as values, sets, nested containers, str/list/dict
-# methods other than upper/lower/get/append, most builtins), /= on an
+# methods other than upper/lower/isalpha/isspace/isdigit/get/append,
+# most builtins), /= on an
 # int name (the variable would become a float), str * int, a
 # one-argument get that misses, heterogeneous containers, an annotated
 # function that can fall off the end.
@@ -301,22 +379,36 @@ class Json:
             else:
                 break
         text: str = self.src[start:self.pos]
-        if neg:
-            text = "-" + text
-        if text == "" or text == "-":
+        if text == "":
             # nothing consumed (inf/nan/malformed lead): returning a
             # value without advancing pos made the container reader
             # re-parse the same token forever - hang. Bail loudly.
             self.err = "bad json number (inf/nan or malformed)"
             return jnull()
         if isf:
+            if neg:
+                text = "-" + text
             f: float = float(text)
             return JValue(JKind.FLOAT, False, 0, f, text, None, "", None)
+        # the digits are accumulated NEGATIVE, so that
+        # -9223372036854775808 is a value on the way (the front end
+        # passes it; its positive is not a 64-bit value). A digit too
+        # many for 64 bits is a bail. `text` holds digits only - the
+        # sign is the neg flag
+        cut: int = -9223372036854775808 // 10 + 1
         n: int = 0
         k: int = 0
         while k < len(text):
-            n = n * 10 + (ord(text[k]) - 48)
+            dg: int = ord(text[k]) - 48
+            if n < cut or (n == cut and dg > 8):
+                if neg:
+                    text = "-" + text
+                self.err = "an integer literal beyond 64 bits (" + text + ")"
+                return jnull()
+            n = n * 10 - dg
             k += 1
+        if not neg:
+            n = 0 - n
         return jnum(n)
 
 
@@ -488,6 +580,30 @@ CNAMES: list[str] = []
 CNFIELDS: list[int] = []
 CALL_F: list[str] = []
 CALL_T: list[str] = []
+# the builtin names of the subset. A call of one reaches the builtin
+# unless a function of the same name is defined or the module bound the
+# name (callee_is_local / module_binds); read as a VALUE one of them is
+# a function value, which this backend has no machine shape for
+BUILTIN_NAMES: list[str] = ["print", "len", "str", "float", "int", "bool", "range", "input", "abs", "min", "max", "sum", "ord", "chr", "round", "list", "dict", "tuple", "set", "sorted", "repr", "json_tag", "json_int", "json_str", "json_list", "json_dict", "json_float", "json_bool", "json_free", "type", "isinstance"]
+
+# where each function is defined among the module's top-level statements
+# (FLINE: its source line), and which calls can run BEFORE that
+# statement did (late_defs). A name is bound only from its definition on
+# - CPython raises NameError before, where the name is no builtin. A
+# call that can precede the definition tests the wasm global
+# $fn.<name>, which the definition statement sets; a program without
+# such a call has neither the test nor the global.
+# FREACH: the first position in that statement list from which a function
+# can be called - a module statement calling it there, or a call in the
+# body of a function reachable from there (EFROM/ETO: the call edges
+# body -> callee). A body runs no earlier than that, so a call written
+# in it is late only when the callee is defined after it.
+FPOS: list[int] = []
+FLINE: list[int] = []
+FLATE: list[int] = []
+FREACH: list[int] = []
+EFROM: list[int] = []
+ETO: list[int] = []
 
 
 def class_lookup(name: str) -> int:
@@ -1356,6 +1472,17 @@ def scan_body(body: JValue, db: list[str], cb: list[str]) -> int:
     return 0
 
 
+def is_capture(sub: JValue) -> int:
+    # is this sub-pattern of a class pattern a plain capture (P(x=q))?
+    # A value pattern (P(x=1)) or a nested pattern binds nothing, and
+    # has no lowering here (the case traps where it is tested)
+    if sub.kind != JKind.ARR:
+        return 0
+    if len(sub.arr) < 3:
+        return 0
+    return 1 if tag(sub) == "match_as" and sub.arr[1].kind == JKind.NIL and sub.arr[2].kind == JKind.STR else 0
+
+
 def scan_defs(stmts: JValue, db: list[str], cb: list[str]) -> int:
     # which names does this statement list bind (db, in place), and
     # which ones only conditionally somewhere under it (cb, in place)?
@@ -1425,7 +1552,8 @@ def scan_defs(stmts: JValue, db: list[str], cb: list[str]) -> int:
                     binds: JValue = elem(pat, 4)
                     bj: int = 0
                     while bj < len(binds.arr):
-                        db_add(cdb, "$" + elem_str(elem(binds, bj), 2))
+                        if is_capture(binds.arr[bj]) == 1:
+                            db_add(cdb, "$" + elem_str(binds.arr[bj], 2))
                         bj += 1
                 scan_defs(elem(cs, 3), cdb, cb)
                 i4: int = 0
@@ -1764,8 +1892,8 @@ def infer_globals_walk(stmts: JValue) -> int:
                     bj: int = 0
                     while bj < len(binds.arr) and cx >= 0:
                         fx: int = class_field_index(cx, elem_str(kwn, bj))
-                        if fx >= 0:
-                            set_global_type(elem_str(elem(binds, bj), 2), CALL_T[class_foff(cx) + fx], 0)
+                        if fx >= 0 and is_capture(binds.arr[bj]) == 1:
+                            set_global_type(elem_str(binds.arr[bj], 2), CALL_T[class_foff(cx) + fx], 0)
                         bj += 1
                 infer_globals_walk(elem(cs, 3))
                 ci += 1
@@ -1790,6 +1918,90 @@ def fn_lookup(name: str) -> int:
             return i
         i += 1
     return -1
+
+
+def late_walk(node: JValue, who: int, pos: int) -> int:
+    # every call in this tree of a module function. who >= 0: the tree is
+    # the body of FUNCS[who] and each call is an edge from that function.
+    # who < 0: the tree is the module statement at position pos of the
+    # top-level list, from where the callee is reachable - and the call
+    # is late when the definition comes after that position: the node is
+    # then flagged in its `key` field (unused for a call), since a module
+    # statement is emitted wherever its control flow put it
+    if node.kind != JKind.ARR or len(node.arr) == 0:
+        return 0
+    if tag(node) == "call" and tag(elem(node, 1)) == "name":
+        ci: int = fn_lookup(elem(elem(node, 1), 1).s)
+        if ci >= 0:
+            if who >= 0:
+                EFROM.append(who)
+                ETO.append(ci)
+            else:
+                if pos < FREACH[ci]:
+                    FREACH[ci] = pos
+                if FPOS[ci] > pos:
+                    FLATE[ci] = 1
+                    node.key = "late"
+    i: int = 0
+    while i < len(node.arr):
+        late_walk(node.arr[i], who, pos)
+        i += 1
+    return 0
+
+
+def late_defs(stmts: JValue) -> int:
+    # after pass 1 registered the functions, before anything is emitted:
+    # the positions of the definitions (a call at the top of the module
+    # must already see a definition further down), then where a call can
+    # come from
+    i: int = 0
+    while i < len(stmts.arr):
+        s: JValue = elem(stmts, i)
+        if tag(s) == "func_def":
+            fi: int = fn_lookup(elem_str(s, 1))
+            if FPOS[fi] < 0:
+                FPOS[fi] = i
+                if i > 0 and tag(elem(stmts, i - 1)) == "line":
+                    FLINE[fi] = elem(elem(stmts, i - 1), 1).n
+        i += 1
+    i = 0
+    while i < len(stmts.arr):
+        if tag(elem(stmts, i)) != "func_def":
+            late_walk(elem(stmts, i), -1, i)
+        i += 1
+    i = 0
+    while i < len(FUNCS):
+        late_walk(FUNCS[i].body, i, 0)
+        i += 1
+    # a function is reachable from wherever the functions calling it are
+    changed: int = 1
+    while changed == 1:
+        changed = 0
+        e: int = 0
+        while e < len(EFROM):
+            c: int = ETO[e]
+            if FREACH[EFROM[e]] < FREACH[c]:
+                FREACH[c] = FREACH[EFROM[e]]
+                changed = 1
+            e += 1
+    # a call in a body that can run before the callee's definition
+    e = 0
+    while e < len(EFROM):
+        if FREACH[EFROM[e]] < FPOS[ETO[e]]:
+            FLATE[ETO[e]] = 1
+        e += 1
+    return 0
+
+
+def call_is_late(node: JValue, fi: int) -> int:
+    # can this call run before the definition of FUNCS[fi] did?
+    if node.key == "late":
+        return 1
+    if INFN[0] == 1 and CURFN[0] >= 0 and CURFN[0] < len(FPOS):
+        # written in a function: late when its body can run from a
+        # module statement that precedes the definition
+        return 1 if FREACH[CURFN[0]] < FPOS[fi] else 0
+    return 0
 
 
 def is_str_window(g: Gen, stmt: JValue) -> int:
@@ -1916,10 +2128,14 @@ def collect_locals(stmts: JValue, names: list[str], types: list[str]) -> int:
         elif t == "while":
             collect_locals(elem(s, 2), names, types)
         elif t == "for":
-            vn: str = elem_str(elem(s, 1), 1)
-            if vn not in names:
-                names.append(vn)
-                types.append("i")
+            if tag(elem(s, 1)) == "name":
+                # a tuple target (enumerate / zip) declares nothing: the
+                # loop traps where it runs (elem_str of it was "", and
+                # `(local $ i64)` is not a declaration wat2wasm accepts)
+                vn: str = elem_str(elem(s, 1), 1)
+                if vn not in names:
+                    names.append(vn)
+                    types.append("i")
             collect_locals(elem(s, 3), names, types)
         elif t == "match":
             # case bodies + the capture names (types are fixed at emit
@@ -1933,13 +2149,60 @@ def collect_locals(stmts: JValue, names: list[str], types: list[str]) -> int:
                     binds: JValue = elem(pat, 4)
                     j4: int = 0
                     while j4 < len(binds.arr):
-                        bname: str = elem_str(elem(binds, j4), 2)
-                        if bname not in names:
-                            names.append(bname)
-                            types.append("")
+                        # only a capture binds a name (a value pattern
+                        # in a class pattern binds nothing)
+                        if is_capture(binds.arr[j4]) == 1:
+                            bname: str = elem_str(binds.arr[j4], 2)
+                            if bname not in names:
+                                names.append(bname)
+                                types.append("")
                         j4 += 1
                 collect_locals(elem(cs, 3), names, types)
                 j3 += 1
+        i += 1
+    return 0
+
+
+# source names spelled like a fresh temp ($t + digits). A temp and a
+# variable are locals of the same WAT function and share the one
+# namespace: with a variable named t3 the third temp WAS that variable's
+# local (`t1 = 1; t2 = 2; print(t1 + t2 + i)` printed 4: t1 read a temp),
+# and inside a function wat2wasm refused the second declaration. fresh()
+# skips every number this list holds
+RESERVED: list[str] = []
+
+
+def reserve_names(names: list[str]) -> int:
+    i: int = 0
+    while i < len(names):
+        nm: str = "$" + names[i]
+        if len(nm) > 2 and nm[1:2] == "t":
+            k: int = 2
+            digits: int = 1
+            while k < len(nm):
+                if nm[k] < "0" or nm[k] > "9":
+                    digits = 0
+                k += 1
+            if digits == 1 and nm not in RESERVED:
+                RESERVED.append(nm)
+        i += 1
+    return 0
+
+
+def reserve_program_names() -> int:
+    # every name the program gives a variable, module level and inside
+    # every function (parameters included)
+    reserve_names(GNAMES)
+    i: int = 0
+    while i < len(FUNCS):
+        names: list[str] = []
+        types: list[str] = []
+        collect_locals(FUNCS[i].body, names, types)
+        j: int = 0
+        while j < len(FUNCS[i].params.arr):
+            names.append(FUNCS[i].params.arr[j].s)
+            j += 1
+        reserve_names(names)
         i += 1
     return 0
 
@@ -1961,7 +2224,10 @@ class Gen:
         return 0
 
     def fresh(self) -> str:
+        # a number no source variable spells (RESERVED)
         self.tmp += 1
+        while ("$t" + self.show_int(self.tmp)) in RESERVED:
+            self.tmp += 1
         nm: str = "$t" + self.show_int(self.tmp)
         self.names.append(nm)
         self.tnames.append(nm)
@@ -2181,7 +2447,7 @@ def expr_type(g: Gen, node: JValue) -> str:
         if bt == "lb":
             return "b"
         return "i"
-    if t == "in":
+    if t == "in" or t == "not in":
         # ds_has/li_has return 0/1: bool-tagged so print renders
         # True/False like CPython
         return "b"
@@ -2215,11 +2481,15 @@ def expr_type(g: Gen, node: JValue) -> str:
             mname: str = elem_str(elem(node, 1), 2)
             if expr_type(g, recv) == "s" and (mname == "upper" or mname == "lower"):
                 return "s"
-            # d.get(k, def) on a typed dict returns the dict's VALUE
-            # type: the old fallthrough read the receiver node's empty
-            # .s as the callee name, fn_lookup("") missed, and the call
-            # typed "i" (a dict[str,str] .get printed a raw pointer)
+            if mname == "isalpha" or mname == "isspace" or mname == "isdigit":
+                # a str predicate answers a bool (the call traps where
+                # the receiver is not a str)
+                return "b"
             if mname == "get":
+                # d.get(k, def) on a typed dict returns the dict's VALUE
+                # type: the old fallthrough read the receiver node's empty
+                # .s as the callee name, fn_lookup("") missed, and the call
+                # typed "i" (a dict[str,str] .get printed a raw pointer)
                 rt: str = expr_type(g, recv)
                 if str_valued(rt) == 1:
                     return "s"
@@ -2227,6 +2497,18 @@ def expr_type(g: Gen, node: JValue) -> str:
                     return "f"
                 return "i"
         name: str = elem(elem(node, 1), 1).s
+        # the callee is looked up lexically, as where it is emitted
+        # (emit_expr): a local is never a function, so the call traps -
+        # whatever a builtin of that name would answer; a function the
+        # module defines goes before every builtin of that name
+        if callee_is_local(g, name) == 1:
+            return "i"
+        fi: int = fn_lookup(name)
+        if fi >= 0:
+            return fn_rtype(fi)
+        if name == "print":
+            # the builtin in an expression answers None
+            return "N"
         if name == "input":
             return "s"
         if name == "float":
@@ -2245,9 +2527,6 @@ def expr_type(g: Gen, node: JValue) -> str:
             return "i"
         if name == "json_float":
             return "f"
-        fi: int = fn_lookup(name)
-        if fi >= 0:
-            return fn_rtype(fi)
         return "i"
     if t == "+" or t == "-" or t == "*" or t == "**":
         a: str = expr_type(g, elem(node, 1))
@@ -2299,6 +2578,15 @@ def to_s(g: Gen, node: JValue) -> str:
         # a real str object (the old single-use scratch pointer had no
         # length prefix - and two operands in one expression shared it)
         return "(call $str_from_f64 " + to_f(g, node) + ")"
+    if et == "b" or et == "N":
+        # the words print writes for them, as str values (str(True) is
+        # "True": the literal is a data segment only where this runs)
+        if et == "N":
+            emit_drop(g, node)
+            return "(i64.const " + str(g.ar.intern("None")) + ")"
+        wv: str = g.fresh()
+        g.emit("(local.set " + wv + " " + emit_expr(g, node) + ")")
+        return "(if (result i64) (i64.ne (local.get " + wv + ") (i64.const 0)) (then (i64.const " + str(g.ar.intern("True")) + ")) (else (i64.const " + str(g.ar.intern("False")) + ")))"
     # li/ds have no string form in this subset: loud trap, not silent 0
     return "(unreachable)"
 
@@ -2509,14 +2797,105 @@ def emit_bool_chain(g: Gen, node: JValue, i: int, tv: str) -> int:
 def emit_drop(g: Gen, node: JValue) -> int:
     # run an expression for its effects and discard its value (an
     # operand a comparison answers without: the call in f() == None must
-    # still run). 0 = it cannot be evaluated here
+    # still run; a call statement: its value is not kept). An expression
+    # with no lowering TRAPS where it stands - the statement form of the
+    # same call must not drop it in silence. 0 = it trapped
     e: str = emit_expr(g, node)
     if e == "(unreachable)":
+        g.emit("(unreachable)")
         return 0
     if e.startswith("(local.get ") or e.startswith("(global.get ") or e.startswith("(i64.const ") or e.startswith("(f64.const "):
         return 1
     g.emit("(drop " + e + ")")
     return 1
+
+
+def in_elem_kind(ct: str) -> str:
+    # the kind of what `x in c` compares x with: the KEY of a dict (the
+    # values play no part: dsis is int-keyed, dsf str-keyed), the element
+    # of a list
+    if is_dict(ct) == 1:
+        if int_keyed(ct) == 1:
+            return "i"
+        return "s"
+    if ct == "ls":
+        return "s"
+    if ct == "lf":
+        return "f"
+    if ct == "lb":
+        return "b"
+    return "i"
+
+
+def in_matches(nk: str, ek: str) -> int:
+    # can a value of kind nk equal an element of kind ek? 1: look it up;
+    # 0: never - CPython answers False (`1 in ["a"]`, `None in [0]`);
+    # -1: this backend has no comparison for the two (a float among
+    # ints, which CPython compares by value; a needle of unknown kind,
+    # which among strs would be read as a str pointer)
+    if nk == "":
+        return -1
+    if ek == "s":
+        return 1 if nk == "s" else 0
+    if ek == "f":
+        # by float value; an int or a bool converts
+        return 1 if nk == "i" or nk == "b" or nk == "f" else 0
+    if nk == "f":
+        return -1
+    return 1 if nk == "i" or nk == "b" else 0
+
+
+def emit_in(g: Gen, node: JValue) -> str:
+    # x in c: the 0/1 membership test, in CPython's order - the left
+    # operand evaluates first, then the container. A left operand that is
+    # not already a value lands in a fresh local first (the container
+    # used to evaluate first: `f() in g()` ran g before f)
+    ct: str = expr_type(g, elem(node, 2))
+    if is_list(ct) != 1 and is_dict(ct) != 1:
+        # a str haystack (substring test) or an untyped one: loud
+        return "(unreachable)"
+    nk: str = expr_type(g, elem(node, 1))
+    ek: str = in_elem_kind(ct)
+    m: int = in_matches(nk, ek)
+    if m != 1:
+        # the needle is of a kind that is no element here: both operands
+        # still run, once, in order. Never equal: CPython answers False.
+        # No comparison here: the statement traps (1 in ["a"] answered
+        # False by reading address 1, None in [0] answered True, and a
+        # float among ints was a type the assembler refused)
+        emit_drop(g, elem(node, 1))
+        emit_drop(g, elem(node, 2))
+        if m == 0:
+            return "(i64.const 0)"
+        g.emit("(unreachable)")
+        return "(unreachable)"
+    left: str = ""
+    if ek == "f":
+        # by float value, not by bit pattern
+        left = "(i64.reinterpret_f64 " + to_f(g, elem(node, 1)) + ")"
+    else:
+        left = emit_expr(g, elem(node, 1))
+    if left.startswith("(local.get ") or left.startswith("(global.get ") or left.startswith("(i64.const ") or left.startswith("(f64.const "):
+        # a value already: nothing of it can run after the container
+        lv: str = left
+    else:
+        tv: str = g.fresh()
+        g.emit("(local.set " + tv + " " + left + ")")
+        lv = "(local.get " + tv + ")"
+    cont: str = emit_expr(g, elem(node, 2))
+    if is_list(ct) == 1:
+        # ls compares element TEXT (the old pointer compare printed
+        # False for "a" in ["a"]); lf compares the bit patterns
+        if ct == "ls":
+            return "(call $ls_has " + cont + " " + lv + ")"
+        if ct == "lf":
+            return "(call $lf_has " + cont + " " + lv + ")"
+        return "(call $li_has " + cont + " " + lv + ")"
+    # the lookup follows the KEY kind of the whole family
+    # (dsif/dsis used to take the str-keyed probe)
+    if int_keyed(ct) == 1:
+        return "(call $dsi_has " + cont + " " + lv + ")"
+    return "(call $ds_has " + cont + " " + lv + ")"
 
 
 def emit_expr(g: Gen, node: JValue) -> str:
@@ -2548,6 +2927,8 @@ def emit_expr(g: Gen, node: JValue) -> str:
         # bound so far only where control may not have come: the read
         # raises when that place did not run
         df_check(g, "$" + nm)
+        if name_is_variable(g, nm) == 0:
+            return not_a_variable(g, nm)
         if nm in GNAMES and ("$" + nm) not in g.names and ("$" + nm) not in g.pars:
             return "(global.get $" + nm + ")"
         return "(local.get $" + nm + ")"
@@ -2640,24 +3021,10 @@ def emit_expr(g: Gen, node: JValue) -> str:
             pi += 1
         return "(local.get " + lv + ")"
     if t == "in":
-        ct: str = expr_type(g, elem(node, 2))
-        if is_list(ct) == 1:
-            # ls compares element TEXT (the old pointer compare printed
-            # False for "a" in ["a"]); lf compares the bit patterns
-            if ct == "ls":
-                return "(call $ls_has " + emit_expr(g, elem(node, 2)) + " " + emit_expr(g, elem(node, 1)) + ")"
-            if ct == "lf":
-                # by float value, not by bit pattern
-                return "(call $lf_has " + emit_expr(g, elem(node, 2)) + " (i64.reinterpret_f64 " + to_f(g, elem(node, 1)) + "))"
-            return "(call $li_has " + emit_expr(g, elem(node, 2)) + " " + emit_expr(g, elem(node, 1)) + ")"
-        if is_dict(ct) == 1:
-            # the lookup follows the KEY kind of the whole family
-            # (dsif/dsis used to take the str-keyed probe)
-            if int_keyed(ct) == 1:
-                return "(call $dsi_has " + emit_expr(g, elem(node, 2)) + " " + emit_expr(g, elem(node, 1)) + ")"
-            return "(call $ds_has " + emit_expr(g, elem(node, 2)) + " " + emit_expr(g, elem(node, 1)) + ")"
-        # a str haystack (substring test) or an untyped one: loud
-        return "(unreachable)"
+        return emit_in(g, node)
+    if t == "not in":
+        # the same test, negated (the operands evaluate once, in order)
+        return "(i64.xor " + emit_in(g, node) + " (i64.const 1))"
     if t == "subscript":
         bt: str = expr_type(g, elem(node, 1))
         idx: JValue = elem(node, 2)
@@ -2731,20 +3098,50 @@ def emit_expr(g: Gen, node: JValue) -> str:
     if t == "line":
         return "(i64.const 0)"
     if t == "call":
-        name: str = elem(elem(node, 1), 1).s
         args: JValue = elem(node, 2)
+        kw: JValue = elem(node, 3)
         if tag(elem(node, 1)) == "attribute":
             recv: JValue = elem(elem(node, 1), 1)
             mname: str = elem_str(elem(node, 1), 2)
-            if expr_type(g, recv) == "s" and mname == "upper":
-                return "(call $str_upper " + emit_expr(g, recv) + ")"
-            if expr_type(g, recv) == "s" and mname == "lower":
-                return "(call $str_lower " + emit_expr(g, recv) + ")"
+            rk: str = expr_type(g, recv)
+            if mname == "upper" or mname == "lower":
+                # a method of a str: on a value of another known kind
+                # CPython raises AttributeError
+                if rk != "s":
+                    return "(unreachable)"
+                if arity_ok(len(args.arr), len(kw.arr), 0, 0) == 0:
+                    # "a".upper(1) is a TypeError, once the receiver and
+                    # the arguments ran (the argument was dropped)
+                    emit_drop(g, recv)
+                    drop_args(g, args, kw)
+                    return "(unreachable)"
+                return "(call $str_" + mname + " " + emit_expr(g, recv) + ")"
+            if mname == "isalpha" or mname == "isspace" or mname == "isdigit":
+                # the rule of the typed planes for a str slot: True when
+                # the str is non-empty and every byte qualifies. ASCII is
+                # precise; a byte >= 0x80 (a non-ASCII code point) is a
+                # letter, and never a digit or space
+                if rk != "s":
+                    return "(unreachable)"
+                if arity_ok(len(args.arr), len(kw.arr), 0, 0) == 0:
+                    # the predicates take no argument (a TypeError once
+                    # the receiver and the arguments ran)
+                    emit_drop(g, recv)
+                    drop_args(g, args, kw)
+                    return "(unreachable)"
+                need_extra("pred")
+                return "(i64.extend_i32_u (call $str_is " + emit_expr(g, recv) + " (i64.const " + pred_id(mname) + ")))"
             if mname == "get":
-                ct2: str = expr_type(g, recv)
+                ct2: str = rk
                 if is_dict(ct2) == 0:
                     return "(unreachable)"
                 gargs: JValue = elem(node, 2)
+                if arity_ok(len(gargs.arr), len(kw.arr), 1, 2) == 0:
+                    # d.get(), a third argument, a keyword: a TypeError,
+                    # once the receiver and the arguments ran
+                    emit_drop(g, recv)
+                    drop_args(g, gargs, kw)
+                    return "(unreachable)"
                 # get(k[, default]): receiver, key, default - CPython's
                 # order - each evaluated once into fresh locals
                 rl: str = g.fresh()
@@ -2793,83 +3190,164 @@ def emit_expr(g: Gen, node: JValue) -> str:
                     # an owned copy (bind-copy rule)
                     return "(call $s_copy " + base2 + ")"
                 return base2
-        if name == "input":
-            return "(call $read_line)"
-        if name == "float":
-            # float(x) takes a number (a container's pointer was
-            # converted and printed)
-            if is_number(g, elem(args, 0)) == 0:
-                return "(unreachable)"
-            return to_f(g, elem(args, 0))
-        if name == "str":
-            return to_s(g, elem(args, 0))
-        if name == "len":
-            at2: str = expr_type(g, elem(args, 0))
-            if at2 == "s":
-                return "(call $str_clen " + emit_expr(g, elem(args, 0)) + ")"
-            if is_dict(at2) == 1:
-                return "(call $ds_len " + emit_expr(g, elem(args, 0)) + ")"
-            if at2 == "" or is_list(at2) == 1:
-                return "(call $li_len " + emit_expr(g, elem(args, 0)) + ")"
-            # len(None) and len(1024) answered 0: the null word / the
-            # number was read as a list pointer (p492, p885)
+            # any other method has no lowering here: loud where it runs
             return "(unreachable)"
-        if name == "json_tag" or name == "json_int" or name == "json_str" or name == "json_list" or name == "json_dict" or name == "json_float" or name == "json_bool":
-            # Json sum-type unwrappers: the block pointer is the value
-            a0: str = emit_expr(g, elem(args, 0))
-            return "(call $" + name + " " + a0 + ")"
-        if name == "json_free":
-            # bump allocation frees nothing: documented no-op
-            a0: str = emit_expr(g, elem(args, 0))
-            return "(call $json_free " + a0 + ")"
-        ci = class_lookup(name)
-        if ci >= 0:
-            # flat record constructor: alloc [tag][field slots]; args
-            # are stored per the class's field types (str fields take
-            # owned copies - the record owns its strings)
-            foff: int = class_foff(ci)
-            nf: int = CNFIELDS[ci]
-            if len(args.arr) != nf:
-                return "(unreachable)"
-            lv: str = g.fresh()
-            g.emit("(local.set " + lv + " (call $alloc (i64.const " + str(8 * (nf + 1)) + ")))")
-            g.emit("(i64.store (local.get " + lv + ") (i64.const " + str(ci + 1) + "))")
-            j: int = 0
-            while j < nf:
-                ft: str = CALL_T[foff + j]
-                slot: str = "(i64.add (local.get " + lv + ") (i64.const " + str(8 * (j + 1)) + "))"
-                if ft == "f":
-                    if expr_type(g, elem(args, j)) == "b":
-                        # a bool into a float field: it would read back
-                        # 1.0 (as into a float name - only an int converts)
-                        return "(unreachable)"
-                    g.emit("(i64.store " + slot + " (i64.reinterpret_f64 " + to_f(g, elem(args, j)) + "))")
-                elif ft == "s":
-                    # an argument of UNKNOWN kind (an unannotated
-                    # function's answer) carries a dynamic string here -
-                    # str_from_int would render its address as digits
-                    if fits_str_slot(g, elem(args, j)) == 0:
-                        g.emit("(unreachable)")
-                    g.emit("(i64.store " + slot + " (call $s_copy " + emit_expr(g, elem(args, j)) + "))")
-                else:
-                    g.emit("(i64.store " + slot + " " + emit_expr(g, elem(args, j)) + ")")
-                j += 1
-            return "(local.get " + lv + ")"
-        fi = fn_lookup(name)
+        name: str = elem(elem(node, 1), 1).s
+        # the callee is looked up LEXICALLY, as CPython does: a parameter
+        # or local of the function the call is written in, then what the
+        # module binds, then the builtin. (Every builtin used to win by
+        # its name alone: def str(n) -> int answered the builtin's text,
+        # and a parameter named len still measured lists.)
+        if callee_is_local(g, name) == 1:
+            # a local is never callable here: TypeError, once the
+            # arguments ran
+            drop_args(g, args, kw)
+            return "(unreachable)"
+        fi: int = fn_lookup(name)
+        # a function defined in the module goes by that name before any builtin does
+        mb: int = module_binds(name)
         if fi < 0:
-            # unknown callee (missing builtin): loud
+            if name == "print":
+                # the builtin in an expression: it prints, its value is None
+                emit_print(g, args, kw)
+                return "(i64.const 0)"
+            if name == "input":
+                if arity_ok(len(args.arr), len(kw.arr), 0, 1) == 0:
+                    drop_args(g, args, kw)
+                    return "(unreachable)"
+                if len(args.arr) == 1:
+                    # input(prompt): the prompt goes out before the line
+                    # is read; a prompt that is not a str is a TypeError
+                    if expr_type(g, elem(args, 0)) != "s":
+                        drop_args(g, args, kw)
+                        return "(unreachable)"
+                    pl: str = g.fresh()
+                    g.emit("(local.set " + pl + " " + emit_expr(g, elem(args, 0)) + ")")
+                    g.emit("(call $write (i32.const 1) (local.get " + pl + ") (call $str_blen (local.get " + pl + ")))")
+                if mb == 1:
+                    bound_guard(g, name)
+                return "(call $read_line)"
+            if name == "float":
+                if arity_ok(len(args.arr), len(kw.arr), 0, 1) == 0:
+                    drop_args(g, args, kw)
+                    return "(unreachable)"
+                fres: str = "(f64.const 0)"
+                if len(args.arr) == 1:
+                    # float(x) takes a number (a container's pointer was
+                    # converted and printed)
+                    if is_number(g, elem(args, 0)) == 0:
+                        drop_args(g, args, kw)
+                        return "(unreachable)"
+                    fres = to_f(g, elem(args, 0))
+                if mb == 1:
+                    fres = bound_guarded(g, name, fres, "f64")
+                return fres
+            if name == "str":
+                if arity_ok(len(args.arr), len(kw.arr), 0, 1) == 0:
+                    drop_args(g, args, kw)
+                    return "(unreachable)"
+                if len(args.arr) == 0:
+                    # str() is the empty str (interned only here: a
+                    # literal is a data segment in every module)
+                    return "(i64.const " + str(g.ar.intern("")) + ")"
+                sres: str = to_s(g, elem(args, 0))
+                if mb == 1:
+                    sres = bound_guarded(g, name, sres, "i64")
+                return sres
+            if name == "len":
+                if arity_ok(len(args.arr), len(kw.arr), 1, 1) == 0:
+                    # len(), len(a, b), len(x=1): a TypeError, once the
+                    # arguments ran
+                    drop_args(g, args, kw)
+                    return "(unreachable)"
+                at2: str = expr_type(g, elem(args, 0))
+                lres: str = ""
+                if at2 == "s":
+                    lres = "(call $str_clen " + emit_expr(g, elem(args, 0)) + ")"
+                elif is_dict(at2) == 1:
+                    lres = "(call $ds_len " + emit_expr(g, elem(args, 0)) + ")"
+                elif at2 == "" or is_list(at2) == 1:
+                    lres = "(call $li_len " + emit_expr(g, elem(args, 0)) + ")"
+                else:
+                    # len(None) and len(1024) answered 0: the null word /
+                    # the number was read as a list pointer (p492, p885)
+                    drop_args(g, args, kw)
+                    return "(unreachable)"
+                if mb == 1:
+                    lres = bound_guarded(g, name, lres, "i64")
+                return lres
+            if name == "json_tag" or name == "json_int" or name == "json_str" or name == "json_list" or name == "json_dict" or name == "json_float" or name == "json_bool" or name == "json_free":
+                if arity_ok(len(args.arr), len(kw.arr), 1, 1) == 0:
+                    drop_args(g, args, kw)
+                    return "(unreachable)"
+                # Json sum-type unwrappers: the block pointer is the value
+                # (json_free: bump allocation frees nothing, a no-op)
+                a0: str = emit_expr(g, elem(args, 0))
+                jres: str = "(call $" + name + " " + a0 + ")"
+                if mb == 1:
+                    jres = bound_guarded(g, name, jres, "f64" if name == "json_float" else "i64")
+                return jres
+            ci = class_lookup(name)
+            if ci >= 0:
+                if mb == 1:
+                    # the module bound the name of the class as a
+                    # variable: it no longer names the class
+                    bound_guard(g, name)
+                # flat record constructor: alloc [tag][field slots]; args
+                # are stored per the class's field types (str fields take
+                # owned copies - the record owns its strings)
+                foff: int = class_foff(ci)
+                nf: int = CNFIELDS[ci]
+                if len(args.arr) != nf:
+                    return "(unreachable)"
+                lv: str = g.fresh()
+                g.emit("(local.set " + lv + " (call $alloc (i64.const " + str(8 * (nf + 1)) + ")))")
+                g.emit("(i64.store (local.get " + lv + ") (i64.const " + str(ci + 1) + "))")
+                j: int = 0
+                while j < nf:
+                    ft: str = CALL_T[foff + j]
+                    slot: str = "(i64.add (local.get " + lv + ") (i64.const " + str(8 * (j + 1)) + "))"
+                    if ft == "f":
+                        if expr_type(g, elem(args, j)) == "b":
+                            # a bool into a float field: it would read back
+                            # 1.0 (as into a float name - only an int converts)
+                            return "(unreachable)"
+                        g.emit("(i64.store " + slot + " (i64.reinterpret_f64 " + to_f(g, elem(args, j)) + "))")
+                    elif ft == "s":
+                        # an argument of UNKNOWN kind (an unannotated
+                        # function's answer) carries a dynamic string here -
+                        # str_from_int would render its address as digits
+                        if fits_str_slot(g, elem(args, j)) == 0:
+                            g.emit("(unreachable)")
+                        g.emit("(i64.store " + slot + " (call $s_copy " + emit_expr(g, elem(args, j)) + "))")
+                    else:
+                        g.emit("(i64.store " + slot + " " + emit_expr(g, elem(args, j)) + ")")
+                    j += 1
+                return "(local.get " + lv + ")"
+            if mb == 1:
+                # a module variable and nothing else: not defined before
+                # the module binds it, not callable after
+                drop_args(g, args, kw)
+            # unknown callee (a name nothing defines): loud
             return "(unreachable)"
-        if len(elem(node, 3).arr) > 0:
-            # a keyword argument to a user function: no parameter names
-            # at this level
+        if call_is_late(node, fi) == 1:
+            # written before the definition of the function, in the
+            # module's statement order: until that statement ran, the
+            # name is not bound. The callee is looked up before the
+            # arguments evaluate, as CPython looks it up - NameError,
+            # not what an argument would raise or print
+            if name in BUILTIN_NAMES:
+                refuse(g, "a call of '" + name + "' written before its definition (line " + str(FLINE[fi]) + "): until the definition runs, the name is the builtin, and this backend does not choose between the two at run time")
+            g.emit("(if (i64.eqz (global.get $fn." + name + ")) (then unreachable))")
+        if arity_ok(len(args.arr), len(kw.arr), len(FUNCS[fi].params.arr), len(FUNCS[fi].params.arr)) == 0:
+            # a keyword argument (no parameter names at this level), or
+            # another number of arguments than the function takes: the
+            # arguments evaluate, then CPython raises
+            drop_args(g, args, kw)
             return "(unreachable)"
         folded: str = ""
         i = 0
         while i < len(args.arr):
-            if i >= len(FUNCS[fi].params.arr):
-                # more arguments than parameters: a trap, not a read
-                # past the parameter table
-                return "(unreachable)"
             pt: str = param_type(fi, i)
             ak: str = expr_type(g, elem(args, i))
             if slot_refused(fi, i, ak) == 1:
@@ -2894,8 +3372,9 @@ def emit_expr(g: Gen, node: JValue) -> str:
                 # bool into a float one 1.0 (an int into a float one
                 # converts, by design)
                 return "(unreachable)"
+            piece: str = ""
             if pt == "f":
-                folded = folded + " " + to_f(g, elem(args, i))
+                piece = to_f(g, elem(args, i))
             elif pt == "s":
                 if fits_str_slot(g, elem(args, i)) == 0:
                     return "(unreachable)"
@@ -2903,11 +3382,12 @@ def emit_expr(g: Gen, node: JValue) -> str:
                 # (transitively) extends a str param through the
                 # narrow-window path - plain aliases are sound otherwise
                 if FDIRTY[fi] == 1:
-                    folded = folded + " (call $s_copy " + to_s(g, elem(args, i)) + ")"
+                    piece = "(call $s_copy " + to_s(g, elem(args, i)) + ")"
                 else:
-                    folded = folded + " " + to_s(g, elem(args, i))
+                    piece = to_s(g, elem(args, i))
             else:
-                folded = folded + " " + emit_expr(g, elem(args, i))
+                piece = emit_expr(g, elem(args, i))
+            folded = folded + " " + piece
             i += 1
         return "(call $" + name + folded + ")"
     if t == "+":
@@ -3423,7 +3903,16 @@ def emit_match_cases(g: Gen, sl: str, cases: JValue, idx: int) -> int:
     if tag(pat) == "match_class":
         nm: str = elem_str(elem(pat, 1), 1)
         ci: int = class_lookup(nm)
-        if ci < 0 or len(elem(pat, 2).arr) > 0:
+        # every sub-pattern a capture: a value pattern (P(x=1)) or a
+        # nested one has no lowering here
+        caps: int = 1
+        subs: JValue = elem(pat, 4)
+        sj: int = 0
+        while sj < len(subs.arr):
+            if is_capture(subs.arr[sj]) == 0:
+                caps = 0
+            sj += 1
+        if ci < 0 or caps == 0 or len(elem(pat, 2).arr) > 0:
             g.emit("(unreachable)")
             return 0
         g.emit("(if (i64.eq (i64.load (local.get " + sl + ")) (i64.const " + str(ci + 1) + ")) (then")
@@ -3467,12 +3956,14 @@ def emit_stmts_from(g: Gen, stmts: JValue, frm: int) -> int:
 
 
 def is_range_call(node: JValue) -> int:
+    # the builtin range(...) in a for head: not when the module defines
+    # a function of that name (the loop then runs over what it answers)
     if tag(node) != "call":
         return 0
     if tag(elem(node, 1)) != "name":
         return 0
     if elem(elem(node, 1), 1).s == "range":
-        return 1
+        return 1 if fn_lookup("range") < 0 else 0
     return 0
 
 
@@ -3489,6 +3980,92 @@ def is_module_global(g: Gen, name: str) -> int:
     return 0
 
 
+def callee_is_local(g: Gen, name: str) -> int:
+    # what does a call of the plain name reach here? CPython looks the
+    # name up lexically: a parameter or local of the function the call is
+    # written in, then the module's binding, then the builtin. A local is
+    # never a function in this backend (there are no function values), so
+    # the call raises there - whatever module function or builtin goes by
+    # the same name (def g(len): return len([1, 2]) answered 2; g(f) with
+    # a module function f called that f). Only while a function body is
+    # being emitted (INFN): the module's own code has no locals that are
+    # not module variables
+    if INFN[0] == 0 or CURFN[0] >= len(FUNCS):
+        return 0
+    return binds_name(FUNCS[CURFN[0]].params, FUNCS[CURFN[0]].body, name)
+
+
+def module_binds(name: str) -> int:
+    # does the module bind `name` as a variable somewhere? Once that
+    # binding ran, the name is no longer the builtin or the function it
+    # also names: its value is not callable (TypeError). $def.<name> says
+    # at run time whether it ran
+    return 1 if name in GNAMES else 0
+
+
+def name_is_variable(g: Gen, nm: str) -> int:
+    # is `nm` a variable where it stands - a local or a parameter of the
+    # function being emitted, or a module variable? 0: a function, a
+    # builtin or a class read as a value, or a name nothing defines
+    if ("$" + nm) in g.names or ("$" + nm) in g.pars or nm in GNAMES:
+        return 1
+    return 0
+
+
+def not_a_variable(g: Gen, nm: str) -> str:
+    # `nm` is used where no variable of that name exists. A function (a
+    # module function, a builtin) or a class read as a VALUE has no
+    # machine shape in this backend - the program is refused with its
+    # name (the emitted `(local.get $f)` used to name a local that was
+    # never declared, and wat2wasm refused the module); a name nothing
+    # defines is a NameError when it runs
+    if fn_lookup(nm) >= 0 or class_lookup(nm) >= 0 or nm in BUILTIN_NAMES:
+        if INF[0] == 0:
+            refuse(g, "'" + nm + "' as a value: this backend has no function values (pass the arguments, not the function)")
+    return "(unreachable)"
+
+
+def bound_guard(g: Gen, name: str) -> int:
+    # as a statement, for after the arguments evaluated
+    g.emit("(if (i64.ne (global.get $def." + name + ") (i64.const 0)) (then unreachable))")
+    return 0
+
+
+def bound_guarded(g: Gen, name: str, expr: str, ty: str) -> str:
+    # the same test inside an expression of type ty: the expression
+    # evaluates first (the argument of a pure builtin), then the trap
+    return "(block (result " + ty + ") " + expr + " (if (i64.ne (global.get $def." + name + ") (i64.const 0)) (then unreachable)))"
+
+
+def drop_args(g: Gen, args: JValue, kwargs: JValue) -> int:
+    # the arguments of a call that cannot happen - its callee is not
+    # callable, or their number or kind is wrong: each still evaluates
+    # once, in CPython's order (the positional arguments, then the
+    # keyword values), then the statement traps
+    i: int = 0
+    while i < len(args.arr):
+        emit_drop(g, elem(args, i))
+        i += 1
+    i = 0
+    while i < len(kwargs.arr):
+        emit_drop(g, elem(elem(kwargs, i), 1))
+        i += 1
+    g.emit("(unreachable)")
+    return 0
+
+
+def arity_ok(nargs: int, nkw: int, lo: int, hi: int) -> int:
+    # may a builtin or a method take this many positional arguments and
+    # keyword arguments? (hi = -1: any number)
+    if nkw > 0:
+        return 0
+    if nargs < lo:
+        return 0
+    if hi >= 0 and nargs > hi:
+        return 0
+    return 1
+
+
 def emit_range_for(g: Gen, stmt: JValue) -> int:
     # for i in range(a[, b[, c]]) lowers to a counted loop: k = a;
     # while k is still before b: i = k; body; k += c. A hidden counter
@@ -3500,14 +4077,26 @@ def emit_range_for(g: Gen, stmt: JValue) -> int:
     if tag(elem(stmt, 1)) != "name" or n < 1 or n > 3:
         g.emit("(unreachable)")
         return 0
-    i: int = 0
-    while i < n:
-        # range takes ints (range(1.5) is a TypeError)
-        if is_number(g, elem(args, i)) == 0 or expr_type(g, elem(args, i)) == "f":
-            g.emit("(unreachable)")
-            return 0
-        i += 1
     tgt: str = elem(elem(stmt, 1), 1).s
+    # the call itself, as for every call (callee_is_local): here range
+    # is not callable - a local of that name - or does not take these
+    # arguments (range takes ints: range(1.5), range("3") and
+    # range(None) are TypeErrors). Known before any argument lands in an
+    # int slot: each runs once, in order, for its effects, then the
+    # statement traps
+    i = 0
+    bad: int = callee_is_local(g, "range")
+    while i < n:
+        if is_number(g, elem(args, i)) == 0 or expr_type(g, elem(args, i)) == "f":
+            bad = 1
+        i += 1
+    if bad == 1:
+        i = 0
+        while i < n:
+            emit_drop(g, elem(args, i))
+            i += 1
+        g.emit("(unreachable)")
+        return 0
     a: str = g.fresh()
     b: str = g.fresh()
     c: str = g.fresh()
@@ -3522,6 +4111,10 @@ def emit_range_for(g: Gen, stmt: JValue) -> int:
         g.emit("(local.set " + c + " " + emit_expr(g, elem(args, 2)) + ")")
     else:
         g.emit("(local.set " + c + " (i64.const 1))")
+    # a module variable the module bound already under that name
+    # ($def.range): not callable
+    if module_binds("range") == 1:
+        bound_guard(g, "range")
     # step 0: ValueError in CPython
     g.emit("(if (i64.eqz (local.get " + c + ")) (then unreachable))")
     isglob: int = is_module_global(g, tgt)
@@ -3696,6 +4289,112 @@ def match_open(stmt: JValue) -> int:
             return 0
         ci += 1
     return 1
+
+
+def emit_print(g: Gen, args: JValue, kwargs: JValue) -> int:
+    # the builtin print, as a statement or as an expression (where its
+    # value is None). CPython's order: every positional argument is
+    # evaluated first (into a local: a str is snapshotted by copy, since
+    # a later argument may extend that buffer in place), then the
+    # keywords - their values run; sep between the values, end after the
+    # last one, both strs (defaults " " and "\n"); flush is a no-op here
+    # (output is unbuffered). Then the call itself: a keyword other than
+    # sep / end / flush, or a sep / end that is not a str, is a
+    # TypeError, and so is calling print once the module bound the name
+    # to something else ($def.print) - the call traps there, after every
+    # argument ran. (The keywords used to be dropped - print(1, end="")
+    # printed the newline - and then ran before the positional
+    # arguments.)
+    pvs: list[str] = []
+    pks: list[str] = []
+    i: int = 0
+    while i < len(args.arr):
+        at: str = expr_type(g, elem(args, i))
+        pv: str = g.fresh()
+        if at == "f":
+            g.set_type(pv, "f")
+            g.emit("(local.set " + pv + " " + to_f(g, elem(args, i)) + ")")
+        elif at == "s":
+            g.emit("(local.set " + pv + " (call $s_copy " + emit_expr(g, elem(args, i)) + "))")
+        elif at == "N":
+            g.emit("(drop " + emit_expr(g, elem(args, i)) + ")")
+        else:
+            g.emit("(local.set " + pv + " " + emit_expr(g, elem(args, i)) + ")")
+        pvs.append(pv)
+        pks.append(at)
+        i += 1
+    sepv: str = ""
+    endv: str = ""
+    bad: int = 0
+    ki: int = 0
+    while ki < len(kwargs.arr):
+        kw: JValue = elem(kwargs, ki)
+        kwn: str = elem_str(kw, 0)
+        if kwn == "flush":
+            g.emit("(drop " + emit_expr(g, elem(kw, 1)) + ")")
+            ki += 1
+            continue
+        if (kwn != "sep" and kwn != "end") or expr_type(g, elem(kw, 1)) != "s":
+            # its value runs; the call traps once every argument did
+            bad = 1
+            g.emit("(drop " + emit_expr(g, elem(kw, 1)) + ")")
+            ki += 1
+            continue
+        klw: str = g.fresh()
+        g.emit("(local.set " + klw + " " + emit_expr(g, elem(kw, 1)) + ")")
+        if kwn == "sep":
+            sepv = klw
+        else:
+            endv = klw
+        ki += 1
+    if bad == 1:
+        g.emit("(unreachable)")
+    if module_binds("print") == 1:
+        bound_guard(g, "print")
+    i = 0
+    while i < len(pks):
+        if i > 0:
+            if sepv == "":
+                g.emit("(call $print_sp)")
+            else:
+                g.emit("(call $write (i32.const 1) (local.get " + sepv + ") (call $str_blen (local.get " + sepv + ")))")
+        at = pks[i]
+        gv: str = "(local.get " + pvs[i] + ")"
+        if at == "b":
+            g.emit("(call $print_bool " + gv + ")")
+        elif at == "f":
+            g.emit("(call $print_f64 " + gv + ")")
+        elif at == "li":
+            g.emit("(call $print_li " + gv + ")")
+        elif at == "lf":
+            g.emit("(call $print_lf " + gv + ")")
+        elif at == "ds":
+            g.emit("(call $print_ds " + gv + ")")
+        elif at == "dsf":
+            g.emit("(call $print_dsf " + gv + ")")
+        elif at == "dss":
+            g.emit("(call $print_dss " + gv + ")")
+        elif at == "dsi":
+            g.emit("(call $print_dsi " + gv + ")")
+        elif at == "ls":
+            g.emit("(call $print_ls " + gv + ")")
+        elif at == "lb":
+            g.emit("(call $print_lb " + gv + ")")
+        elif at == "N":
+            g.emit("(call $write (i32.const 1) (i64.const " + str(g.ar.intern("None")) + ") (i64.const 4))")
+        elif at == "dsif" or at == "dsis":
+            # int-keyed float/str dict rendering: loud gap
+            g.emit("(unreachable)")
+        elif at == "s":
+            g.emit("(call $write (i32.const 1) " + gv + " (call $str_blen " + gv + "))")
+        else:
+            g.emit("(call $print_i64 " + gv + ")")
+        i += 1
+    if endv == "":
+        g.emit("(call $print_nl)")
+    else:
+        g.emit("(call $write (i32.const 1) (local.get " + endv + ") (call $str_blen (local.get " + endv + ")))")
+    return 0
 
 
 def emit_stmt(g: Gen, stmt: JValue) -> int:
@@ -4014,6 +4713,12 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
             return 0
         tgt: str = "$" + elem_str(elem(stmt, 1), 1)
         op: str = elem_str(stmt, 2)
+        if name_is_variable(g, elem_str(elem(stmt, 1), 1)) == 0:
+            # no variable of that name: nothing to assign to (a function
+            # used as a value refuses the program, an undefined name traps)
+            not_a_variable(g, elem_str(elem(stmt, 1), 1))
+            g.emit("(unreachable)")
+            return 0
         # what the operation is defined on, by the kinds of both operands
         # (an int times a str was i64 arithmetic on a pointer)
         tk: str = g.get_type(tgt)
@@ -4069,6 +4774,11 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
                 if GNAMES[gi] == elem_str(elem(stmt, 1), 1):
                     gt3 = GTYPES[gi]
                 gi += 1
+            if gt3 == "b":
+                # flag = True; flag += 1 answers an int: a wasm global
+                # has one shape (the plain `flag = flag + 1` traps alike)
+                g.emit("(unreachable)")
+                return 0
             if gt3 == "f":
                 rhs_g = to_f(g, elem(stmt, 3))
                 if op == "+=":
@@ -4173,6 +4883,12 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
             else:
                 g.emit("(unreachable)")
             return 0
+        wasb: int = 1 if ftarget == "b" else 0
+        if wasb == 1:
+            # flag = True; flag += 1 answers 2, an int: the name takes the
+            # kind of the result, as a plain assignment gives it (it kept
+            # its bool kind and printed True)
+            g.set_type(tgt, "i")
         if op == "+=" or op == "-=" or op == "*=":
             # the right-hand side once (// = % = ** below evaluate
             # their operands themselves - it used to run twice)
@@ -4193,213 +4909,90 @@ def emit_stmt(g: Gen, stmt: JValue) -> int:
             # /= would retype the variable to float (CPython semantics) -
             # unsupported: loud trap, never silently keep the old value
             g.emit("(unreachable)")
+            return 0
+        if wasb == 1:
+            # the name's kind tag follows (a later join tests it)
+            ktag_set(g, tgt)
         return 0
     if t == "call":
         head: JValue = elem(stmt, 1)
-        if tag(head) == "attribute":
-            mname: str = elem_str(head, 2)
-            if mname == "append":
-                recvn: JValue = elem(head, 1)
-                valn: JValue = elem(elem(stmt, 2), 0)
-                ct3: str = expr_type(g, recvn)
-                vt3: str = expr_type(g, valn)
-                if tag(recvn) == "name" and open_has(OPEN, "$" + elem(recvn, 1).s) == 1 and is_list(ct3) == 1:
-                    # the first store into an EMPTY literal gives the
-                    # list its shape
-                    nk: str = list_kind(vt3)
-                    if nk == "":
-                        g.emit("(unreachable)")
-                        return 0
-                    adopt_shape(g, "$" + elem(recvn, 1).s, nk)
-                    open_del(OPEN, "$" + elem(recvn, 1).s)
-                    ct3 = nk
-                if is_list(ct3) == 0:
-                    if ct3 != "":
-                        # a receiver KNOWN not to be a list (an int, a str,
-                        # a dict, None): CPython raises AttributeError.
-                        # It was read as a list pointer - `q = 5;
-                        # q.append(1)` printed 5 and went on
-                        g.emit("(unreachable)")
-                        return 0
-                    # a receiver of unknown shape (an unannotated
-                    # parameter): a str or float element cannot be
-                    # stored soundly - it was a raw pointer in an int
-                    # list, printed as a number
-                    if vt3 == "s" or vt3 == "f" or vt3 == "N":
-                        g.emit("(unreachable)")
-                        return 0
-                elif (ct3 == "li" and vt3 != "i" and vt3 != "" and vt3 != "J") or (ct3 == "ls" and vt3 != "s" and vt3 != "") or (ct3 == "lf" and vt3 != "f" and vt3 != "") or (ct3 == "lb" and vt3 != "b" and vt3 != ""):
-                    # a mixed list has no machine shape here: None
-                    # stored into an int list printed as 0, a bool as 1,
-                    # an int or a bool into a float list as 1.0 ([0.0, 2]
-                    # printed [0.0, 2.0]). (A Json value is an opaque
-                    # handle in an i64 slot: list[Json] reads as li and
-                    # takes it.)
-                    g.emit("(unreachable)")
-                    return 0
-                # receiver first, then the value (CPython order), each
-                # once; list[str] elements own their strings
-                rl3: str = g.fresh()
-                g.emit("(local.set " + rl3 + " " + emit_expr(g, recvn) + ")")
-                vl3: str = g.fresh()
-                if ct3 == "lf":
-                    g.emit("(local.set " + vl3 + " (i64.reinterpret_f64 " + to_f(g, valn) + "))")
-                else:
-                    g.emit("(local.set " + vl3 + " " + emit_expr(g, valn) + ")")
-                    if ct3 == "ls":
-                        g.emit("(local.set " + vl3 + " (call $s_copy (local.get " + vl3 + ")))")
-                g.emit("(call $li_append (local.get " + rl3 + ") (local.get " + vl3 + "))")
+        if tag(head) == "attribute" and elem_str(head, 2) == "append":
+            recvn: JValue = elem(head, 1)
+            if arity_ok(len(elem(stmt, 2).arr), len(elem(stmt, 3).arr), 1, 1) == 0:
+                # xs.append(), xs.append(1, 2), xs.append(v=1): a
+                # TypeError, once the receiver and the arguments ran
+                emit_drop(g, recvn)
+                drop_args(g, elem(stmt, 2), elem(stmt, 3))
                 return 0
-        name: str = elem(elem(stmt, 1), 1).s
-        args: JValue = elem(stmt, 2)
-        if name == "print":
-            # CPython's order: every positional argument is evaluated
-            # first (into a local: a str is snapshotted by copy, since
-            # a later argument may extend that buffer in place), then
-            # the keywords - sep between the values, end after the last
-            # one, both strs (defaults " " and "\n"); flush is a no-op
-            # here (output is unbuffered) but its argument runs. The
-            # keywords used to be dropped (print(1, end="") printed the
-            # newline) and then ran before the positional arguments.
-            pvs: list[str] = []
-            pks: list[str] = []
-            i: int = 0
-            while i < len(args.arr):
-                at: str = expr_type(g, elem(args, i))
-                pv: str = g.fresh()
-                if at == "f":
-                    g.set_type(pv, "f")
-                    g.emit("(local.set " + pv + " " + to_f(g, elem(args, i)) + ")")
-                elif at == "s":
-                    g.emit("(local.set " + pv + " (call $s_copy " + emit_expr(g, elem(args, i)) + "))")
-                elif at == "N":
-                    g.emit("(drop " + emit_expr(g, elem(args, i)) + ")")
-                else:
-                    g.emit("(local.set " + pv + " " + emit_expr(g, elem(args, i)) + ")")
-                pvs.append(pv)
-                pks.append(at)
-                i += 1
-            kwargs: JValue = elem(stmt, 3)
-            sepv: str = ""
-            endv: str = ""
-            ki: int = 0
-            while ki < len(kwargs.arr):
-                kw: JValue = elem(kwargs, ki)
-                kwn: str = elem_str(kw, 0)
-                if kwn == "flush":
-                    g.emit("(drop " + emit_expr(g, elem(kw, 1)) + ")")
-                    ki += 1
-                    continue
-                if (kwn != "sep" and kwn != "end") or expr_type(g, elem(kw, 1)) != "s":
+            valn: JValue = elem(elem(stmt, 2), 0)
+            ct3: str = expr_type(g, recvn)
+            vt3: str = expr_type(g, valn)
+            if tag(recvn) == "name" and open_has(OPEN, "$" + elem(recvn, 1).s) == 1 and is_list(ct3) == 1:
+                # the first store into an EMPTY literal gives the
+                # list its shape
+                nk: str = list_kind(vt3)
+                if nk == "":
                     g.emit("(unreachable)")
                     return 0
-                klw: str = g.fresh()
-                g.emit("(local.set " + klw + " " + emit_expr(g, elem(kw, 1)) + ")")
-                if kwn == "sep":
-                    sepv = klw
-                else:
-                    endv = klw
-                ki += 1
-            i = 0
-            while i < len(pks):
-                if i > 0:
-                    if sepv == "":
-                        g.emit("(call $print_sp)")
-                    else:
-                        g.emit("(call $write (i32.const 1) (local.get " + sepv + ") (call $str_blen (local.get " + sepv + ")))")
-                at = pks[i]
-                gv: str = "(local.get " + pvs[i] + ")"
-                if at == "b":
-                    g.emit("(call $print_bool " + gv + ")")
-                elif at == "f":
-                    g.emit("(call $print_f64 " + gv + ")")
-                elif at == "li":
-                    g.emit("(call $print_li " + gv + ")")
-                elif at == "lf":
-                    g.emit("(call $print_lf " + gv + ")")
-                elif at == "ds":
-                    g.emit("(call $print_ds " + gv + ")")
-                elif at == "dsf":
-                    g.emit("(call $print_dsf " + gv + ")")
-                elif at == "dss":
-                    g.emit("(call $print_dss " + gv + ")")
-                elif at == "dsi":
-                    g.emit("(call $print_dsi " + gv + ")")
-                elif at == "ls":
-                    g.emit("(call $print_ls " + gv + ")")
-                elif at == "lb":
-                    g.emit("(call $print_lb " + gv + ")")
-                elif at == "N":
-                    g.emit("(call $write (i32.const 1) (i64.const " + str(g.ar.intern("None")) + ") (i64.const 4))")
-                elif at == "dsif" or at == "dsis":
-                    # int-keyed float/str dict rendering: loud gap
+                adopt_shape(g, "$" + elem(recvn, 1).s, nk)
+                open_del(OPEN, "$" + elem(recvn, 1).s)
+                ct3 = nk
+            if is_list(ct3) == 0:
+                if ct3 != "":
+                    # a receiver KNOWN not to be a list (an int, a str,
+                    # a dict, None): CPython raises AttributeError.
+                    # It was read as a list pointer - `q = 5;
+                    # q.append(1)` printed 5 and went on
                     g.emit("(unreachable)")
-                elif at == "s":
-                    g.emit("(call $write (i32.const 1) " + gv + " (call $str_blen " + gv + "))")
-                else:
-                    g.emit("(call $print_i64 " + gv + ")")
-                i += 1
-            if endv == "":
-                g.emit("(call $print_nl)")
+                    return 0
+                # a receiver of unknown shape (an unannotated
+                # parameter): a str or float element cannot be
+                # stored soundly - it was a raw pointer in an int
+                # list, printed as a number
+                if vt3 == "s" or vt3 == "f" or vt3 == "N":
+                    g.emit("(unreachable)")
+                    return 0
+            elif (ct3 == "li" and vt3 != "i" and vt3 != "" and vt3 != "J") or (ct3 == "ls" and vt3 != "s" and vt3 != "") or (ct3 == "lf" and vt3 != "f" and vt3 != "") or (ct3 == "lb" and vt3 != "b" and vt3 != ""):
+                # a mixed list has no machine shape here: None
+                # stored into an int list printed as 0, a bool as 1,
+                # an int or a bool into a float list as 1.0 ([0.0, 2]
+                # printed [0.0, 2.0]). (A Json value is an opaque
+                # handle in an i64 slot: list[Json] reads as li and
+                # takes it.)
+                g.emit("(unreachable)")
+                return 0
+            # receiver first, then the value (CPython order), each
+            # once; list[str] elements own their strings
+            rl3: str = g.fresh()
+            g.emit("(local.set " + rl3 + " " + emit_expr(g, recvn) + ")")
+            vl3: str = g.fresh()
+            if ct3 == "lf":
+                g.emit("(local.set " + vl3 + " (i64.reinterpret_f64 " + to_f(g, valn) + "))")
             else:
-                g.emit("(call $write (i32.const 1) (local.get " + endv + ") (call $str_blen (local.get " + endv + ")))")
+                g.emit("(local.set " + vl3 + " " + emit_expr(g, valn) + ")")
+                if ct3 == "ls":
+                    g.emit("(local.set " + vl3 + " (call $s_copy (local.get " + vl3 + ")))")
+            g.emit("(call $li_append (local.get " + rl3 + ") (local.get " + vl3 + "))")
             return 0
-        if name == "json_free":
-            g.emit("(drop (call $json_free " + emit_expr(g, elem(args, 0)) + "))")
-            return 0
-        fi = fn_lookup(name)
-        if fi < 0 or len(elem(stmt, 3).arr) > 0:
-            # unknown callee at statement level, or a keyword argument
-            # to a user function: loud trap
-            g.emit("(unreachable)")
-            return 0
-        folded: str = ""
-        i = 0
-        while i < len(args.arr):
-            if i >= len(FUNCS[fi].params.arr):
-                g.emit("(unreachable)")
-                return 0
-            pt3: str = param_type(fi, i)
-            ak3: str = expr_type(g, elem(args, i))
-            if slot_refused(fi, i, ak3) == 1:
-                while i < len(args.arr):
-                    emit_drop(g, elem(args, i))
-                    i += 1
-                g.emit("(unreachable)")
-                return 0
-            if INF[0] == 1:
-                rec_kind(RNEW, RBASE[fi] + i, ak3)
-            if arg_mismatch(fi, i, g, elem(args, i)) == 1:
-                g.emit("(unreachable)")
-                return 0
-            if (pt3 == "i" or pt3 == "b") and param_annotated(fi, i) == 1 and is_number(g, elem(args, i)) == 0:
-                g.emit("(unreachable)")
-                return 0
-            if param_annotated(fi, i) == 1 and (pt3 == "i" or pt3 == "b" or pt3 == "f") and (ak3 == "i" or ak3 == "b" or ak3 == "f") and same_slot(ak3, pt3) == 0:
-                # a number of the parameter's own kind (as the expression call site)
-                g.emit("(unreachable)")
-                return 0
-            if pt3 == "f":
-                # the statement-level call site lacked the float
-                # coercion its expression-level twin had (an int
-                # argument did not even validate against an f64 param)
-                folded = folded + " " + to_f(g, elem(args, i))
-            elif pt3 == "s":
-                if fits_str_slot(g, elem(args, i)) == 0:
-                    g.emit("(unreachable)")
-                    return 0
-                if FDIRTY[fi] == 1:
-                    folded = folded + " (call $s_copy " + to_s(g, elem(args, i)) + ")"
-                else:
-                    folded = folded + " " + to_s(g, elem(args, i))
-            else:
-                folded = folded + " " + emit_expr(g, elem(args, i))
-            i += 1
-        g.emit("(drop (call $" + name + folded + "))")
+        if tag(head) == "name" and elem(elem(stmt, 1), 1).s == "print" and fn_lookup("print") < 0:
+            return emit_print(g, elem(stmt, 2), elem(stmt, 3))
+        # every other call goes through the expression's own lowering -
+        # a user function, or a builtin whose value is discarded
+        # (len(x); input(); "a".upper(); d.get(k)) - with its value
+        # dropped. One lowering for both positions: the callee is looked
+        # up lexically, the argument kinds are checked, a call that
+        # cannot happen evaluates its arguments and traps
+        emit_drop(g, stmt)
         return 0
     if t == "func_def":
-        # a nested def is lifted to the top by the front end: nothing
-        # runs here
+        # a def in a function is lifted to the top by the front end:
+        # nothing of it stays in the body. A top-level definition binds
+        # the name: a call written before it tests that (call_is_late).
+        # A definition inside a control-flow statement at module level
+        # is no function (the program is refused: emit_entry)
+        dfi: int = fn_lookup(elem_str(stmt, 1))
+        if dfi >= 0 and dfi < len(FLATE) and FLATE[dfi] == 1:
+            g.emit("(global.set $fn." + elem_str(stmt, 1) + " (i64.const 1))")
         return 0
     if t == "tuple_assign":
         # a, b = e1, e2: every right-hand value into a fresh local first
@@ -5006,7 +5599,7 @@ def adopt_plus(node: JValue, op: list[str], lk: list[str]) -> int:
     return 1
 
 
-ETAGS: list[str] = ["const", "name", "list", "tuple", "dict", "call", "subscript", "in", "len", "attribute", "slice", "+", "-", "*", "/", "//", "%", "**", "not", "and", "or", "<", "<=", ">", ">=", "==", "!="]
+ETAGS: list[str] = ["const", "name", "list", "tuple", "dict", "call", "subscript", "in", "len", "attribute", "slice", "+", "-", "*", "/", "//", "%", "**", "not", "and", "or", "in", "not in", "<", "<=", ">", ">=", "==", "!="]
 
 
 def is_expr_node(c: JValue) -> int:
@@ -5167,7 +5760,40 @@ def binds_name(params: JValue, body: JValue, name: str) -> int:
     return body_binds(body, name)
 
 
+def names_bind(lst: JValue, name: str) -> int:
+    # is `name` among a statement's plain-name targets ([i, j] of a
+    # tuple assignment or a tuple_unpack loop target)?
+    i: int = 0
+    while i < len(lst.arr):
+        if lst.arr[i].kind == JKind.STR and lst.arr[i].s == name:
+            return 1
+        i += 1
+    return 0
+
+
+def pattern_binds(pat: JValue, name: str) -> int:
+    # does this pattern bind `name`? A capture does (case q:, and
+    # P(x=q) through its sub-patterns); a value pattern binds nothing
+    if pat.kind != JKind.ARR or len(pat.arr) == 0:
+        return 0
+    pt: str = tag(pat)
+    if pt == "match_as":
+        return 1 if elem(pat, 2).kind == JKind.STR and elem_str(pat, 2) == name else 0
+    if pt == "match_class":
+        subs: JValue = elem(pat, 4)
+        si: int = 0
+        while si < len(subs.arr):
+            if pattern_binds(subs.arr[si], name) == 1:
+                return 1
+            si += 1
+    return 0
+
+
 def body_binds(stmts: JValue, name: str) -> int:
+    # every binding form: an assignment (a declaration-only annotation
+    # makes the name local too, as in CPython), an augmented assign, a
+    # loop target (a name, or one of a tuple_unpack), a tuple assignment,
+    # a match capture - anywhere under the control flow of this body
     i: int = 0
     while i < len(stmts.arr):
         s: JValue = elem(stmts, i)
@@ -5176,8 +5802,13 @@ def body_binds(stmts: JValue, name: str) -> int:
             return 1
         if tg == "aug_assign" and tag(elem(s, 1)) == "name" and elem(elem(s, 1), 1).s == name:
             return 1
-        if tg == "for" and tag(elem(s, 1)) == "name" and elem(elem(s, 1), 1).s == name:
+        if tg == "tuple_assign" and names_bind(elem(s, 1), name) == 1:
             return 1
+        if tg == "for":
+            if tag(elem(s, 1)) == "name" and elem(elem(s, 1), 1).s == name:
+                return 1
+            if tag(elem(s, 1)) == "tuple_unpack" and names_bind(elem(elem(s, 1), 1), name) == 1:
+                return 1
         if tg == "if":
             if body_binds(elem(s, 2), name) == 1 or body_binds(elem(s, 3), name) == 1:
                 return 1
@@ -5191,6 +5822,8 @@ def body_binds(stmts: JValue, name: str) -> int:
             cases: JValue = elem(s, 2)
             ci: int = 0
             while ci < len(cases.arr):
+                if pattern_binds(elem(elem(cases, ci), 1), name) == 1:
+                    return 1
                 if body_binds(elem(elem(cases, ci), 3), name) == 1:
                     return 1
                 ci += 1
@@ -5377,6 +6010,10 @@ def has_value_return(stmts: JValue) -> int:
 # RNEW is flat, slot RBASE[fi] + j for parameter j of function fi
 INF: list[int] = [0]
 CURFN: list[int] = [0]
+# 1 while emit_fn emits a function's body (the inference rounds too):
+# CURFN then names the function whose locals shadow what the module
+# and the builtins bind (callee_is_local)
+INFN: list[int] = [0]
 RBASE: list[int] = []
 RNEW: list[str] = []
 RRET: list[str] = []
@@ -5557,6 +6194,14 @@ def emit_fn(g: Gen, fn: Fn) -> int:
         types.append(pty)
         i += 1
     collect_locals(fn.body, names, types)
+    if "rv" in names:
+        # $rv is the return slot of every function this backend emits: a
+        # parameter or local of that name would be declared twice (the
+        # module wat2wasm refused). Refused with its name, at the
+        # definition's line (the body was not reached)
+        if fi0 >= 0 and fi0 < len(FLINE):
+            LINE[0] = FLINE[fi0]
+        refuse(g, "the name 'rv' of a parameter or local: every function's return slot goes by it in this backend")
     i = 0
     while i < len(fn.params.arr):
         if ptypes[i] == "f":
@@ -5608,11 +6253,13 @@ def emit_fn(g: Gen, fn: Fn) -> int:
         bound_add("$" + params[i])
         i += 1
     CURFN[0] = fi0
+    INFN[0] = 1
     if fn.bad == 1:
         # the call sites disagree on an unannotated parameter, or the
         # returns on what the function answers: no one machine shape
         sub.emit("(unreachable)")
     emit_stmts(sub, fn.body)
+    INFN[0] = 0
     if always_returns(fn.body) == 0 and (fn.rann == 1 or has_value_return(fn.body) == 1):
         # a path that falls off the end has no value of the annotated
         # kind - or of the inferred kind, for a function that returns a
@@ -5631,54 +6278,96 @@ def emit_fn(g: Gen, fn: Fn) -> int:
     return 0
 
 
-def nested_main_def(stmts: JValue, top: int) -> int:
-    # does a control-flow statement's body at module level define main?
-    # Only a definition on the module's top level becomes a function
-    # here; one written inside an if / while / for / match body is
-    # never emitted as one, and the entry must not be skipped in
-    # silence. top = 1 for the module's own statement list, where a
-    # definition is the entry itself; every block nested in it is
-    # walked with top = 0. A found definition leaves its source line
-    # (the `line` statement the front end puts before it) in LINE
-    i: int = 0
-    while i < len(stmts.arr):
-        s: JValue = elem(stmts, i)
-        t0: str = tag(s)
-        if t0 == "func_def" and top == 0 and elem_str(s, 1) == "main":
-            if i > 0 and tag(elem(stmts, i - 1)) == "line":
-                LINE[0] = elem(elem(stmts, i - 1), 1).n
+def name_called(node: JValue, name: str) -> int:
+    # is the plain name called anywhere in this tree? Not counted: a
+    # call inside the body of a function of that name itself (its own
+    # recursion says nothing about whether anything reaches it)
+    if node.kind != JKind.ARR or len(node.arr) == 0:
+        return 0
+    if tag(node) == "func_def" and elem(node, 1).kind == JKind.STR:
+        if elem(node, 1).s == name:
+            return 0
+    if tag(node) == "call" and tag(elem(node, 1)) == "name":
+        if elem(elem(node, 1), 1).s == name:
             return 1
-        if t0 == "if":
-            if nested_main_def(elem(s, 2), 0) == 1 or nested_main_def(elem(s, 3), 0) == 1:
-                return 1
-        elif t0 == "while":
-            if nested_main_def(elem(s, 2), 0) == 1 or nested_main_def(stmt_list(s, 3), 0) == 1:
-                return 1
-        elif t0 == "for":
-            if nested_main_def(elem(s, 3), 0) == 1 or nested_main_def(stmt_list(s, 4), 0) == 1:
-                return 1
-        elif t0 == "match":
-            cases: JValue = elem(s, 2)
-            ci: int = 0
-            while ci < len(cases.arr):
-                if nested_main_def(elem(elem(cases, ci), 3), 0) == 1:
-                    return 1
-                ci += 1
+    i: int = 0
+    while i < len(node.arr):
+        if name_called(node.arr[i], name) == 1:
+            return 1
         i += 1
     return 0
 
 
+def nested_def_name(stmts: JValue, top: int, root: JValue) -> str:
+    # the name of the first function a control-flow statement's body at
+    # module level defines AND the program calls somewhere, "" when there
+    # is none. Only a definition on the module's top level becomes a
+    # function here; one written inside an if / while / for / match body
+    # is no function, and a call of the name would trap where CPython
+    # reaches the function (or never reaches the builtin of that name the
+    # program meant) - refused with its name. A definition nobody calls
+    # binds a name nothing reads: it is skipped, as the dead statement it
+    # is. top = 1 for the module's own statement list, where a definition
+    # is a function; every block nested in it is walked with top = 0;
+    # root is the module's statement list, searched for the calls. A
+    # found definition leaves its source line (the `line` statement the
+    # front end puts before it) in LINE
+    i: int = 0
+    while i < len(stmts.arr):
+        s: JValue = elem(stmts, i)
+        t0: str = tag(s)
+        if t0 == "func_def" and top == 0:
+            # main is called by the entry even where the program never does
+            if name_called(root, elem_str(s, 1)) == 1 or elem_str(s, 1) == "main":
+                if i > 0 and tag(elem(stmts, i - 1)) == "line":
+                    LINE[0] = elem(elem(stmts, i - 1), 1).n
+                return elem_str(s, 1)
+        elif t0 == "if":
+            nm0: str = nested_def_name(elem(s, 2), 0, root)
+            if nm0 != "":
+                return nm0
+            nm0 = nested_def_name(elem(s, 3), 0, root)
+            if nm0 != "":
+                return nm0
+        elif t0 == "while":
+            nm0 = nested_def_name(elem(s, 2), 0, root)
+            if nm0 != "":
+                return nm0
+            nm0 = nested_def_name(stmt_list(s, 3), 0, root)
+            if nm0 != "":
+                return nm0
+        elif t0 == "for":
+            nm0 = nested_def_name(elem(s, 3), 0, root)
+            if nm0 != "":
+                return nm0
+            nm0 = nested_def_name(stmt_list(s, 4), 0, root)
+            if nm0 != "":
+                return nm0
+        elif t0 == "match":
+            cases: JValue = elem(s, 2)
+            ci: int = 0
+            while ci < len(cases.arr):
+                nm0 = nested_def_name(elem(elem(cases, ci), 3), 0, root)
+                if nm0 != "":
+                    return nm0
+                ci += 1
+        i += 1
+    return ""
+
+
 def int_by_syntax(node: JValue) -> int:
     # is this expression an int by construction, whatever the names
-    # hold at run time? An int literal, len(x), or int arithmetic over
-    # such (a bare `return` answers None, which is not a value here)
+    # hold at run time? An int literal, the builtin len(x), or int
+    # arithmetic over such (a bare `return` answers None, which is not a
+    # value here). A len the MODULE defines is a user function: what it
+    # answers is not known here
     t: str = tag(node)
     if t == "const":
         if elem(node, 1).kind == JKind.NUM:
             return 1
         return 0
     if t == "call" and tag(elem(node, 1)) == "name" and elem(elem(node, 1), 1).s == "len":
-        return 1
+        return 1 if fn_lookup("len") < 0 else 0
     if t == "+" or t == "-" or t == "*" or t == "//" or t == "%" or t == "**":
         if int_by_syntax(elem(node, 1)) == 0:
             return 0
@@ -5731,9 +6420,12 @@ def emit_entry(sub: Gen, stmts: JValue) -> int:
     # the entry is never skipped in silence. Answers 1 when $silu_main
     # ends with that exit code (it then has a result; a module without
     # main answers nothing, as it always did)
-    if nested_main_def(stmts, 1) == 1:
+    nd: str = nested_def_name(stmts, 1, stmts)
+    if nd == "main":
         refuse(sub, "main is defined inside a control-flow statement at module level; only a definition on the module's top level is emitted as a function")
         return 0
+    if nd != "":
+        refuse(sub, "function '" + nd + "' is defined inside a control-flow statement at module level; only a definition on the module's top level becomes a function here, so a call of the name would reach it whatever the branch did")
     mi: int = fn_lookup("main")
     if mi < 0:
         return 0
@@ -5750,11 +6442,6 @@ def emit_entry(sub: Gen, stmts: JValue) -> int:
         # argument(s)` and the typed planes refuse the build: there is
         # no value to pass
         refuse(sub, "main() takes " + str(np) + " argument(s); the program entry calls it with none")
-    if "main" in GNAMES:
-        # the module binds the name again after (or without) its def:
-        # which object it names once the module code has run - the
-        # function, another function, an int - is not tracked here
-        refuse(sub, "the name main is bound again at module level; which object it names after the module code is not tracked here")
     if FUNCS[mi].rtype == "b":
         # a bool answer is 1 or 0, as on the native planes and in the
         # interpreter (the function answers it in its i64)
@@ -5770,6 +6457,27 @@ def emit_entry(sub: Gen, stmts: JValue) -> int:
         sub.emit("(drop (call $main))")
         sub.emit("(i64.const 0)")
     return 1
+
+
+# runtime pieces the emitted code references only when the program uses
+# the construct. They follow RT_FUNCS in the module, so a program that
+# does not use one keeps the WAT it always had, byte for byte
+EXTRA: list[str] = []
+
+
+def need_extra(tag: str) -> int:
+    if tag not in EXTRA:
+        EXTRA.append(tag)
+    return 0
+
+
+def pred_id(mname: str) -> str:
+    # the class $str_is tests for: 1 a digit, 2 a letter, 3 whitespace
+    if mname == "isdigit":
+        return "1"
+    if mname == "isalpha":
+        return "2"
+    return "3"
 
 
 RT_HEAD = '''(module
@@ -5910,33 +6618,49 @@ RT_FUNCS = '''(func $alloc (param $n i64) (result i64)
 (i64.store (i64.add (local.get $q) (i64.const 8)) (call $str_clen (local.get $p)))
 (i64.add (local.get $q) (i64.const 16)))
 (func $str_eq (param $a i64) (param $b i64) (result i64)
-(local $ca i64) (local $cb i64) (local $r i64)
+(local $la i64) (local $lb i64) (local $i i64) (local $ca i64) (local $cb i64) (local $r i64)
+;; by byte length first, then byte for byte. Walked by length: a str
+;; may hold a NUL byte (the old walk stopped at the first one, so
+;; "a<NUL>b" equalled "a" and three dict keys collapsed into one)
+(local.set $la (call $str_blen (local.get $a)))
+(local.set $lb (call $str_blen (local.get $b)))
+(if (i64.ne (local.get $la) (local.get $lb))
+  (then (return (i64.const 0))))
 (local.set $r (i64.const 1))
+(local.set $i (i64.const 0))
 (block $done (loop $again
-(local.set $ca (i64.load8_u (local.get $a)))
-(local.set $cb (i64.load8_u (local.get $b)))
+(br_if $done (i64.ge_u (local.get $i) (local.get $la)))
+(local.set $ca (i64.load8_u (i64.add (local.get $a) (local.get $i))))
+(local.set $cb (i64.load8_u (i64.add (local.get $b) (local.get $i))))
 (if (i64.ne (local.get $ca) (local.get $cb))
   (then (local.set $r (i64.const 0)) (br $done)))
-(br_if $done (i64.eqz (local.get $ca)))
-(local.set $a (i64.add (local.get $a) (i64.const 1)))
-(local.set $b (i64.add (local.get $b) (i64.const 1)))
+(local.set $i (i64.add (local.get $i) (i64.const 1)))
 (br $again)))
 (local.get $r))
 (func $str_lt (param $a i64) (param $b i64) (result i64)
-(local $ca i64) (local $cb i64) (local $r i64)
+(local $la i64) (local $lb i64) (local $n i64) (local $i i64) (local $ca i64) (local $cb i64) (local $r i64)
+;; byte order over the shorter length; equal that far, the shorter
+;; str is the lesser. Walked by length too (a NUL byte is a byte)
+(local.set $la (call $str_blen (local.get $a)))
+(local.set $lb (call $str_blen (local.get $b)))
+(local.set $n (local.get $la))
+(if (i64.gt_u (local.get $n) (local.get $lb))
+  (then (local.set $n (local.get $lb))))
 (local.set $r (i64.const 0))
+(local.set $i (i64.const 0))
 (block $done (loop $again
-(local.set $ca (i64.load8_u (local.get $a)))
-(local.set $cb (i64.load8_u (local.get $b)))
+(br_if $done (i64.ge_u (local.get $i) (local.get $n)))
+(local.set $ca (i64.load8_u (i64.add (local.get $a) (local.get $i))))
+(local.set $cb (i64.load8_u (i64.add (local.get $b) (local.get $i))))
 (if (i64.ne (local.get $ca) (local.get $cb))
   (then
     (if (i64.lt_u (local.get $ca) (local.get $cb))
       (then (local.set $r (i64.const 1))))
     (br $done)))
-(br_if $done (i64.eqz (local.get $ca)))
-(local.set $a (i64.add (local.get $a) (i64.const 1)))
-(local.set $b (i64.add (local.get $b) (i64.const 1)))
+(local.set $i (i64.add (local.get $i) (i64.const 1)))
 (br $again)))
+(if (i64.lt_u (local.get $la) (local.get $lb))
+  (then (local.set $r (i64.const 1))))
 (local.get $r))
 (func $str_from_int (param $v i64) (result i64)
 (local $p i64) (local $q i64) (local $neg i64) (local $n i64)
@@ -6115,13 +6839,17 @@ RT_FUNCS = '''(func $alloc (param $n i64) (result i64)
 (br $scan)))
 (i64.const 0))
 (func $ds_hash (param $p i64) (result i64)
-(local $h i64) (local $b i64)
+(local $h i64) (local $b i64) (local $n i64) (local $i i64)
 (local.set $h (i64.const 5381))
+;; every byte of the key, by length: a NUL byte is a byte (the hash
+;; of "a<NUL>b" was the hash of "a", and the two met in one slot)
+(local.set $n (call $str_blen (local.get $p)))
+(local.set $i (i64.const 0))
 (block $done (loop $again
-(local.set $b (i64.load8_u (local.get $p)))
-(br_if $done (i64.eqz (local.get $b)))
+(br_if $done (i64.ge_u (local.get $i) (local.get $n)))
+(local.set $b (i64.load8_u (i64.add (local.get $p) (local.get $i))))
 (local.set $h (i64.add (i64.mul (local.get $h) (i64.const 33)) (local.get $b)))
-(local.set $p (i64.add (local.get $p) (i64.const 1)))
+(local.set $i (i64.add (local.get $i) (i64.const 1)))
 (br $again)))
 (local.get $h))
 ;; header: 0=count, 8=data (16B entries, append order), 16=hmask,
@@ -6852,6 +7580,44 @@ RT_FUNCS = '''(func $alloc (param $n i64) (result i64)
 (i64.store8 (i64.const 90) (i64.const 10))
 (call $write (i32.const 1) (i64.const 90) (i64.const 1)))'''
 
+# emitted only for a program that calls a str predicate (need_extra)
+RT_PRED = '''
+;; s.isdigit() / s.isalpha() / s.isspace(): the rule of the typed planes
+;; for a str slot - non-empty, and every byte qualifies. ASCII is precise;
+;; a byte >= 0x80 (a non-ASCII code point) is a letter, and never a digit
+;; or whitespace. what: 1 a digit, 2 a letter, 3 whitespace
+(func $str_is (param $p i64) (param $what i64) (result i32)
+(local $n i64) (local $i i64) (local $b i64) (local $ok i32)
+(local.set $n (call $str_blen (local.get $p)))
+(local.set $i (i64.const 0))
+(block $done (loop $again
+(br_if $done (i64.ge_u (local.get $i) (local.get $n)))
+(local.set $b (i64.load8_u (i64.add (local.get $p) (local.get $i))))
+(local.set $ok (i32.const 0))
+(if (i64.eq (local.get $what) (i64.const 1))
+  (then
+    ;; a digit: 0 through 9
+    (local.set $ok (i32.and (i64.ge_u (local.get $b) (i64.const 48)) (i64.le_u (local.get $b) (i64.const 57)))))
+  (else
+    (if (i64.eq (local.get $what) (i64.const 2))
+      (then
+        ;; a letter: a non-ASCII byte, or an ASCII letter of either case
+        ;; (with bit 5 set the byte lies in a..z)
+        (if (i64.ge_u (local.get $b) (i64.const 128))
+          (then (local.set $ok (i32.const 1)))
+          (else (local.set $ok (i32.and (i64.ge_u (i64.or (local.get $b) (i64.const 32)) (i64.const 97)) (i64.le_u (i64.or (local.get $b) (i64.const 32)) (i64.const 122)))))))
+      (else
+        ;; whitespace: the space, or the five control bytes from tab to
+        ;; carriage return
+        (if (i64.eq (local.get $b) (i64.const 32))
+          (then (local.set $ok (i32.const 1)))
+          (else (local.set $ok (i32.and (i64.ge_u (local.get $b) (i64.const 9)) (i64.le_u (local.get $b) (i64.const 13))))))))))
+(br_if $done (i32.eqz (local.get $ok)))
+(local.set $i (i64.add (local.get $i) (i64.const 1)))
+(br $again)))
+;; every byte qualified when the walk reached the end; an empty str qualifies for nothing
+(i32.and (i64.gt_u (local.get $n) (i64.const 0)) (i64.ge_u (local.get $i) (local.get $n))))'''
+
 
 def main() -> int:
     src: str = read_stdin()
@@ -6916,7 +7682,15 @@ def main() -> int:
             # 1b fills these in
             FDIRTY.append(0)
             FDIRECT.append(0)
+            # position of the definition among the module's top-level
+            # statements: unknown until late_defs (none: -1)
+            FPOS.append(-1)
+            FLINE.append(0)
+            FLATE.append(0)
+            # no module statement reaches it (late_defs lowers this)
+            FREACH.append(len(stmts.arr) + 1)
         i += 1
+    late_defs(stmts)
     # which annotated slot each for-loop target names (mark_loop_targets;
     # a loop binding an annotated slot to another kind is a refusal)
     mi: int = 0
@@ -6933,6 +7707,8 @@ def main() -> int:
     mark_loop_targets(stmts, [])
     # pass 0: module-level variables -> wasm globals
     infer_globals(stmts)
+    # which temp numbers the program's own names spell
+    reserve_program_names()
     ar: Arena = Arena(1024, [])
     # an empty container literal at module level takes its shape from
     # its first store - settled before any function reads the global
@@ -7003,15 +7779,53 @@ def main() -> int:
         out = out + "(global $" + GNAMES[gi] + " (mut " + gty + ")" + init + ")\n"
         out = out + "(global $def." + GNAMES[gi] + " (mut i64) (i64.const 0))\n"
         gi += 1
+    # the late-defined functions' bound flags (late_defs)
+    fi2: int = 0
+    while fi2 < len(FUNCS):
+        if FLATE[fi2] == 1:
+            out = out + "(global $fn." + FUNCS[fi2].name + " (mut i64) (i64.const 0))\n"
+        fi2 += 1
     while si < len(ar.segs):
         out = out + ar.segs[si] + "\n"
         si += 1
+    # a function's name is never a module variable here - as on the typed
+    # planes, which refuse it with the same words: `f = 5` after the def
+    # made every later call of the name reach the function where CPython
+    # raises TypeError, and `f = 5` BEFORE the def trapped where CPython
+    # calls the function. (Checked here, with the module's variables as
+    # the last inference round left them)
+    fi3: int = 0
+    while fi3 < len(FUNCS):
+        if FUNCS[fi3].name in GNAMES:
+            LINE[0] = FLINE[fi3]
+            refuse(TOPG, "a function name cannot be rebound by an assignment: '" + FUNCS[fi3].name + "'")
+        fi3 += 1
+    # a function defined twice at module level: a call reaches whichever
+    # definition ran last (CPython prints 2, then 10, for a call before
+    # and after the second def). Both would go out under one name - the
+    # module wat2wasm refused it with "redefinition of function"
+    fj: int = 0
+    while fj < len(FUNCS):
+        fk: int = fj + 1
+        while fk < len(FUNCS):
+            if FUNCS[fk].name == FUNCS[fj].name:
+                LINE[0] = FLINE[fk]
+                refuse(TOPG, "function '" + FUNCS[fj].name + "' is defined twice at module level: a call reaches whichever definition ran last, which this backend does not track")
+            fk += 1
+        fj += 1
     if REFUSE[0] != "":
         # a shape this backend refuses with the program (never wrong
         # bytes, never a bare trap): the message names it
         print(REFUSE[0])
         return 3
     out = out + RT_FUNCS
+    # the runtime pieces this program's code references (none for a
+    # program that stays inside what RT_FUNCS covers)
+    xi: int = 0
+    while xi < len(EXTRA):
+        if EXTRA[xi] == "pred":
+            out = out + RT_PRED
+        xi += 1
     out = out + body.out
     out = out + ")"
     print(out, end="")

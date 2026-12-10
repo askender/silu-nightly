@@ -5,6 +5,99 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+The wasm backend (`selfhost/wasm_backend.si`) looks a call's callee up
+by the name's lexical scope, answers the str predicates, and traps or
+refuses where it used to answer a few shapes wrongly.
+
+- A plain-name callee is a parameter or local of the function the call
+  is written in (never a function here, so the call is a TypeError once
+  its arguments ran: `def g(len): return len([1, 2])` measured the
+  list), then a function the module defines (`def str(n) -> int`
+  answered the builtin's text, a `def range(n)` left the loop on the
+  builtin), then the builtin - unless the module bound the name as a
+  variable, which is read at run time (`print(len("ab")); len = 5`
+  prints 2; `len("cd")` after it traps). Every builtin used to win by
+  its name alone.
+- Builtins and methods check their argument count: `len()`, `len(a, b)`,
+  `"a".upper(1)`, `d.get()`, `xs.append(1, 2)`, a keyword argument or a
+  missing one to a user function are TypeErrors - the arguments
+  evaluate, in order, then the statement traps (they were dropped, or
+  the call went through). print in an expression is the builtin and
+  answers None, every other call statement is the expression's own
+  lowering with its value dropped, `input(prompt)` writes the prompt
+  before it reads, `str()` is `""` and `float()` is `0.0`; `not in`,
+  `str(True)`, `str(False)` and `str(None)` are lowered (they trapped).
+- A function is callable once its definition ran. A call written before
+  it - in a module statement that precedes the definition, or in a
+  function whose body can run from one - traps where the callee is
+  looked up (NameError), before an argument evaluates; the `$fn.<name>`
+  test and the global it reads exist only in a program with such a
+  call. A call before the definition of a function named like a builtin
+  is a compile-time refusal: until the definition runs, the name is the
+  builtin.
+- `s.isalpha()`, `s.isspace()` and `s.isdigit()` answer what the typed
+  planes answer for a str slot: True when the str is non-empty and
+  every byte qualifies - exact for ASCII; a non-ASCII code point is a
+  letter, never a digit or whitespace (the documented boundary of
+  `upper()` / `lower()`). They trapped. Their runtime piece `$str_is`
+  follows the runtime only in a program that uses them.
+- Wrong answers, each met by a probe: `x in xs` evaluated `xs` first
+  (`f() in g()` ran g before f); `None in [0]` answered True and
+  `1 in ["a"]` answered False by reading address 1 as a str - a needle
+  of a kind that is no element of the container answers False now, once
+  both operands ran; a float among ints (compared by value in CPython)
+  and a needle of unknown kind trap; `"a\x00b" == "a"` answered True and
+  `{"a\x00b": 1, "a": 2}` lost a key (the str compare, the str order
+  and the dict hash walked to the first NUL byte; they walk by byte
+  length now); a local `t1` was the same wasm local as the backend's
+  first temporary (`for i in range(4): print(t1 + t2 + i)` printed 4
+  where CPython prints 3, and four shapes were a module the assembler
+  refused); a bool that takes int arithmetic inside a function answered
+  True or trapped (`flag = True; flag += 1`); `print(-9223372036854775808)`
+  crashed the backend while it read its own input; a for target that is
+  a tuple and `range(1.5)` produced a module the assembler refused (a
+  trap now, once the arguments ran).
+- New compile-time refusals (`wasm_backend refuse: <reason> (line N)`,
+  exit 3, no WAT): a function's name bound by a module assignment or a
+  loop target - `a function name cannot be rebound by an assignment:
+  'f'`, the typed planes' own refusal (the name used to reach the
+  builtin or the function whatever the module had bound it to:
+  `sum = 5; print(sum("abc"))` still called the builtin); a function
+  defined twice at
+  module level (both went out under one name: `redefinition of
+  function`); a function, a builtin or a class read as a value (the
+  module named a local nobody declared); a parameter or local named
+  `rv` (every function's return slot). A function the program calls
+  that is defined inside a control-flow statement at module level is
+  refused for every name now, not only main (a call of it used to
+  trap at run time); a definition nobody calls is skipped, as before.
+- The runtime text is 1,279 bytes longer in every module (the three
+  byte-length walks). Of the 33 examples and 25 benchmarks the program
+  part is byte-identical in 55; the other three (`benchmarks/
+  dict_str.si`, `list_ops.si`, `str_methods.si`) used to stop at a
+  statement-level `d.get()`, `not in` and the predicates.
+  `benchmarks/list_ops.si` runs to the end now, byte-identical to
+  CPython, and joined the corpus gate (17/17).
+- Gate examples `wasm/examples/str_predicates.si`,
+  `callee_lexical.si` and `membership_order.si` (synced into
+  `wasm/web/index.html`; `INTERP_LOUD` in `wasm/test_run.mjs`).
+  `wasm/test_backend.mjs` gained 14 trap, 6 refusal and 3 loud-trap
+  probes and a fifth table of 14 must-match probes (bare CPython: NUL
+  bytes, the repr of strs in containers, membership kinds,
+  `-9223372036854775808` - a backslash keeps the first two out of the
+  playground's examples, and the int-only ir_interp and the self-hosted
+  assembler have no form for the literal).
+
+Found while probing and outside this change: on the typed planes
+(pybuild) a function defined twice at module level answers the second
+definition to calls written before it (`print(f(1))` between the two
+defs prints 10 where CPython prints 2). The self-hosted assembler
+`selfhost/wat2wasm.si` has no `i32.xor` in its table, which the backend
+emits for `xs != []`: it assembles the instruction as a bare `00` and
+answers a wrong binary in silence (`ws = ["a"]; print(ws != [])` is 9
+bytes shorter than wabt's, the first difference at byte 329); it exits
+1 on `i64.const -9223372036854775808`; and the int-only `ir_interp`
+panics (`OverflowError`) on that literal instead of bailing by name.
 Converter: a typed container bound to a name is one object, not a copy
 (`silu/typed_codegen.py`, its self-hosted twin regenerated, and the
 Rust oracle `reference/rust/src/bin/silu-conv.rs`; the 36 corpus `.ll`

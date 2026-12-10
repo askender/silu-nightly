@@ -298,6 +298,49 @@ dict[str|int, int|float|str]（哈希索引、插入序、get/default）、非�
    typed 平面（pybuild/siluc1）上未注解的 main 返回函数调用、`len()` 或
    模块全局时退出码曾恒 0（返回值装箱，入口只认 i32/i64）——2026-12-10
    由入口提交修掉（运行时函数 `pyobj_exit_code`）。
+12. ✅ ~~wasm 后端第三轮：被调名按词法解析 + str 谓词 + 构造扫描~~
+   （2026-12-10，`wave9-wasm`）：
+   - **调用点的被调名按词法解析**（此前每个内建只凭名字胜出）：所在
+     函数的形参/局部量 → 模块定义的函数 → 内建（模块把该名字绑成变量
+     之后是 TypeError）。`def str(n) -> int` 答自己的返回值；`def range(n)`
+     让 for 跑它答的序列；`def g(len): return len([1, 2])` 在调用处
+     trap；`print(len("ab")); len = 5` 先答 2。连带：内建与方法检查实参
+     数量（`len()`、`len(a, b)`、`"a".upper(1)`、`d.get()`、
+     `xs.append(1, 2)`、用户函数的关键字实参与缺参——实参先求值再
+     trap）；print 作表达式、语句位置的任何调用走同一个降级；
+     `input(prompt)` 先写提示；`str()`/`float()` 零参；`not in`；
+     `str(True)`/`str(False)`/`str(None)`。
+   - **定义先于调用**：调用写在 def 之前（模块语句，或能从它跑到的函数
+     体）→ 先查被调名、再求实参，没定义就 trap（NameError）；
+     `$fn.<name>` 标志只在这样的程序里出现。与内建同名的函数"先调用
+     后定义"编译期点名拒绝。
+   - **str 谓词** `isalpha` / `isspace` / `isdigit`：与 typed `str` 槽
+     同一规则（ASCII 精确；非 ASCII 一律字母、绝不是数字或空白；空串
+     False）；运行时件 `$str_is` 按需追加，不用的程序 WAT 不变。
+   - **构造扫描修掉的静默错答案**：`x in xs` 先求 x 再求容器；针的种类
+     不是该容器的元素种类时答 False（`None in [0]` 曾答 True，`1 in ["a"]`
+     靠读地址 1 答对）；含 NUL 的串（`$str_eq` / `$str_lt` / `$ds_hash`
+     按字节长度走——**运行时文本每个模块多 1279 字节**，示例 + 基准 58 个
+     程序里程序段 55 个逐字节不变）；源变量名 `t<n>` 与后端临时量同名；
+     函数内 bool 名字做算术之后是 int；`-9223372036854775808` 字面量（后端
+     自崩）；元组作 for 目标与 `range(1.5)`（原来出汇编器拒绝的模块）。
+   - **编译期点名拒绝**：函数名被模块赋值/循环目标重绑（typed 平面同
+     一句文案）；同名函数定义两次；程序调用的函数定义在模块级控制流
+     体内（此前只拒 main；没人调用的定义照旧跳过）；形参/局部量叫
+     `rv`；函数/内建/类作值。
+   - **仍响亮**：模块级 bool 做算术（函数内已对）、int 容器里的 float 针
+     （CPython 按值比较）、`d.get(1.5)`（汇编器拒绝的模块）、类名被赋值
+     后再当构造器、`x /= y` 整型名字、LIVE 跨函数边界，以及"能力组 11"
+     （dict 相等、str/list/dict 方法族、推导式、f-string、切片…）。
+   - 门禁：test_backend 36/36 + 28/28 trap + 21/21 refuse + 16/16 loud +
+     14/14 match + 14/14 entry；新示例 `str_predicates.si` /
+     `callee_lexical.si` / `membership_order.si`；`list_ops` 进语料门禁
+     （17/17）。
+   - **顺手发现（范围外，未改）**：`selfhost/wat2wasm.si` 的 op 表没有
+     `i32.xor`——后端对 `xs != []` 发射它，playground 的自托管汇编器把
+     未知指令静默汇编成 `00`（`ws = ["a"]` 下 `ws != []` 的二进制比
+     wabt 少 9 字节）；`i64.const -9223372036854775808` 让汇编器
+     exit 1；ir_interp 遇到这个字面量 panic 而不是 bail。
 
 ## 六、边界（不做什么，wasm_plan §6 重申）
 

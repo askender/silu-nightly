@@ -81,6 +81,7 @@ const EXAMPLES = {
   "and_or_nary.si": "wasm/examples/and_or_nary.si",
   "aug_sub.si": "wasm/examples/aug_sub.si",
   "bool_ops.si": "wasm/examples/bool_ops.si",
+  "callee_lexical.si": "wasm/examples/callee_lexical.si",
   "dict_shapes.si": "wasm/examples/dict_shapes.si",
   "dicts.si": "wasm/examples/dicts.si",
   "dicts_f.si": "wasm/examples/dicts_f.si",
@@ -98,12 +99,14 @@ const EXAMPLES = {
   "main_entry.si": "wasm/examples/main_entry.si",
   "main_exit_code.si": "wasm/examples/main_exit_code.si",
   "main_str_answer.si": "wasm/examples/main_str_answer.si",
+  "membership_order.si": "wasm/examples/membership_order.si",
   "nested_fn.si": "wasm/examples/nested_fn.si",
   "none_values.si": "wasm/examples/none_values.si",
   "range_loops.si": "wasm/examples/range_loops.si",
   "record_sem.si": "wasm/examples/record_sem.si",
   "stdin_demo.si": "wasm/examples/stdin_demo.si",
   "str_lists.si": "wasm/examples/str_lists.si",
+  "str_predicates.si": "wasm/examples/str_predicates.si",
   "str_slices.si": "wasm/examples/str_slices.si",
   "strbuf_sem.si": "wasm/examples/strbuf_sem.si",
   "strings.si": "wasm/examples/strings.si",
@@ -276,6 +279,39 @@ while r < 4:
         c += 1
     r += 1
 print(grid)`,
+  "callee_lexical.si": `# A call's plain-name callee is looked up lexically, as CPython does: a
+# parameter or local of the function the call is written in, then a
+# function the module defines, then the builtin. (Every builtin used to
+# win by its name alone.)
+def twice(n: int) -> int:
+    return n * 2
+
+
+def str(n: int) -> int:
+    # a module function named like the builtin: a call of str reaches it
+    return n + 40
+
+
+def range(n: int) -> list[int]:
+    # ... and a for loop over range runs on what this one answers
+    return [n, n + 1, n + 2]
+
+
+def measure(len) -> int:
+    # inside this function the name is the parameter, never the builtin
+    # or a module function (the program does not call measure)
+    return 7
+
+
+print(twice(21))
+print(str(2))
+for x in range(5):
+    print(x)
+print(measure(0))
+print(len([1, 2, 3]), len("abc"))
+y = print(1)
+print(y)
+print(str(3) + 1, float(), len("abc"))`,
   "dict_shapes.si": `# the dict shapes from their literals; membership follows the key kind
 d = {1: 10, 2: 20}
 print(d[1], d[2], len(d), 1 in d, 3 in d, d.get(1), d.get(3, -1))
@@ -684,6 +720,38 @@ def main() -> int:
 def main() -> str:
     print("a str answer is not an exit code")
     return "done"`,
+  "membership_order.si": `# x in xs evaluates x first, then the container (CPython's order);
+# not in is its negation. Fresh temporaries of the backend never share
+# a name with a local of the program (t1, t2, ... are legal names).
+def f() -> int:
+    print("f")
+    return 2
+
+
+def g() -> list[int]:
+    print("g")
+    return [1, 2]
+
+
+def bump(c: int) -> int:
+    # inside a function a bool name that takes int arithmetic is an int
+    # from then on, as on the typed planes
+    flag = True
+    if c:
+        flag = 5
+    flag += 1
+    return flag
+
+
+print(f() in g())
+print(f() not in g())
+xs = [3, 5]
+t1 = 1
+t2 = 2
+t3 = t1 + t2
+t4 = t3 * t1
+print(t1, t2, t3, t4, t3 in xs, t4 not in xs)
+print(bump(0), bump(1))`,
   "nested_fn.si": `# Capture-free nested functions (hoisted to module scope as
 # outer__name). True closures are out of scope by design - the FE hoist
 # pass rejects captures loudly ("pass it as a parameter"). This pins the
@@ -893,6 +961,19 @@ out = []
 for word in words:
     out.append(word.upper())
 print(out, out == words)`,
+  "str_predicates.si": `# The str predicates and str() of the two word constants, as on the typed
+# planes: True when the str is non-empty and every character qualifies.
+# ASCII is precise; a non-ASCII code point is a letter, never a digit or
+# whitespace (upper()/lower() share the boundary - no Unicode table yet).
+print("abc".isalpha(), "a1".isalpha(), "".isalpha(), "AbC".isalpha())
+print(" ".isspace(), " a ".isspace(), "".isspace())
+print("123".isdigit(), "12a".isdigit(), "1.5".isdigit(), "".isdigit())
+s = "x7"
+print(s.isalpha(), s.isdigit(), s.isspace())
+print(str(True), str(False), str(None), str(7), str(2.5), str("s"))
+print(float(True), str(1 < 2))
+x = None
+print(str(x))`,
   "str_slices.si": `# slices with a step, bounds beyond the ends, reversed text
 s = "abcde"
 print(s[::2], s[1:4:2], s[1::2], s[::3])

@@ -7,7 +7,7 @@
 // reference interpreter instead, on its exit code as well as its
 // output (record classes; the implicit main() call, whose int answer
 // is the process exit code). Inline probe lists at the bottom: must-
-// trap, must-refuse, loud-trap and entry probes.
+// trap, must-refuse, loud-trap, must-match and entry probes.
 // Prereqs: wasm/artifacts/{fe.wasm}, /tmp/wasm_backend_native (built
 // via `silu build selfhost/wasm_backend.si`), wat2wasm on PATH.
 
@@ -152,6 +152,27 @@ const TRAP_PROBES = [
   ["list_aug_local_unbound", "def f():\n    xs += [1]\n    xs = [2]\n    return xs\nprint(f())\n"],
   ["for_self_unbound", "for x in x:\n    print(x)\n"],
   ["nonlist_append", "q = 5\nq.append(1)\nprint(q)\n"],
+  // a call written before the definition of its function: NameError -
+  // the callee is looked up before an argument evaluates
+  ["call_before_def", "print(f(1))\n\ndef f(x):\n    return x + 1\n"],
+  ["call_before_def_in_function", "def h():\n    return f(1)\n\nprint(h())\n\ndef f(x):\n    return x + 1\n"],
+  ["call_before_def_args_not_evaluated", "def p():\n    print('side')\n    return 1\n\nprint(f(p()))\n\ndef f(x):\n    return x\n"],
+  ["call_before_def_in_loop", "for i in range(2):\n    print(g(i))\n\ndef g(i):\n    return i * 2\n"],
+  // the callee is looked up lexically: a parameter of the function the
+  // call is written in is never a function (a TypeError once it ran)
+  ["param_shadows_builtin", "def g(len):\n    return len([1, 2])\n\nprint(g(5))\n"],
+  ["param_shadows_function", "def f():\n    return 1\n\ndef g(f):\n    return f()\n\nprint(g(7))\n"],
+  // the module bound the builtin's name as a variable: no longer callable
+  ["module_binds_builtin", "print(len('ab'))\nlen = 5\nprint(len('cd'))\n"],
+  // builtins and methods check their argument count and their receiver
+  ["len_no_args", "print(len())\n"],
+  ["len_two_args", "print(len([1], 2))\n"],
+  ["upper_with_arg", 'print("a".upper(1))\n'],
+  ["predicate_with_arg", 'print("a".isalpha(1))\n'],
+  ["predicate_on_int", "x = 5\nprint(x.isdigit())\n"],
+  // range takes ints: a float argument is a TypeError, once it ran
+  ["range_float_arg", "for i in range(1.5):\n    print(i)\n"],
+  ["range_float_arg_runs", "def f():\n    print('f')\n    return 1.5\nfor i in range(f()):\n    print(i)\n"],
 ];
 
 // Must-refuse probes: backend must exit 3 with a named compile-time
@@ -171,9 +192,22 @@ const REFUSE_PROBES = [
   // the entry: a main() the backend cannot call exactly
   ["main_takes_args", "def main(n):\n    print(n)\n    return 0\n", "main() takes 1 argument(s); the program entry calls it with none"],
   ["main_annotated_arg", "def main(n: int) -> int:\n    return n\n", "main() takes 1 argument(s); the program entry calls it with none"],
-  ["main_rebound", "def main():\n    print(1)\n    return 0\n\nmain = 5\n", "the name main is bound again at module level"],
+  ["main_rebound", "def main():\n    print(1)\n    return 0\n\nmain = 5\n", "a function name cannot be rebound by an assignment: 'main'"],
   ["main_in_if", "c = 1\nif c:\n    def main():\n        return 0\n", "main is defined inside a control-flow statement at module level"],
   ["main_answers_record", "class Rec:\n    x: int\n\ndef main():\n    return Rec(1)\n", "cannot tell from a record pointer"],
+  // a function's name is never a module variable here, as on the typed planes
+  ["fn_name_rebound", "def f():\n    return 1\n\nf = 5\n", "a function name cannot be rebound by an assignment: 'f'"],
+  // two definitions would go out under one name (the assembler refused it)
+  ["fn_defined_twice", "def f(x):\n    return x + 1\n\nprint(f(1))\n\ndef f(x):\n    return x * 10\n", "is defined twice at module level"],
+  // any function, not only main: one in an if body is no function here,
+  // and the program calls it (a definition nobody calls is skipped - see
+  // the must-match probes)
+  ["fn_in_if", "x = 1\nif x == 1:\n    def g():\n        return 1\n\nprint(g())\n", "is defined inside a control-flow statement at module level"],
+  // $rv is every function's return slot
+  ["local_named_rv", "def f():\n    rv = 1\n    return rv\n\nprint(f())\n", "the name 'rv' of a parameter or local"],
+  // until its definition runs, the name is the builtin
+  ["builtin_named_fn_before_def", "print(len('ab'))\n\ndef len(x):\n    return 42\n", "a call of 'len' written before its definition"],
+  ["fn_as_value", "def f():\n    return 1\n\ng = f\nprint(1)\n", "'f' as a value"],
 ];
 
 // Loud-trap probes for unsupported dynamic shapes: CPython succeeds, but
@@ -194,6 +228,48 @@ const LOUD_TRAP_PROBES = [
   ["ann_param_bool_to_int", "def f(n: int):\n    print(n)\nf(True)\n"],
   ["ann_ret_int_from_bool", "def f() -> bool:\n    return 2\nprint(f())\n"],
   ["dict_int_get_bool_default", 'd = {"a": 1}\nprint(d.get("b", True))\n'],
+  // a module-level bool that takes int arithmetic: the global keeps one
+  // shape (inside a function the name is an int from then on - see the
+  // example membership_order.si)
+  ["module_bool_aug", "b = True\nb += 1\nprint(b)\n"],
+  // a tuple as a for target
+  ["tuple_for_target", "for a, b in [[0, 1], [1, 2]]:\n    print(a, b)\n"],
+  // a float needle among ints is compared by value in CPython (1.0 in
+  // [1] is True); this backend has no comparison for it
+  ["float_in_int_list", "print(1.0 in [1])\n"],
+];
+
+// Must-match probes (bare CPython: exit status and stdout) for programs
+// that are no example file: a backslash in the source would break the
+// playground's template literals.
+// - a str may hold a NUL byte: equality, order and the dict hash walk by
+//   byte length (the old walk stopped at the first NUL: "a<NUL>b"
+//   equalled "a", and three dict keys collapsed into one)
+// - a str inside a container prints as its repr; whitespace beyond the
+//   plain space is a space to the predicates
+const MATCH_PROBES = [
+  ["nul_eq", 'print("a\\x00b" == "a", "a\\x00b" == "a\\x00b", len("a\\x00b"))\n'],
+  ["nul_order", 'print("a\\x00b" < "a", "a" < "a\\x00b", "a\\x00b" < "a\\x00c")\n'],
+  ["nul_dict_keys", 'd = {"a\\x00b": 1, "a": 2, "a\\x00c": 3}\nprint(len(d))\nprint(d["a"], d["a\\x00b"], d["a\\x00c"])\n'],
+  ["nul_list_in", 'xs = ["a", "a\\x00b"]\nprint("a" in xs, "a\\x00b" in xs, "a\\x00" in xs)\n'],
+  ["nul_slice", 's = "a\\x00b\\x00c"\nprint(len(s), len(s[1:3]), s[1] == "\\x00")\n'],
+  ["repr_in_list", "words = [\"a\", \"it's\", 'say \"hi\"', \"back\\\\slash\", \"tab\\\\there\", \"a\\nb\", \"\"]\nprint(words)\n"],
+  ["repr_in_dict", "table = {\"k1\": \"v1\", \"k'2\": 'v\"2', \"\": \"empty\"}\nprint(table)\n"],
+  ["repr_nonprintable_ascii", 'print(["\\x7f", "a\\x00b"])\n'],
+  ["predicates_whitespace", 'print(" \\t".isspace(), "\\n".isspace(), " \\t\\n".isspace(), "a\\n".isspace())\n'],
+  // -9223372036854775808 is a literal the front end passes (the backend
+  // used to overflow reading it; the int-only ir_interp and the
+  // self-hosted assembler have no form for it - so no example file)
+  ["int64_min_literal", "print(-9223372036854775808)\nprint(-9223372036854775808 + 1)\n"],
+  // a needle of a kind that is no element of the container is never
+  // equal (1 in ["a"] answered False by reading address 1, None in [0]
+  // answered True), and the needle evaluates before the container
+  ["membership_kinds", 'print(1 in ["a"], None in ["a"], "a" in [1], None in [0], True in [1, 2], 1 in {"a": 2}, 1 in {1: 1.5}, "x" in {1: 1.5}, 1 in [1.0], None in [1.0])\n'],
+  ["membership_kinds_not_in", 'xs = ["a"]\nprint(1 not in xs, None not in xs, "a" not in xs)\n'],
+  ["membership_order_effects", 'def f():\n    print("f")\n    return 1\ndef g():\n    print("g")\n    return ["a"]\nprint(f() in g())\n'],
+  // a function defined inside a control-flow statement at module level
+  // and never called: the definition binds a name nothing reads
+  ["fn_in_if_uncalled", "x = 0\nif x == 1:\n    def g():\n        return 1\n\nprint('ok')\n"],
 ];
 
 let trapPass = 0;
@@ -263,6 +339,25 @@ for (const [name, src] of loudList) {
   }
 }
 
+let matchPass = 0;
+const matchList = argv.length ? [] : MATCH_PROBES;
+for (const [name, src] of matchList) {
+  try {
+    const cp = spawnSync("python3", ["-c", src], { maxBuffer: 1 << 26, timeout: 5000 });
+    const expected = cp.stdout.toString();
+    if (cp.status !== 0) throw new Error("CPython unexpectedly exited " + cp.status);
+    const r = await wasmRun(src);
+    const out = dec.decode(r.stdout);
+    if (r.exitCode !== 0) throw new Error("expected a match, wasm exited " + r.exitCode + " with " + JSON.stringify(out.slice(0, 60)));
+    if (out !== expected) throw new Error(`stdout differs: wasm=${JSON.stringify(out.slice(0, 60))} cpython=${JSON.stringify(expected.slice(0, 60))}`);
+    matchPass++;
+    console.log(`MATCH ${name} (${JSON.stringify(out.slice(0, 40))})`);
+  } catch (e) {
+    failures.push("match:" + name);
+    console.log(`FAIL match:${name}: ${String(e.message).slice(0, 140)}`);
+  }
+}
+
 // Entry probes: after the module code main() runs with no arguments and
 // its int answer is the exit code - the low 8 bits the OS reports
 // (`return -1` is 255, `return 256` is 0); anything else it answers
@@ -308,7 +403,7 @@ for (const [name, src] of entryList) {
   }
 }
 
-console.log(`--- L2 gate: ${pass}/${files.length} match${trapList.length ? ` + ${trapPass}/${trapList.length} trap + ${refusePass}/${refuseList.length} refuse + ${loudPass}/${loudList.length} loud + ${entryPass}/${entryList.length} entry` : ""} ---`);
+console.log(`--- L2 gate: ${pass}/${files.length} match${trapList.length ? ` + ${trapPass}/${trapList.length} trap + ${refusePass}/${refuseList.length} refuse + ${loudPass}/${loudList.length} loud + ${matchPass}/${matchList.length} match + ${entryPass}/${entryList.length} entry` : ""} ---`);
 if (failures.length) {
   console.log("failures:", failures.join(", "));
   process.exit(1);
