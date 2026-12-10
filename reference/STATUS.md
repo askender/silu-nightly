@@ -4,7 +4,7 @@
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
 > **换客户端第一站 = §四 顶部（2026-12-10，夜间第 7 轮已收口、第 8 轮进行中）**：
-> 已全部推 `nightly main`（45 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> 已全部推 `nightly main`（46 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
 > `ll` 36/36×2、前缀快照 `const_prefix.ll` 557,270 B / `tagged_prefix.ll` 8,881 B、探针电池
 > 445×6=2,670 格零发现，35 `parity` / 7 `panicmsg` 基线。GitHub CI：`d39b995`、`9832a35`、
 > `5b633ce` 绿（最后一个在单 runner 上跑了 64 分钟）；其间与 `05fd45d` 的红见下面"CI 更正"；
@@ -98,7 +98,7 @@
 >   ir2c 吃前端 IR，独立于转换器的别名分析）。
 > ③**赋值别名**（`wave8-alias-assign`，在修）：见第 7 轮 ①的余项；要求语料 `.ll` 用户代码逐字节
 >   不变，做不到就只让"经它被改过的名字"取 typed 容器种类。
-> ④**神谕容器派发的根治**（`wave8-oracle-root`，02:10 派出，在修）：函数体内每处按名字查模块级
+> ④**已落地：神谕容器派发的根治 + Python 平面同根因三处**（`wave8-oracle-root`，§四首条）：函数体内每处按名字查模块级
 >   typed 注册表的派发先问函数自己的槽（`_forget_module_bindings` 的同一条规则），根治后撤
 >   `ee95000` 的整函数拒绝（验收探针 `/tmp/wave7_alias_rev/sn1–sn26.si`；神谕与 siluc1 逐字节
 >   一致，电池 parity 基线只许缩短）。它顺带查出**Python 平面自己的静默错答案**（主会话已复核）：
@@ -107,7 +107,8 @@
 >   `def f(x): return len(x)` + `s: str = "ab"` + `def g(s): return f(s)` + `print(g([1, 2]))`：
 >   CPython/解释器/神谕/ir2c/wasm 打印 `2`，pybuild/siluc1 运行期 `TypeError: expected str`、rc=1
 >   （`v: float = 1.5` 的同形是合法程序被错拒 `object of type 'float' has no len()`）。同一代理修
->   （只动 `_infer_function_signatures` / `_resolve_kind`，避开 alias-assign 的改动面）。
+>   （只动 `_infer_function_signatures` / `_resolve_kind`，避开 alias-assign 的改动面；
+>   落地时准许了第三处 `typed_call.py` 的调用派发）。
 > ⑤**已落地：程序入口的退出码 + 两个与函数符号相撞的模块级名字**（`wave8-exit-code`，§四首条）：typed 三平面上未注解 / `-> object`
 >   的 main 返回**装箱值**（未注解函数调用、`len()`、模块全局、`x + 1`）与 `-> bool` 返回 True
 >   一律退出 0——解释器与 ir2c 给真值（`return fib(7)` → 13；`return True` → 1）。根因：入口发射
@@ -1888,6 +1889,60 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **神谕"容器派发查错注册表"根治 + Python 平面同根因三处（2026-12-10，wave8-oracle-root，
+  `reference/rust/src/bin/silu-conv.rs`、`silu/typed_codegen.py`、`silu/typed_call.py`、孪生重
+  生成；语料 36 个 .ll 三平面字节不变）**：`ee95000` 的整函数拒绝**已撤**。
+  ①**神谕**：函数入口先把该函数重新绑定的全部名字（形参 + 体内绑定名，`locals_of`，即 Python
+  平面 `_forget_module_bindings` 的那一份）从十张模块注册表里摘掉（`forget_module_bindings`，
+  函数出口 `restore_module_names` 恢复），且**排在 `collect_dyn_for` 之前**（它的 `dyn_iterable`
+  也按名字问 `STR_SLOTS`：`v: str = "ab"` 下 `def g(v): n = 0; for n in v:` 曾被拒"for target n
+  already holds a slot of another kind"）；`FN_REBOUND` 让 `is_declared` / `declared_global_ty`
+  （模块 tail 的两个读者）对这种名字也不作答。
+  ②**Python 平面**（`_infer_function_signatures`）：调用点实参原来一律按**模块**种类表解析——
+  模块语句表的扫描会走进每个函数体，所以函数内的调用也是：`def f(x): return len(x)` /
+  `s: str = "ab"` / `def g(s): return f(s)` / `print(g([1, 2]))` 在 pybuild 与 siluc1 上抛
+  `TypeError: expected str`（CPython、解释器、神谕都打印 `2`）。现在调用点按所在作用域解析：
+  **调用方自己重新绑定的名字绝不落进模块种类表，答动态**（= 同一调用在"模块下没有这个名字"
+  时的解析结果）。
+  ③**死 thunk**（`_walk_value_refs`）：模块级函数名被函数的形参/局部量/for 目标/推导式目标
+  遮蔽时，曾多发一个没人调的 `silu_fnref_thunk_v` 和 funcref 表项；现在按函数自己的绑定名走。
+  ④**调用派发**（`typed_call.py` 的 `_call_named`）：函数内对**函数值形参/局部量**的调用，
+  名字与模块级函数同名时曾调到模块函数（`def v(a): return a + 1` / `def mk(n): return n * 3` /
+  `def g(v): return v(2)` / `print(g(mk))` 打印 3，CPython/解释器 6；pybuild 与 siluc1 同错）。
+  现在被调名字是当前函数自己的变量（`_scope_rebound`）时交给按值调用（`_call_obj_var`）；
+  神谕对这个形状本来就拒绝（`unknown name: mk`），不需要镜像、没有改。
+  **不变量（三平面都钉）**：重新绑定某名字的函数，编译结果与"模块下没有这个名字"完全相同——
+  程序与"模块绑定改名后的同一程序"逐字节相同（只遮宿主两行）或以同样文案拒绝。
+  证据：探针族 11,108 个程序，siluc1 输出变了 497 个（495 shadow + 2 extras，全部是函数
+  重新绑定了模块级名字的程序），**对照程序 0 个变化、0 个新拒绝、121 个新接受**；神谕 vs
+  siluc1 OK-MATCH 1488 → 2052 / SHADOW-REFUSED 382 → 0 / SHADOW-DIFF 132 → 0 /
+  SHAPE-GAP 2717（影子与对照的拒绝文案逐条相同）/ DIFF-DIFF 639（既有的"形参推断 py 有 rs
+  无"）/ BOTH-REFUSE 128。主会话独立探针 19 个（`/tmp/wave8_oracle_land/`）：11 个遮蔽调用点
+  形状在 pybuild / siluc1 / 神谕 / 解释器上全等于 CPython，对照程序不变。
+  语料 36 个 .ll：`ll conv rustconv` / `ll conv pyll` 36/36；`tools/gates.sh --no-pytest` 全绿
+  （电池 2,670 格零发现，parity 35 / panicmsg 7 基线不变）。
+  新门禁 `tests/test_wave8_oracle_scope.py`（1,219 项：7 种模块名 × 3 种绑定 × 15 种用法 = 315 个形状的
+  不变量 + 神谕 = 孪生字节（或按规则点名拒绝）+ 值 = CPython/解释器；调用点 53 个形状三平面
+  逐字节一致；手写形状 + 真 ASan）。`tests/test_wave7_alias_call.py` 的神谕段从"钉拒绝"改为
+  "钉孪生字节 + CPython 值 + ASan 干净"。
+  **为什么不是"按函数自己的注解/候选种类解析"**：实测那条字面规则会让 48 个**不含任何遮蔽**的
+  对照程序变字节（其中 36 个原本与神谕逐字节一致，改后全部 DIFF）——神谕根本没有 pass-1 的
+  调用点形参钉，无法镜像（硬约束 4）。记为后续（需神谕先有）。
+  **仍开着（本轮没做）**：(a) 上面那条字面规则；(b) 同一个调用派发对**内建名**仍不认函数自己的
+  变量——`def g(len): return len([1, 2])` / `print(g(5))` 在 siluc1 与神谕上都打印 `2`，CPython
+  抛 `TypeError: 'int' object is not callable`（神谕同错，要修得双实现；归下一波"模块级函数/
+  名字模型"）；推导式目标作被调名、以及模块级"赋值重绑定函数名后再调用"（后者现已被入口那条
+  点名拒绝）。`_infer_function_signatures` 里还有一份旧的重复绑定名收集器（`rebound_names`）
+  没合并。**顺带**：wave7 的 `ORACLE_CANNOT_REACH_THE_CALL` 多一条
+  `read_an_instance_field_after_the_change_through_a_method: method base type`——方法接收者 `b`
+  是 h 的动态形参、与模块级实例 `b` 同名，神谕原来靠这个 bug 把它当模块实例才走到调用点，
+  现在按动态值拒绝（同一个程序、更诚实的理由，不是新拒绝）。
+  **教训**：(1) 神谕里"先收集后摘除"的顺序也重要——`collect_dyn_for` 在转换之前跑，摘除必须
+  排在它前面；(2) Python 平面任何"扫整张模块语句表"的 walk 都会走进函数体，等于把函数内的
+  名字当模块名解析（`typed_codegen.py` 两处、`typed_call.py` 第三处都是这个形状）；(3) 验收
+  "影子程序 == 改名对照程序"比"与神谕一致"更强：神谕也有自己的缺口，改名对照把"形状缺口"与
+  "遮蔽致错"分开；(4) 写进 `typed_codegen.py` 的代码在自举子集里不能让嵌套函数捕获外层局部量
+  （传参）。
 - [x] **程序入口的退出码 + 两个模块级名字与函数符号相撞（2026-12-10，夜间第 8 轮
   `wave8-exit-code`；36 语料 `.ll` 用户代码逐字节不变；前缀 556,560 → 557,270 B，
   +710 B 恰是新函数 `pyobj_exit_code`）**：

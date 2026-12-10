@@ -584,9 +584,9 @@ ASAN_CASES = [
 ]
 
 # a dynamic parameter or local under the name of a module-level typed
-# container (the Rust oracle refuses such a function - see the oracle
-# tests below): the Python planes scope the name to the function, as
-# CPython does
+# container: the name is the function's own, as in CPython (the Rust
+# oracle emits the twin's module for these programs - see the oracle
+# tests below and tests/test_wave8_oracle_scope.py)
 SHADOWING_SOURCE = [
     ("shadow_list_store_own_name",
      "def g(xs):\n    xs[0] = 7\n\nxs: list[int] = [1, 2]\ng(xs)\nprint(xs[0])\n"),
@@ -1081,18 +1081,21 @@ def test_the_rust_oracle_agrees_on_the_bytes_it_can_emit(tmp_path):
 # ---------------------------------------------------------------------------
 # The Rust oracle and a dynamic name that shadows a module-level container
 # ---------------------------------------------------------------------------
-# Inside a function the oracle answers a DYNAMIC parameter or local that
-# has the name of a module-level typed list or dict with the MODULE
-# object wherever a container dispatch asks the module registries first
-# (a subscript read or store, get, pop, ...), and with the function's own
-# value everywhere else: `def g(d): print(d["a"])` beside a module-level
-# `d: dict[str, int]`, called as `g({"a": 5})`, printed `1` for `5`;
-# `def g(xs): xs[0] = 5` beside `xs: list[int]`, called as `g(xs)`, lost
-# the store. The Python planes compile these and answer what CPython
-# answers; the oracle refuses the whole function (the root fix is open:
-# every container dispatch asking the function's own dynamic slot before
-# the module registry). A TYPED parameter of that name is right on the
-# oracle as well: its name reads ask the function's own slot first.
+# Inside a function the oracle used to answer a DYNAMIC parameter or
+# local that has the name of a module-level typed list or dict with the
+# MODULE object wherever a container dispatch asked the module registries
+# first (a subscript read or store, get, pop, ...), and with the
+# function's own value everywhere else: `def g(d): print(d["a"])` beside
+# a module-level `d: dict[str, int]`, called as `g({"a": 5})`, printed
+# `1` for `5`; `def g(xs): xs[0] = 5` beside `xs: list[int]`, called as
+# `g(xs)`, lost the store. Such a function was then refused wholesale.
+# Now every name the function rebinds is taken out of the module
+# registries at the function's entry (the Python plane's
+# `_forget_module_bindings`): the oracle emits the twin's module for
+# these programs, and it answers what CPython answers. (The property
+# itself - the program and the same program with the module's binding
+# renamed give the same module - is held by
+# tests/test_wave8_oracle_scope.py over a matrix of shapes.)
 
 # the same names on a TYPED parameter: right on the oracle as well; and
 # a dynamic local of that name the function never uses as a container
@@ -1121,11 +1124,12 @@ def _oracle():
 
 @pytest.mark.parametrize("cid,src", SHADOWING_SOURCE,
                          ids=[c[0] for c in SHADOWING_SOURCE])
-def test_the_oracle_refuses_a_function_that_shadows_a_module_container(
-        tmp_path, cid, src):
-    """Exit 3, no bytes, the function and the name in the reason - never
-    a read or a change that lands on the module object (the Python planes
-    compile the program: see test_values_match_cpython)."""
+def test_the_oracle_compiles_a_function_that_shadows_a_module_container(
+        tmp_path, asan_control, cid, src):
+    """The refusal is gone: the module is the self-hosted twin's, byte
+    for byte (host lines aside), and it answers what CPython answers,
+    sanitizer-clean - never again a read or a change that lands on the
+    module object."""
     rust = _oracle()
     if rust is None:
         pytest.skip("silu-conv is not built")
@@ -1133,11 +1137,15 @@ def test_the_oracle_refuses_a_function_that_shadows_a_module_container(
     path.write_text(src, encoding="utf-8")
     r = subprocess.run([rust, str(path)], capture_output=True, text=True,
                        cwd=REPO, timeout=600)
-    assert r.returncode == 3, (r.returncode, r.stderr[-400:], r.stdout[:200])
-    assert r.stdout == ""
-    assert "cannot convert the function 'g': its dynamic parameter or local '" \
-        in r.stderr, r.stderr[-600:]
-    assert "is also the name of a module-level typed container" in r.stderr
+    assert r.returncode == 0, r.stderr[-400:]
+    twin = _host_independent(ap.plane_ll("conv", src.encode("utf-8")))
+    assert _host_independent(r.stdout).rstrip("\n") == twin.rstrip("\n")
+    result = asan_run.run(asan_run.build(r.stdout, str(tmp_path)), b"",
+                          timeout=120)
+    assert result.kind is None, (result.summary, result.stderr[-2000:])
+    assert result.returncode == 0, (cid, result.stdout, result.stderr[-800:])
+    _rc, c_out = _cpython(src)
+    assert result.stdout.decode("utf-8", "replace") == c_out
 
 
 @pytest.mark.parametrize("cid,src", ORACLE_TYPED_PARAMETER_OK,
@@ -1180,6 +1188,13 @@ ORACLE_CANNOT_REACH_THE_CALL = {
     "own_a_parameter": "print instance",
     "read_the_module_level_name_through_a_callee_after_the_change":
         "print instance",
+    # the method's base `b` is h's dynamic parameter under the name of a
+    # module-level instance: the oracle used to take the MODULE's
+    # instance for it (the root cause of wave 8) and so reached the
+    # call; `b` is the dynamic value it is now, and a method call on a
+    # dynamic base is not in its alphabet
+    "read_an_instance_field_after_the_change_through_a_method":
+        "method base type",
     "read_an_instance_field_after_the_change_of_the_field_itself":
         "print instance",
 }

@@ -1681,34 +1681,23 @@ thread_local! {
     static FN_SBUF: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) }; // local strbufs
 }
 
+/// Is `name` a global the module's own code declared (in the tail)?
+/// Not for a name the function being converted rebinds: inside that
+/// function the name is its local (scope_rebound), whatever the module
+/// holds under it.
 fn is_declared(name: &str) -> bool {
+    if scope_rebound(name) { return false; }
     TAIL.with(|t| t.borrow().iter()
         .any(|g| g.contains(&format!("@\"{}\"", name))))
 }
 
-// The names a tree uses as a container: the base of a subscript (a
-// read, a store, an augmented store, a del) and the receiver of a method
-// call.
-fn container_names(node: &Val, out: &mut Vec<String>) {
-    let items = a_kids(node);
-    if items.is_empty() { return; }
-    match node.head() {
-        "subscript" | "subscript_assign" | "subscript_aug_assign" => {
-            let base = a_at(node, 1);
-            if a_name(base) { a_push(out, a_at(base, 1).str_of()); }
-        }
-        // `del d[k]`: base, key (a bare `del x` has no key)
-        "delete" if items.len() >= 3 => {
-            let base = a_at(node, 1);
-            if a_name(base) { a_push(out, a_at(base, 1).str_of()); }
-        }
-        "call" if a_at(node, 1).head() == "attribute" => {
-            let recv = a_at(a_at(node, 1), 1);
-            if a_name(recv) { a_push(out, a_at(recv, 1).str_of()); }
-        }
-        _ => {}
-    }
-    for child in items { container_names(child, out); }
+/// A name the function being converted rebinds is LOCAL to it: no
+/// module-scope table may answer for it - not the kind, not the storage
+/// slot. This is the Python plane's `_scope_rebound`: the names are
+/// `forget_module_bindings`' at the function's entry.
+fn scope_rebound(name: &str) -> bool {
+    IN_FN.with(|v| *v.borrow())
+        && FN_REBOUND.with(|r| r.borrow().iter().any(|x| x == name))
 }
 
 /// The function being converted lists `name` in one of its own
@@ -1730,12 +1719,11 @@ fn has_fn_slot(n: &str) -> bool {
 }
 
 /// The module-level, name-keyed registries, as they stand between
-/// functions. A function-local binding under a module global's name is
-/// registered in these very tables while its function is converted (the
-/// readers inside the function are guarded by `has_fn_slot`); they are
-/// put back when the function ends, so no later function sees the local:
-/// a list local named like a module int had every later reader of the
-/// global load a list header where the int is.
+/// functions. A function's conversion registers its own bindings in
+/// these very tables too; they are put back when the function ends, so
+/// no later function sees the local: a list local named like a module
+/// int had every later reader of the global load a list header where
+/// the int is.
 #[derive(Clone, Default)]
 struct ModuleNames {
     strs: Vec<String>,
@@ -1776,6 +1764,38 @@ fn restore_module_names(m: ModuleNames) {
     PY_SLOTS.with(|t| *t.borrow_mut() = m.pyobjs);
     GLOBAL_TY.with(|t| *t.borrow_mut() = m.global_ty);
     LST_ELEM.with(|t| *t.borrow_mut() = m.list_elem);
+}
+
+thread_local! {
+    // every name the function being converted rebinds: its parameters
+    // and each local it binds anywhere in its body (the Python plane's
+    // `_scope_rebound`)
+    static FN_REBOUND: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The Python plane's `_forget_module_bindings`: a name this function
+/// rebinds (a parameter, or a local it binds anywhere in its body) is
+/// local - the module scope must not answer for it. Every container
+/// dispatch asks the module registries by NAME (is `xs` a typed list,
+/// `d` a dict, `c` an instance...), so a module-level registration
+/// under a local's name made `def g(d): d["a"] = 7` store into the
+/// MODULE dict beside a module-level `d: dict[str, int]`, and
+/// `len(v)` read the module list when the function had just bound `v`
+/// to a string. Whatever the function's own conversion registers under
+/// such a name enters these tables after this; they are put back when
+/// the function ends (restore_module_names).
+fn forget_module_bindings(rebound: &[String]) {
+    let drop_name = |n: &String| !rebound.contains(n);
+    STR_SLOTS.with(|t| t.borrow_mut().retain(drop_name));
+    LST_SLOTS.with(|t| t.borrow_mut().retain(drop_name));
+    DCT_SLOTS.with(|t| t.borrow_mut().retain(drop_name));
+    JSON_SLOTS.with(|t| t.borrow_mut().retain(drop_name));
+    F_SLOTS.with(|t| t.borrow_mut().retain(drop_name));
+    PY_SLOTS.with(|t| t.borrow_mut().retain(drop_name));
+    DCT_KEYS.with(|t| t.borrow_mut().retain(|(n, _)| drop_name(n)));
+    DCT_VALS.with(|t| t.borrow_mut().retain(|(n, _)| drop_name(n)));
+    GLOBAL_TY.with(|t| t.borrow_mut().retain(|(n, _)| drop_name(n)));
+    LST_ELEM.with(|t| t.borrow_mut().retain(|(n, _)| drop_name(n)));
 }
 
 /// Whether the function being converted holds a slot for `name`: a
@@ -1997,8 +2017,11 @@ fn load_fn_json(b: &mut FnB, slot: &str, n: &str) -> Typed {
 }
 
 // the LLVM type token of a module global the assign emitter declared
-// ("i64", "double", ...), None when undeclared
+// ("i64", "double", ...), None when undeclared - and for a name the
+// function being converted rebinds: that one's slot is the function's
+// own, never the module global's
 fn declared_global_ty(name: &str) -> Option<String> {
+    if scope_rebound(name) { return None; }
     let tag = format!("@\"{}\" = global ", name);
     TAIL.with(|t| {
         let found = t.borrow().iter()
@@ -7729,21 +7752,29 @@ fn convert_func(fd: &Val) -> String {
     }
     let rty = resolve_fn_rty(&name, &body, &params, &annos, &ret_anno, &atys);
 
-    // the names this function binds as targets of loops over a dynamic
-    // iterable: a pyobj from their first binding (decl_dyn_target_from_scalar)
     let pyobj_params: Vec<String> = params.iter().zip(atys.iter())
         .filter(|(_, t)| *t == "pyobj")
         .map(|(p, _)| p.str_of()).collect();
     let mut fn_locals: Vec<String> = params.iter().map(|p| p.str_of()).collect();
     for st in &body { locals_of(st, &mut fn_locals); }
+
+    // The module-level registries as they stand between functions.
+    // Whatever this function registers under a module global's name
+    // stays inside it (restored at its end) - and whatever the MODULE
+    // registered under one of this function's own names stays out of
+    // it: inside the function that name is its local (the Python
+    // plane's _forget_module_bindings). First, before any statement of
+    // the function inspects a name.
+    let saved_names = module_names();
+    ALIAS_MODULE.with(|m| *m.borrow_mut() = Some(saved_names.clone()));
+    FN_REBOUND.with(|r| *r.borrow_mut() = fn_locals.clone());
+    forget_module_bindings(&fn_locals);
+
+    // the names this function binds as targets of loops over a dynamic
+    // iterable: a pyobj from their first binding (decl_dyn_target_from_scalar)
     let mut dyn_targets: Vec<String> = Vec::new();
     collect_dyn_for(&body, &fn_locals, &pyobj_params, &mut dyn_targets);
     DYN_FOR_TARGETS.with(|t| *t.borrow_mut() = dyn_targets);
-
-    // whatever this function registers under a module global's name
-    // stays inside it (restored at its end)
-    let saved_names = module_names();
-    ALIAS_MODULE.with(|m| *m.borrow_mut() = Some(saved_names.clone()));
     FN_I.with(|f| *f.borrow_mut() = Vec::new());
     FN_F.with(|f| *f.borrow_mut() = Vec::new());
     FN_L.with(|f| *f.borrow_mut() = Vec::new());
@@ -8069,32 +8100,7 @@ fn convert_func(fd: &Val) -> String {
     DYN_FOR_TARGETS.with(|t| *t.borrow_mut() = Vec::new());
     FN_COMP_DEAD.with(|f| *f.borrow_mut() = Vec::new());
     FN_PY_KIND.with(|f| *f.borrow_mut() = Vec::new());
-    // A dynamic parameter or local under the name of a module-level
-    // typed list or dict, USED AS A CONTAINER (a subscript read, store or
-    // del, a method call on it): this converter answers that name with
-    // the MODULE object in those dispatches and with the function's own
-    // value everywhere else. `def g(d): print(d["a"])` beside a
-    // module-level `d: dict[str, int]`, called as `g({"a": 5})`, printed
-    // `1` for `5`; `def g(xs): xs[0] = 5` beside `xs: list[int]`, called
-    // as `g(xs)`, lost the store. Such a function is refused as a whole,
-    // whatever it is called with. (A typed parameter or local of that
-    // name is right: the name reads ask the function's own slot first -
-    // has_fn_slot. The root fix is for every container dispatch to ask
-    // the function's own dynamic slot before the module registry.)
-    {
-        let mut used: Vec<String> = Vec::new();
-        for st in &body { container_names(st, &mut used); }
-        let shadowed: Vec<String> = used.iter()
-            .filter(|n| FN_PY.with(|f| f.borrow().iter().any(|x| x == *n))
-                && (saved_names.lists.iter().any(|x| x == *n)
-                    || saved_names.dicts.iter().any(|x| x == *n)))
-            .cloned().collect();
-        if !shadowed.is_empty() {
-            bail(&format!(
-                "cannot convert the function '{}': its dynamic parameter or local '{}' is also the name of a module-level typed container, and the function uses it as a container - this converter would answer some of those uses with the module object",
-                name, shadowed.join(", ")));
-        }
-    }
+    FN_REBOUND.with(|r| *r.borrow_mut() = Vec::new());
     restore_module_names(saved_names);
 
     // allocas: LOCALS reversed first, then PARAMS reversed (spectral)

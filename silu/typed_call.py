@@ -1399,6 +1399,18 @@ class TypedCallMixin:
             _range_const_span(node)
             raise NotImplementedError(_RANGE_AS_VALUE)
 
+        # The callee is this function's own variable - a parameter or a
+        # local that has the name of a module-level function: the call
+        # goes through its VALUE (the object-call path of the caller),
+        # never to the module's function. `v(2)` inside
+        # `def g(v): return v(2)` beside a module-level `def v(a)` called
+        # the module's function and printed its answer for the
+        # parameter's. `_scope_rebound` names what the function being
+        # converted rebinds (_forget_module_bindings); at module level it
+        # is empty and every named call is what it was.
+        if func_name in self._scope_rebound and func_name in self.variables:
+            return None
+
         if func_name in self.static_funcs:
             param_kinds, ret_kind, func = self.static_funcs[func_name]
             eval_tvs = []

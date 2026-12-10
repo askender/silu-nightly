@@ -5,6 +5,77 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Scope: a name a function rebinds is never the module's object - the
+Rust oracle's root fix, and the three places of the Python planes with
+the same root (`reference/rust/src/bin/silu-conv.rs`,
+`silu/typed_codegen.py`, `silu/typed_call.py`, the self-hosted twin
+regenerated; the 36 corpus `.ll` files are byte-identical on all three
+planes).
+- The oracle's container dispatches asked the module registries by NAME
+  (`STR_SLOTS`, `LST_SLOTS`, `DCT_SLOTS`, `DCT_KEYS` ... and the module's
+  tail of declared globals) before the function's own dynamic slot. At a
+  function's entry every name the function rebinds - its parameters and
+  every name its body binds, the Python plane's
+  `_forget_module_bindings` - is now taken out of the ten module
+  registries (restored at the function's end), before anything inspects
+  a name (a for target over a dynamic iterable included); the two
+  readers of the module's tail (`is_declared`, `declared_global_ty`) do
+  not answer for such a name either. `def g(d): print(d["a"])` beside a
+  module-level `d: dict[str, int]`, called as `g({"a": 5})`, prints `5`
+  (was `1`); `def g(xs): xs[0] = 5` beside `xs: list[int]`, called as
+  `g(e)`, stores into `e` (the store was lost).
+- Cross-function inference (`_infer_function_signatures`) resolved the
+  ARGUMENTS of every call in the MODULE's kinds - a call written inside
+  a function too, since the scan of the module's statement list walks
+  into every function body. `def f(x): return len(x)` / `s: str = "ab"`
+  / `def g(s): return f(s)` / `print(g([1, 2]))` raised `TypeError:
+  expected str` where CPython prints `2`, on `silu build` and on the
+  twin alike (a float under the name made it `object of type 'float'
+  has no len()`, a typed list `cannot coerce rawlist_str to rawstr`). A
+  call site is resolved in the scope it is written in: a name the
+  calling function rebinds never falls into the module's kind tables -
+  it is answered as dynamic, which is what the same call resolves to
+  when the module holds nothing under that name.
+- A module-level function whose name a function rebinds got a thunk
+  nobody calls (`silu_fnref_thunk_v` and a funcref-table entry):
+  `_walk_value_refs` walks each function body under the function's own
+  names (and a comprehension under its targets).
+- A call THROUGH a function-valued parameter or local that has the name
+  of a module-level function called the module's function: `v(2)` inside
+  `def g(v): return v(2)` beside a module-level `def v(a)` printed `3`
+  where CPython prints `6`, on both Python planes (`call i64 @"v"(i64 2)`
+  for the parameter's dispatch). The named-call dispatch of
+  `silu/typed_call.py` now leaves a callee that is a variable of the
+  function being converted to the call through its value. The oracle
+  refuses these programs for a reason of its own (a function as an
+  argument: `unknown name`) and is not asked to mirror it.
+Property, on every plane: a function that rebinds a name is compiled
+exactly as if the module held nothing under it - the program and the
+same program with the module's binding renamed emit the same module
+(host lines aside) or refuse in the same words. On the probe family
+(11,108 programs) the Python planes' output changed on 497 of them,
+every one with a function rebinding a module-level name: 0 controls, 0
+newly refused, 121 newly accepted; oracle vs twin 2,052 identical, 0
+refused only for the shadowing, 0 different only for it. What the
+oracle still refuses is the shape, identically for the renamed control:
+`delete` on a dynamic container, `pop`/`get` on a dynamic dict or list
+(`method base type`), a typed dict as a parameter (`call arg type`), a
+tuple assignment, a field read on a dynamic value (`attribute base`),
+a function as an argument or a value (`unknown name`), a comprehension
+target over a typed name (refused by name on the Python planes too).
+Tests: `tests/test_wave8_oracle_scope.py` (1219: a 7 x 3 x 15 matrix of
+module kind x binder x use, the call sites, hand-written shapes, the
+thunk, the call through a shadowing name; values from CPython / the
+interpreter, real ASan) and the oracle section of
+`tests/test_wave7_alias_call.py` (it used to pin the refusal). Not done
+here: (a) resolving a rebound argument to the function's OWN kinds (it
+pins callees the module-scope rule never pinned - 48 programs of the
+family with no shadowing at all change bytes, and the oracle cannot
+mirror it: it does not pin parameters from call sites at all); (b) the
+same named-call dispatch still answers the BUILTINS for a parameter of
+their name (`def g(len): return len([1, 2])` prints `2` on both compiled
+planes; CPython: TypeError), and does not know a comprehension target
+as the callee's name.
 Entry & exit code: the program entry answers by the value `main()`
 returns, and two module-level names no longer collide with a function
 symbol (`silu/silu_ir_to_llvm.py`, a new runtime function
@@ -337,25 +408,12 @@ copies out) and printed `[]` where CPython prints `[1]`:
   or an unplaced object answered stale values (the walk logs its events
   in order and the closure replays them).
 Tests: `tests/test_wave7_alias_call.py` (356).
-The Rust oracle refuses a function that has a DYNAMIC parameter or
-local under the name of a module-level typed list or dict and uses it
-as a container - a subscript read, store or del, a method call (`cannot
-convert the function 'g': its dynamic parameter or local 'xs' is also
-the name of a module-level typed container, and the function uses it
-as a container`) - wrong answers older than this work: its container
-dispatches asked the module registries before the function's own value
-for such a name, so `def g(d): print(d["a"])`
-beside a module-level `d: dict[str, int]`, called as `g({"a": 5})`,
-printed `1` for `5`; `def g(xs): xs[0] = 5` beside `xs: list[int]`,
-called as `g(xs)`, lost the store; a dynamic local of that name
-(`xs = [5, 6]` in the function) read the module list too. The Python
-planes compile these and answer what CPython answers (10 shapes, both
-planes). A TYPED parameter or local of that name was and is right on
-the oracle (its name reads ask the function's own slot first), and so
-is a dynamic local of that name the function never uses as a container
-(`ws = [1, 2]; return len(ws)`). The root fix - every container
-dispatch asking the function's own dynamic slot before the module
-registry - is open; the refusal goes with it.
+The refusal of a function with a DYNAMIC parameter or local under the
+name of a module-level typed list or dict that this work added to the
+Rust oracle (`ee95000`) is gone again: its container dispatches now ask
+the function's own value first for such a name - see "Scope: a name a
+function rebinds is never the module's object" at the top of this
+section.
 
 Converter: the elements of a `list[Class]` are instances, and class
 records are checked facts (`silu/typed_codegen.py`, `silu/typed_expr.py`,

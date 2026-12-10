@@ -819,6 +819,17 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   "赋值过且无局部槽"的名字走 auto-decl 臂——新增"造全局"的特例臂
   （Json 元素、list[str] 字面量、`w = vocab[k]`）时必须带 IN_FN 分支。
   钉板 `selfhost/scope_shadow.si`。
+- **函数自己重新绑定的名字，任何按名字查的模块表都不作答——神谕与 Python
+  平面同一条**（2026-12-10）：神谕在 `convert_func` 入口
+  `forget_module_bindings`（摘十张注册表，**排在 `collect_dyn_for`
+  之前**），`FN_REBOUND` 同时管住 `is_declared` / `declared_global_ty`；
+  Python 平面除 `_forget_module_bindings` 外还有三处按名字问模块的地方：
+  `_infer_function_signatures` 的调用点实参（按调用方作用域解析，重新绑定的
+  名字答动态）、`_walk_value_refs`（按函数自己的绑定名走）、`typed_call.py`
+  的 `_call_named`（被调名是当前函数自己的变量时交给 `_call_obj_var`）。
+  新增任何"扫整张模块语句表"的 walk 都会走进函数体——先问"这个名字在当前
+  函数里是不是它自己的变量"。钉板 `tests/test_wave8_oracle_scope.py`
+  （影子程序 == 改名对照程序）。
 - **嵌套函数按词法作用域链提升**（`silu/nested_hoist.py`，孪生在
   `silu_fe.si` 的 hoist 段与 `main.rs` 的 hoist 段，三处同形）：每个
   函数作用域 = `[mangled, bound, outer, ren_src, ren_dst]`——`ren_*`

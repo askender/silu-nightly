@@ -15379,9 +15379,13 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             raw, ir.PointerType(LLVM_KIND_TYPES[kind])
         )
 
-    def _walk_value_refs(self, node, in_callee, refs):
+    def _walk_value_refs(self, node, in_callee, refs, local, comp):
         """Recurse an IR tree collecting static-function names referenced
-        as values (anywhere but the callee slot of a call)."""
+        as values (anywhere but the callee slot of a call). A NAME in
+        `local` - the names the enclosing function rebinds - or in
+        `comp` - the targets of the comprehensions it sits inside - is
+        that scope's own variable, never the module function of that
+        name."""
         if not isinstance(node, (list, tuple)) or not node:
             return
         if (
@@ -15389,7 +15393,12 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             and len(node) >= 2
             and isinstance(node[1], str)
         ):
-            if not in_callee and node[1] in self.static_funcs:
+            if (
+                not in_callee
+                and node[1] in self.static_funcs
+                and node[1] not in local
+                and node[1] not in comp
+            ):
                 refs.add(node[1])
             return
         if node[0] == "funcref" and len(node) >= 2 and isinstance(node[1], str):
@@ -15397,22 +15406,47 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             if node[1] in self.static_funcs:
                 refs.add(node[1])
             return
+        if node[0] == "func_def" and len(node) >= 4:
+            # A function's body is walked under the function's own names:
+            # its parameters and every name the body binds (the collector
+            # of _forget_module_bindings). A parameter or local named like
+            # a static function is that function's variable there, not a
+            # reference to the module function - counted as one, it
+            # emitted a thunk nothing ever calls.
+            own: set = set()
+            for p in node[2]:
+                own.add(p)
+            self._collect_rebound_names(node[3], own)
+            self._walk_value_refs(node[3], False, refs, own, [])
+            return
+        if node[0] in ("list_comp", "dict_comp", "set_comp") and len(node) >= 3:
+            # a comprehension's targets are its own: inside it such a
+            # name is the loop variable (the iterable of a clause is
+            # read before its target binds)
+            for gen in node[2]:
+                self._walk_value_refs(gen[1], False, refs, local, comp)
+                comp = list(comp)
+                targets: List[str] = []
+                _bound_names(gen[0], targets)
+                for t in targets:
+                    if t not in comp:
+                        comp.append(t)
+                self._walk_value_refs(gen[2], False, refs, local, comp)
+            self._walk_value_refs(node[1], False, refs, local, comp)
+            return
         for i in range(len(node)):
             child = node[i]
             if isinstance(child, (list, tuple)):
                 self._walk_value_refs(
-                    child, node[0] == "call" and i == 1, refs
+                    child, node[0] == "call" and i == 1, refs, local, comp
                 )
 
     def _static_value_references(self):
         """Static functions referenced as values need a PObj-ABI thunk
-        to ride the funcref table."""
+        to ride the funcref table. One walk of the module: it enters
+        every function body under that function's own names."""
         refs = set()
-        self._walk_value_refs(self._module_stmt_list, False, refs)
-        for _fd in self.function_defs.values():
-            self._walk_value_refs(
-                _fd[3] if len(_fd) > 3 else [], False, refs
-            )
+        self._walk_value_refs(self._module_stmt_list, False, refs, set(), [])
         return refs
 
     def _emit_fnref_thunk(self, name, param_kinds, ret_kind, target):
@@ -16574,15 +16608,105 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         module_kinds = self._infer_assign_kinds(self._module_stmt_list, None)
         module_candidates = dict(module_kinds)
 
+        # The kinds names have INSIDE a function with a call site - the
+        # rule of _forget_module_bindings: a name the function rebinds
+        # (its parameters, and every name its body binds: the same
+        # collector) is that function's own local; the module's kind
+        # under that name must not answer for it. Only a name the
+        # function does not bind keeps the module's kinds. A call in `g`
+        # passing g's own dynamic parameter `s` beside a module-level
+        # `s: str` resolved the argument to the module's str, pinned the
+        # callee's parameter to rawstr, and the boxed list reached a str
+        # slot (`TypeError: expected str` where CPython printed the
+        # answer). A rebound name is answered as dynamic, which is what
+        # the same call resolves to when the module holds nothing under
+        # that name: the callee keeps its boxed parameter, always right.
+        # (Resolving it to the function's OWN kind instead would pin
+        # callees that the module-scope rule never pinned - a change to
+        # programs with no shadowing at all, 48 of the probe family's
+        # controls, none of which the Rust oracle can mirror: it does not
+        # pin parameters from call sites.)
+        scope_envs: Dict[str, tuple] = {}
+
+        def scope_kinds(
+            fname: str,
+            m_annotations: Dict[str, str],
+            m_candidates: Dict[str, Optional[str]],
+            envs: Dict[str, tuple],
+        ):
+            if fname in envs:
+                return envs[fname]
+            caller = self.function_defs[fname]
+            cparams = caller[2] if len(caller) > 2 else []
+            cbody = caller[3] if len(caller) > 3 else []
+            rebound: set = set()
+            for pname in cparams:
+                rebound.add(pname)
+            self._collect_rebound_names(cbody, rebound)
+            # the module's kinds, minus every name this function rebinds -
+            # and that name answered as dynamic whatever else holds it
+            # (var_kinds included: the annotation is looked at first)
+            s_annotations: Dict[str, str] = {}
+            s_candidates: Dict[str, Optional[str]] = {}
+            for n in m_annotations:
+                if n not in rebound:
+                    s_annotations[n] = m_annotations[n]
+            for n in m_candidates:
+                if n not in rebound:
+                    s_candidates[n] = m_candidates[n]
+            for n in rebound:
+                s_annotations[n] = OBJ
+            envs[fname] = (s_annotations, s_candidates)
+            return envs[fname]
+
         # every call to a known function, scanning into nested
-        # expressions (x = f(1) + 2) and all function bodies
+        # expressions (x = f(1) + 2) and all function bodies. A call
+        # site is recorded with the scope it is written in: None for the
+        # module's own code, the calling function's name inside one
         calls: Dict[str, list] = {}
         for name in self.function_defs:
             calls[name] = []
 
-        self._scan_calls(self._module_stmt_list, calls)
-        for func_def in self.function_defs.values():
-            self._scan_calls(func_def[3] if len(func_def) > 3 else [], calls)
+        def new_sites() -> Dict[str, list]:
+            found: Dict[str, list] = {}
+            for name in self.function_defs:
+                found[name] = []
+            return found
+
+        def record(
+            found: Dict[str, list], scope: Optional[str], sites: Dict[str, list]
+        ):
+            for callee in found:
+                for at in range(len(found[callee])):
+                    sites[callee].append(
+                        (found[callee][at][0], found[callee][at][1], scope)
+                    )
+
+        def scan_module(node, found: Dict[str, list]):
+            """The module's own code: every node but a function's body,
+            which is a scope of its own (scanned under its name below).
+            A call goes through _scan_calls, which records it and scans
+            its arguments."""
+            if not isinstance(node, (list, tuple)) or not node:
+                return
+            op = node[0]
+            if isinstance(op, str):
+                if op == "func_def":
+                    return
+                if op == "call":
+                    self._scan_calls(node, found)
+                    return
+            for child in node:
+                scan_module(child, found)
+
+        found = new_sites()
+        for stmt in self._module_stmt_list:
+            scan_module(stmt, found)
+        record(found, None, calls)
+        for fname, func_def in self.function_defs.items():
+            found = new_sites()
+            self._scan_calls(func_def[3] if len(func_def) > 3 else [], found)
+            record(found, fname, calls)
 
         def rebound_names(stmts: list, sink: set):
             for stmt in stmts if isinstance(stmts, (list, tuple)) else []:
@@ -16677,11 +16801,24 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 if kind is None and pname not in rebound and calls[name]:
                     inferred: Optional[str] = None
                     ok = True
-                    for args, keywords in calls[name]:
+                    for args, keywords, scope in calls[name]:
                         if keywords or len(args) != len(params):
                             ok = False
                             break
-                        arg_kind = self._resolve_kind(args[index], module_annotations, module_candidates, annotated_ret)
+                        # the argument is resolved where the call is
+                        # written: in the calling function, or at module
+                        # level in the module's kinds
+                        if scope is None:
+                            env_annotations = module_annotations
+                            env_candidates = module_candidates
+                        else:
+                            s_kinds = scope_kinds(
+                                scope, module_annotations, module_candidates,
+                                scope_envs,
+                            )
+                            env_annotations = s_kinds[0]
+                            env_candidates = s_kinds[1]
+                        arg_kind = self._resolve_kind(args[index], env_annotations, env_candidates, annotated_ret)
                         if arg_kind not in (I64, F64, I1, RAWSTR):
                             ok = False
                             break
