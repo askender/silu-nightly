@@ -5,6 +5,23 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Reference interpreter: a star item in a sequence pattern matches as it
+does in CPython (`silu/interpreter.py`). `case [a, *b]` never matched a
+subject with another length than the pattern's item count - the star
+item was counted as one item and `len(subject) == len(patterns)` was
+required, so `match [1, 2, 3]` fell through to `case _` where CPython
+binds `a = 1`, `b = [2, 3]` (found by a 2,270-program construct sweep
+against CPython: 8 of 12 star variants wrong on the reference plane; the
+compiled planes refuse a sequence pattern on a dynamic subject). The
+items before the star now match from the left, the items after it from
+the right, and the star takes what is left as a new list; a bare `*_`
+discards it. `docs/python_differences.md` states what each plane accepts
+of `match` and records a boundary that stays: on the interpreter
+`__name__` is `__main__` in an imported file too (imports are inlined
+into one global environment), so a main guard written in an imported
+module runs there. New `tests/test_wave8_interp_match.py` (17 programs
+against CPython at test time; the 11 star ones are red on the previous
+interpreter).
 Converter: statements below a `raise` at module level no longer make IR
 clang refuses (`silu/typed_codegen.py`, `silu/silu_ir_to_llvm.py`). The
 raise ends its block with `exit(1)` + `unreachable`, and the module's

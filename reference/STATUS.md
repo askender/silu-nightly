@@ -4,7 +4,7 @@
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
 > **换客户端第一站 = §四 顶部（2026-12-10，夜间第 7 轮已收口、第 8 轮进行中）**：
-> 已全部推 `nightly main`（42 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> 已全部推 `nightly main`（43 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
 > `ll` 36/36×2、前缀快照 `const_prefix.ll` 556,554 B / `tagged_prefix.ll` 8,881 B、探针电池
 > 445×6=2,670 格零发现，35 `parity` / 7 `panicmsg` 基线。GitHub CI：`d39b995`、`9832a35`、
 > `5b633ce` 绿（最后一个在单 runner 上跑了 64 分钟）；其间与 `05fd45d` 的红见下面"CI 更正"；
@@ -118,8 +118,9 @@
 > ⑥**语法构造族矩阵差分扫描已出报告**（`wave8-sweep`，只读）：17 族 1,740 个程序 + 两轮跟进
 >   530 个，interpret / pybuild / siluc / siluc1 / ir2c 对拍真 CPython，**36 条经单独重跑复核的
 >   发现**（4 个崩溃根因、9 条与 `docs/python_differences.md` 现有文字相反、2 条参考解释器自己的
->   错答案），复现 `/tmp/wave8_sweep/repro/`、报告 `/tmp/wave8_sweep/REPORT.md`。已落地两条，见 §四
->   首两条（打印容器里的字符串按 repr 输出；循环里覆盖 dict 的值）；其余按根因排队，等在飞的四个代理交付后再派（同文件冲突）：
+>   错答案），复现 `/tmp/wave8_sweep/repro/`、报告 `/tmp/wave8_sweep/REPORT.md`。已落地四条，见 §四
+>   前四条（解释器的星号序列模式；模块级 `raise` 之后的语句；打印容器里的字符串按 repr 输出；
+>   循环里覆盖 dict 的值），R2（被导入模块的 `__name__`）写成文档化的既定边界；其余按根因排队，等在飞的四个代理交付后再派（同文件冲突）：
 >   **崩溃**：C1 函数名被赋值重绑定后调用（siluc/siluc1 SIGBUS）、C2 用户函数叫 `sum`（三个 .ll
 >   平面段错误：调用点按内建名分派）、C3 内建 `sum` 重绑定后调用、C4 模块变量叫 `main`（SIGBUS；
 >   已并入 ⑤）；**静默错答案**：S1 `print(list[str])` 不转义、S2 模块级条件函数定义"最后一个 def
@@ -1887,7 +1888,22 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
-- [x] **模块级 `raise` 之后还有语句：不再产出非法 IR——已落地（2026-12-10，夜间第 8 轮；只动
+- [x] **参考解释器：序列模式里的星号项按 CPython 匹配——已落地（2026-12-10，夜间第 8 轮；只动
+  `silu/interpreter.py` 的 `_match_ast_pattern`）**：构造族扫描（文件头 ⑥）的 R1——`case [a, *b]` 对
+  `[1, 2, 3]` 落到 `case _`，CPython 绑定 `a = 1`、`b = [2, 3]`；12 个变体里 8 个错（`[*b, a]`、
+  `[a, *b, c]`、元组主题、带守卫、函数内）。参考平面自己答错会让 `silu verify` 误报。**根因**：
+  `MatchSequence` 分支把星号项按 1 个计并要求长度相等；`MatchStar` 分支只在长度恰好相等时才走到，
+  带名字时抛 `star patterns are not supported`。**修法**：星号之前的项从左匹配、之后的项从右匹配，
+  星号取其余项组成的新列表（元组主题也一样，同 CPython），无名 `*_` 丢弃；`MatchStar` 的死分支删除；
+  `visit_Match` 的文档字符串按实际支持面改写。16 个探针（`/tmp/wave8_r1/`）解释器 = CPython。新钉
+  `tests/test_wave8_interp_match.py`（17 项，含无星号的回归；旧解释器上 11 项红）。
+  **顺带核实（实测，不是发现）**：子模式失败后 CPython 3.12 同样不保留已绑定的捕获（`NameError`），
+  解释器的回滚与它一致。**R2 写成文档化的既定边界**（`docs/python_differences.md`）：解释器上
+  `__name__` 只在入口文件里是 `__main__`——导入被内联进同一个全局环境，被导入文件里读到的也是
+  `__main__`，它写的 `if __name__ == "__main__":` 守卫会执行；根治要在导入内联时把被导入文件的
+  `__name__` 替换成模块名常量，三份前端孪生都得同改（编译平面目前对 `__name__` 一律响亮拒绝），
+  留待后续。同一张表里 `match` 一行原先写解释器是"完整模式匹配"，按实际支持面改写
+  （映射模式响亮拒绝；编译平面动态主题不支持序列模式；或模式自举前端解析期拒绝）。- [x] **模块级 `raise` 之后还有语句：不再产出非法 IR——已落地（2026-12-10，夜间第 8 轮；只动
   `silu/typed_codegen.py` 的 `_convert_node_scoped` 模块分支与基类 `silu/silu_ir_to_llvm.py` 的同一条
   循环，各 +6 行；`raise` 是最后一条语句的程序 `.ll` 逐字节不变）**：构造族扫描（文件头 ⑥）的 B1——
   `print("start"); raise ValueError("v"); print("unreachable")` 在 pybuild / siluc1 / siluc 上被 clang 拒

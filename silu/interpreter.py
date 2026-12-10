@@ -1412,8 +1412,9 @@ class SiluInterpreter(BaseASTProcessor):
     def visit_Match(self, node: ast.Match) -> Any:
         """Handle match/case statements (structural pattern matching).
 
-        Supports value, or, capture, wildcard, singleton and guard
-        patterns - the same subset the compiled backend implements."""
+        Supports value, or, capture, wildcard, singleton, sequence, class
+        and guard patterns as CPython does (a mapping pattern is
+        refused); the compiled backends implement a smaller subset."""
         subject = self.visit(node.subject)
         for case in node.cases:
             bindings = {}
@@ -1463,24 +1464,37 @@ class SiluInterpreter(BaseASTProcessor):
         if isinstance(pattern, ast.MatchSingleton):
             return pattern.value is value
         if isinstance(pattern, ast.MatchSequence):
-            if not isinstance(value, (list, tuple)) or len(value) != len(
-                pattern.patterns
-            ):
+            # str is a sequence too, but never matches a sequence pattern
+            if not isinstance(value, (list, tuple)):
                 return False
+            pats = pattern.patterns
+            star_at = -1
+            for i, sub in enumerate(pats):
+                if isinstance(sub, ast.MatchStar):
+                    star_at = i
+            if star_at < 0:
+                if len(value) != len(pats):
+                    return False
+                pairs = list(zip(pats, value))
+            else:
+                # at most one star item (the parser sees to that): the
+                # items before it match from the left, the items after it
+                # from the right, and it takes what is left - as a new
+                # list, whatever the subject is (CPython)
+                after = pats[star_at + 1:]
+                cut = len(value) - len(after)
+                if cut < star_at:
+                    return False
+                pairs = list(zip(pats[:star_at], value[:star_at]))
+                pairs += list(zip(after, value[cut:]))
             saved = dict(bindings)
-            for sub, item in zip(pattern.patterns, value):
+            for sub, item in pairs:
                 if not self._match_ast_pattern(sub, item, bindings):
                     bindings.clear()
                     bindings.update(saved)
                     return False
-            return True
-        if isinstance(pattern, ast.MatchStar):
-            if not isinstance(value, (list, tuple)):
-                return False
-            if pattern.name is not None:
-                raise NotImplementedError(
-                    "star patterns are not supported"
-                )
+            if star_at >= 0 and pats[star_at].name is not None:
+                bindings[pats[star_at].name] = list(value[star_at:cut])
             return True
         if isinstance(pattern, ast.MatchClass):
             # class pattern: exact-class check + positional field
