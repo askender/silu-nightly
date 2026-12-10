@@ -632,9 +632,15 @@ class SiluToLLVMConverter(PyobjRuntimeMixin):
             return None
 
         if op == "module":
-            # Convert all statements in module
+            # Convert all statements in module; whatever follows a
+            # statement that terminated the block (a raise) goes into a
+            # block no edge reaches - never after the terminator
             statements = node[1] if len(node) > 1 else []
             for stmt in statements:
+                if self.current_builder.block.is_terminated:
+                    self.current_builder.position_at_end(
+                        self.current_function.append_basic_block("mod_dead")
+                    )
                 self._convert_node(stmt, skip_func_defs)
             return None
 

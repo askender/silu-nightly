@@ -5,6 +5,23 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Converter: statements below a `raise` at module level no longer make IR
+clang refuses (`silu/typed_codegen.py`, `silu/silu_ir_to_llvm.py`). The
+raise ends its block with `exit(1)` + `unreachable`, and the module's
+loop converted the statements below into that same, terminated, block
+(`expected instruction opcode`) - a print, an assignment or a `def`
+below a `raise SystemExit(...)`, on both converter planes. They are now
+converted in a block no edge reaches (`mod_dead`): the module stays
+well formed and whatever they register is still registered (a class
+defined below the raise is known to a function defined above it), and
+nothing of it runs - the exit code and the output before the raise are
+CPython's. A program whose last statement is the raise emits the IR it
+always did. The Rust oracle keeps refusing any module-level `raise`
+(`unsupported in R2 milestone: raise target`). Found by a
+2,270-program construct sweep against CPython. New
+`tests/test_wave8_raise_then_statement.py` (25 tests: 11 programs on
+both converter planes, no instruction below a terminator in any block
+of `main`; 16 of them are red on the previous converter).
 Runtime: a string inside a printed container is printed as its repr
 (`silu/pyobj_runtime.py`; runtime snapshot 550,730 -> 556,554 B, the
 corpus `.ll` files byte-identical in user code). `print(["it's",

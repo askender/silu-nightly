@@ -4,7 +4,7 @@
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
 > **换客户端第一站 = §四 顶部（2026-12-10，夜间第 7 轮已收口、第 8 轮进行中）**：
-> 已全部推 `nightly main`（41 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> 已全部推 `nightly main`（42 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
 > `ll` 36/36×2、前缀快照 `const_prefix.ll` 556,554 B / `tagged_prefix.ll` 8,881 B、探针电池
 > 445×6=2,670 格零发现，35 `parity` / 7 `panicmsg` 基线。GitHub CI：`d39b995`、`9832a35`、
 > `5b633ce` 绿（最后一个在单 runner 上跑了 64 分钟）；其间与 `05fd45d` 的红见下面"CI 更正"；
@@ -1887,7 +1887,22 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
-- [x] **打印容器里的字符串按 repr 输出——已落地（2026-12-10，夜间第 8 轮；只动 `silu/pyobj_runtime.py`
+- [x] **模块级 `raise` 之后还有语句：不再产出非法 IR——已落地（2026-12-10，夜间第 8 轮；只动
+  `silu/typed_codegen.py` 的 `_convert_node_scoped` 模块分支与基类 `silu/silu_ir_to_llvm.py` 的同一条
+  循环，各 +6 行；`raise` 是最后一条语句的程序 `.ll` 逐字节不变）**：构造族扫描（文件头 ⑥）的 B1——
+  `print("start"); raise ValueError("v"); print("unreachable")` 在 pybuild / siluc1 / siluc 上被 clang 拒
+  （`expected instruction opcode`），解释器与 ir2c 对。**根因**：`raise` 发射 `exit(1)` + `unreachable`
+  终结当前块，而模块级语句循环不看清不清终结，后面的语句照常追加在终结指令之后，模块体自己的 `ret`
+  也没写。**修法**：转换每条模块级语句之前，若当前块已终结，就换到一个没有边到达的新块
+  （`mod_dead`）——模块后面的 `def` / 类定义仍被登记（`raise` 之前定义的函数用到之后的类照样能编译），
+  入口对 `main()` 的调用落在这个死块里不会执行；`raise` 是最后一条语句时不会开新块。神谕对模块级
+  `raise` 一向整体拒绝（`unsupported in R2 milestone: raise target`），关系不变。4 个探针
+  （`/tmp/wave8_r1/raise_*.si`）pybuild = siluc1 = CPython 同退出码同输出，`raise_exit_then`（不能引
+  `sys`，改成常量条件）五个平面全同。新钉 `tests/test_wave8_raise_then_statement.py`（25 项：11 个
+  程序 × 两个转换器平面 + "`main` 的任何基本块里终结指令之后没有指令"的结构断言）；旧转换器上 16 项红。
+  **教训**：⑰"块终结后 `break`"是函数体与循环体的规矩（后面的语句直接不转换），模块体不能照搬——
+  模块级语句有**登记**副作用（类、入口），跳过会让本来能编译的程序编译不了；正确做法是继续转换
+  但放进不可达块。- [x] **打印容器里的字符串按 repr 输出——已落地（2026-12-10，夜间第 8 轮；只动 `silu/pyobj_runtime.py`
   （外加 `silu/silu_ir_to_llvm.py` 的 `__init__` 一行惰性属性），前缀 550,730 → 556,554 B，语料用户代码
   字节不变）**：`print(["it's", "a\nb"])` 在 pybuild / siluc1 上打印 `['it's', 'a` + 真换行 + `b']`
   （CPython `["it's", 'a\nb']`）；构造族扫描（文件头 ⑥）的 S1。12 个形状里 11 个错：typed `list[str]`、

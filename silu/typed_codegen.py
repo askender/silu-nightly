@@ -17456,6 +17456,17 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             )
             self._declare_module_flags(body)
             for stmt in body:
+                if self.current_builder.block.is_terminated:
+                    # a raise ended the module's code at the statement
+                    # before. The statements below are still converted
+                    # - a class defined after it is registered by them -
+                    # in a block no edge reaches. (They used to be
+                    # appended after the terminator: a module-level
+                    # `raise` followed by one more statement was IR
+                    # clang refuses.)
+                    self.current_builder.position_at_end(
+                        self.current_function.append_basic_block("mod_dead")
+                    )
                 self._convert_statement_scoped(stmt, skip_func_defs)
             return (OBJ, null_obj)
 
