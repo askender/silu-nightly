@@ -39,9 +39,21 @@ Now:
   and its source read afterwards, a source changed and the copy read
   afterwards. A copy nothing changes is left alone (`xs = [a]` that is
   only printed);
-- a function of the dynamic ABI that answers a typed container living
-  on after the call (a module-level name, an instance field, a copy) is
-  refused; one answering a container only it made is not;
+- the answer of a function of the dynamic ABI is a detached COPY of
+  the typed container it answers (a module-level name, an instance
+  field, its parameter's, a copy a name holds); a container only the
+  function made is not. The copy is followed from each call like every
+  other copy (wave 9 - it used to be refused at the return, whatever
+  the caller did with it): `print(f())`, a name bound to the answer and
+  only read, a chain of calls that only read it, and a typed name bound
+  to it - the very name the callee hands back included
+  (`lit = flush(out, lit)`) - are what the program says. A copy the
+  program sees twice is refused at the call, naming the names: changed
+  and its source read, its source changed and it read, a copy or a
+  keeper's copy of it, a typed alias of the name that holds it, one
+  changed at the call site or by the callee and handed on, one changed
+  in a function and dropped while what it is a copy of lives on, one
+  stored in a typed container field;
 - a detached copy the module's own code leaves in a module-level name
   lives on into every call after it: the check of each function starts
   from it (a function that changes it or its source in place, or that
@@ -192,6 +204,68 @@ MATCH_CPYTHON += [
     ("aug_change_ls",
      _head("ls") + 'b = a\nb[0] = "z"\nb += ["w"]\nprint(a[0], len(b))\n'),
 ]
+
+# the answer of a function of the dynamic ABI is a detached COPY of the
+# typed container it answers: followed from the call like every other
+# copy. One the program only reads - printed, indexed, bound to a name
+# and read, passed on to a callee that only reads it, forwarded by
+# another such function, bound to a typed name and read - is what the
+# program says (the CI's `tests/test_rust_return_types.py`: the getters
+# there were refused at their return before wave 9)
+_L = _head("li")
+_G = "def get():\n    return a2\n"
+_HOP = "def f(t: list[int]) -> object:\n    return t\ndef h() -> object:\n    return f(a2)\n"
+_FLUSH = (
+    "def flush(out: object, lit: list[str]) -> list[str]:\n"
+    "    if len(lit) > 0:\n"
+    '        out.append("x")\n'
+    "        empty: list[str] = []\n"
+    "        return empty\n"
+    "    return lit\n\n"
+)
+MATCH_CPYTHON += [
+    ("ret_answer_print_li", _L + _G + "print(get())\n"),
+    ("ret_answer_print_dsi",
+     'd2: dict[str, int] = {"k": 5}\ndef get():\n    return d2\nprint(get(), d2["k"])\n'),
+    ("ret_answer_read_li", _L + _G + "b = get()\nprint(b[0], b[1], len(b), a2[0])\n"),
+    ("ret_answer_read_dss",
+     'd2: dict[str, str] = {"k": "5"}\ndef get():\n    return d2\nb = get()\n'
+     'print(b["k"], len(b))\n'),
+    ("ret_answer_elem_li", _L + _G + "print(get()[0], get()[1], a2[0])\n"),
+    ("ret_answer_chain_li",
+     _L + _G + "def g(xs):\n    return len(xs)\nprint(g(get()), a2[0])\n"),
+    ("ret_answer_forward_li", _L + _G + "def h():\n    return get()\nprint(h(), a2)\n"),
+    ("ret_answer_loop_li", _L + _G + "for x in get():\n    print(x)\nprint(a2)\n"),
+    # bound to a typed name and read
+    ("ret_answer_typed_read_li", _L + _G + "c: list[int] = get()\nprint(c, a2)\n"),
+    ("ret_answer_changed_read_copy_li", _L + _G + "b = get()\nb.append(3)\nprint(b)\n"),
+    ("ret_answer_aug_read_copy_li", _L + _G + "b = get()\nb += [9]\nprint(b)\n"),
+    ("ret_answer_rebind_li", _L + _G + "b = get()\nb = []\na2[0] = 9\nprint(a2, b)\n"),
+    ("ret_answer_two_calls_li", _L + _G + "b = get()\nc = get()\nprint(b, c, a2)\n"),
+    # the CI's shape: an unannotated getter of a module-level typed
+    # container, with and without a parameter
+    ("ret_answer_param_li", "z: list[int] = [1, 2]\ndef f(x):\n    return z\nprint(f(1))\n"),
+    ("ret_answer_list_str",
+     'z: list[str] = ["a", "b"]\ndef f():\n    return z\nb = f()\nprint(b, len(b))\n'),
+    ("ret_answer_in_fn_read_li",
+     _L + _G + "def h():\n    d = get()\n    print(d, a2)\nh()\nprint(a2)\n"),
+    # the self-hosted front end's shape: the callee hands the caller's
+    # own list back (`lit = fe_flush_text(items, lit, ...)`); the old
+    # object is nobody's from the binding on
+    ("ret_answer_flush_li",
+     _FLUSH + "items = []\nlit: list[str] = []\nfor c in \"abc\":\n"
+     '    if c == "b":\n        lit = flush(items, lit)\n    else:\n'
+     "        lit.append(c)\nlit = flush(items, lit)\nprint(items, lit)\n"),
+    # the typed hop: a dynamic-ABI function returning what a typed-ABI
+    # function answers boxes that - a detached COPY of what it is (wave 9:
+    # a silent wrong answer before - `5 9` for `9 9` - main included).
+    # The copy, only read or changed and read itself: as CPython
+    ("ret_hop_read_li", _L + _HOP + "b = h()\nprint(b[0], len(b), a2)\n"),
+    ("ret_hop_changed_read_copy_li", _L + _HOP + "b = h()\nb[0] = 9\nprint(b[0], b[1])\n"),
+    ("ret_hop_elem_li", _L + _HOP + "print(h()[0], h()[1])\n"),
+    ("ret_hop_print_li", _L + _HOP + "print(h(), a2)\n"),
+    ("ret_hop_rebind_li", _L + _HOP + "b = h()\nb = []\na2[0] = 9\nprint(a2, b)\n"),
+]
 del _L
 
 ALL_SHAPES_SRC = (
@@ -224,6 +298,15 @@ for _k in KINDS:
          "detached COPY"]))
 
 _L = _head("li")
+_G = "def get():\n    return a2\n"
+_FLUSH = (
+    "def flush(out: object, lit: list[str]) -> list[str]:\n"
+    "    if len(lit) > 0:\n"
+    '        out.append("x")\n'
+    "        empty: list[str] = []\n"
+    "        return empty\n"
+    "    return lit\n\n"
+)
 REFUSED += [
     ("stale_read_li", _L + "b = None\nb = a\na[0] = 9\nprint(b[0], b[1])\n",
      ["to the name 'b'", "changes 'a' in place", "reads 'b'"]),
@@ -273,25 +356,134 @@ REFUSED += [
     ("callee_elem_li",
      _L + "def g(ws):\n    ws[0][0] = 9\nxs = [a]\ng(xs)\nprint(a[0])\n",
      ["keeping of 'a'", "through the dynamic name 'xs'"]),
-    # answered by a function of the dynamic ABI while it lives on
+    # the answer of a function of the dynamic ABI is a detached COPY of
+    # the typed container it answers. Wave 9: refused where the program
+    # sees the copy, at the call (these four used to pin the refusal at
+    # the return - "return of 'a2' (a typed list) from the function
+    # 'get'" - which also refused every caller that only reads the
+    # answer, the self-hosted front end's `lit = fe_flush_text(items,
+    # lit, ...)` included and the getters of
+    # tests/test_rust_return_types.py)
     ("ret_module_li",
      _L + "def get():\n    return a2\nb = get()\nb[0] = 9\nprint(a2[0], b[1])\n",
-     ["return of 'a2' (a typed list) from the function 'get'", "detached COPY"]),
+     ["call of 'get'", "detached COPY of 'a2' (a typed list)",
+      "bound to the name 'b'", "changes that copy in place and then reads 'a2'"]),
     ("ret_module_dsi",
      'd2: dict[str, int] = {"k": 5}\ndef get():\n    return d2\nb = get()\n'
      'b["k"] = 9\nprint(d2["k"], b["k"])\n',
-     ["return of 'd2' (a typed dict) from the function 'get'", "detached COPY"]),
+     ["call of 'get'", "detached COPY of 'd2' (a typed dict)",
+      "bound to the name 'b'", "changes that copy in place and then reads 'd2'"]),
     ("ret_copy_li",
      _L + "def f():\n    b = None\n    b = a\n    return b\nc = f()\n"
           "c[0] = 9\nprint(a[0])\n",
-     ["return of 'b' from the function 'f': 'b' holds a detached COPY of "
-      "the list 'a'"]),
+     ["call of 'f'", "detached COPY of 'a' (a typed list)",
+      "bound to the name 'c'", "changes that copy in place and then reads 'a'"]),
     ("ret_field_li",
      "class Box:\n    items: list[int]\n\nh = Box([1, 2])\n"
      "def f(h2: Box):\n    return h2.items\nc = f(h)\nc[0] = 9\n"
      "print(h.items[0])\n",
-     ["return of the field 'items' of an instance (a typed list) from the "
-      "function 'f'", "detached COPY"]),
+     ["call of 'f'", "detached COPY of the field 'items' of an instance",
+      "bound to the name 'c'", "changes that copy in place and then reads "
+      "the field 'items' of an instance"]),
+    # its source changed, the copy read
+    ("ret_stale_li", _L + _G + "b = get()\na2[0] = 9\nprint(b[0], b[1])\n",
+     ["call of 'get'", "detached COPY of 'a2' (a typed list)",
+      "bound to the name 'b'", "changes 'a2' in place and then reads that copy"]),
+    # changed in place at the call site, where nobody keeps it
+    ("ret_call_site_store_li", _L + _G + "get()[0] = 9\nprint(a2[0])\n",
+     ["call of 'get'", "detached COPY of 'a2' (a typed list)",
+      "changes that copy in place at the call site"]),
+    # kept by a dynamic container, changed through what keeps it
+    ("ret_kept_changed_li",
+     _L + _G + "xs = []\nxs.append(get())\nd = xs[0]\nd[0] = 9\nprint(a2[0])\n",
+     ["call of 'get'", "detached COPY of 'a2' (a typed list)",
+      "kept by the dynamic name 'xs'", "changes that copy in place and then reads 'a2'"]),
+    # a function changes the copy and gives the change to nobody
+    ("ret_fn_change_li",
+     _L + _G + "def h():\n    d = get()\n    d[0] = 9\n    print(d)\nh()\nprint(a2[0])\n",
+     ["function 'h'", "changes in place a detached COPY of 'a2' (a typed list)",
+      "answer of the function 'get'", "gives the change to nobody"]),
+    # the callee changed its copy before answering it
+    ("ret_callee_changed_li",
+     _L + _G + "def f():\n    d = get()\n    d[0] = 9\n    return d\nprint(f()[0], a2[0])\n",
+     ["return of 'd' from the function 'f'", "detached COPY of the list 'a2'",
+      "changed in place"]),
+    # a function of the typed ABI must not answer such a copy
+    ("ret_typed_abi_li",
+     _L + "def f():\n    return a2\ndef g() -> list[int]:\n    return f()\nc = g()\n"
+          "c[0] = 9\nprint(a2[0])\n",
+     ["return of the answer of 'f' from the function 'g'", "detached COPY",
+      "answers the container itself"]),
+    # bound to a typed name: the copy is the name's object from there
+    ("ret_typed_changed_li", _L + _G + "c: list[int] = get()\nc[0] = 9\nprint(a2[0])\n",
+     ["call of 'get'", "detached COPY of 'a2' (a typed list)",
+      "changes that copy in place and then reads 'a2'"]),
+    ("ret_typed_alias_changed_li",
+     _L + _G + "c: list[int] = get()\ny: list[int] = c\ny[0] = 9\nprint(a2[0])\n",
+     ["call of 'get'", "detached COPY of 'a2' (a typed list)",
+      "changes that copy in place and then reads 'a2'"]),
+    # ... a copy of it is a copy of what IT is a copy of
+    ("ret_copy_of_copy_li",
+     _L + _G + "c: list[int] = get()\nb = None\nb = c\nb[0] = 9\nprint(a2[0])\n",
+     ["assignment of 'c' (a typed list) to the name 'b'",
+      "answer of the function 'get'", "detached COPY of 'a2' (a typed list)",
+      "copy of that copy", "changes 'b' in place and then reads 'a2'"]),
+    ("ret_copy_of_copy_stale_li",
+     _L + _G + "c: list[int] = get()\nb = None\nb = c\na2[0] = 9\nprint(b[0])\n",
+     ["assignment of 'c' (a typed list) to the name 'b'",
+      "detached COPY of 'a2' (a typed list)", "changes 'a2' in place and then reads 'b'"]),
+    ("ret_kept_typed_changed_li",
+     _L + _G + "c: list[int] = get()\nxs = []\nxs.append(c)\nxs[0][0] = 9\nprint(a2[0])\n",
+     ["keeping of 'c' (a typed list) through the dynamic name 'xs'",
+      "detached COPY of 'a2' (a typed list)", "changes that copy in place and then reads 'a2'"]),
+    ("ret_kept_typed_stale_li",
+     _L + _G + "c: list[int] = get()\nxs = []\nxs.append(c)\na2[0] = 9\nprint(xs[0][0])\n",
+     ["keeping of 'c' (a typed list) through the dynamic name 'xs'",
+      "detached COPY of 'a2' (a typed list)", "changes 'a2' in place and then reads that copy"]),
+    # a copy stored in a typed container field: whoever reaches the
+    # instance would reach it (refused at the store)
+    ("ret_typed_field_store_li",
+     "class Box:\n    v: list[int]\n\n" + _L + _G
+     + "c: list[int] = get()\nbox = Box(None)\nbox.v = c\nbox.v[0] = 9\nprint(a2[0])\n",
+     ["storing of the answer of 'get'", "field 'v'", "detached COPY of 'a2' (a typed list)"]),
+    # an append on the copy, then the source read
+    ("ret_append_copy_read_src_li",
+     _L + _G + "b = get()\nb.append(3)\nprint(b, len(a2))\n",
+     ["call of 'get'", "detached COPY of 'a2' (a typed list)", "bound to the name 'b'",
+      "changes that copy in place and then reads 'a2'"]),
+    # a typed parameter of a function of the dynamic ABI is a copy too
+    # (it has a parameter of the dynamic representation, whatever its
+    # return annotation says): silent wrong answers before wave 9
+    ("ret_typed_param_answer_li",
+     "def f(t: list[int], o: object) -> list[int]:\n    return t\n" + _L
+     + "d = f(a2, None)\nd[0] = 9\nprint(a2[0], d[0])\n",
+     ["call of 'f'", "detached COPY of 'a2' (a typed list)",
+      "held by the typed name 'd'", "changes that copy in place and then reads 'a2'"]),
+    ("ret_typed_param_answer_stale_li",
+     "def f(t: list[int], o: object) -> list[int]:\n    return t\n" + _L
+     + "d = f(a2, None)\na2[0] = 9\nprint(d[0])\n",
+     ["call of 'f'", "detached COPY of 'a2' (a typed list)",
+      "held by the typed name 'd'", "changes 'a2' in place and then reads that copy"]),
+    ("ret_field_answer_li",
+     "class Box:\n    v: list[int]\n\n"
+     "def f(t: list[int], o: object) -> list[int]:\n    return t\n"
+     "c = Box([1, 2])\nd = f(c.v, None)\nd[0] = 9\nprint(c.v[0], d[0])\n",
+     ["call of 'f'", "detached COPY", "typed container field of an instance",
+      "changes that copy in place"]),
+    # the callee hands the name's own list back - but a typed alias of
+    # the name still reaches the list it was
+    ("ret_flush_alias_li",
+     _FLUSH + "items = []\ndef f() -> object:\n    lit: list[str] = []\n    b: list[str] = lit\n"
+     "    lit = flush(items, lit)\n    lit.append(\"c\")\n    return b\nprint(f())\n",
+     ["call of 'flush'", "detached COPY of 'lit' (a typed list)",
+      "changes that copy in place and then reads 'lit'"]),
+    # a function's own copy of a module-level container, changed and
+    # dropped: the change would be lost (a silent wrong answer before
+    # wave 9: nothing puts it back after the call, as a parameter's
+    # copy-back does) - found by the probes of the answer tracking
+    ("fn_local_copy_changed_dropped_li",
+     _L + "def h():\n    b = None\n    b = a2\n    b[0] = 9\nh()\nprint(a2[0], a2[1])\n",
+     ["function 'h'", "detached COPY of the list 'a2'", "gives the change to nobody"]),
     # a module-level copy a function changes
     ("live_copy_changed_in_fn_li",
      _L + "b = None\nb = a\ndef f():\n    b[0] = 9\nf()\nprint(a[0], b[1])\n",
@@ -436,7 +628,64 @@ REFUSED += [
 # the name bound to that answer shares it. (Record classes: the reference
 # is the interpreter.)
 # ---------------------------------------------------------------------------
+REFUSED += [
+    # the typed hop (wave 9): the copy a dynamic-ABI function answers of
+    # what a typed-ABI function answers - changed, then its source read;
+    # the source changed, then the copy read; through one more function
+    ("ret_hop_changed_li",
+     _head("li") + _HOP + "b = h()\nb[0] = 9\nprint(a2[0], b[0])\n",
+     ["call of 'h'", "detached COPY of 'a2' (a typed list)", "bound to the name 'b'",
+      "changes that copy in place and then reads 'a2'"]),
+    ("ret_hop_stale_li",
+     _head("li") + _HOP + "b = h()\na2[0] = 9\nprint(b[0])\n",
+     ["call of 'h'", "detached COPY of 'a2' (a typed list)", "bound to the name 'b'",
+      "changes 'a2' in place and then reads that copy"]),
+    ("ret_hop_forward_li",
+     _head("li") + _HOP + "def h2() -> object:\n    return h()\nb = h2()\nb[0] = 9\n"
+     "print(a2[0], b[0])\n",
+     ["call of 'h2'", "detached COPY of 'a2' (a typed list)", "bound to the name 'b'",
+      "changes that copy in place and then reads 'a2'"]),
+    ("ret_hop_fn_changed_li",
+     _head("li") + _HOP + "def k():\n    b = h()\n    b[0] = 9\n    print(b)\nk()\n"
+     "print(a2)\n",
+     ["changes in place a detached COPY of 'a2' (a typed list)",
+      "the answer of the function 'h'", "gives the change to nobody"]),
+    ("ret_hop_fn_changed_read_li",
+     _head("li") + _HOP + "def k():\n    b = h()\n    b[0] = 9\n    print(b, a2[0])\nk()\n",
+     ["call of 'h'", "detached COPY of 'a2' (a typed list)", "bound to the name 'b'",
+      "changes that copy in place and then reads 'a2'"]),
+    # a method's typed field: of a dynamic-ABI method directly, or of a
+    # typed-ABI method through a dynamic-ABI function (`return self.v` of
+    # the callee is the receiver's field at the call - dropped before)
+    ("ret_method_field_changed",
+     "class Box:\n    v: list[int]\n\n"
+     "    def get(self, o: object) -> object:\n        return self.v\n"
+     "box = Box([1, 2])\nb = box.get(None)\nb[0] = 9\nprint(box.v[0], b[0])\n",
+     ["call of 'get'", "detached COPY of the field 'v' of an instance (a typed list)",
+      "bound to the name 'b'",
+      "changes that copy in place and then reads the field 'v' of an instance"]),
+    ("ret_hop_method_field_changed",
+     "class Box:\n    v: list[int]\n\n"
+     "    def get_v(self) -> list[int]:\n        return self.v\n\n"
+     "def h(c: Box) -> object:\n    return c.get_v()\n"
+     "box = Box([1, 2])\nb = h(box)\nb[0] = 9\nprint(box.v[0], b[0])\n",
+     ["call of 'h'", "detached COPY of the field 'v' of an instance (a typed list)",
+      "bound to the name 'b'",
+      "changes that copy in place and then reads the field 'v' of an instance"]),
+]
+
 RECORD_CASES += [
+    # a method's typed field answered and only read: of a dynamic-ABI
+    # method, and of a typed-ABI method through a dynamic-ABI function
+    ("ret_method_field_read",
+     "class Box:\n    v: list[int]\n\n"
+     "    def get(self, o: object) -> object:\n        return self.v\n"
+     "box = Box([1, 2])\nb = box.get(None)\nprint(b, box.v)\n"),
+    ("ret_hop_method_field_read",
+     "class Box:\n    v: list[int]\n\n"
+     "    def get_v(self) -> list[int]:\n        return self.v\n\n"
+     "def h(c: Box) -> object:\n    return c.get_v()\n"
+     "box = Box([1, 2])\nb = h(box)\nprint(b, box.v)\n"),
     ("typed_field_param_alias",
      "class Box:\n    v: list[int]\n\n    def set(self, a: list[int]) -> None:\n"
      "        self.v = a\n\n\nc = Box([5, 6])\na: list[int] = [1, 2]\nc.set(a)\n"
@@ -483,6 +732,14 @@ AUG_AFTER_ALIAS = [
     ("aug_fn_lf",
      _head("lf") + "def f() -> int:\n    b = a\n    b += [3.5]\n"
                    "    return len(a) * 10 + len(b)\nprint(f())\n"),
+    # the same of the copy a call answered (wave 9: the aug re-binds the
+    # name, whatever it held; the copy is nobody's from there)
+    ("aug_answer_li", _head("li") + _G + "b = get()\nb += [9]\nprint(b[0], b[2], a2[0], len(a2))\n"),
+    ("aug_answer_fn_li",
+     _head("li") + _G + "def f():\n    d = get()\n    d += [9]\n    return d\n"
+               "print(f()[0], f()[2], a2[0], len(a2))\n"),
+    ("aug_answer_typed_li",
+     _head("li") + _G + "c: list[int] = get()\nc += [9]\nprint(c[0], c[2], a2[0], len(a2))\n"),
 ]
 
 # ---------------------------------------------------------------------------
@@ -495,7 +752,9 @@ ASAN_IDS = (
     + ["chain_li", "tuple_li", "two_aliases_li", "fn_local_li", "fn_realias_li",
        "fn_answer_li", "fn_answer_ls", "comp_read_li", "ret_own_li", "ret_split_ls",
        "module_copy_read_fn_li", "none_init_read_li", "store_ok_unrelated_li",
-       "module_copy_unrelated_fn_li", "aug_change_li", "aug_change_ls"])
+       "module_copy_unrelated_fn_li", "aug_change_li", "aug_change_ls",
+       "ret_answer_print_li", "ret_answer_read_li", "ret_answer_flush_li",
+       "ret_hop_read_li", "ret_hop_changed_read_copy_li"])
 ASAN_CASES = [c for c in MATCH_CPYTHON if c[0] in ASAN_IDS]
 assert sorted(c[0] for c in ASAN_CASES) == sorted(ASAN_IDS), [
     c[0] for c in ASAN_CASES]
@@ -506,7 +765,9 @@ assert sorted(c[0] for c in ASAN_CASES) == sorted(ASAN_IDS), [
 ORACLE_BYTE_IDS = (
     ["alias_" + k for k in KINDS] + ["readonly_" + k for k in KINDS]
     + ["realias_" + k for k in KINDS]
-    + ["for_read_li", "for_read_dii", "fn_local_li"])
+    + ["for_read_li", "for_read_dii", "fn_local_li"]
+    # the answer of a function of the dynamic ABI, only read (wave 9)
+    + ["ret_answer_print_li", "ret_answer_print_dsi", "ret_answer_chain_li"])
 
 # (id, source, what the oracle says) of the refusals the oracle can
 # reach: the programs print elements. `None` where its own alphabet
@@ -536,14 +797,61 @@ ORACLE_REFUSED = [
     ("o_store_elem_li",
      _head("li") + "xs = [a]\nx = xs[0]\nx[0] = 9\nprint(a[0], a[1])\n",
      ["detached COPY of the typed list 'a'", "read of 'a'"]),
+    # the answer of a function of the dynamic ABI (wave 9): followed by
+    # the names of the copy and of its source, as every copy
     ("o_ret_module_li",
      _head("li") + "def get():\n    return a2\nb = get()\nb[0] = 9\n"
      "print(a2[0], b[1])\n",
-     ["return of 'a2' (a typed list)", "detached COPY"]),
+     ["detached COPY of the typed list 'a2'", "read of 'a2'"]),
+    ("o_ret_stale_li",
+     _head("li") + "def get():\n    return a2\nb = get()\na2[0] = 9\nprint(b[0], b[1])\n",
+     ["detached COPY of the typed list 'a2'", "read of 'b'"]),
+    ("o_ret_call_site_store_li",
+     _head("li") + "def get():\n    return a2\nget()[0] = 9\nprint(a2[0], a2[1])\n",
+     ["store through the answer of 'get'", "detached COPY"]),
+    ("o_ret_fn_change_li",
+     _head("li") + "def get():\n    return a2\n"
+     "def h():\n    d = get()\n    d[0] = 9\n    print(d[0])\nh()\nprint(a2[0])\n",
+     ["function 'h'", "detached COPY of the typed list 'a2'",
+      "gives the change to nobody"]),
+    ("o_ret_typed_param_answer_li",
+     "def f(t: list[int], o: object) -> list[int]:\n    return t\n" + _head("li")
+     + "d = f(a2, None)\nd[0] = 9\nprint(a2[0], d[0])\n",
+     ["detached COPY of the typed list 'a2'", "read of 'a2'"]),
+    ("o_ret_typed_param_answer_stale_li",
+     "def f(t: list[int], o: object) -> list[int]:\n    return t\n" + _head("li")
+     + "d = f(a2, None)\na2[0] = 9\nprint(d[0])\n",
+     ["detached COPY of the typed list 'a2'", "read of 'd'"]),
+    # a typed container field given to a typed parameter: a copy this
+    # oracle cannot place
+    ("o_ret_field_answer_li",
+     "class Box:\n    v: list[int]\n\n"
+     "def f(t: list[int], o: object) -> list[int]:\n    return t\n"
+     "c = Box([1, 2])\nd = f(c.v, None)\nd[0] = 9\nprint(c.v[0], d[0])\n",
+     ["binding of the answer of 'f'", "detached COPY"]),
+    # the callee hands the name's own list back while a typed alias of
+    # the name still reaches the list it was
+    ("o_ret_flush_alias_li",
+     _FLUSH + "items = []\ndef f() -> object:\n    lit: list[str] = []\n    b: list[str] = lit\n"
+     "    lit = flush(items, lit)\n    lit.append(\"c\")\n    return b\nprint(f())\n",
+     ["typed container name 'lit'", "a typed alias of the name"]),
     ("o_field_changed_li",
      "class Box:\n    items: list[int]\n\nh = Box([1, 2])\nb = h.items\nb[0] = 9\n"
      "print(h.items[0], b[1])\n",
      ["the field 'items' of an instance", "detached COPY"]),
+    # the typed hop (wave 9): what a typed-ABI function answers, returned
+    # by a dynamic-ABI function - a detached copy of it
+    ("o_ret_hop_changed_li",
+     _head("li") + "a2: list[int] = [5, 6]\n" + _HOP
+     + "b = h()\nb[0] = 9\nprint(a2[0], b[0])\n",
+     ["detached COPY of the typed list 'a2'", "read of 'a2'"]),
+    # oracle cannot place
+    ("o_ret_hop_method_field_changed",
+     "class Box:\n    v: list[int]\n\n"
+     "    def get_v(self) -> list[int]:\n        return self.v\n\n"
+     "def h(c: Box) -> object:\n    return c.get_v()\n"
+     "box = Box([1, 2])\nb = h(box)\nb[0] = 9\nprint(box.v[0], b[0])\n",
+     ["binding of the answer of 'h'", "detached COPY"]),
     ("o_live_copy_changed_in_fn_li",
      _head("li") + "b = None\nb = a\ndef f():\n    b[0] = 9\nf()\n"
      "print(a[0], b[1])\n",

@@ -549,6 +549,9 @@ struct Kept {
     // the name IS the copy (a loop target over a literal), not a
     // container keeping it: a change through it is a change of the copy
     is_copy: bool,
+    // the copy is the answer of a function of the dynamic ABI
+    // (answer_check follows it)
+    answer: bool,
 }
 
 thread_local! {
@@ -602,6 +605,9 @@ fn shared_keep_bail(holder: &str, source: &str) {
 /// note a copy: the dynamic name `holder` keeps the typed container `source`
 /// (it IS the copy for a loop target over a literal)
 fn kept_add(holder: &str, source: &str, is_copy: bool) {
+    typed_answer_used(source, &format!(
+        "the keeping of the typed container '{}' (it holds a detached COPY - the answer \
+         of a function of the dynamic ABI) through '{}'", source, holder));
     let module = !IN_FN.with(|v| *v.borrow());
     if !module { shared_keep_bail(holder, source); }
     KEPT.with(|k| {
@@ -610,6 +616,7 @@ fn kept_add(holder: &str, source: &str, is_copy: bool) {
         k.push(Kept {
             holder: holder.to_string(), source: source.to_string(),
             copy_changed: false, source_changed: false, module, is_copy,
+            answer: false,
         });
     });
 }
@@ -914,9 +921,8 @@ fn field_stored_lit(lit: &Val) {
     }
 }
 
-/// The statement shapes a copy is kept by. `return` of a typed container
-/// that lives on is refused at once: the copy would be the function's
-/// answer.
+/// The statement shapes a copy is kept by. (The copy a function's
+/// answer is, is `answer_check`'s.)
 fn detach_keep_check(st: &Val) {
     let head = st.head();
     if head == "func_def" || head == "class_def" || head == "enum_def" {
@@ -1010,29 +1016,10 @@ fn detach_keep_check(st: &Val) {
         }
         return;
     }
-    if head == "return" {
-        let value = st.get(1);
-        if value.head() == "name" {
-            let bn = value.get(1).str_of();
-            let module_level = !has_fn_slot(&bn)
-                && (LST_SLOTS.with(|t| t.borrow().iter().any(|f| f == &bn))
-                    || DCT_SLOTS.with(|t| t.borrow().iter().any(|f| f == &bn)));
-            if module_level {
-                bail(&format!(
-                    "cannot compile the return of '{}' (a typed {}): '{}' lives on \
-                     after the call, and the answer of a function of the dynamic ABI \
-                     is a detached COPY of it - this oracle has no analysis that \
-                     proves the copy unseen", bn, kept_noun(&bn), bn));
-            }
-        } else if field_container_kind(&value).is_some() {
-            bail(&format!(
-                "cannot compile the return of the field '{}' of an instance (a typed \
-                 container): it lives on after the call, and the answer of a function \
-                 of the dynamic ABI is a detached COPY of it - this oracle has no \
-                 analysis that proves the copy unseen", value.get(2).str_of()));
-        }
-        return;
-    }
+    // `return` of a typed container that lives on: the answer of a
+    // function of the dynamic ABI is a detached copy of it, followed at
+    // each call site (answer_check) - nothing to refuse here
+    if head == "return" { return; }
     if head == "call" && st.get(1).head() == "attribute" && st.items().len() >= 3 {
         // xs.append(a) / d.setdefault(k, a) / xs.extend([a]): a receiver
         // that is not a typed container keeps the argument
@@ -1062,6 +1049,1116 @@ fn detach_keep_check(st: &Val) {
             }
         }
     }
+}
+
+// ------------------------------------------------- what a call of the program answers
+//
+// A function of the dynamic ABI boxes a typed container it answers: the
+// caller gets a detached COPY of it (the Python planes' `_detach_answer`
+// / `_detach_call`). What it is a copy of is read from the callee's own
+// return statements (`answer_sources`), and followed at each call site
+// the way this oracle follows every detached copy - by names (`Kept`):
+// a copy bound to a name is that name's, and what the program does to
+// one of the two from there on is `kept_read` / `kept_mutate`'s to
+// refuse. A copy that is only read is fine; one this oracle cannot
+// name is refused where it is bound, kept or changed.
+
+/// what the answer of a call may be a detached copy of, in the callee's
+/// own names
+#[derive(Clone, PartialEq, Debug)]
+enum ASrc {
+    /// a module-level typed container
+    Global(String),
+    /// the object of the callee's parameter number `usize`: a copy of
+    /// a typed one, the very object of a dynamic one
+    Param(usize),
+    /// the typed container field `String` of the instance of the
+    /// callee's parameter number `usize`
+    Field(usize, String),
+    /// something this oracle cannot place
+    Unknown,
+}
+
+thread_local! {
+    /// (function, what its answer may be a copy of - and whether a new
+    /// container keeps such copies): read once per function while the
+    /// functions are converted (the module's own names are all known
+    /// then; a call site of the module's own code reads it again)
+    static ANSWER_SRCS: RefCell<Vec<(String, Option<(Vec<ASrc>, bool)>)>> =
+        RefCell::new(Vec::new());
+    /// the functions whose answer is being read
+    static ANSWER_ASKING: RefCell<Vec<String>> = RefCell::new(Vec::new());
+    /// the functions of a call cycle an answer was asked for inside: their
+    /// answers are computed again until nothing changes (the Python planes'
+    /// `_detach_ans_cycle`)
+    static ANSWER_CYCLE: RefCell<Vec<String>> = RefCell::new(Vec::new());
+    /// the names of the scope that hold the copy a call answered
+    static ANSWER_NAMES: RefCell<Vec<String>> = RefCell::new(Vec::new());
+    /// (a typed container name, the typed container name it was bound
+    /// to): typed aliases share one object - so a copy one of them holds
+    /// is the other's too, and this oracle, which follows a copy by its
+    /// one name, refuses it (typed_alias)
+    static TYPED_ALIAS: RefCell<Vec<(String, String)>> = RefCell::new(Vec::new());
+    /// the typed container names of the scope that hold the copy a call
+    /// answered of ANOTHER name's object: followed by that name only -
+    /// an alias, a copy or a keeper of the name is refused
+    static TYPED_ANSWERS: RefCell<Vec<String>> = RefCell::new(Vec::new());
+    /// the function being converted answers a container itself (the
+    /// typed ABI: its callers take its answer for the container)
+    static FN_RAW_RET: RefCell<bool> = const { RefCell::new(false) };
+}
+
+/// what the analysis of a function's return statements reads it by
+struct ACtx {
+    params: Vec<String>,
+    annos: Vec<Val>,
+    cls: Option<String>,
+    bound: Vec<String>,
+    lists: Vec<Vec<Val>>,
+    /// every binding of a name of the function: (the name, how, the
+    /// value) - answer_binds
+    bind: Vec<(String, u8, Val)>,
+}
+
+/// a statement list and every one nested in it
+fn answer_lists(stmts: &[Val], out: &mut Vec<Vec<Val>>) {
+    out.push(stmts.to_vec());
+    for st in stmts {
+        match st.head() {
+            "if" => {
+                answer_lists(&st.get(2).items(), out);
+                answer_lists(&st.get(3).items(), out);
+            }
+            "while" => answer_lists(&st.get(2).items(), out),
+            "for" => {
+                answer_lists(&st.get(3).items(), out);
+                if st.items().len() > 4 { answer_lists(&st.get(4).items(), out); }
+            }
+            "match" => {
+                for case in st.get(2).items() {
+                    if case.head() == "match_case" && case.items().len() >= 4 {
+                        answer_lists(&case.get(3).items(), out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// is `name` a module-level typed container (the module's registries as
+/// they stand between functions)?
+fn module_typed(name: &str) -> bool {
+    let m = alias_modules();
+    m.lists.iter().any(|x| x == name) || m.dicts.iter().any(|x| x == name)
+}
+
+/// does a class of the module have a typed container field of that name?
+fn typed_field_name(fld: &str) -> bool {
+    ALIAS_CLASSES.with(|c| c.borrow().iter().any(|(_, fields, _)| {
+        fields.iter().any(|(f, t)| f == fld
+            && (t.starts_with("list[") || t.starts_with("dict[")))
+    }))
+}
+
+/// the class of the callee's parameter `index` (the method's own for
+/// self, else one written in the annotation)
+fn param_class(ctx: &ACtx, index: usize) -> Option<String> {
+    if index == 0 {
+        if let Some(c) = &ctx.cls { return Some(c.clone()); }
+    }
+    let a = ctx.annos.get(index)?;
+    if a.head() != "name" { return None; }
+    let t = a.get(1).str_of();
+    if is_class(&t) { Some(t) } else { None }
+}
+
+/// one binding target of the answer analysis (the Python planes'
+/// `_detach_answer_bind`): every name it makes is the value (how 1)
+fn answer_bind_one(target: &Val, value: &Val, out: &mut Vec<(String, u8, Val)>) {
+    let names: Vec<String> = if let Val::Str(n) = target {
+        vec![n.clone()]
+    } else {
+        let mut names = Vec::new();
+        bound_names(target, &mut names);
+        names
+    };
+    for n in names { out.push((n, 1, value.clone())); }
+}
+
+/// every binding of a statement list of the function whose answer is
+/// analysed (the Python planes' `_detach_answer_bindings`): how 1 - the
+/// name is the value; 2, 3, 4 - an element of an iterable, a part of a
+/// matched subject, the new object of an augmented assignment: no term
+/// either way. A field of one of the function's own instances is not a
+/// name's binding
+fn answer_binds(stmts: &[Val], out: &mut Vec<(String, u8, Val)>) {
+    for st in stmts {
+        let items = st.items();
+        let has = |k: usize| !matches!(items.get(k), None | Some(Val::Null));
+        match st.head() {
+            "assign" => {
+                let target = st.get(1);
+                if target.head() == "attribute" && target.get(1).head() == "name" {
+                    continue;
+                }
+                if has(2) { answer_bind_one(&target, &st.get(2), out); }
+            }
+            "ann_assign" => {
+                if let Some(Val::Str(n)) = items.get(1) {
+                    let value = st.get(2);
+                    if !matches!(value, Val::Null) { out.push((n.clone(), 1, value)); }
+                }
+            }
+            "tuple_assign" => {
+                let targets = st.get(1);
+                let value = st.get(2);
+                let parts = value.get(1).items();
+                let items = targets.items();
+                if value.head() == "tuple" && !parts.is_empty() && parts.len() == items.len() {
+                    for i in 0..items.len() {
+                        answer_bind_one(&items[i], &parts[i], out);
+                    }
+                } else {
+                    // what the value unpacks into: elements
+                    let mut names = Vec::new();
+                    bound_names(&targets, &mut names);
+                    for n in names { out.push((n, 2, Val::Null)); }
+                }
+            }
+            "multi_assign" => {
+                for sub in st.get(1).items() {
+                    if sub.head() != "assign" { continue; }
+                    let sub_items = sub.items();
+                    if matches!(sub_items.get(2), None | Some(Val::Null)) { continue; }
+                    answer_bind_one(&sub.get(1), &sub.get(2), out);
+                }
+            }
+            "for" => {
+                let mut names = Vec::new();
+                bound_names(&st.get(1), &mut names);
+                for n in names { out.push((n, 2, Val::Null)); }
+            }
+            "aug_assign" => {
+                let mut names = Vec::new();
+                bound_names(&st.get(1), &mut names);
+                for n in names { out.push((n, 4, Val::Null)); }
+            }
+            "match" => {
+                for case in st.get(2).items() {
+                    if case.head() != "match_case" || case.items().len() < 4 { continue; }
+                    let pattern = case.get(1);
+                    // `case name:` binds the whole subject; a capture
+                    // inside a larger pattern a part of it
+                    let whole = pattern.head() == "match_as"
+                        && matches!(pattern.items().get(1), None | Some(Val::Null));
+                    let mut captures = Vec::new();
+                    pattern_captures(&pattern, &mut captures);
+                    for n in captures {
+                        out.push((n, if whole { 1 } else { 3 }, st.get(1)));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// what the VALUE of a returned expression may be: (what it may be a
+/// detached copy of, whether it is a new container keeping such copies).
+/// `stack`: the local names whose bindings are being read on the way (a
+/// cycle through locals adds nothing - the Python planes' provisional
+/// answer)
+fn answer_value(value: &Val, ctx: &ACtx, stack: &mut Vec<String>) -> (Vec<ASrc>, bool) {
+    let mut out: Vec<ASrc> = Vec::new();
+    let mut kept = false;
+    let add = |out: &mut Vec<ASrc>, s: ASrc| {
+        if !out.contains(&s) { out.push(s); }
+    };
+    let head = value.head();
+    if head == "name" {
+        let n = value.get(1).str_of();
+        if let Some(i) = ctx.params.iter().position(|p| *p == n) {
+            // a parameter that may hold a container (no annotation,
+            // object, list[...] / dict[...]): the callee's parameter is a
+            // copy of the argument, or its very object. A scalar's, a
+            // str's, an instance's parameter is nothing
+            let a = ctx.annos.get(i).cloned().unwrap_or(Val::Null);
+            if matches!(a, Val::Null) || a.head() == "subscript"
+                || (a.head() == "name" && is_obj_annotation(&a.get(1).str_of())) {
+                add(&mut out, ASrc::Param(i));
+            }
+            return (out, false);
+        }
+        if !ctx.bound.contains(&n) {
+            if module_typed(&n) { add(&mut out, ASrc::Global(n)); }
+            return (out, false);
+        }
+        // a local of the function: what its bindings bound it to
+        if stack.iter().any(|x| *x == n) { return (out, false); }
+        stack.push(n.clone());
+        let mut bound_how = false;
+        for (bn, how, bv) in &ctx.bind {
+            if bn != &n { continue; }
+            bound_how = true;
+            if *how == 1 {
+                let (more, k) = answer_value(bv, ctx, stack);
+                kept = kept || k;
+                for s in more { add(&mut out, s); }
+            }
+        }
+        stack.pop();
+        if !bound_how {
+            // bound in a way this analysis does not read
+            add(&mut out, ASrc::Unknown);
+        }
+        return (out, kept);
+    }
+    if head == "attribute" {
+        let fld = value.get(2).str_of();
+        let base = value.get(1);
+        if base.head() == "name" {
+            let b = base.get(1).str_of();
+            if let Some(i) = ctx.params.iter().position(|p| *p == b) {
+                if let Some(c) = param_class(ctx, i) {
+                    if field_kind(&c, &fld).is_some() {
+                        add(&mut out, ASrc::Field(i, fld));
+                    }
+                    // else: a scalar or instance field of a known class
+                    return (out, false);
+                }
+                // the class is not written: so is the field's kind
+                if typed_field_name(&fld) { add(&mut out, ASrc::Unknown); }
+                return (out, false);
+            }
+        }
+        // an instance the function made or the module holds
+        if typed_field_name(&fld) { add(&mut out, ASrc::Unknown); }
+        return (out, false);
+    }
+    if head == "call" {
+        let func = value.get(1);
+        let mut callee = answer_callee(value);
+        if func.head() == "attribute" && func.get(1).head() == "name" {
+            // a method of the class of a parameter (a method's own self):
+            // that class names the callee
+            let b = func.get(1).get(1).str_of();
+            if let Some(i) = ctx.params.iter().position(|p| *p == b) {
+                if let Some(c) = param_class(ctx, i) {
+                    if let Some(m) = alias_method_of(&c, &func.get(2).str_of()) {
+                        callee = Some(m);
+                    }
+                }
+            }
+        }
+        if let Some(callee) = callee {
+            let got = if callee.is_empty() {
+                method_sources(&value.get(1).get(2).str_of())
+            } else {
+                answer_sources(&callee)
+            };
+            if let Some((srcs, k)) = got {
+                kept = k;
+                let args = value.get(2).items();
+                let is_method = value.get(1).head() == "attribute";
+                for s in srcs {
+                    match s {
+                        ASrc::Global(g) => add(&mut out, ASrc::Global(g)),
+                        ASrc::Param(i) => {
+                            let index = if is_method {
+                                if i == 0 { continue; }
+                                i - 1
+                            } else { i };
+                            let arg = args.get(index).cloned().unwrap_or(Val::Null);
+                            // what the argument is in this function: a
+                            // parameter's own (that parameter), a typed
+                            // container of the module, what a local's
+                            // bindings bound it to, a nested call's answer
+                            if arg.head() == "name" {
+                                let an = arg.get(1).str_of();
+                                if let Some(j) = ctx.params.iter().position(|p| *p == an) {
+                                    add(&mut out, ASrc::Param(j));
+                                    continue;
+                                }
+                            }
+                            let (more, _) = answer_value(&arg, ctx, stack);
+                            for s in more { add(&mut out, s); }
+                        }
+                        other => add(&mut out, other),
+                    }
+                }
+            }
+        }
+        return (out, kept);
+    }
+    if matches!(head, "list" | "tuple" | "set" | "dict") {
+        // a new container keeping what its elements are
+        let mut elements: Vec<Val> = Vec::new();
+        if head == "dict" {
+            for pair in value.get(1).items() {
+                if pair.items().len() >= 2 { elements.push(pair.get(1)); }
+            }
+        } else {
+            elements = value.get(1).items();
+        }
+        for el in &elements {
+            let (more, _) = answer_value(el, ctx, stack);
+            for s in more { add(&mut out, s); }
+        }
+        if out.is_empty() { return (out, false); }
+        return (out, true);
+    }
+    if head == "if_expr" {
+        for branch in [value.get(2), value.get(3)] {
+            let (more, k) = answer_value(&branch, ctx, stack);
+            kept = kept || k;
+            for s in more { add(&mut out, s); }
+        }
+        return (out, kept);
+    }
+    if head == "and" || head == "or" {
+        // the value is one of the operands
+        for branch in value.items().into_iter().skip(1) {
+            let (more, k) = answer_value(&branch, ctx, stack);
+            kept = kept || k;
+            for s in more { add(&mut out, s); }
+        }
+        return (out, kept);
+    }
+    (out, kept)
+}
+
+/// _detach_answer: what the answer of a call of the function `fname`
+/// may be a detached copy of. None when it is nobody's copy (a scalar,
+/// an instance, a container the function made itself). Read for every
+/// function: of one of the typed ABI it says what its answer IS (only a
+/// call site drops it - the typed ABI answers the container itself - but
+/// a dynamic-ABI function returning it boxes it: a copy of that).
+///
+/// A function asked for while its own answer is computed (a call cycle)
+/// has its answer so far - nothing yet; the functions of the cycle are
+/// then computed again until nothing changes (the Python planes'
+/// `_detach_ans_cycle`). Inside a function the answers are read once per
+/// function (the module's own names are all known then); a call site of
+/// the module's own code reads them again
+fn answer_sources(fname: &str) -> Option<(Vec<ASrc>, bool)> {
+    let memoed = |f: &str| ANSWER_SRCS.with(|s| s.borrow().iter()
+        .find(|(k, _)| k == f).map(|(_, v)| v.clone()));
+    if IN_FN.with(|v| *v.borrow()) {
+        if let Some(got) = memoed(fname) { return got; }
+    }
+    if ANSWER_ASKING.with(|a| a.borrow().iter().any(|k| k == fname)) {
+        let depth = ANSWER_ASKING.with(|a| a.borrow().len());
+        if depth > 1 {
+            let asking: Vec<String> = ANSWER_ASKING.with(|a| a.borrow().clone());
+            ANSWER_CYCLE.with(|c| {
+                let mut c = c.borrow_mut();
+                for k in &asking {
+                    if !c.iter().any(|x| x == k) { c.push(k.clone()); }
+                }
+            });
+        }
+        return memoed(fname).flatten();
+    }
+    ANSWER_ASKING.with(|a| a.borrow_mut().push(fname.to_string()));
+    let out = answer_sources_now(fname);
+    ANSWER_ASKING.with(|a| a.borrow_mut().pop());
+    ANSWER_SRCS.with(|s| s.borrow_mut().push((fname.to_string(), out.clone())));
+    if ANSWER_ASKING.with(|a| a.borrow().is_empty()) {
+        let mut rounds = 0;
+        while !ANSWER_CYCLE.with(|c| c.borrow().is_empty()) && rounds < 60 {
+            rounds += 1;
+            let cycle = ANSWER_CYCLE.with(|c| std::mem::take(&mut *c.borrow_mut()));
+            let mut again = false;
+            for one in &cycle {
+                let old = memoed(one).unwrap_or(None);
+                ANSWER_ASKING.with(|a| a.borrow_mut().push(one.clone()));
+                let mut now = answer_sources_now(one);
+                ANSWER_ASKING.with(|a| a.borrow_mut().pop());
+                if rounds >= 60 {
+                    // no fixpoint found: what this oracle cannot place
+                    now = match now {
+                        Some((mut srcs, k)) => {
+                            if !srcs.contains(&ASrc::Unknown) { srcs.push(ASrc::Unknown); }
+                            Some((srcs, k))
+                        }
+                        None => Some((vec![ASrc::Unknown], false)),
+                    };
+                }
+                ANSWER_SRCS.with(|s| {
+                    let mut s = s.borrow_mut();
+                    match s.iter_mut().find(|(k, _)| k == one) {
+                        Some(slot) => slot.1 = now.clone(),
+                        None => s.push((one.clone(), now.clone())),
+                    }
+                });
+                if now != old { again = true; }
+            }
+            if !again { break; }
+        }
+    }
+    if IN_FN.with(|v| *v.borrow()) {
+        if let Some(got) = memoed(fname) { return got; }
+    }
+    out
+}
+
+/// does the function have a parameter of the dynamic representation (no
+/// annotation, or object / list / dict...)? Then a typed container it
+/// answers is boxed at the return - a detached COPY. (A method's self is
+/// no such parameter.)
+fn has_pyobj_param(fd: &Val, method: bool) -> bool {
+    let params = fd.get(2).items();
+    let annos = fd.get(4).items();
+    for i in 0..params.len() {
+        if i == 0 && method { continue; }
+        match annos.get(i) {
+            None | Some(Val::Null) => return true,
+            Some(a) => {
+                if a.head() == "name" && is_obj_annotation(&a.get(1).str_of()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// is the function of the typed ABI - a raw answer (a container, a
+/// scalar, a str, an instance) and no parameter of the dynamic
+/// representation (a method's self is no such parameter)? Then a typed
+/// container it answers is answered as it is: nobody's copy (the Python
+/// planes' `static_funcs`). A function without a return annotation, or
+/// with `-> object`, boxes what it answers
+fn answer_typed_abi(fd: &Val, method: bool) -> bool {
+    if has_pyobj_param(fd, method) { return false; }
+    let ret = fd.get(5);
+    match ret.head() {
+        "subscript" => true,
+        "name" => !is_obj_annotation(&ret.get(1).str_of()),
+        _ => false,
+    }
+}
+
+fn answer_typed_abi_of(fname: &str) -> bool {
+    match ALIAS_DEFS.with(|d| d.borrow().iter()
+        .find(|(k, _, _)| k == fname).map(|(_, c, v)| (c.clone(), v.clone()))) {
+        Some((cls, fd)) => answer_typed_abi(&fd, cls.is_some()),
+        None => false,
+    }
+}
+
+/// is the callee's parameter `index` a typed container (its annotation
+/// is list[...] / dict[...])? Then the argument is boxed at the call: the
+/// callee's parameter is a copy of it. False when the callee is not one
+/// function of the program this oracle can name
+fn typed_param(callee: &str, index: usize) -> bool {
+    if callee.is_empty() { return false; }
+    let fd = ALIAS_DEFS.with(|d| d.borrow().iter()
+        .find(|(k, _, _)| k == callee).map(|(_, _, v)| v.clone()));
+    let fd = match fd { Some(f) => f, None => return false };
+    match fd.get(4).items().get(index) {
+        Some(a) => a.head() == "subscript",
+        None => false,
+    }
+}
+
+/// what a copy of the ARGUMENT of a typed parameter is a copy of, when
+/// the argument is no name and no call: nothing for a value nobody else
+/// holds (a literal, an operator's answer, a number), "" for a value this
+/// oracle cannot place (a typed container field of an instance, an
+/// element), and either branch of a conditional
+fn arg_copy_names(arg: &Val, out: &mut Vec<String>) {
+    let head = arg.head();
+    if head == "if_expr" {
+        arg_copy_names(&arg.get(2), out);
+        arg_copy_names(&arg.get(3), out);
+    } else if head == "and" || head == "or" {
+        for b in arg.items().iter().skip(1) { arg_copy_names(b, out); }
+    } else if !matches!(head, "list" | "tuple" | "set" | "dict" | "const" | "const_b") {
+        if !out.iter().any(|s| s.is_empty()) { out.push(String::new()); }
+    }
+}
+
+/// a typed container name bound to a typed container name: one object.
+/// One of them holding the copy a call answered makes every alias of it
+/// a second name of a copy this oracle follows by one name only
+fn typed_alias(a: &str, b: &str) {
+    let held = TYPED_ANSWERS.with(|t| t.borrow().iter().any(|x| x == a || x == b));
+    if held {
+        bail(&format!(
+            "cannot compile the binding of the typed container name '{}' to the typed \
+             container name '{}': one of them holds the answer of a function of the \
+             dynamic ABI - a detached COPY of a typed container - so both would reach \
+             the copy, and a change made to one of them would not reach what it is a \
+             copy of. Give the function a typed return annotation (a function \
+             answering a typed container shares the container)",
+            a, b));
+    }
+    TYPED_ALIAS.with(|t| {
+        let mut t = t.borrow_mut();
+        if !t.iter().any(|(x, y)| x == a && y == b) { t.push((a.to_string(), b.to_string())); }
+    });
+}
+
+fn answer_sources_now(fname: &str) -> Option<(Vec<ASrc>, bool)> {
+    let found = ALIAS_DEFS.with(|d| d.borrow().iter()
+        .find(|(k, _, _)| k == fname)
+        .map(|(_, c, v)| (c.clone(), v.clone())));
+    let (cls, fd) = found?;
+    let params: Vec<String> = fd.get(2).items().iter().map(|p| p.str_of()).collect();
+    let annos = fd.get(4).items();
+    let body = fd.get(3).items();
+    let mut lists: Vec<Vec<Val>> = Vec::new();
+    answer_lists(&body, &mut lists);
+    let mut bound: Vec<String> = Vec::new();
+    for one in &lists {
+        for st in one { locals_of(st, &mut bound); }
+    }
+    let mut bind: Vec<(String, u8, Val)> = Vec::new();
+    for one in &lists { answer_binds(one, &mut bind); }
+    let ctx = ACtx { params, annos, cls, bound, lists, bind };
+    let returns: Vec<Val> = ctx.lists.iter().flatten()
+        .filter(|st| st.head() == "return").map(|st| st.get(1)).collect();
+    let mut srcs: Vec<ASrc> = Vec::new();
+    let mut kept = false;
+    for value in returns {
+        let (more, k) = answer_value(&value, &ctx, &mut Vec::new());
+        kept = kept || k;
+        for s in more {
+            if !srcs.contains(&s) { srcs.push(s); }
+        }
+    }
+    if srcs.is_empty() { None } else { Some((srcs, kept)) }
+}
+
+/// what a call of the method `mname` on a receiver whose class is not
+/// written may answer: over every method of that name
+fn method_sources(mname: &str) -> Option<(Vec<ASrc>, bool)> {
+    let targets: Vec<String> = ALIAS_CLASSES.with(|c| c.borrow().iter()
+        .flat_map(|(_, _, ms)| ms.iter())
+        .filter(|(n, _)| n == mname).map(|(_, f)| f.clone()).collect());
+    let mut srcs: Vec<ASrc> = Vec::new();
+    let mut kept = false;
+    for t in targets {
+        if answer_typed_abi_of(&t) { continue; }
+        if let Some((more, k)) = answer_sources(&t) {
+            kept = kept || k;
+            for s in more {
+                if !srcs.contains(&s) { srcs.push(s); }
+            }
+        }
+    }
+    if srcs.is_empty() { None } else { Some((srcs, kept)) }
+}
+
+/// the function of the program whose answer `value` is: a module
+/// function, or the method of a receiver whose class this oracle can
+/// name; "" for a method of the program on a receiver whose class it
+/// cannot; None for every other call (a builtin's, a constructor's, an
+/// unknown callee's answer is not followed, as nowhere in this oracle)
+fn answer_callee(value: &Val) -> Option<String> {
+    if value.head() != "call" { return None; }
+    let func = value.get(1);
+    if func.head() == "name" {
+        let f = func.get(1).str_of();
+        if alias_is_function(&f) && !has_fn_slot(&f) { return Some(f); }
+        return None;
+    }
+    if func.head() == "attribute" && func.get(1).head() == "name" {
+        let base = func.get(1).get(1).str_of();
+        let cls = fn_ty_of(&base).or_else(|| {
+            if has_fn_slot(&base) { None } else { global_ty_of(&base) } });
+        if let Some(c) = cls {
+            if let Some(m) = alias_method_of(&c, &func.get(2).str_of()) {
+                return Some(m);
+            }
+        }
+        if alias_user_method(&func.get(2).str_of()) { return Some(String::new()); }
+    }
+    None
+}
+
+/// how a refusal names the call
+fn answer_text(value: &Val) -> String {
+    let func = value.get(1);
+    if func.head() == "name" { return format!("'{}'", func.get(1).str_of()); }
+    if func.head() == "attribute" {
+        return format!("the method '{}' of the program", func.get(2).str_of());
+    }
+    "a function of the program".to_string()
+}
+
+/// the names, in this scope, of the typed containers the value - the
+/// answer of a call of the program - may be a detached copy of ("":
+/// one this oracle cannot place), and whether it is a new container
+/// keeping such copies; None when it is nobody's copy
+fn call_copy_names(value: &Val) -> Option<(Vec<String>, bool)> {
+    let callee = answer_callee(value)?;
+    let is_method = value.get(1).head() == "attribute";
+    let (srcs, kept) = if callee.is_empty() {
+        method_sources(&value.get(1).get(2).str_of())?
+    } else if answer_typed_abi_of(&callee) {
+        // a function of the typed ABI answers the container itself
+        return None;
+    } else {
+        answer_sources(&callee)?
+    };
+    let args = value.get(2).items();
+    let mut out: Vec<String> = Vec::new();
+    let push = |out: &mut Vec<String>, s: String| {
+        if !out.contains(&s) { out.push(s); }
+    };
+    for src in &srcs {
+        match src {
+            ASrc::Global(n) => push(&mut out, n.clone()),
+            ASrc::Param(i) => {
+                let index = if is_method {
+                    if *i == 0 { continue; }
+                    i - 1
+                } else { *i };
+                let arg = args.get(index).cloned().unwrap_or(Val::Null);
+                if arg.head() == "name" {
+                    // a typed container of this scope is boxed at the call
+                    if container_kind(&arg).is_some() {
+                        push(&mut out, arg.get(1).str_of());
+                    }
+                } else if let Some((more, _)) = call_copy_names(&arg) {
+                    for m in more { push(&mut out, m); }
+                } else if typed_param(&callee, *i) {
+                    // the callee's typed parameter is a copy of the argument
+                    let mut more: Vec<String> = Vec::new();
+                    arg_copy_names(&arg, &mut more);
+                    for m in more { push(&mut out, m); }
+                }
+            }
+            ASrc::Field(..) | ASrc::Unknown => push(&mut out, String::new()),
+        }
+    }
+    if out.is_empty() { None } else { Some((out, kept)) }
+}
+
+/// does the callee only READ the object of its parameter `index`? Then
+/// a copy handed to it is as good as the original
+fn alias_reads_only(callee: &str, index: usize) -> bool {
+    match alias_fn(callee) {
+        Some((_, _, rec)) => {
+            !rec.mutp.contains(&index) && !rec.escp.contains(&index)
+                && !rec.fu && !rec.unk
+        }
+        None => false,
+    }
+}
+
+/// a typed container name that holds the copy a call answered (of
+/// another name's object) is aliased, copied, kept or handed on: this
+/// oracle follows that copy by the one name - refuse
+fn typed_answer_used(name: &str, what: &str) {
+    if !TYPED_ANSWERS.with(|t| t.borrow().iter().any(|x| x == name)) { return; }
+    bail(&format!(
+        "cannot compile {}: a copy or an alias of it would be a second name of the \
+         copy, and a change made to one of them would not reach what it is a copy \
+         of. Give the function a typed return annotation (a function answering a \
+         typed container shares the container), or keep the answer in one name",
+        what));
+}
+
+/// note the copy a call answered: the name `holder` keeps it (it IS
+/// the copy, or a new container keeping it). Followed by name inside
+/// the scope, as every copy this oracle follows
+fn kept_add_answer(holder: &str, source: &str, kept: bool) {
+    let module = !IN_FN.with(|v| *v.borrow());
+    if source == holder && !kept {
+        // the copy is of the name's own object (`lit = flush(out, lit)`:
+        // the callee hands the list back): the old object is nobody's
+        // from here - unless a typed alias, a dynamic copy or a keeper
+        // of the name still reaches it: then a change made to the name
+        // would not reach what they hold (or the other way round)
+        let shared = TYPED_ALIAS.with(|t| t.borrow().iter()
+            .any(|(a, b)| a == holder || b == holder));
+        let copied = KEPT.with(|k| k.borrow().iter()
+            .any(|r| !r.answer && r.source == holder));
+        if shared || copied {
+            bail(&format!(
+                "cannot compile the binding of the answer of a function of the dynamic \
+                 ABI to the typed container name '{}': the answer is a detached COPY of \
+                 the {} '{}' itself hands on, and {} still reaches the {} it was - a \
+                 change made to one would not reach the other. Give the function a \
+                 typed return annotation (a function answering a typed container \
+                 shares the container)",
+                holder, kept_noun(holder), holder,
+                if shared { "a typed alias of the name" } else { "a copy of the name" },
+                kept_noun(holder)));
+        }
+        return;
+    }
+    KEPT.with(|k| {
+        let mut k = k.borrow_mut();
+        if k.iter().any(|r| r.holder == holder && r.source == source
+            && r.is_copy == !kept) { return; }
+        k.push(Kept {
+            holder: holder.to_string(), source: source.to_string(),
+            copy_changed: false, source_changed: false, module, is_copy: !kept,
+            answer: true,
+        });
+    });
+    if container_kind(&Val::List(vec![
+        Val::Str("name".into()), Val::Str(holder.into())])).is_some() {
+        TYPED_ANSWERS.with(|t| {
+            let mut t = t.borrow_mut();
+            if !t.iter().any(|x| x == holder) { t.push(holder.to_string()); }
+        });
+    }
+}
+
+/// a copy this oracle cannot place would be bound, kept or changed
+/// where this scope follows copies by name
+fn answer_unnamed(what: &str, value: &Val, where_: &str) -> ! {
+    bail(&format!(
+        "cannot compile {}: the answer of {} is a detached COPY of a typed \
+         container this oracle cannot place{}, and it has no name to follow the \
+         copy by. Give the function a typed return annotation (a function \
+         answering a typed container shares the container)",
+        what, answer_text(value), where_))
+}
+
+/// the typed container NAMES a container literal keeps, and the copies
+/// a call answered in it ((holder-or-"", source))
+fn literal_answer_sources(lit: &Val, out: &mut Vec<(String, String)>) {
+    let mut elems: Vec<Val> = Vec::new();
+    if lit.head() == "dict" {
+        for pair in lit.get(1).items() {
+            if pair.items().len() >= 2 { elems.push(pair.get(1)); }
+        }
+    } else {
+        elems = lit.get(1).items();
+    }
+    for el in &elems {
+        if el.head() == "name" && container_kind(el).is_some() {
+            let name = el.get(1).str_of();
+            if !out.iter().any(|(h, s)| h.is_empty() && *s == name) {
+                out.push((String::new(), name));
+            }
+        } else if let Some((more, _)) = call_copy_names(el) {
+            for s in more {
+                if !out.iter().any(|(h, s2)| h.is_empty() && *s2 == s) {
+                    out.push((String::new(), s));
+                }
+            }
+        } else if matches!(el.head(), "list" | "tuple" | "set" | "dict") {
+            literal_answer_sources(el, out);
+        }
+    }
+}
+
+/// the copy a call answered, at the statement that does something with
+/// it (the Python planes' notes K / M / b of `_detach_check`). A copy
+/// that is only read - `print(f())`, `len(f())`, `f()[0]` - meets no
+/// statement of its own here, and is fine
+fn answer_check(st: &Val) {
+    let head = st.head();
+    if head == "func_def" || head == "class_def" || head == "enum_def" { return; }
+    if head == "assign" || head == "ann_assign" {
+        let target = st.get(1);
+        let value = st.get(2);
+        if let Val::Str(name) = target {
+            if value.head() == "name" && container_kind(&value).is_some() {
+                typed_alias(&name, &value.get(1).str_of());
+            }
+            // the name holds something else from this statement on
+            TYPED_ANSWERS.with(|t| t.borrow_mut().retain(|x| *x != name));
+            if let Some((sources, kept)) = call_copy_names(&value) {
+                for src in &sources {
+                    if src.is_empty() {
+                        answer_unnamed(&format!(
+                            "the binding of the answer of {} to the name '{}'",
+                            answer_text(&value), name), &value, "");
+                    }
+                    kept_add_answer(&name, src, kept);
+                }
+                ANSWER_NAMES.with(|a| a.borrow_mut().push(name.clone()));
+                return;
+            }
+            if matches!(value.head(), "list" | "tuple" | "set" | "dict") {
+                let mut kept: Vec<(String, String)> = Vec::new();
+                literal_answer_sources(&value, &mut kept);
+                for (_, src) in kept { kept_add_answer(&name, &src, true); }
+            }
+            return;
+        }
+        if target.head() == "attribute" && target.get(1).head() == "name" {
+            // the field of an instance keeps the answer
+            let base = target.get(1).get(1).str_of();
+            let typed = expr_class(&target.get(1))
+                .and_then(|c| field_kind(&c, &target.get(2).str_of())).is_some();
+            if let Some((sources, kept)) = call_copy_names(&value) {
+                for src in &sources {
+                    if src.is_empty() {
+                        answer_unnamed(&format!(
+                            "the store of the answer of {} in the field '{}'",
+                            answer_text(&value), target.get(2).str_of()), &value, "");
+                    }
+                    if typed {
+                        // the typed container field of the instance keeps the
+                        // copy itself: whoever reaches the instance reaches
+                        // it, and this oracle has no name to follow it by
+                        bail(&format!(
+                            "cannot compile the store of the answer of {} in the typed \
+                             container field '{}' of an instance: the answer is a \
+                             detached COPY of a typed container, and whoever reaches the \
+                             instance would reach the copy - a change made to one of \
+                             them would not reach the other. Give the function a typed \
+                             return annotation (a function answering a typed container \
+                             shares the container)",
+                            answer_text(&value), target.get(2).str_of()));
+                    }
+                    kept_add_answer(&base, src, kept);
+                }
+            }
+        }
+        answer_shape_sweep(st);
+        return;
+    }
+    if matches!(head, "tuple_assign" | "tuple_unpack" | "aug_assign" | "multi_assign"
+        | "match") {
+        answer_shape_sweep(st);
+        return;
+    }
+    if head == "subscript_assign" {
+        let where_ = st.get(1);
+        let value = st.get(3);
+        // the copy is changed at the call site: f()["k"] = 2
+        if call_copy_names(&where_).is_some() {
+            bail(&format!(
+                "cannot compile the store through the answer of {}: that answer is \
+                 a detached COPY of a typed container, and the change would not \
+                 reach the container. Bind the answer to a name first",
+                answer_text(&where_)));
+        }
+        if let Some((sources, kept)) = call_copy_names(&value) {
+            match kept_root(&where_) {
+                Some(holder) => {
+                    for src in &sources {
+                        if src.is_empty() {
+                            answer_unnamed(&format!(
+                                "the store of the answer of {}", answer_text(&value)),
+                                &value, "");
+                        }
+                        kept_add_answer(&holder, src, kept);
+                    }
+                }
+                None => answer_unnamed(&format!(
+                    "the store of the answer of {}", answer_text(&value)), &value, ""),
+            }
+        }
+        return;
+    }
+    if head == "call" && st.items().len() >= 3 {
+        let func = st.get(1);
+        let args = st.get(2).items();
+        if func.head() == "attribute" {
+            let mname = func.get(2).str_of();
+            let recv = func.get(1);
+            // a method called on the copy a call answered, or on an
+            // element of one: f().update(...), f()[0].append(x)
+            let mut on_copy = call_copy_names(&recv).is_some();
+            if recv.head() == "subscript" { on_copy = on_copy || call_copy_names(&recv.get(1)).is_some(); }
+            if on_copy && !KEPT_READ_CALLEES.contains(&mname.as_str())
+                && !ALIAS_READ_METHODS.contains(&mname.as_str()) {
+                bail(&format!(
+                    "cannot compile the call of the method '{}' on the answer of {}: \
+                     that answer is a detached COPY of a typed container, and what \
+                     the method does to it would not reach the container. Bind the \
+                     answer to a name first", mname, answer_text(&recv)));
+            }
+            let user_named = alias_user_method(&mname);
+            if (KEPT_MUTATORS.contains(&mname.as_str()) || user_named)
+                && container_kind(&recv).is_none() {
+                let mut read_only = false;
+                if user_named && !KEPT_MUTATORS.contains(&mname.as_str()) {
+                    // a method of the program: does every method of
+                    // that name only read its arguments?
+                    read_only = ALIAS_CLASSES.with(|c| c.borrow().iter()
+                        .all(|(_, _, ms)| ms.iter().filter(|(n, _)| n == &mname)
+                            .all(|(_, f)| alias_reads_only(f, 1))));
+                }
+                for (i, arg) in args.iter().enumerate() {
+                    if let Some((sources, kept)) = call_copy_names(arg) {
+                        if read_only { continue; }
+                        if user_named && !KEPT_MUTATORS.contains(&mname.as_str()) {
+                            bail(&format!(
+                                "cannot compile the call of the method '{}' with the \
+                                 answer of {} as its argument: that answer is a \
+                                 detached COPY of a typed container, and what the \
+                                 method does to it would not reach the container",
+                                mname, answer_text(arg)));
+                        }
+                        let _ = i;
+                        match kept_root(&recv) {
+                            Some(holder) => {
+                                for src in &sources {
+                                    if src.is_empty() {
+                                        answer_unnamed(&format!(
+                                            "the store of the answer of {} through {}()",
+                                            answer_text(arg), mname), arg, "");
+                                    }
+                                    kept_add_answer(&holder, src, kept);
+                                }
+                            }
+                            None => answer_unnamed(&format!(
+                                "the store of the answer of {} through {}()",
+                                answer_text(arg), mname), arg, ""),
+                        }
+                    }
+                }
+            }
+        } else if func.head() == "name" {
+            let f = func.get(1).str_of();
+            if alias_is_function(&f) && !has_fn_slot(&f) {
+                for (i, arg) in args.iter().enumerate() {
+                    if arg.head() == "name" && !alias_reads_only(&f, i) {
+                        typed_answer_used(&arg.get(1).str_of(), &format!(
+                            "the call of '{}' with the typed container '{}' as its \
+                             argument", f, arg.get(1).str_of()));
+                    }
+                    if let Some((sources, kept)) = call_copy_names(arg) {
+                        if alias_reads_only(&f, i) { continue; }
+                        // the callee may change the copy, or keep it
+                        let _ = (sources, kept);
+                        bail(&format!(
+                            "cannot compile the call of '{}' with the answer of {} as \
+                             its argument: that answer is a detached COPY of a typed \
+                             container, and what '{}' does to it would not reach the \
+                             container. Bind the answer to a name first",
+                            f, answer_text(arg), f));
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if head == "aug_assign" && st.get(1).head() == "name" {
+        // `x += v`: every plane re-binds the name to a new list (a
+        // language decision, the Python planes' `_detach_aug_copy`): the
+        // copy x held is changed by nobody. A copy changed BEFORE the aug
+        // stays recorded: its source must not be read as it was
+        let n = st.get(1).get(1).str_of();
+        KEPT.with(|k| k.borrow_mut().retain(
+            |r| !(r.answer && r.holder == n && !r.copy_changed && !r.source_changed)));
+        TYPED_ANSWERS.with(|t| t.borrow_mut().retain(|x| *x != n));
+        return;
+    }
+    if head == "for" {
+        let iterable = st.get(2);
+        if call_copy_names(&iterable).is_some() {
+            bail(&format!(
+                "cannot compile the loop over the answer of {}: that answer is a \
+                 detached COPY of a typed container, and what the loop's body does \
+                 would not reach the container. Bind the answer to a name first",
+                answer_text(&iterable)));
+        }
+        answer_shape_sweep(st);
+        return;
+    }
+    if head == "return" && IN_FN.with(|v| *v.borrow()) {
+        let value = st.get(1);
+        if call_copy_names(&value).is_some() {
+            if FN_RAW_RET.with(|r| *r.borrow()) {
+                bail(&format!(
+                    "cannot compile the return of the answer of {} from the function \
+                     '{}': that answer is a detached COPY of a typed container, and \
+                     this function answers the container itself (it is of the typed \
+                     ABI), so its callers would take the copy for the container. \
+                     Give {} a typed return annotation (a function answering a typed \
+                     container shares the container)",
+                    answer_text(&value), CUR_FN.with(|f| f.borrow().clone()),
+                    answer_text(&value)));
+            }
+            return;
+        }
+        if value.head() == "name" {
+            let n = value.get(1).str_of();
+            let named = ANSWER_NAMES.with(|a| a.borrow().iter().any(|x| *x == n));
+            if named {
+                let fname = CUR_FN.with(|f| f.borrow().clone());
+                if FN_RAW_RET.with(|r| *r.borrow()) {
+                    bail(&format!(
+                        "cannot compile the return of '{}' from the function '{}': '{}' \
+                         holds a detached COPY of a typed container - the answer of a \
+                         function of the dynamic ABI - and '{}' answers the container \
+                         itself (it is of the typed ABI), so its callers would take \
+                         the copy for the container",
+                        n, fname, n, fname));
+                }
+                // a copy the function changed, or whose source it
+                // changed: the caller would not get what the program says
+                let hit = KEPT.with(|k| {
+                    let mut out = String::new();
+                    for rec in k.borrow().iter() {
+                        if !rec.module && rec.is_copy && rec.holder == n
+                            && (rec.copy_changed || rec.source_changed) {
+                            let noun = kept_noun(&rec.source);
+                            let deed = if rec.copy_changed {
+                                "that the function changed in place - the caller would \
+                                 get the changed copy while the source stays as it was"
+                            } else {
+                                "that was taken before its source changed in place - \
+                                 the caller would get the content of before"
+                            };
+                            out = format!(
+                                "cannot compile the return of '{}' from the function \
+                                 '{}': '{}' holds a detached COPY of the typed {} '{}' {}",
+                                n, fname, n, noun, rec.source, deed);
+                            break;
+                        }
+                    }
+                    out
+                });
+                if !hit.is_empty() { bail(&hit); }
+            }
+        }
+    }
+}
+
+/// does the expression hold a call whose answer is a detached copy a
+/// statement of a shape this oracle does not follow binds somewhere?
+/// (how it would name the call; "" for none. Nested statements are
+/// statements of their own)
+fn copy_answer_in(node: &Val, depth: usize) -> String {
+    if depth > 12 { return String::new(); }
+    if node.head() == "call" && call_copy_names(node).is_some() {
+        return answer_text(node);
+    }
+    if let Val::List(v) = node {
+        for c in v {
+            let got = copy_answer_in(c, depth + 1);
+            if !got.is_empty() { return got; }
+        }
+    }
+    String::new()
+}
+
+/// a statement of a shape `answer_check` has no arm for: a copy a call
+/// answered in it would be bound (an unpacking, an augmented assignment,
+/// a match subject a capture binds) where nothing follows it
+fn answer_shape_sweep(st: &Val) {
+    let head = st.head();
+    let value = match head {
+        "tuple_assign" | "tuple_unpack" | "multi_assign" => st.get(2),
+        "aug_assign" => st.get(3),
+        "match" => st.get(1),
+        "for" => st.get(2),
+        _ => Val::Null,
+    };
+    if matches!(value, Val::Null) { return; }
+    let got = copy_answer_in(&value, 0);
+    if got.is_empty() { return; }
+    bail(&format!(
+        "cannot compile the {} statement: the answer of {} is a detached COPY of a \
+         typed container, bound where this oracle does not follow the copy. Bind the \
+         answer to a name first, or give the function a typed return annotation (a \
+         function answering a typed container shares the container)",
+        match head { "match" => "match", _ => "assignment" }, got));
 }
 
 /// the typed container KIND a NAME is registered as: its function-local
@@ -6145,6 +7242,7 @@ fn conv_block(b: &mut FnB, stmts: &[Val], loops: &mut Vec<String>) -> bool {
         let st = stmts[i].clone();
         if !matches!(st, Val::List(_)) { i += 1; continue; }
         detach_keep_check(&st);
+        answer_check(&st);
         if KEPT.with(|k| !k.borrow().is_empty()) { kept_scan(&st); }
         match st.head() {
             "line" => { b.line_store(st.get(1).int_of()); }
@@ -8504,6 +9602,10 @@ fn convert_func(fd: &Val) -> String {
             fd.get(1).str_of(), annotation_text(&ret_anno)));
     }
     let rty = resolve_fn_rty(&name, &body, &params, &annos, &ret_anno, &atys);
+    // a container answered raw: the function is of the typed ABI, and its
+    // callers take its answer for the container itself (answer_check)
+    FN_RAW_RET.with(|f| *f.borrow_mut() =
+        rty.starts_with("list:") || rty.starts_with("dict:"));
 
     let pyobj_params: Vec<String> = params.iter().zip(atys.iter())
         .filter(|(_, t)| *t == "pyobj")
@@ -8543,6 +9645,14 @@ fn convert_func(fd: &Val) -> String {
     FN_PY.with(|f| *f.borrow_mut() = Vec::new());
     FN_COMP_DEAD.with(|f| *f.borrow_mut() = Vec::new());
     FN_PY_KIND.with(|f| *f.borrow_mut() = Vec::new());
+    // the names holding the copy a call answered: the function's own
+    // (the module's are put back at its end)
+    let saved_answer_names =
+        ANSWER_NAMES.with(|a| std::mem::take(&mut *a.borrow_mut()));
+    let saved_typed_alias =
+        TYPED_ALIAS.with(|t| std::mem::take(&mut *t.borrow_mut()));
+    let saved_typed_answers =
+        TYPED_ANSWERS.with(|t| std::mem::take(&mut *t.borrow_mut()));
     for (p, a) in params.iter().zip(annos.iter()) {
         if a.head() == "name" {
             let k = match a.get(1).str_of().as_str() {
@@ -8864,9 +9974,34 @@ fn convert_func(fd: &Val) -> String {
     FN_PY_KIND.with(|f| *f.borrow_mut() = Vec::new());
     FN_REBOUND.with(|r| *r.borrow_mut() = Vec::new());
     restore_module_names(saved_names);
+    {
+        // the function is over: a copy a call answered that it changed in
+        // place took the change with it - the program changed the
+        // container, the compiled program would change nothing
+        let hit = KEPT.with(|k| {
+            let mut out = String::new();
+            for rec in k.borrow().iter() {
+                if !rec.module && rec.answer && rec.copy_changed {
+                    out = format!(
+                        "cannot compile the function '{}': it changes in place a \
+                         detached COPY of the typed {} '{}' - the answer of a \
+                         function of the dynamic ABI - and gives the change to \
+                         nobody: the container would stay as it was, and they \
+                         would not be one object",
+                        name, kept_noun(&rec.source), rec.source);
+                    break;
+                }
+            }
+            out
+        });
+        if !hit.is_empty() { bail(&hit); }
+    }
     KEPT.with(|k| {
         *k.borrow_mut() = saved_kept;
     });
+    ANSWER_NAMES.with(|a| *a.borrow_mut() = saved_answer_names);
+    TYPED_ALIAS.with(|t| *t.borrow_mut() = saved_typed_alias);
+    TYPED_ANSWERS.with(|t| *t.borrow_mut() = saved_typed_answers);
 
     // allocas: LOCALS reversed first, then PARAMS reversed (spectral)
     let mut alloca_lines = String::new();
