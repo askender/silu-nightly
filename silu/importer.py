@@ -634,6 +634,145 @@ def _flat_names(target: ast.AST) -> bool:
     )
 
 
+# ---- the module's own layout ----
+# Three refusals are relations between statements - a def knows
+# neither the statement it sits in nor the def that follows it - and
+# the per-node table below sees one node at a time. _flag_module_layout
+# walks the statements the module itself runs and flags each offending
+# node with its message; the table answers a flag first. The hand-written
+# front ends run the same walk over their parsed module.
+
+_DEF_IN_CONTROL = (
+    "a def inside a control-flow statement at module level is not "
+    "compiled: define it on the module's top level"
+)
+_DEFINED_TWICE = "a {} '{}' is defined twice at module level"
+_USED_BEFORE_DEF = (
+    "'{}' is used at module level before its def statement: CPython "
+    "raises NameError there"
+)
+
+
+def _scope_names(node: ast.AST, shadow: frozenset = frozenset()):
+    """(name node, is a read) for every Name under node that the scope
+    containing node evaluates or binds itself: not one under a lambda
+    (its body is a function's), and inside a comprehension not one its
+    own targets bind. An annotation is metadata, not a read."""
+    if isinstance(node, (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef,
+                         ast.ClassDef)):
+        return
+    if isinstance(node, ast.AnnAssign):
+        yield from _scope_names(node.target, shadow)
+        if node.value is not None:
+            yield from _scope_names(node.value, shadow)
+        return
+    if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp,
+                         ast.DictComp)):
+        for gen in node.generators:
+            yield from _scope_names(gen.iter, shadow)
+            shadow = shadow | _target_set(gen.target)
+            for cond in gen.ifs:
+                yield from _scope_names(cond, shadow)
+        parts = ((node.key, node.value) if isinstance(node, ast.DictComp)
+                 else (node.elt,))
+        for part in parts:
+            yield from _scope_names(part, shadow)
+        return
+    if isinstance(node, ast.Name):
+        if node.id not in shadow:
+            yield node, isinstance(node.ctx, ast.Load)
+        return
+    for child in ast.iter_child_nodes(node):
+        yield from _scope_names(child, shadow)
+
+
+def _target_set(target: ast.AST) -> set:
+    names = set()
+    _target_names(target, names)
+    return names
+
+
+def _imported_names(stmt: ast.AST) -> set:
+    """The names an import statement binds (a dotted one as it is
+    spelled: `import a.b` binds nothing a def can be named)."""
+    if isinstance(stmt, ast.Import):
+        return {a.asname or a.name for a in stmt.names}
+    if isinstance(stmt, ast.ImportFrom):
+        return {a.asname or a.name for a in stmt.names if a.name != "*"}
+    return set()
+
+
+def _flag_use(name: ast.Name, bound: frozenset, defs: set) -> None:
+    if name.id in defs and name.id not in bound:
+        name._silu_layout = _USED_BEFORE_DEF.format(name.id)
+
+
+def _flag_uses(expr: ast.AST, bound: frozenset, defs: set) -> None:
+    for name, is_read in _scope_names(expr):
+        if is_read:
+            _flag_use(name, bound, defs)
+
+
+def _flag_layout_in(stmts, bound: frozenset, defs: set, defined: dict,
+                    nested: bool) -> set:
+    """The statements of one block of the module's own scope, in
+    source order, with the names the statements before it bound; flags
+    the offending nodes (see the comment above) and returns every name
+    these statements bind."""
+    binds = set()
+    for st in stmts:
+        if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef,
+                           ast.ClassDef)):
+            kind = "class" if isinstance(st, ast.ClassDef) else "function"
+            if nested:
+                st._silu_layout = _DEF_IN_CONTROL
+            elif st.name in defined and ast.dump(defined[st.name][1]) != ast.dump(st):
+                # a definition the same as the first changes nothing any
+                # plane can answer (the flattened converter repeats its
+                # five _builtin_ helpers); two different ones do
+                st._silu_layout = _DEFINED_TWICE.format(kind, st.name)
+            else:
+                defined.setdefault(st.name, (kind, st))
+            binds.add(st.name)
+        elif isinstance(st, (ast.If, ast.While)):
+            _flag_uses(st.test, bound, defs)
+            binds |= _flag_layout_in(st.body, bound, defs, defined, True)
+            binds |= _flag_layout_in(st.orelse, bound, defs, defined, True)
+        elif isinstance(st, (ast.For, ast.AsyncFor)):
+            _flag_uses(st.iter, bound, defs)
+            target = _target_set(st.target)
+            binds |= target
+            binds |= _flag_layout_in(st.body, bound | target, defs, defined,
+                                      True)
+            binds |= _flag_layout_in(st.orelse, bound | target, defs,
+                                      defined, True)
+        elif isinstance(st, ast.Match):
+            _flag_uses(st.subject, bound, defs)
+            for case in st.cases:
+                captured = set()
+                _pattern_names(case.pattern, captured)
+                binds |= captured
+                if case.guard is not None:
+                    _flag_uses(case.guard, bound | captured, defs)
+                binds |= _flag_layout_in(case.body, bound | captured, defs,
+                                         defined, True)
+        else:
+            own = set()
+            for name, is_read in _scope_names(st):
+                if is_read:
+                    _flag_use(name, bound, defs)
+                else:
+                    own.add(name.id)
+            binds |= own | _imported_names(st)
+        bound = bound | binds
+    return binds
+
+
+def _flag_module_layout(tree: ast.Module) -> None:
+    defs = {st.name for st in tree.body
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    _flag_layout_in(tree.body, frozenset(), defs, {}, False)
+
 def _front_end_refusal(node: ast.AST) -> Optional[Tuple[type, str]]:
     """(error class, message) to raise on node, or None: what the
     Python front end refuses beyond the interpreter's own table
@@ -648,7 +787,17 @@ def _front_end_refusal(node: ast.AST) -> Optional[Tuple[type, str]]:
     ends refuse each of them at parse time: this table is what keeps
     the three front ends on one language. The interpreter does NOT run
     it - it stays the reference plane for everything it can execute.
+
+    A node flagged by _flag_module_layout (a def inside one of the
+    module's compound statements, a second def or class of a name the
+    module's top level defined, a module-level read of a function the
+    module defines further down) is answered first.
     """
+    # the marker _flag_module_layout sets is a str: a mock node (or any
+    # other object that manufactures attributes) is not a refusal
+    flagged = getattr(node, "_silu_layout", None)
+    if isinstance(flagged, str):
+        return SyntaxError, flagged
     if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and getattr(
             node, "type_params", None):
         return SyntaxError, "type parameters ('def f[T]') are not part of Silu"
@@ -724,6 +873,7 @@ def _reject_untranslatable(tree: ast.AST) -> None:
     """The front end's own table over the whole file, naming the first
     offender in source order (the interpreter's _reject_outside_subset
     over _front_end_refusal)."""
+    _flag_module_layout(tree)
     offenders = []
     # `-9223372036854775808` is the i64 minimum; its operand is the one
     # out-of-range exception (the front ends fold the minus in)

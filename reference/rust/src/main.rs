@@ -841,7 +841,9 @@ impl Parser {
                 stmts.push(st);
             }
         }
-        ns2("module", Val::List(stmts))
+        let stmts = Val::List(stmts);
+        fe_check_layout(&stmts);
+        ns2("module", stmts)
     }
 
     fn parse_stmt(&mut self) -> Val {
@@ -3018,6 +3020,198 @@ struct HScope {
 fn hoist_error(msg: &str) -> ! {
     eprintln!("{}", msg);
     std::process::exit(1);
+}
+
+// ---------- the module's own layout ----------
+// Three facts hold between statements, which one statement cannot see
+// (the reference front end's importer._flag_module_layout walks the
+// same statements): a def inside one of the module's compound
+// statements, a second def or class of a name the module's top level
+// already defined, and a module-level read of a function the module
+// defines further down. Each compiled to another answer than CPython's
+// (`if c: def f` answered the other branch's f, two `def f` the second
+// one, a call above its def ran where CPython raises NameError).
+
+fn fe_layout_error(line: i64, msg: String) -> ! {
+    // a statement's line marker is the position; same exit path as
+    // fe_error
+    eprintln!("silu-fe error line {}: {}", line, msg);
+    std::process::exit(1)
+}
+
+fn fe_layout_reads_into(node: &Val, shadow: &[String], reads: &mut Vec<String>) {
+    // every name under node that the scope containing it evaluates: a
+    // ("name", n) not under a lambda (its body is a function's) and, in
+    // a comprehension, not one its own targets bind. A list without a
+    // head (call arguments, tuple elements) is walked through
+    if node.is_scalar() { return; }
+    if !node.is_node() {
+        for child in body_list(node) {
+            fe_layout_reads_into(&child, shadow, reads);
+        }
+        return;
+    }
+    let op = node.head();
+    if op == "lambda" { return; }
+    if op == "name" {
+        if let Some(nm) = node.get(1).str_or() {
+            if !shadow.contains(&nm) { reads.push(nm); }
+        }
+        return;
+    }
+    if matches!(op, "list_comp" | "set_comp" | "dict_comp") {
+        let mut inner: Vec<String> = shadow.to_vec();
+        for gen in body_list(&node.get(2)) {
+            fe_layout_reads_into(&gen.get(1), &inner, reads);
+            hoist_target_names(&gen.get(0), &mut inner);
+            for cond in body_list(&gen.get(2)) {
+                fe_layout_reads_into(&cond, &inner, reads);
+            }
+        }
+        fe_layout_reads_into(&node.get(1), &inner, reads);
+        return;
+    }
+    for child in body_list(node) {
+        fe_layout_reads_into(&child, shadow, reads);
+    }
+}
+
+fn fe_layout_flag_uses(expr: &Val, line: i64, bound: &[String], defs: &[String]) {
+    // a read of a function the module defines, where no statement of
+    // the module's own scope bound that name yet
+    let mut reads: Vec<String> = Vec::new();
+    fe_layout_reads_into(expr, &[], &mut reads);
+    for nm in reads {
+        if defs.contains(&nm) && !bound.contains(&nm) {
+            fe_layout_error(line, format!(
+                "'{}' is used at module level before its def statement: CPython raises NameError there",
+                nm));
+        }
+    }
+}
+
+fn fe_layout_same(a: &Val, b: &Val) -> bool {
+    // two definition nodes with the same shape, node for node, the
+    // line markers aside (the reference front end compares the two
+    // ASTs without positions)
+    if a.is_scalar() || b.is_scalar() { return a.is_scalar() == b.is_scalar() && a == b; }
+    let a_line = a.is_node() && a.head() == "line";
+    let b_line = b.is_node() && b.head() == "line";
+    if a_line || b_line { return a_line && b_line; }
+    let (xa, xb) = (body_list(a), body_list(b));
+    xa.len() == xb.len()
+        && xa.iter().zip(xb.iter()).all(|(x, y)| fe_layout_same(x, y))
+}
+
+fn fe_layout_walk(stmts: &[Val], bound: &[String], defs: &[String],
+                  defined: &mut Vec<(String, String, Val)>, nested: bool) -> Vec<String> {
+    // one block of the module's own scope, in source order, with the
+    // names the statements before it bound; nested says the block is
+    // the body of a compound statement. Returns every name these
+    // statements bind.
+    let mut all_binds: Vec<String> = Vec::new();
+    let mut known: Vec<String> = bound.to_vec();
+    let mut line: i64 = 0;
+    for st in stmts {
+        if !st.is_node() { continue; }
+        let op = st.head();
+        let mut binds: Vec<String> = Vec::new();
+        if op == "line" {
+            if let Val::Int(n) = st.get(1) { line = n; }
+            continue;
+        }
+        if matches!(op, "func_def" | "class_def" | "enum_def") {
+            let kind = if op == "func_def" { "function" } else { "class" };
+            let nm = st.get(1).as_str();
+            if nested {
+                fe_layout_error(line, "a def inside a control-flow statement at module level is not compiled: define it on the module's top level".into());
+            }
+            // a definition the same as the first changes nothing any
+            // plane can answer (the flattened converter repeats its five
+            // _builtin_ helpers); two different ones do
+            let same = |n: &str| defined.iter().any(|(n0, _, node)|
+                n0 == n && fe_layout_same(node, st));
+            if defined.iter().any(|(n, _, _)| *n == nm) && !same(&nm) {
+                fe_layout_error(line, format!("a {} '{}' is defined twice at module level", kind, nm));
+            }
+            if !same(&nm) {
+                defined.push((nm.clone(), kind.to_string(), st.clone()));
+            }
+            binds.push(nm);
+        } else if op == "if" || op == "while" {
+            fe_layout_flag_uses(&st.get(1), line, &known, defs);
+            binds.extend(fe_layout_walk(&body_list(&st.get(2)), &known, defs, defined, true));
+            if st.len() > 3 {
+                binds.extend(fe_layout_walk(&body_list(&st.get(3)), &known, defs, defined, true));
+            }
+        } else if op == "for" {
+            fe_layout_flag_uses(&st.get(2), line, &known, defs);
+            let mut target: Vec<String> = Vec::new();
+            hoist_target_names(&st.get(1), &mut target);
+            binds.extend(target.iter().cloned());
+            let mut inner = known.clone();
+            inner.extend(target.iter().cloned());
+            if st.len() > 3 {
+                binds.extend(fe_layout_walk(&body_list(&st.get(3)), &inner, defs, defined, true));
+            }
+            if st.len() > 4 {
+                binds.extend(fe_layout_walk(&body_list(&st.get(4)), &inner, defs, defined, true));
+            }
+        } else if op == "match" {
+            fe_layout_flag_uses(&st.get(1), line, &known, defs);
+            for cs in body_list(&st.get(2)) {
+                if !cs.is_node() { continue; }
+                let mut captured: Vec<String> = Vec::new();
+                hoist_pattern_names(&cs.get(1), &mut captured);
+                binds.extend(captured.iter().cloned());
+                let mut inner = known.clone();
+                inner.extend(captured.iter().cloned());
+                let guard = cs.get(2);
+                if guard.is_node() {
+                    fe_layout_flag_uses(&guard, line, &inner, defs);
+                }
+                if cs.len() > 3 {
+                    binds.extend(fe_layout_walk(&body_list(&cs.get(3)), &inner, defs, defined, true));
+                }
+            }
+        } else {
+            // a simple statement reads its names before it binds (an
+            // annotation is metadata, not a read; an import reads none)
+            if matches!(op, "import" | "from_import" | "c_extern") {
+                let pairs = if op == "from_import" { st.get(2) } else { st.get(1) };
+                for pair in body_list(&pairs) {
+                    let alias = match pair.get(1).str_or() {
+                        Some(a) if !a.is_empty() => a,
+                        _ => pair.get(0).as_str(),
+                    };
+                    if !alias.is_empty() && alias != "*" { binds.push(alias); }
+                }
+            } else {
+                let value = if op == "ann_assign" { st.get(2) } else { st.clone() };
+                fe_layout_flag_uses(&value, line, &known, defs);
+                if op == "multi_assign" {
+                    for sub in body_list(&st.get(1)) {
+                        hoist_collect_bound(&Val::List(vec![sub]), &mut binds);
+                    }
+                } else {
+                    hoist_collect_bound(&Val::List(vec![st.clone()]), &mut binds);
+                }
+            }
+        }
+        known.extend(binds.iter().cloned());
+        all_binds.extend(binds);
+    }
+    all_binds
+}
+
+fn fe_check_layout(stmts: &Val) {
+    // every parsed module (the entry file and each imported one) is
+    // checked before anything is expanded or hoisted
+    let mut defs: Vec<String> = Vec::new();
+    for st in body_list(stmts) {
+        if st.is_node() && st.head() == "func_def" { defs.push(st.get(1).as_str()); }
+    }
+    fe_layout_walk(&body_list(stmts), &[], &defs, &mut Vec::new(), false);
 }
 
 fn hs_rename(scope: &HScope, name: &str) -> String {

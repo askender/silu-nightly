@@ -3,14 +3,14 @@
 > 交接快照：当前状态、未决事项、调查现场、关键教训。
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
-> **换客户端第一站 = §四 顶部（2026-12-10，夜间第 7、8 轮已收口、第 9 轮进行中）**：
-> 已全部推 `nightly main`（52 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> **换客户端第一站 = §四 顶部（2026-12-11，夜间第 7、8、9 轮已收口、第 10 轮进行中）**：
+> 已全部推 `nightly main`（53 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
 > `ll` 36/36×2、前缀快照 `const_prefix.ll` 565,157 B / `tagged_prefix.ll` 8,881 B、探针电池
 > 445×6=2,670 格零发现，32 `parity` / 7 `panicmsg` 基线。GitHub CI：`d39b995`、`9832a35`、
 > `5b633ce` 绿（最后一个在单 runner 上跑了 64 分钟）；其间与 `05fd45d` 的红见下面"CI 更正"；
 > `b7467d3` 起 fast 层分两片并行，`a5cd43c`、`ee95000`（33 + 25 分钟）、`6d8d964`（36 + 24）、
 > `6afcadb`（36 + 36）、`4068280`（31 + 29）两片都绿（单 runner 时 64 分钟），`67f6db9`、`40a4a9c`、`91d5edc`、`fe86f42` 绿；**`2744198`、`9f06237`、`ffa0777` 红**（同一条：
-> `tests/test_rust_return_types.py` 5 例——2744198 的规则 ⑥ 拒了 getter 形状，修复与教训见 §四 里它上面那条）；更新的结论以
+> `tests/test_rust_return_types.py` 5 例——2744198 的规则 ⑥ 拒了 getter 形状，修复与教训见 §四 里它上面两条）；`670eafe`（修复）与 `f935b39`（C 后端）的 CI 均已绿（run 48718518150 等）；更新的结论以
 > `gh run list -R askender/silu-nightly --limit 3` 为准）：
 > - 第 1–4 波（18 笔，`4af99fe..7aab417`）已全部推 `nightly main` 且 CI 绿。
 > - 第 5 波已落地（6 笔，`483100a..e788398`）：①`wave5-typed-slots`（`483100a`）；
@@ -1890,6 +1890,74 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **调用点的名字解析 + 模块布局三条共享关卡拒绝 + 神谕镜像 main 调用点改名
+  （2026-12-10，夜间第 9 轮 `wave9-names`；`silu/typed_call.py`、`silu/typed_codegen.py`、孪生重生成、
+  `silu/importer.py`、`selfhost/silu_fe.si`、`reference/rust/src/main.rs`、`reference/rust/src/bin/silu-conv.rs`；
+  36 语料 `.ll` 三个转换平面逐字节一致，相对基线用户程序字节不变）**：编译平面的调用
+  派发**先看内建名**，程序在那个名字下绑了什么都不管——`def sum(n: int) -> int` + `sum(7)` 把实参装箱丢给内建 sum（两个 typed 平面 SIGSEGV）；
+  `def str/int(n) -> int` 答 7（内建的答案，CPython 42）；`sum = 5` 后 `sum("abc")` SIGSEGV、
+  `len = 5` 后 `len("abc")` 答 3（CPython 抛 TypeError）；`def g(len): return len([1, 2])` 答内建的。
+  **A 修法**：被调名按**读它**的规则解析（`_callee_is_bound`）——所在函数的形参/局部量 → 模块级绑定
+  （def 或模块任何位置的赋值绑定）→ 才是内建。所有"按名字答内建"的臂都先问这一句：调用本身、
+  for 头/推导式迭代对象上的 `range`、`enumerate`、`len(range(...))`/`list(range(...))` 折叠、
+  调用答案给名字定的种类、定值分析里"循环必然执行"的证明。槽种类装不下函数 → 编译期拒绝，文案 =
+  CPython 的 TypeError + 名字是什么（`'int' object is not callable: 'len' is a module variable,
+  not the builtin` / `'len' is a variable of the function 'g', not the builtin`）；动态槽 → 运行期
+  `TypeError: 'int' object is not callable (line N)`（零参的按值调用此前落到 `call to unknown
+  function`）。模块层的调用按该语句之前的绑定解析（`sum = 5` 之上的 `print(sum([1, 2]))` 仍是内建）。
+  **B 修法**（三条都在 `_front_end_refusal` 那张表里：`_flag_module_layout` 先走一遍模块自己执行的
+  语句、给违例节点打上文案标记，表先答标记；两个手写前端在 `parse_module` 末尾走同一遍；解释器不动）：
+  ①模块级控制流里的 def；②模块级同名 def/class 第二次定义（两次定义不同才拒）；③模块层在 def 之前
+  读函数名。**C 修法**：神谕 `rename_main_callsites` + 用户 main 的函数体最后发射（Python 平面是
+  `pop` 再插回 `function_defs`）+ 同名 def 只转换最后一个（Python 平面的 dict 一直如此；神谕此前
+  两个都发射，clang 重复符号）。
+  **证据**：新门禁 `tests/test_wave9_names.py`（365 项；基线树上 219 failed / 53 errors / 93 passed
+  → 修后全绿；期望值全部现场取自 CPython，`@export` 与记录类的形状取自解释器）。
+  **门禁**：`tools/gates.sh --no-pytest` rc=0 全绿，落地树上（主线 + 前两笔）复跑：137 个文件逐个进程：11,185 passed / 278 skipped / 13 xfailed；红 2 个（`test_cli` 1 例、`test_wave7_inst_elem` 11 例——都是测试程序自己的写法踩了新规则，修好后分别 20 passed 与 449 passed），其余 135 个文件 0 红。
+  受影响的 pytest 清单（一次一个进程，串行，**rebase 后在 3bd896b 之上复跑**）：18 个文件
+  全绿，共 4,214 passed + 104 skipped、0 failed——test_wave9_names 365、test_call_arity 348、
+  test_wave8_entry_exit_code 604、test_wave8_oracle_scope 1115+104 skipped、
+  test_wave8_alias_assign 499、**test_rust_return_types 33 passed（2744198 上曾有 5 条红，
+  3bd896b 的 wave9-alias-ret 已修，rebase 后在本轮改动旁边跑通）**、test_semantics_vs_cpython
+  467、test_asan_runtime 241、test_ir_invariants 190、test_frontend_malformed 132、
+  test_frontend_agreement 127、test_rust_oracle_ir_validity 113、test_typed_codegen 105、
+  test_repr_equivalence 15、test_inline_policy 5、test_scope_audit 3、test_flatten_codegen 2、
+  test_lint 1。`tests/test_call_arity.py` 里 `g = inc; g()` 一例从"编译期拒绝"改为"运行期
+  `TypeError: inc() takes exactly one argument (0 given)`"（被调名字是程序的模块变量，
+  调用走按值分派；已从 MUST_REJECT 挪到 MUST_PANIC）。全量逐文件 pytest
+  （`tools/pytest_per_file.sh`）：rc=0 ALL GATES GREEN（ruff、ir 37/37 ×2、ll 36/36 ×2、前缀快照 current（const 565157 B）、电池 445×6=2,670 格 0 findings）；wasm 层 8 步全绿（shim 252/252、run 4/36 三方一致 + 32 响亮、L2 门禁 36/36 match + 25/25 trap + 17/17 refuse + 8/8 parse-refuse + 16/16 loud + 13/13 match + 14/14 entry、corpus 17/17、wat2wasm 61/61、compile 31/31）。
+  **组合**：本笔与 C 后端那笔各自全绿，合在一起 `tests/test_wave9_ir2c.py` 红 4 例——新的共享关卡把
+  模块级同名 def/class/enum/main 在前端就拒了，后端自己的同名拒绝经流水线到不了；这 4 例从该
+  文件移出（170 → 166），形状由 `tests/test_wave9_names.py` 覆盖，ir2c 对直接喂给它的 IR 仍
+  按名拒绝。
+  协调者探针 b01–b20：b01/b04/b15/b16 五平面 MATCH（修前 pybuild/siluc1 段错误或答错）；
+  b02/b03/b05/b06/b14 编译期点名拒绝；b07/b08/b18/b20 三个前端同一文案拒绝；b12/b13 神谕 = siluc1
+  逐字节。自备探针族（内建名下的用户函数 16 名 × 若干形状 + 模块变量/函数变量作被调名等，773 个程序）：
+  typed 平面与神谕上除既有缺口外全部符合规则（逐类清单见最终报告）。两树扫描 92 个程序
+  （examples / benchmarks / selfhost / wasm examples / irvm probes）`siluc1` 输出 91 个逐字节相同，
+  唯一变化是 `selfhost/silu_fe.si` 自身（前端源码多了 202 行，三个转换平面对它仍逐字节一致）；
+  94 个仓内 `.si` 全部仍被接受，同一输入下新旧前端输出的 IR 逐字节相同。
+  **行为变化（不是错答案）**：函数体里按内建名调用一个模块在调用之后才赋值绑定的名字
+  （`def g(): return len("ab")`、`print(g())`、`len = 5`）——CPython 答内建，编译平面现在拒绝整个
+  程序（与"函数读模块变量"的既有规则一致）。`print` 名下的程序没有改名对照（程序自己的 print 调用
+  变成了用户函数）。
+  **裁决点（我做的，可改）**：B2 对**逐节点相同的重复定义**不拒——压平器生成的 `typed_codegen_flat.si`
+  把 `_builtin_all/_builtin_sorted/_builtin_zip/_builtin_repr/_builtin_bool` 各定义两遍，严格版会让
+  siluc1 自己建不出来；要严格版得先改 `tools/flatten_codegen.py`（会动语料字节）。b11.si 没有
+  `def main`，不是"先用后定义"，三个编译平面照旧以 `call to unknown function 'main'` 拒绝。
+  **仍开着**：`fmt` 永远是内建（用户 `def fmt` 不被调用）；用户 `def pow` 撞 libc；内建 `sum` 作用在
+  非列表上两个 typed 平面 SIGSEGV（`print(sum("ab"))`，早于本轮）；wasm 后端上这一族已基本正确（协调者探针 n01–n08：`def sum`/`def str`/`def int`/用户 `def print`
+  都答用户的函数；只剩 `sum = 5; sum("abc")`、`len = 5; len("abc")` 以 trap 结束、不是 CPython 的
+  TypeError 文案；ir2c 的按词法解析见 C 后端条目）；模块层读**类**名在 class 之前、类体里读后定义的名字、
+  函数体里的间接先用后定义不在 B3 内；推导式目标作被调名；神谕的既有字母表缺口（用户函数的关键字
+  实参、函数作值、`range for target`）。
+  **教训**：(a) 每一个"按名字答内建"的臂都是一处要问 `_callee_is_bound` 的地方——新加内建快路径
+  时同步加；(b) 三前端的模块级规约放在**解析期**（每个文件各查一遍，早于导入展开与提升），解释器
+  不跑；(c) 改拒语文案时按"名字是谁的"分 own / module，不要按"当前在不在函数里"；(d) **ruff 查不出
+  挪错一层的 `raise`**——本轮一次缩进失误把 `_RANGE_AS_VALUE` 的 raise 挪出了 `len/list(range(...))`
+  折叠块（语法合法），pybuild 把一切内建调用都拒成 range 文案；是探针电池的 NEW 检查抓到的
+  （12 个普通程序被拒）。改转换器源码后先跑一个最小程序（`print(1)`）再跑别的；(e) **并行开发的
+  两笔在组合树上验**——各自全绿、合起来才红的形状只有组合树能抓到（上面的 4 例）。
 - [x] **C 后端 ir2c：wave9 残留形状收口（2026-12-10，夜间第 9 轮 `wave9-ir2c`；
   `selfhost/ir2c.si` +846/−169，新测试 `tests/test_wave9_ir2c.py` 170 项——
   116 项在修前的 ir2c 上红（54 项通过：不涉本轮形状的程序与三条源码级

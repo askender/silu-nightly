@@ -7253,7 +7253,10 @@ fn conv_block(b: &mut FnB, stmts: &[Val], loops: &mut Vec<String>) -> bool {
             }
             "subscript_assign" => { conv_subscript_assign(b, &st); }
             "call" if st.get(1).head() == "name"
-                     && st.get(1).get(1).str_of() == "print" => {
+                     && st.get(1).get(1).str_of() == "print"
+                     && !callee_is_bound("print") => {
+                // (a `print` the program binds is the call statement
+                // below, through call_program_name)
                 conv_print(b, &st);
             }
             "call" if st.get(1).head() == "attribute"
@@ -7498,6 +7501,7 @@ fn conv_block(b: &mut FnB, stmts: &[Val], loops: &mut Vec<String>) -> bool {
                 b.pos(end_b);
             }
             "for" => {
+                refuse_bound_loop_head(&st.get(2));
                 let iter_is_buf = st.get(2).head() == "name"
                     && is_local_buf(&st.get(2).get(1).str_of());
                 let dynamic_for = iter_is_buf
@@ -9211,7 +9215,22 @@ fn reject_unbound_calls(v: &Val) {
 const MODULE_MAIN: &str = "__silu_main_var";
 const REBIND_TEXT: &str = "a function name cannot be rebound by an assignment: '";
 const MODULE_MAIN_TEXT: &str = "the module variable 'main' can only be bound by a plain assignment of a literal here: the program entry owns the name main, and a value that may be a function would be called by the interpreter";
-const MAIN_CALL_TEXT: &str = "a call of main() written in the program: its call sites are not renamed here, so it would call the program entry itself";
+// The Python twin's _rename_main_callsites (silu/silu_ir_to_llvm.py): a
+// user `def main` is emitted under __silu_user_main and the program
+// entry owns the symbol main, so every call of `main(...)` the program
+// writes - the module's own code, any function's body, main's own
+// recursion - calls __silu_user_main. It used to be refused: the call
+// went out as `call @"main"`, the C entry itself.
+fn rename_main_callsites(node: &mut Val) {
+    let items = match node { Val::List(v) => v, _ => return };
+    if items.len() >= 3 && items[0].str_of() == "call"
+        && items[1].head() == "name" && items[1].get(1).str_of() == "main" {
+        if let Val::List(callee) = &mut items[1] {
+            callee[1] = Val::Str("__silu_user_main".into());
+        }
+    }
+    for child in items.iter_mut() { rename_main_callsites(child); }
+}
 
 // every function symbol of the module: the top-level definitions, the
 // methods (Class__method) - nested ones arrive hoisted
@@ -9402,17 +9421,6 @@ fn class_names(node: &Val, out: &mut Vec<String>) {
     }
 }
 
-// whether the program writes a call of the function `name` (a `name`
-// node as the callee of a call node, anywhere in the tree)
-fn calls_function(node: &Val, name: &str) -> bool {
-    let items = match node { Val::List(v) => v, _ => return false };
-    if items.len() >= 3 && node.head() == "call" && items[1].head() == "name"
-        && items[1].get(1).str_of() == name {
-        return true;
-    }
-    items.iter().any(|c| calls_function(c, name))
-}
-
 fn module_name_clashes(stmts: &mut Vec<Val>) {
     let mut bound = Vec::new();
     for st in stmts.iter() { module_bindings(st, &mut bound); }
@@ -9423,14 +9431,10 @@ fn module_name_clashes(stmts: &mut Vec<Val>) {
             bail(&format!("{}{}'", REBIND_TEXT, name));
         }
     }
-    // the user main is emitted under __silu_user_main and this converter
-    // does not rename the call sites the program writes: `main()` there
-    // was a call of the entry point itself (the binary died) - the
-    // Python planes rename them (_rename_main_callsites). Refused until
-    // that pass is mirrored
-    if funcs.iter().any(|f| f == "main")
-        && stmts.iter().any(|st| calls_function(st, "main")) {
-        bail(MAIN_CALL_TEXT);
+    // a user `def main` is emitted under __silu_user_main: the calls of
+    // `main(...)` the program writes follow (rename_main_callsites)
+    if funcs.iter().any(|f| f == "main") {
+        for st in stmts.iter_mut() { rename_main_callsites(st); }
     }
     if !bound.iter().any(|b| b.0 == "main") { return; }
     for (name, form, value) in &bound {
@@ -10152,9 +10156,472 @@ fn list_arg(b: &mut FnB, nm: &str, ty: &str)
     (format!("i8* %\"{}\"", l), None)
 }
 
+/// A call of a function of the module: the arguments left to right,
+/// the call by its collected signature. The tail of eval_expr's "call"
+/// arm, which only a name no builtin answers reached - and which the
+/// gate of a name the program binds (`callee_is_bound`) goes to
+/// directly, ahead of every builtin arm (a def of the program named
+/// `str` or `int` used to answer the builtin under that name).
+fn user_call(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
+             slot_f: &dyn Fn(&str) -> String, fslots: &[String]) -> Typed {
+    // user function call: eval args left to right, valued call;
+    // arg/return types come from the collected signatures
+    let fname = e.get(1).get(1).str_of();
+    if e.get(1).head() != "name" { bail("call target"); }
+    // the user main is tabled as `main` and called under its emitted name
+    let key = if fname == "__silu_user_main" { "main" } else { fname.as_str() };
+    let sig = FN_SIGS.with(|m| m.borrow().iter()
+        .find(|(k, _, _)| k == key).cloned());
+    let (_, atys, rty) = match sig {
+        Some(t) => t,
+        None => bail(&format!("unknown function: {}", fname)),
+    };
+    let args = e.get(2).items();
+    let mut parts = Vec::new();
+    let mut writebacks: Vec<(String, String, String, String)> = Vec::new();
+    // alias calls: which arguments are dynamic values, and the
+    // dynamic lists unboxed into a typed parameter's copy
+    let mut alias_fams: Vec<Option<String>> = Vec::new();
+    let mut alias_backs: Vec<(usize, String, String, String, String)> = Vec::new();
+    // typed lists boxed into a dynamic parameter's copy
+    let mut alias_t2d: Vec<(usize, String, String, String, String)> = Vec::new();
+    for (i, a) in args.iter().enumerate() {
+        let ty = atys.get(i).map(|s| s.as_str()).unwrap_or("int");
+        if std::env::var("SB_DBG").is_ok() {
+            eprintln!("ARG ty={} head={:?}", ty, a.head());
+        }
+        if ty.starts_with("list:") {
+            // container arg: name -> load slot; literal -> inline
+            // rawlist_new + element pushes (jsonparse [0] evidence)
+            if a.head() == "name" {
+                let nm = a.get(1).str_of();
+                let (part, unboxed) = list_arg(b, &nm, ty);
+                if let Some((ref bx, ref raw)) = unboxed {
+                    alias_backs.push((i, nm, ty.to_string(), bx.clone(), raw.clone()));
+                }
+                // an unboxed dynamic list is a dynamic value
+                alias_fams.push(alias_unboxed_family(a, unboxed.is_some()));
+                parts.push(part);
+                continue;
+            }
+            if a.head() == "list" {
+                let elems = a.items().get(1).cloned()
+                    .unwrap_or(Val::Null);
+                if ty == "list:str" {
+                    // str-typed callee param: boxed build then
+                    // pylist_to_rawlist_str (probe(["alpha",
+                    // "beta"]) evidence) - the Python twin keys
+                    // this on the PARAM type, not the callee ret
+                    let c = b.nx();
+                    b.line(format!(
+                        "  %\"{}\" = call {{i32, i8*}}* @\"create_list\"()", c));
+                    if let Val::List(vs) = &elems {
+                        for el in vs.iter() {
+                            let ev = eval_expr(b, el, slot_i, slot_f, fslots);
+                            let s = to_pyobj(b, ev);
+                            let ap = b.nx();
+                            b.line(format!(
+                                "  %\"{}\" = call {{i32, i8*}}* @\"list_append\"({{i32, i8*}}* %\"{}\", {{i32, i8*}}* {})",
+                                ap, c, s));
+                        }
+                    }
+                    let rl = b.nx();
+                    b.line(format!(
+                        "  %\"{}\" = call i8* @\"pylist_to_rawlist_str\"({{i32, i8*}}* %\"{}\")",
+                        rl, c));
+                    alias_fams.push(None);
+                    parts.push(format!("i8* %\"{}\"", rl));
+                    continue;
+                }
+                if rty == "pyobj" || rty == "json" {
+                    // pyobj/json-callee list literal arg: boxed domain
+                    // create_list + create_int + list_append,
+                    // then pylist_to_rawlist (main [0] evidence)
+                    let c = b.nx();
+                    b.line(format!(
+                        "  %\"{}\" = call {{i32, i8*}}* @\"create_list\"()", c));
+                    if let Val::List(vs) = &elems {
+                        for el in vs.iter() {
+                            let ev = eval_expr(b, el, slot_i, slot_f, fslots);
+                            let Typed::I64(r) = ev else {
+                                bail("py list lit elem") };
+                            let bi = b.nx();
+                            b.line(format!(
+                                "  %\"{}\" = call {{i32, i8*}}* @\"create_int\"(i64 {})",
+                                bi, r));
+                            let ap = b.nx();
+                            b.line(format!(
+                                "  %\"{}\" = call {{i32, i8*}}* @\"list_append\"({{i32, i8*}}* %\"{}\", {{i32, i8*}}* %\"{}\")",
+                                ap, c, bi));
+                        }
+                    }
+                    let rl = b.nx();
+                    b.line(format!(
+                        "  %\"{}\" = call i8* @\"pylist_to_rawlist\"({{i32, i8*}}* %\"{}\")",
+                        rl, c));
+                    alias_fams.push(None);
+                    parts.push(format!("i8* %\"{}\"", rl));
+                    continue;
+                }
+                let c = b.nx();
+                b.line(format!(
+                    "  %\"{}\" = call i8* @\"rawlist_new\"(i64 8)", c));
+                if let Val::List(vs) = &elems {
+                    for el in vs.iter() {
+                        let ev = eval_expr(b, el, slot_i, slot_f, fslots);
+                        let Typed::I64(r) = ev else {
+                            bail("list lit elem") };
+                        let pu = b.nx();
+                        b.line(format!(
+                            "  %\"{}\" = call i64 @\"rawlist_push\"(i8* %\"{}\", i64 {})",
+                            pu, c, r));
+                    }
+                }
+                alias_fams.push(None);
+                parts.push(format!("i8* %\"{}\"", c));
+                continue;
+            }
+            bail("call list arg");
+        }
+        let av = eval_expr(b, a, slot_i, slot_f, fslots);
+        alias_fams.push(alias_arg_family(a, &av));
+        match (av, ty) {
+            (Typed::I64(r), "int") => parts.push(format!("i64 {}", r)),
+            (Typed::Pyo(r), "int") => {
+                let u = b.nx();
+                b.line(format!(
+                    "  %\"{}\" = call i64 @\"unbox_int\"({{i32, i8*}}* {})", u, r));
+                parts.push(format!("i64 %\"{}\"", u));
+            }
+            (Typed::Bool(r), "bool") => parts.push(format!("i1 {}", r)),
+            (Typed::Pyo(r), "bool") => {
+                let u = b.nx();
+                b.line(format!(
+                    "  %\"{}\" = call i1 @\"unbox_bool\"({{i32, i8*}}* {})", u, r));
+                parts.push(format!("i1 %\"{}\"", u));
+            }
+            (v, "pyobj") if raw_str_list_expr(a) && a.head() == "name" => {
+                let raw = match &v {
+                    Typed::Inst(r) | Typed::Str(r) => r.clone(),
+                    _ => bail("raw list call writeback"),
+                };
+                let boxed = to_pyobj_expr(b, a, v);
+                parts.push(format!("{{i32, i8*}}* {}", boxed));
+                // a callee that only reads the list keeps the
+                // write-back the call always had; one that changes
+                // its copy gets the copy back into the list, in
+                // place (alias calls)
+                if alias_reads(&fname, i) {
+                    let before = b.nx();
+                    b.line(format!("  %\"{}\" = call i64 @\"rawlist_len\"(i8* {})",
+                        before, raw));
+                    writebacks.push(
+                        (a.get(1).str_of(), raw, before, boxed));
+                } else {
+                    alias_t2d.push((i, a.get(1).str_of(),
+                        "rawlist_str".to_string(), raw, boxed));
+                }
+            }
+            (v, "pyobj") => {
+                // a typed list NAME of another family (int,
+                // float) or a typed dict NAME: a copy inside the
+                // callee (alias calls)
+                let t2d = match &v {
+                    Typed::Inst(raw) | Typed::Str(raw)
+                        if a.head() == "name" => {
+                        alias_arg_family(a, &v)
+                            .filter(|f| alias_is_typed_family(f))
+                            .map(|f| (i, a.get(1).str_of(), f,
+                                      raw.clone()))
+                    }
+                    _ => None,
+                };
+                let r = to_pyobj_expr(b, a, v);
+                if let Some((index, nm, fam, raw)) = t2d {
+                    alias_t2d.push((index, nm, fam, raw, r.clone()));
+                }
+                parts.push(format!("{{i32, i8*}}* {}", r));
+            }
+            (Typed::Pyo(r), "float") => {
+                let u = b.nx();
+                b.line(format!(
+                    "  %\"{}\" = call double @\"unbox_float\"({{i32, i8*}}* {})", u, r));
+                parts.push(format!("double %\"{}\"", u));
+            }
+            (v, "float") => {
+                let r = to_f64(b, v);
+                parts.push(format!("double {}", r));
+            }
+            (v, t) if t == "str" || t == "buf"
+                || t.starts_with("inst:")
+                || t.starts_with("list:") => {
+                let r = match v {
+                    Typed::Inst(r) | Typed::Str(r) => {
+                        if t == "str" { none_as_str(&r); }
+                        r
+                    }
+                    Typed::PStr(_) | Typed::Pyo(_) => to_raw(b, v),
+                    // an int for a pointer parameter became the
+                    // pointer (f(5) for `a: C`: SIGSEGV on the first
+                    // field read) - the typed planes refuse it
+                    Typed::I64(_) => bail(&format!(
+                        "call arg type: an int for a '{}' parameter", t)),
+                    _ => bail("call arg type"),
+                };
+                parts.push(format!("i8* {}", r));
+            }
+            _ => { eprintln!("ucall fail f={} ty={}", fname, ty);
+                bail("call arg type") },
+        }
+    }
+    let c = b.nx();
+    let rll = rty_to_ll(&rty);
+    b.line(format!("  %\"{}\" = call {} @\"{}\"({})",
+        c, rll, fname, parts.join(", ")));
+    if rty == "buf" {
+        return Typed::Str(format!("%\"{}\"", c));
+    }
+    for (nm, _raw, before, boxed) in writebacks {
+        let back = b.nx();
+        b.line(format!(
+            "  %\"{}\" = call i8* @\"pylist_to_rawlist_str\"({{i32, i8*}}* {})",
+            back, boxed));
+        let after = b.nx();
+        b.line(format!("  %\"{}\" = call i64 @\"rawlist_len\"(i8* %\"{}\")",
+            after, back));
+        let ne = b.nx();
+        b.line(format!(
+            "  %\"{}\" = icmp ne i64 %\"{}\", %\"{}\"", ne, after, before));
+        let old = b.nx();
+        b.line(format!("  %\"{}\" = load i8*, i8** {}", old, lst_slot(&nm)));
+        let sel = b.nx();
+        b.line(format!(
+            "  %\"{}\" = select  i1 %\"{}\", i8* %\"{}\", i8* %\"{}\"",
+            sel, ne, back, old));
+        b.silent();
+        b.line(format!("  store i8* %\"{}\", i8** {}", sel, lst_slot(&nm)));
+    }
+    alias_emit_backs(b, &fname, &alias_backs, &alias_fams, &args, 0);
+    alias_emit_t2d(b, &fname, &alias_t2d, &alias_fams, &args, 0);
+    if rty == "float" { return Typed::F64(format!("%\"{}\"", c)); }
+    if rty == "bool" { return Typed::Bool(format!("%\"{}\"", c)); }
+    if rty == "str" || rty == "json" || rty.starts_with("inst:")
+        || rty.starts_with("list:") {
+        return Typed::Inst(format!("%\"{}\"", c));
+    }
+    if rty == "none" || rty == "pyobj" {
+        return Typed::Pyo(format!("%\"{}\"", c));
+    }
+    Typed::I64(format!("%\"{}\"", c))
+}
+
+/// The Python twin's `_callee_is_bound`: is the called name the
+/// program's own, in the scope the call is written in? A called name
+/// resolves like any read of it: to the enclosing function's own
+/// variable first (scope_rebound: local throughout the function, also
+/// where no slot is declared yet), then to a module-level binding (a
+/// def, or a variable the module's code has bound by this statement),
+/// and only then to a builtin. The builtin arms used to come first,
+/// whatever the program had bound under the name: `def str(n) -> int`
+/// and `str(7)` answered 7, `len = 5` and `len("abc")` answered 3, and
+/// `def g(len): return len([1, 2])` answered the builtin's answer for
+/// the parameter's.
+fn callee_is_bound(name: &str) -> bool {
+    if name == "fmt" {
+        // never the program's: the front end lowers every f-string to a
+        // call of that name (the Python twin's rule)
+        return false;
+    }
+    if scope_rebound(name) { return true; }
+    if is_comp_dead(name) { return false; }
+    if is_fn_local(name) || is_program_function(name) { return true; }
+    is_py(name)
+        || STR_SLOTS.with(|t| t.borrow().iter().any(|f| f == name))
+        || LST_SLOTS.with(|t| t.borrow().iter().any(|f| f == name))
+        || DCT_SLOTS.with(|t| t.borrow().iter().any(|f| f == name))
+        || JSON_SLOTS.with(|t| t.borrow().iter().any(|f| f == name))
+        || F_SLOTS.with(|t| t.borrow().iter().any(|f| f == name))
+        || global_ty_of(name).is_some()
+        || is_declared(name)
+}
+
+/// A def of the module under this (source) name - the user main,
+/// whose calls are renamed to __silu_user_main, is tabled as `main`
+fn is_program_function(name: &str) -> bool {
+    let key = if name == "__silu_user_main" { "main" } else { name };
+    FN_SIGS.with(|s| s.borrow().iter().any(|(k, _, _)| k == key))
+}
+
+/// A function's source-level name for a message (the Python twin's
+/// `_source_name`): the entry point is the user's `main`, a method is
+/// tabled as Class__method.
+fn source_name(name: &str) -> String {
+    if name == "__silu_user_main" { return "main".into(); }
+    if let Some(i) = name.find("__") {
+        if i + 2 < name.len() {
+            return format!("{}.{}", &name[..i], &name[i + 2..]);
+        }
+    }
+    name.to_string()
+}
+
+/// CPython's name for what a slot of the function being converted
+/// holds; None when the slot is dynamic (it may hold a function)
+fn local_type_name(name: &str) -> Option<&'static str> {
+    if is_local_i(name) { return Some("int"); }
+    if is_local_f(name) { return Some("float"); }
+    if is_local_b(name) { return Some("bool"); }
+    if is_local_buf(name) { return Some("object"); }
+    if is_local_s(name) { return Some("str"); }
+    if FN_L.with(|t| t.borrow().iter().any(|(k, _)| k == name)) {
+        return Some("list");
+    }
+    if FN_D.with(|t| t.borrow().iter().any(|k| k == name)) {
+        return Some("dict");
+    }
+    if fn_ty_of(name).is_some() { return Some("object"); }
+    None
+}
+
+/// CPython's name for what a module-level variable holds; None when it
+/// is dynamic (it may hold a function)
+fn module_value_type_name(name: &str) -> Option<&'static str> {
+    if STR_SLOTS.with(|t| t.borrow().iter().any(|f| f == name)) {
+        return Some("str");
+    }
+    if LST_SLOTS.with(|t| t.borrow().iter().any(|f| f == name)) {
+        return Some("list");
+    }
+    if DCT_SLOTS.with(|t| t.borrow().iter().any(|f| f == name)) {
+        return Some("dict");
+    }
+    if is_py(name) { return None; }
+    match declared_global_ty(name).as_deref() {
+        Some("i64") => Some("int"),
+        Some("double") => Some("float"),
+        Some("i1") => Some("bool"),
+        Some(_) => Some("object"),
+        None => None,
+    }
+}
+
+/// A call of a name the program binds (`callee_is_bound`) - the Python
+/// twin's `_call_program_name`. Through the function. A variable is
+/// never called as the builtin of its name: this converter lowers no
+/// call through a value (the Python planes call the function-value
+/// dispatch), so a dynamic one is refused here, by name; one whose kind
+/// holds no function is refused in the Python planes' own words (the
+/// error is a fact at compile time).
+fn call_program_name(b: &mut FnB, e: &Val, name: &str,
+                     slot_i: &dyn Fn(&str) -> String,
+                     slot_f: &dyn Fn(&str) -> String, fslots: &[String]) -> Typed {
+    let own = scope_rebound(name) || is_fn_local(name);
+    if !own && is_program_function(name) {
+        return user_call(b, e, slot_i, slot_f, fslots);
+    }
+    let not_the_builtin = if BUILTIN_ARITY.iter().any(|(n, _, _)| *n == name) {
+        ", not the builtin"
+    } else {
+        ""
+    };
+    if own {
+        let fname = CUR_FN.with(|f| source_name(&f.borrow()));
+        match local_type_name(name) {
+            Some(t) => bail(&format!(
+                "'{}' object is not callable: '{}' is a variable of the \
+                 function '{}'{}", t, name, fname, not_the_builtin)),
+            None => bail(&format!(
+                "'{}' is a variable of the function '{}' and is called: a \
+                 call through a function's own variable is not lowered here",
+                name, fname)),
+        }
+    }
+    match module_value_type_name(name) {
+        Some(t) => bail(&format!(
+            "'{}' object is not callable: '{}' is a module variable{}",
+            t, name, not_the_builtin)),
+        None => bail(&format!(
+            "'{}' is a module variable and is called: a call through a \
+             value is not lowered here", name)),
+    }
+}
+
+/// Is `e` a call of the name `name`? (the callee a bare name)
+fn calls_name(e: &Val, name: &str) -> bool {
+    e.head() == "call" && e.get(1).head() == "name"
+        && e.get(1).get(1).str_of() == name
+}
+
+/// The Python twin's `_binds_name`: does the program bind `name`
+/// anywhere - a def, a parameter, an assignment, an unpack, a loop
+/// target or a match capture of it, in the module's own code or in any
+/// function, whatever scope the reader is in? The conservative form of
+/// "is this the builtin": what is proved of a builtin's call (a `for`
+/// over `range(3)` runs three times) is not proved while the program
+/// may hand that name out for something else.
+fn binds_name(node: &Val, name: &str) -> bool {
+    let items = node.items();
+    if items.is_empty() { return false; }
+    let head = node.head();
+    if !head.is_empty() {
+        if head == "func_def" && items.len() >= 3 {
+            if items[1].str_of() == name
+                || items[2].items().iter().any(|p| p.str_of() == name) {
+                return true;
+            }
+        } else if (head == "assign" || head == "ann_assign")
+            && items.len() >= 2 {
+            if let Val::Str(t) = &items[1] {
+                if t == name { return true; }
+            }
+        } else if matches!(head, "tuple_assign" | "tuple_unpack"
+                           | "aug_assign" | "for") && items.len() >= 2 {
+            let mut bound = Vec::new();
+            bound_names(&items[1], &mut bound);
+            if bound.iter().any(|b| b == name) { return true; }
+        } else if head == "match_as" {
+            let mut caps = Vec::new();
+            pattern_captures(node, &mut caps);
+            if caps.iter().any(|c| c == name) { return true; }
+        } else if head == "match_star" && items.len() >= 2
+            && items[1].str_of() == name {
+            return true;
+        }
+    }
+    items.iter().any(|c| binds_name(c, name))
+}
+
+thread_local! {
+    // the loop-head builtins the program binds somewhere (_binds_name):
+    // a `for` or a comprehension over that name is the program's call
+    static BOUND_LOOP_NAMES: RefCell<Vec<String>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// A `for` head - or a comprehension's iterable - that is a call of
+/// `range` or `enumerate`: both are lowered as the builtins here. A
+/// program that binds such a name anywhere makes the head a call of
+/// the program's, which this converter does not lower.
+fn refuse_bound_loop_head(iter: &Val) {
+    if !calls_name(iter, "range") && !calls_name(iter, "enumerate") { return; }
+    let name = iter.get(1).get(1).str_of();
+    if BOUND_LOOP_NAMES.with(|b| b.borrow().iter().any(|n| *n == name)) {
+        bail(&format!(
+            "'{}' is bound by the program: a for head over it is not \
+             lowered here", name));
+    }
+}
+
 fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
              slot_f: &dyn Fn(&str) -> String,
              fslots: &[String]) -> Typed {
+    // the callee's name is the program's own (callee_is_bound): no
+    // builtin arm below answers it
+    if e.head() == "call" && e.get(1).head() == "name"
+        && callee_is_bound(&e.get(1).get(1).str_of()) {
+        let name = e.get(1).get(1).str_of();
+        return call_program_name(b, e, &name, slot_i, slot_f, fslots);
+    }
     // json_* builtins over the tagged-union Json representation
     // (jsonparse_json). Mirrors the eval_mod dispatch so that expr_i64
     // (aug-assign rhs, subscript indices) also reaches these builtins.
@@ -12453,253 +12920,7 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                 }
                 return Typed::I64(format!("%\"{}\"", c));
             }
-            // user function call: eval args left to right, valued call;
-            // arg/return types come from the collected signatures
-            let fname = e.get(1).get(1).str_of();
-            if e.get(1).head() != "name" { bail("call target"); }
-            let sig = FN_SIGS.with(|m| m.borrow().iter()
-                .find(|(k, _, _)| k == &fname).cloned());
-            let (_, atys, rty) = match sig {
-                Some(t) => t,
-                None => bail(&format!("unknown function: {}", fname)),
-            };
-            let args = e.get(2).items();
-            let mut parts = Vec::new();
-            let mut writebacks: Vec<(String, String, String, String)> = Vec::new();
-            // alias calls: which arguments are dynamic values, and the
-            // dynamic lists unboxed into a typed parameter's copy
-            let mut alias_fams: Vec<Option<String>> = Vec::new();
-            let mut alias_backs: Vec<(usize, String, String, String, String)> = Vec::new();
-            // typed lists boxed into a dynamic parameter's copy
-            let mut alias_t2d: Vec<(usize, String, String, String, String)> = Vec::new();
-            for (i, a) in args.iter().enumerate() {
-                let ty = atys.get(i).map(|s| s.as_str()).unwrap_or("int");
-                if std::env::var("SB_DBG").is_ok() {
-                    eprintln!("ARG ty={} head={:?}", ty, a.head());
-                }
-                if ty.starts_with("list:") {
-                    // container arg: name -> load slot; literal -> inline
-                    // rawlist_new + element pushes (jsonparse [0] evidence)
-                    if a.head() == "name" {
-                        let nm = a.get(1).str_of();
-                        let (part, unboxed) = list_arg(b, &nm, ty);
-                        if let Some((ref bx, ref raw)) = unboxed {
-                            alias_backs.push((i, nm, ty.to_string(), bx.clone(), raw.clone()));
-                        }
-                        // an unboxed dynamic list is a dynamic value
-                        alias_fams.push(alias_unboxed_family(a, unboxed.is_some()));
-                        parts.push(part);
-                        continue;
-                    }
-                    if a.head() == "list" {
-                        let elems = a.items().get(1).cloned()
-                            .unwrap_or(Val::Null);
-                        if ty == "list:str" {
-                            // str-typed callee param: boxed build then
-                            // pylist_to_rawlist_str (probe(["alpha",
-                            // "beta"]) evidence) - the Python twin keys
-                            // this on the PARAM type, not the callee ret
-                            let c = b.nx();
-                            b.line(format!(
-                                "  %\"{}\" = call {{i32, i8*}}* @\"create_list\"()", c));
-                            if let Val::List(vs) = &elems {
-                                for el in vs.iter() {
-                                    let ev = eval_expr(b, el, slot_i, slot_f, fslots);
-                                    let s = to_pyobj(b, ev);
-                                    let ap = b.nx();
-                                    b.line(format!(
-                                        "  %\"{}\" = call {{i32, i8*}}* @\"list_append\"({{i32, i8*}}* %\"{}\", {{i32, i8*}}* {})",
-                                        ap, c, s));
-                                }
-                            }
-                            let rl = b.nx();
-                            b.line(format!(
-                                "  %\"{}\" = call i8* @\"pylist_to_rawlist_str\"({{i32, i8*}}* %\"{}\")",
-                                rl, c));
-                            alias_fams.push(None);
-                            parts.push(format!("i8* %\"{}\"", rl));
-                            continue;
-                        }
-                        if rty == "pyobj" || rty == "json" {
-                            // pyobj/json-callee list literal arg: boxed domain
-                            // create_list + create_int + list_append,
-                            // then pylist_to_rawlist (main [0] evidence)
-                            let c = b.nx();
-                            b.line(format!(
-                                "  %\"{}\" = call {{i32, i8*}}* @\"create_list\"()", c));
-                            if let Val::List(vs) = &elems {
-                                for el in vs.iter() {
-                                    let ev = eval_expr(b, el, slot_i, slot_f, fslots);
-                                    let Typed::I64(r) = ev else {
-                                        bail("py list lit elem") };
-                                    let bi = b.nx();
-                                    b.line(format!(
-                                        "  %\"{}\" = call {{i32, i8*}}* @\"create_int\"(i64 {})",
-                                        bi, r));
-                                    let ap = b.nx();
-                                    b.line(format!(
-                                        "  %\"{}\" = call {{i32, i8*}}* @\"list_append\"({{i32, i8*}}* %\"{}\", {{i32, i8*}}* %\"{}\")",
-                                        ap, c, bi));
-                                }
-                            }
-                            let rl = b.nx();
-                            b.line(format!(
-                                "  %\"{}\" = call i8* @\"pylist_to_rawlist\"({{i32, i8*}}* %\"{}\")",
-                                rl, c));
-                            alias_fams.push(None);
-                            parts.push(format!("i8* %\"{}\"", rl));
-                            continue;
-                        }
-                        let c = b.nx();
-                        b.line(format!(
-                            "  %\"{}\" = call i8* @\"rawlist_new\"(i64 8)", c));
-                        if let Val::List(vs) = &elems {
-                            for el in vs.iter() {
-                                let ev = eval_expr(b, el, slot_i, slot_f, fslots);
-                                let Typed::I64(r) = ev else {
-                                    bail("list lit elem") };
-                                let pu = b.nx();
-                                b.line(format!(
-                                    "  %\"{}\" = call i64 @\"rawlist_push\"(i8* %\"{}\", i64 {})",
-                                    pu, c, r));
-                            }
-                        }
-                        alias_fams.push(None);
-                        parts.push(format!("i8* %\"{}\"", c));
-                        continue;
-                    }
-                    bail("call list arg");
-                }
-                let av = eval_expr(b, a, slot_i, slot_f, fslots);
-                alias_fams.push(alias_arg_family(a, &av));
-                match (av, ty) {
-                    (Typed::I64(r), "int") => parts.push(format!("i64 {}", r)),
-                    (Typed::Pyo(r), "int") => {
-                        let u = b.nx();
-                        b.line(format!(
-                            "  %\"{}\" = call i64 @\"unbox_int\"({{i32, i8*}}* {})", u, r));
-                        parts.push(format!("i64 %\"{}\"", u));
-                    }
-                    (Typed::Bool(r), "bool") => parts.push(format!("i1 {}", r)),
-                    (Typed::Pyo(r), "bool") => {
-                        let u = b.nx();
-                        b.line(format!(
-                            "  %\"{}\" = call i1 @\"unbox_bool\"({{i32, i8*}}* {})", u, r));
-                        parts.push(format!("i1 %\"{}\"", u));
-                    }
-                    (v, "pyobj") if raw_str_list_expr(a) && a.head() == "name" => {
-                        let raw = match &v {
-                            Typed::Inst(r) | Typed::Str(r) => r.clone(),
-                            _ => bail("raw list call writeback"),
-                        };
-                        let boxed = to_pyobj_expr(b, a, v);
-                        parts.push(format!("{{i32, i8*}}* {}", boxed));
-                        // a callee that only reads the list keeps the
-                        // write-back the call always had; one that changes
-                        // its copy gets the copy back into the list, in
-                        // place (alias calls)
-                        if alias_reads(&fname, i) {
-                            let before = b.nx();
-                            b.line(format!("  %\"{}\" = call i64 @\"rawlist_len\"(i8* {})",
-                                before, raw));
-                            writebacks.push(
-                                (a.get(1).str_of(), raw, before, boxed));
-                        } else {
-                            alias_t2d.push((i, a.get(1).str_of(),
-                                "rawlist_str".to_string(), raw, boxed));
-                        }
-                    }
-                    (v, "pyobj") => {
-                        // a typed list NAME of another family (int,
-                        // float) or a typed dict NAME: a copy inside the
-                        // callee (alias calls)
-                        let t2d = match &v {
-                            Typed::Inst(raw) | Typed::Str(raw)
-                                if a.head() == "name" => {
-                                alias_arg_family(a, &v)
-                                    .filter(|f| alias_is_typed_family(f))
-                                    .map(|f| (i, a.get(1).str_of(), f,
-                                              raw.clone()))
-                            }
-                            _ => None,
-                        };
-                        let r = to_pyobj_expr(b, a, v);
-                        if let Some((index, nm, fam, raw)) = t2d {
-                            alias_t2d.push((index, nm, fam, raw, r.clone()));
-                        }
-                        parts.push(format!("{{i32, i8*}}* {}", r));
-                    }
-                    (Typed::Pyo(r), "float") => {
-                        let u = b.nx();
-                        b.line(format!(
-                            "  %\"{}\" = call double @\"unbox_float\"({{i32, i8*}}* {})", u, r));
-                        parts.push(format!("double %\"{}\"", u));
-                    }
-                    (v, "float") => {
-                        let r = to_f64(b, v);
-                        parts.push(format!("double {}", r));
-                    }
-                    (v, t) if t == "str" || t == "buf"
-                        || t.starts_with("inst:")
-                        || t.starts_with("list:") => {
-                        let r = match v {
-                            Typed::Inst(r) | Typed::Str(r) => {
-                                if t == "str" { none_as_str(&r); }
-                                r
-                            }
-                            Typed::PStr(_) | Typed::Pyo(_) => to_raw(b, v),
-                            // an int for a pointer parameter became the
-                            // pointer (f(5) for `a: C`: SIGSEGV on the first
-                            // field read) - the typed planes refuse it
-                            Typed::I64(_) => bail(&format!(
-                                "call arg type: an int for a '{}' parameter", t)),
-                            _ => bail("call arg type"),
-                        };
-                        parts.push(format!("i8* {}", r));
-                    }
-                    _ => { eprintln!("ucall fail f={} ty={}", fname, ty);
-                        bail("call arg type") },
-                }
-            }
-            let c = b.nx();
-            let rll = rty_to_ll(&rty);
-            b.line(format!("  %\"{}\" = call {} @\"{}\"({})",
-                c, rll, fname, parts.join(", ")));
-            if rty == "buf" {
-                return Typed::Str(format!("%\"{}\"", c));
-            }
-            for (nm, _raw, before, boxed) in writebacks {
-                let back = b.nx();
-                b.line(format!(
-                    "  %\"{}\" = call i8* @\"pylist_to_rawlist_str\"({{i32, i8*}}* {})",
-                    back, boxed));
-                let after = b.nx();
-                b.line(format!("  %\"{}\" = call i64 @\"rawlist_len\"(i8* %\"{}\")",
-                    after, back));
-                let ne = b.nx();
-                b.line(format!(
-                    "  %\"{}\" = icmp ne i64 %\"{}\", %\"{}\"", ne, after, before));
-                let old = b.nx();
-                b.line(format!("  %\"{}\" = load i8*, i8** {}", old, lst_slot(&nm)));
-                let sel = b.nx();
-                b.line(format!(
-                    "  %\"{}\" = select  i1 %\"{}\", i8* %\"{}\", i8* %\"{}\"",
-                    sel, ne, back, old));
-                b.silent();
-                b.line(format!("  store i8* %\"{}\", i8** {}", sel, lst_slot(&nm)));
-            }
-            alias_emit_backs(b, &fname, &alias_backs, &alias_fams, &args, 0);
-            alias_emit_t2d(b, &fname, &alias_t2d, &alias_fams, &args, 0);
-            if rty == "float" { return Typed::F64(format!("%\"{}\"", c)); }
-            if rty == "bool" { return Typed::Bool(format!("%\"{}\"", c)); }
-            if rty == "str" || rty == "json" || rty.starts_with("inst:")
-                || rty.starts_with("list:") {
-                return Typed::Inst(format!("%\"{}\"", c));
-            }
-            if rty == "none" || rty == "pyobj" {
-                return Typed::Pyo(format!("%\"{}\"", c));
-            }
-            Typed::I64(format!("%\"{}\"", c))
+            user_call(b, e, slot_i, slot_f, fslots)
         }
         "in" | "not in" => {
             // value-context membership: the eval_i1 arm's shape, the
@@ -12963,6 +13184,7 @@ fn eval_list_comp(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
         // boxed element's fields
         let targets: Vec<String> = comp_targets(&target);
         let iter_node = gen.get(1);
+        refuse_bound_loop_head(&iter_node);
         let conds = gen.get(2).items();
         let is_range = iter_node.head() == "call"
             && iter_node.get(1).head() == "name"
@@ -15566,6 +15788,15 @@ fn emit_slice_view(b: &mut FnB, base: &str, sl: &Val) -> String {
 }
 
 fn eval_mod(b: &mut FnB, e: &Val, fslots: &[String]) -> Typed {
+    // the callee's name is the program's own (callee_is_bound): no
+    // builtin arm below answers it
+    if e.head() == "call" && e.get(1).head() == "name"
+        && callee_is_bound(&e.get(1).get(1).str_of()) {
+        let name = e.get(1).get(1).str_of();
+        return call_program_name(b, e, &name,
+            &|n: &str| format!("@\"{}\"", n),
+            &|n: &str| format!("@\"{}\"", n), fslots);
+    }
     // json_* builtins over the tagged-union Json representation
     // (jsonparse_json). The Json value is an i8* tagged block pointer.
     if e.head() == "call" && e.get(1).head() == "name" {
@@ -18545,6 +18776,12 @@ fn main() {
     // `main`: refused / renamed before anything reads the tree (the py
     // twin does the same first)
     module_name_clashes(&mut stmts);
+    BOUND_LOOP_NAMES.with(|b| {
+        let mut v = b.borrow_mut();
+        for n in ["range", "enumerate"] {
+            if binds_name(&Val::List(stmts.clone()), n) { v.push(n.to_string()); }
+        }
+    });
 
     // Json / tagged-union detection: any annotation mentioning the Json
     // type (return, param, local, list/dict element) pulls in the tagged
@@ -18808,7 +19045,29 @@ fn main() {
         let mixed = mx.borrow();
         MOD_PY_KIND.with(|mk| mk.borrow_mut().retain(|(n, _)| !mixed.contains(n)));
     });
-    for fd in &func_defs {
+    // A name defined twice by one and the same definition (the front
+    // ends refuse two different ones): the Python plane's function_defs
+    // is a dict keyed by the name, so the LAST def is the one converted
+    // and the others are dropped. Emitting every def made clang fail on
+    // a duplicate symbol (the flattened converter repeats its five
+    // _builtin_ helpers).
+    let mut kept: Vec<&Val> = Vec::new();
+    for fd in func_defs.iter().rev() {
+        let name = fd.get(1).str_of();
+        if !kept.iter().any(|k| k.get(1).str_of() == name) {
+            kept.push(fd);
+        }
+    }
+    kept.reverse();
+    // the Python plane renames the user main by popping it from
+    // function_defs and inserting it again as __silu_user_main: its
+    // body is generated last whatever the source position of the def
+    // (`def main` followed by `def g` that calls it: py emits g, then
+    // main). The corpus never defines a function after main, so the
+    // corpus order is unchanged.
+    let (mains, others): (Vec<&Val>, Vec<&Val>) = kept.iter().copied()
+        .partition(|fd| fd.get(1).str_of() == "main");
+    for fd in others.iter().chain(mains.iter()) {
         // the tagged runtime's tail ends without a blank: the first
         // user fn's preceding blank is ours (the jsonparse probe)
         out.push_str(&convert_func(fd));

@@ -63,16 +63,13 @@ Found while probing, NOT changed here - nothing below asserts them:
 - ir2c answers 0 for `-> object: return 7` and for `return True`, and
   refuses `def main(): return None`; it runs a rebound function name
   like the interpreter instead of refusing it.
-- the Rust oracle emits `call @"main"` - the C entry itself - for a
-  call of `main()` written in the program (the binary loops or dies);
-  it does not see a `def main` inside a module-level `if` (`if True:`
-  `def main(): return 6` exits 0 there); and it keeps its own
-  signature inference for a few shapes (`return len(xs)` is an
-  int-returning main in the oracle and a boxed one in siluc1) - they
-  answer the same at run time and are listed in ORACLE_DIVERGENT.
-- a module-level call of a function before its `def` (`main()` then
-  `def main`): the compiled planes run it, the interpreter raises
-  NameError.
+- the Rust oracle keeps its own signature inference for a few shapes
+  (`return len(xs)` is an int-returning main in the oracle and a boxed
+  one in siluc1) - they answer the same at run time and are listed in
+  ORACLE_DIVERGENT. (It used to emit `call @"main"` - the C entry
+  itself - for a call of `main()` written in the program, and not to
+  see a `def main` inside a module-level `if`; wave 9 mirrors the call
+  site rename and the three front ends refuse the `if`.)
 - module-level `return` / `raise` as the last statement next to a
   `def main`: the Python plane refuses with an empty message, siluc1
   refuses `return` with an empty message and runs `raise`.
@@ -291,10 +288,9 @@ ORACLE_DIVERGENT = {
     "annotated_int_typed_callee": "signature inference",
     "annotated_none_int": "the oracle keeps a `-> None` main on the boxed ABI",
     "annotated_enum": "the oracle answers 0 for an enum member",
-    # a call of `main()` written in the program: the oracle emits
-    # `call @"main"` - the C entry itself
-    "main_recursion": "the oracle calls the C entry",
-    "explicit_call_then_entry": "the oracle calls the C entry",
+    # a call of `main()` written in the program (MAIN_CALLED) is no
+    # longer here: the oracle renames its call sites like the Python
+    # plane and emits siluc1's bytes (test_wave9_names.py pins it)
     # outside the oracle's alphabet (it bails)
     "boxed_module_bool": "bails: auto decl type",
     "boxed_set_literal": "bails: a set literal",
@@ -859,8 +855,8 @@ REBIND_CASES = [
      "f"),
     ("rebind_tuple_unpack", "def f() -> int:\n    return 1\nf, g = 1, 2\n", "f"),
     ("rebind_the_entry_itself", "def main():\n    return 3\nmain = 5\nprint(main)\n", "main"),
-    ("rebind_in_a_branch",
-     "n = 1\nif n > 0:\n    def f() -> int:\n        return 1\nelse:\n    f = 5\n", "f"),
+    # (`def f` inside a module-level if, then `f = 5` in the else: the
+    # front ends refuse the def first - tests/test_wave9_names.py)
 ]
 
 # (id, source, exit code, stdout): names that are no function symbol -
@@ -891,8 +887,9 @@ ORACLE_MODULE_MAIN = (
 
 # (id, source): the program calls main() itself. The entry calls it once
 # more, so it runs twice - both planes answer like the interpreter. The
-# oracle does not rename these call sites (they were a call of the entry
-# point itself: the binary died with SIGSEGV) and refuses the program
+# oracle renames the call sites the same way (it used to emit a call of
+# the entry point itself, and the binary died with SIGSEGV) and emits
+# siluc1's bytes.
 MAIN_CALLED = _cases([
     ("called_at_module_level", 'def main():\n    print("hi")\nmain()\n', 0, "hi\nhi\n"),
     ("called_for_its_answer", "def main() -> int:\n    return 3\nmain()\n", 3, ""),
@@ -900,9 +897,6 @@ MAIN_CALLED = _cases([
      "def main() -> int:\n    return 1\n\ndef f() -> int:\n    return main()\nprint(f())\n",
      1, "1\n"),
 ])
-_MAIN_CALL_TEXT = (
-    "a call of main() written in the program: its call sites are not renamed "
-    "here, so it would call the program entry itself")
 
 
 def _rebind_text(name):
@@ -1019,13 +1013,20 @@ def test_a_main_the_program_calls_runs_once_more(name_answers, cid, src, code, o
             f"{name_answers[cid]['interp']!r}")
 
 
-@pytest.mark.parametrize("cid,src,code,out", MAIN_CALLED,
-                         ids=[c[0] for c in MAIN_CALLED])
-def test_the_oracle_refuses_a_main_the_program_calls(name_answers, cid, src, code,
-                                                     out):
+@pytest.mark.parametrize("cid", [c[0] for c in MAIN_CALLED])
+def test_the_oracle_emits_the_selfhosted_planes_bytes_for_a_main_the_program_calls(
+        name_answers, cid):
+    """The oracle renames the program's own `main()` calls to
+    `__silu_user_main` like the Python plane (also one written inside a
+    function, also after the def), and generates the user main last
+    like the Python plane does. It used to refuse these programs: its
+    `call @"main"` was a call of the C entry itself."""
+    src = dict((c[0], c[1]) for c in MAIN_CALLED)[cid]
+    selfhosted = ap.plane_ll("conv", src.encode("utf-8"))
     rc, ll, err = name_answers[cid]["oracle"]
-    assert rc == 3 and ll == "", (cid, rc, ll[:200], err)
-    assert err.endswith(_MAIN_CALL_TEXT), err
+    assert rc == 0, f"{cid}: silu-conv refused the program: {err}"
+    assert _same_bytes(selfhosted, ll), (
+        f"{cid}: silu-conv and siluc1 disagree\n" + _first_difference(selfhosted, ll))
 
 
 @pytest.mark.parametrize("cid", ORACLE_MODULE_MAIN)

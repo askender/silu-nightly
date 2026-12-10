@@ -137,10 +137,11 @@ def _locals_of(node: Any, out: List[str]) -> None:
         _locals_of(child, out)
 
 
-# The walk's context is a 4-tuple (watch, marking, unbound, literals):
-# the names of interest (the locals, then the flagged ones); whether
-# reads are being marked; the name nodes read while unbound; the names
-# bound once to a non-empty literal (a loop over one of them runs)
+# The walk's context is a 5-tuple (watch, marking, unbound, literals,
+# range_bound): the names of interest (the locals, then the flagged
+# ones); whether reads are being marked; the name nodes read while
+# unbound; the names bound once to a non-empty literal (a loop over one
+# of them runs); whether the program binds the name `range` (_loop_runs)
 
 
 def _read_nodes(node: Any, out: List[Any], shadow: List[str]) -> None:
@@ -482,14 +483,51 @@ def _pattern_captures(pattern: Any, out: List[str]) -> None:
         _pattern_captures(child, out)
 
 
-def _loop_runs(iter_node: Any, literals: List[str]) -> bool:
-    """does this loop provably run at least once?"""
+def _binds_name(node: Any, name: str) -> bool:
+    """Does the program bind `name` ANYWHERE - a def, a parameter, an
+    assignment, an unpack, a loop target or a match capture of it, in
+    the module's own code or in any function, whatever scope the reader
+    is in? The conservative form of "is this the builtin": what is
+    proved of a builtin's call (`for i in range(3)` runs three times)
+    is not proved while the program may hand that name out for
+    something else."""
+    if not isinstance(node, (list, tuple)) or not node:
+        return False
+    if isinstance(node[0], str):
+        tag = node[0]
+        bound: List[str] = []
+        if tag == "func_def" and len(node) >= 3:
+            if node[1] == name or name in node[2]:
+                return True
+        elif tag in ("assign", "ann_assign") and len(node) >= 2:
+            if node[1] == name:
+                return True
+        elif tag in ("tuple_assign", "tuple_unpack", "aug_assign", "for") \
+                and len(node) >= 2:
+            _bound_names(node[1], bound)
+        elif tag == "match_as":
+            _pattern_captures(node, bound)
+        elif tag == "match_star" and len(node) >= 2 and node[1] == name:
+            return True
+        if name in bound:
+            return True
+    for child in node:
+        if isinstance(child, (list, tuple)) and _binds_name(child, name):
+            return True
+    return False
+
+
+def _loop_runs(iter_node: Any, literals: List[str], range_bound: bool) -> bool:
+    """does this loop provably run at least once? (`range_bound`: the
+    program binds the name `range`, see _binds_name)"""
     if not isinstance(iter_node, (list, tuple)) or len(iter_node) < 2:
         return False
     tag = iter_node[0]
     if tag == "name" and iter_node[1] in literals:
         return True
     if tag == "call" and iter_node[1] == ["name", "range"]:
+        if range_bound:
+            return False
         args = iter_node[2]
         vals = []
         for arg in args:
@@ -597,7 +635,7 @@ def _flow_stmt(st: Any, assigned: List[str], ctx: Any) -> Tuple[bool, List[str]]
         body_reaches, body_out = _flow_stmts(st[3], body_set, ctx)
         if len(st) > 4:
             _flow_stmts(st[4], body_set, ctx)
-        if _loop_runs(st[2], ctx[3]):
+        if _loop_runs(st[2], ctx[3], ctx[4]):
             # it runs: loop targets are bound, and body assignments too
             # only when no break/continue can exit before them
             if body_reaches and not _has_break(st[3]):
@@ -678,15 +716,18 @@ def _flow_stmt(st: Any, assigned: List[str], ctx: Any) -> Tuple[bool, List[str]]
     return True, assigned
 
 
-def _bind_checks(body: Any, params: Any, forced: Any) -> List[str]:
+def _bind_checks(body: Any, params: Any, forced: Any,
+                 range_bound: bool) -> List[str]:
     """Mark a body for the unbound-read checks: every read of a local
     that no assignment is guaranteed to have reached gets the
     _UNBOUND_MARK (a third element on its name node), and every
     statement that binds such a local gets a mark_bound statement. The
     names in `forced` get the statements and the flag without a read
-    here (the module's late names, which its functions read). Answers
-    the names that need a flag, in order - none for a body whose locals
-    are all definitely assigned, which leaves the body as it was"""
+    here (the module's late names, which its functions read);
+    `range_bound` withdraws the proof that a `for` over `range(<literal
+    bounds>)` runs (_loop_runs). Answers the names that need a flag, in
+    order - none for a body whose locals are all definitely assigned,
+    which leaves the body as it was"""
     if not isinstance(body, list):
         return []
     # the parameters are assigned when the function is entered
@@ -698,7 +739,7 @@ def _bind_checks(body: Any, params: Any, forced: Any) -> List[str]:
         if name not in locals_:
             locals_.append(name)
     literals = _literal_bound_names(body, params)
-    ctx: Any = (locals_, True, [], literals)
+    ctx: Any = (locals_, True, [], literals, range_bound)
     _flow_stmts(body, assigned_at_entry, ctx)
     flagged: List[str] = []
     for node in ctx[2]:
@@ -709,7 +750,8 @@ def _bind_checks(body: Any, params: Any, forced: Any) -> List[str]:
             flagged.append(name)
     if not flagged:
         return []
-    _flow_stmts(body, assigned_at_entry, (flagged, False, [], literals))
+    _flow_stmts(body, assigned_at_entry,
+                (flagged, False, [], literals, range_bound))
     for node in ctx[2]:
         node.append(_UNBOUND_MARK)
     return flagged
@@ -765,12 +807,13 @@ def _names_functions_read(body: Any, out: List[str]) -> None:
                 out.append(read[1])
 
 
-def _late_module_names(body: Any, fns: Any) -> List[str]:
+def _late_module_names(body: Any, fns: Any, range_bound: bool) -> List[str]:
     """The module's own variables that a function reads although no
     assignment is guaranteed to have reached them before the module's
     first statement that calls a function: called from there, the
     function reads them unbound (NameError). Functions and classes are
-    bound when the module starts and are not among them"""
+    bound when the module starts and are not among them (`range_bound`
+    is _loop_runs')"""
     bound: List[str] = []
     for st in body:
         if (
@@ -789,7 +832,7 @@ def _late_module_names(body: Any, fns: Any) -> List[str]:
     if not late:
         return []
     assigned: List[str] = []
-    none: Any = ([], False, [], _literal_bound_names(body, []))
+    none: Any = ([], False, [], _literal_bound_names(body, []), range_bound)
     for st in body:
         if (
             not isinstance(st, (list, tuple))
@@ -1014,6 +1057,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         # local throughout it, so a read before the first assignment
         # has no storage to read (Python's UnboundLocalError)
         self._scope_rebound: set = set()
+        # the program binds the name `range` somewhere (_binds_name)
+        self._range_is_bound: bool = False
+        # the parameters and locals of the function whose return kind
+        # _infer_function_signatures is resolving (see _call_is_the_builtin)
+        self._inferred_function_names: set = set()
         # comprehension targets that had no slot before their
         # comprehension (_push_comprehension_scope / _pop_comprehension_scope):
         # name -> the slot the comprehension created. Python scopes a
@@ -15709,7 +15757,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         if not isinstance(body, list):
             return
         fns = list(self.function_defs.keys()) + list(self.static_funcs.keys())
-        for name in _bind_checks(body, [], _late_module_names(body, fns)):
+        for name in _bind_checks(
+            body, [], _late_module_names(body, fns, self._range_is_bound),
+            self._range_is_bound,
+        ):
             flag = ir.gvar_(self.module, ir.IntType(1), "unbound " + name)
             flag.initializer = ir.const_(ir.IntType(1), 1)
             self._unbound_flags[name] = flag
@@ -17907,6 +17958,25 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             return None
         return target
 
+    def _call_is_the_builtin(
+        self, name: str, annotations: Dict[str, str],
+        candidates: Dict[str, Optional[str]],
+    ) -> bool:
+        """Is a call of `name` a call of the BUILTIN of that name in
+        the scope being resolved? Not when the program binds the name
+        there (the rule of the call compiler, `_callee_is_bound`): a
+        def of the program, a variable of the scope (the annotations
+        and candidates this resolution runs with, the slots declared so
+        far, the names the function rebinds), and - while the return
+        kinds of a function are inferred, before anything is declared -
+        the parameters and locals of that function
+        (`_inferred_function_names`)."""
+        if self._callee_is_bound(name):
+            return False
+        if name in annotations or name in candidates:
+            return False
+        return name not in self._inferred_function_names
+
     def _resolve_kind(
         self,
         node: Any,
@@ -17968,6 +18038,15 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 isinstance(callee, list)
                 and len(callee) >= 2
                 and callee[0] == "name"
+                and callee[1] in self.function_defs
+            ):
+                # a function of the program whose return is not a known
+                # raw kind: a box, whatever builtin shares its name
+                return None
+            if (
+                isinstance(callee, list)
+                and len(callee) >= 2
+                and callee[0] == "name"
                 and (
                     callee[1] == "chr"
                     or callee[1] == "str"
@@ -17978,11 +18057,16 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     or callee[1] == "read_line"
                     or callee[1] == "input"
                 )
+                and self._call_is_the_builtin(callee[1], annotations, candidates)
             ):
                 # str-returning builtins: the rs twin's auto-decl fires
                 # on the converted type (rawstr), so the inference must
                 # see them too (g-#10: x = chr(65) boxed while the rs
-                # plane used a str slot)
+                # plane used a str slot). Only the BUILTIN answers a str:
+                # a def of the program under that name, or a variable
+                # of the scope holding a function (`chr = lambda x: 3`),
+                # answers what it answers (`x = chr(7)` made the name a
+                # str slot, and the function returning it a str one)
                 return RAWSTR
             if (
                 isinstance(callee, list)
@@ -18322,7 +18406,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                             target_name, None, annotations, candidates
                         )
             elif op == "for":
-                iter_kind = I64 if is_range_call(stmt[2]) else None
+                iter_kind = I64 if (
+                    is_range_call(stmt[2])
+                    and self._call_is_the_builtin("range", annotations, candidates)
+                ) else None
                 if iter_kind is None:
                     resolved = self._resolve_kind(stmt[2], annotations, candidates, func_ret)
                     if resolved == RAWLIST_I:
@@ -18433,6 +18520,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         and register class layouts + methods (dataclass semantics)."""
         if isinstance(node, list) and len(node) >= 2 and node[0] == "module":
             self._module_stmt_list = node[1]
+            # no fast path may take `range` for the builtin while the
+            # program binds that name somewhere (_binds_name)
+            self._range_is_bound = _binds_name(node[1], "range")
             # enums first: member values fold to constants everywhere
             for stmt in node[1]:
                 if (
@@ -19261,10 +19351,16 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             prev = nxt
         b.position_at_end(prev)
         # nothing matched: the value is not a function of this module
-        # (a function the table cannot serve is boxed as its address)
-        msg = self._create_global_string_with_builder(
-            "TypeError: object is not callable", b)
-        self._emit_panic(b, msg)
+        # (a function the table cannot serve is boxed as its address).
+        # CPython's own message, with the type read from the box (it
+        # said "object" for an int, a str, a list ... alike)
+        b.call(self.pyobj_panic_fmt, [
+            box,
+            self._create_global_string_with_builder(
+                "TypeError: '%s' object is not callable", b),
+            self._create_global_string_with_builder("", b),
+        ])
+        b.unreachable()
         return fn
 
     def _emit_fn_table_init(self):
@@ -20540,6 +20636,12 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 find_returns(body, returns)
                 inferred_ret: Optional[str] = None
                 ok = len(returns) > 0 and _definitely_returns(body)
+                # the function's own names while its return expressions
+                # are resolved: a called parameter or local is a call
+                # through its value, never the builtin of that name
+                self._inferred_function_names = set(rebound)
+                for pname in params:
+                    self._inferred_function_names.add(pname)
                 for rexpr in returns:
                     if rexpr is None:
                         ok = False  # bare return yields None
@@ -20553,6 +20655,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     elif inferred_ret != rk:
                         ok = False
                         break
+                self._inferred_function_names = set()
                 if ok and inferred_ret is not None:
                     ret_kind = inferred_ret
 
@@ -21014,7 +21117,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         )
 
         self._unbound_flags = {}
-        for name in _bind_checks(func_def[3], func_def[2], None):
+        for name in _bind_checks(func_def[3], func_def[2], None,
+                                 self._range_is_bound):
             self._declare_unbound_flag(name)
 
         for stmt in func_def[3]:
@@ -21191,7 +21295,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         )
 
         self._unbound_flags = {}
-        for name in _bind_checks(func_def[3], func_def[2], None):
+        for name in _bind_checks(func_def[3], func_def[2], None,
+                                 self._range_is_bound):
             self._declare_unbound_flag(name)
 
         try:
@@ -24010,6 +24115,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 and len(iter_node[1]) >= 2
                 and iter_node[1][0] == "name"
                 and iter_node[1][1] == "range"
+                and not self._callee_is_bound("range")
             )
             idx_ptr = self._entry_alloca(ir.IntType(64), "lc_i")
             step_ptr = None
@@ -24936,6 +25042,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             and len(iter_node[1]) >= 2
             and iter_node[1][0] == "name"
             and iter_node[1][1] == "enumerate"
+            and not self._callee_is_bound("enumerate")
             and len(iter_node[2]) == 1
             and isinstance(target_node, (list, tuple))
             and len(target_node) >= 2
@@ -24977,6 +25084,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             and len(iter_node[1]) >= 2
             and iter_node[1][0] == "name"
             and iter_node[1][1] == "range"
+            and not self._callee_is_bound("range")
         )
 
         if not is_range_iter:

@@ -232,9 +232,9 @@ MUST_REJECT = [
     ("list_method_on_a_str_receiver",
      'def f(s):\n    return s.reverse()\n\nprint(f("ab"))\n',
      "is not supported on str", {"rust": "method base type"}),
-    ("funcref_called_with_no_args",
-     "def inc(x):\n    return x + 1\n\ng = inc\nprint(g())\n",
-     "call to unknown function 'g'", {"rust": "unknown name: inc"}),
+    # (`g = inc; g()` - a function value called with no argument - is a
+    # run-time TypeError since wave 9: the call goes through the
+    # function-value dispatch; see MUST_PANIC)
     # --- the start/end arguments of a str search must be integers
     # ("abc".find("a", "b") answered -1: the str box's payload was read
     # as an int). The Rust oracle bails on every start/end form.
@@ -297,6 +297,15 @@ MUST_PANIC = [
     ("list_pop_two_args", "xs = [1, 2]\nprint(xs.pop(0, 9))\n",
      "", "TypeError: pop() takes at most 1 argument (2 given)",
      "pop expected at most 1 argument, got 2"),
+    # a function value called with no argument for a function that
+    # takes one. The callee is a module variable of the program, so the
+    # call goes through the function-value dispatch (wave 9 - it used
+    # to be a compile-time `call to unknown function 'g'`, and a call
+    # with an argument reached the builtin of that name)
+    ("funcref_called_with_no_args",
+     "def inc(x):\n    return x + 1\n\ng = inc\nprint(g())\n",
+     "", "TypeError: inc() takes exactly one argument (0 given)",
+     "inc() missing 1 required argument(s): x"),
     ("dict_pop_no_args",
      'def f(d):\n    return d.pop()\n\nprint(f({"a": 1}))\n',
      "", "TypeError: pop() takes at least 1 argument (0 given)",

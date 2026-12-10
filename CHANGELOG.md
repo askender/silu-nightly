@@ -5,6 +5,91 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+A call resolves the called name the way a read of it does
+(`silu/typed_call.py`, `silu/typed_codegen.py`, the self-hosted twin
+regenerated, and the Rust oracle `reference/rust/src/bin/silu-conv.rs`;
+the 36 corpus `.ll` files are byte-identical on every plane). A call
+`name(args)` used to take the builtin of that name first, whatever the
+program had bound under it: `def sum(n: int) -> int: return 42` and
+`sum(7)` boxed the argument and called the builtin on it (SIGSEGV on
+both typed planes); `def str(n: int) -> int` and `str(7)` printed 7,
+the builtin's answer, where CPython prints 42 (`int` likewise; `print`
+printed `7 None`); `sum = 5; print(sum("abc"))` died with SIGSEGV and
+`len = 5; print(len("abc"))` printed 3 where CPython raises
+`TypeError: 'int' object is not callable`; `def g(len): return
+len([1, 2])` printed the builtin's answer for the parameter's value.
+- The order is a read's: the enclosing function's own variable (a
+  parameter, a local), then a module-level binding (a def, or a name
+  the module's code binds anywhere), and only then the builtin. Every
+  arm that answered a builtin by name asks first (`_callee_is_bound`):
+  the call itself, `range` as a for head or a comprehension's iterable,
+  `enumerate`, the `len(range(...))` / `list(range(...))` folds, the
+  kind a call's answer gives a name, and the "this loop surely runs"
+  proof of the definite-assignment analysis. `fmt` stays the builtin:
+  every f-string is lowered to a call of it.
+- A called name whose slot is of a kind that holds no function (an
+  int, a float, a str, a list) is refused at compile time in CPython's
+  words, saying what the name is: `'int' object is not callable: 'len'
+  is a module variable, not the builtin`; a function's own variable:
+  `'len' is a variable of the function 'g', not the builtin`. A
+  dynamic slot is checked at run time by the function-value dispatch -
+  `TypeError: 'int' object is not callable (line N)` - which a
+  zero-argument call through a value reaches now too (`f()` used to be
+  refused as a call of an unknown function).
+- At module level the name is what the code bound by that statement:
+  `print(sum([1, 2]))` written above the module's `sum = 5` is the
+  builtin's, as in CPython. A function that calls, by a builtin's
+  name, a name the module binds by an assignment below the call
+  (`def g(): return len("ab")`; `print(g())`; `len = 5`) is refused:
+  the call names the module variable, which is what a read of it
+  resolves to (CPython runs the builtin there - the module variable is
+  not bound yet).
+- A user function under a builtin's name compiles to the module of the
+  same function under any other name (16 names, byte for byte once the
+  symbol is renamed).
+The Rust oracle mirrors the resolution and the module-variable refusal
+word for word; what it does not lower it refuses by its own reason (a
+call through a function's own variable, a dynamic module variable, a
+for head over a program-bound `range`).
+
+Three facts about a module's own layout are refused by the three front
+ends at parse time (`silu/importer.py::_front_end_refusal` for the
+Python front end, `selfhost/silu_fe.si` and `reference/rust/src/main.rs`
+for the hand-written ones; the interpreter runs each of these programs
+like CPython and stays the reference plane):
+- a def inside one of the module's compound statements (if / elif /
+  else / while / for / a match case, at any depth, `@export` included):
+  `a def inside a control-flow statement at module level is not
+  compiled: define it on the module's top level`. `if c: def f: return
+  1 / else: def f: return 2` bound both and answered the other
+  branch's (2 where CPython prints 1).
+- a second def or class of a name the module's top level defined, when
+  the two definitions differ: `a function 'f' is defined twice at
+  module level`. Two `def f` answered the second one at a call above
+  it (2 where CPython prints 1). A definition repeated verbatim changes
+  nothing any plane can answer and stays allowed - the flattened
+  converter repeats its five `_builtin_` helpers; the oracle now
+  converts the last def of a name only, as the Python plane's
+  `function_defs` dict always did (it emitted both, and clang failed
+  on the duplicate symbol). Four programs of
+  `tests/test_wave9_ir2c.py` that define a function, a class, an
+  enum or `main` twice at module level are refused here now, before
+  the C backend sees them; the cases left there are the ones inside
+  a class (170 -> 166 programs).
+- a module-level read of a function the module defines further down -
+  a call or a use as a value, in a top-level statement or in one of the
+  module's compound statements, a comprehension's element and
+  conditions included: `'g' is used at module level before its def
+  statement: CPython raises NameError there`. `main()` written above
+  `def main` ran the function where CPython raises NameError. A name
+  bound by then (a lambda, an import, a loop or match binding, an
+  earlier def), a comprehension's own target and an annotation are not
+  such reads, and a function body is not module level.
+
+The Rust oracle renames the `main()` calls the program writes to
+`__silu_user_main` like the Python plane - inside functions too - and
+generates the user main last like it. It used to refuse the program:
+its `call @"main"` was a call of the C entry itself.
 C backend (`selfhost/ir2c.si`): the shapes that still answered wrongly,
 emitted a C file clang rejects, or crashed are fixed or refused by name
 (`tests/test_wave9_ir2c.py`, 170 programs, every expected answer taken

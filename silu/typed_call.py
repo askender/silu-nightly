@@ -15,7 +15,7 @@ from silu.typed_helpers import (
     _RANGE_AS_VALUE, _is_range_call, _range_const_span, _range_len,
     _range_values, _STR_REJECTED_METHODS, _NONE_RESULT_METHODS, _kind_cls,
     _BUILTIN_ARITY, _METHOD_ARITY, _SCALAR_NAMES, _check_arity,
-    _fnref_arity,
+    _fnref_arity, _source_name,
 )
 
 
@@ -66,8 +66,10 @@ class TypedCallMixin:
             and func_node[0] == "name"
             and func_node[1] in self.variables
             and self.var_kinds.get(func_node[1]) == OBJ
-            and len(args_node) >= 1
         ):
+            # through the variable's value (the slot holds a box); also
+            # with no argument - `f()` used to fall through to the
+            # refusal below while `f(1)` dispatched
             return self._call_obj_var(func_node, args_node)
 
         if (
@@ -101,10 +103,9 @@ class TypedCallMixin:
         if not kwargs:
             return (args_node, None)
         if (
-            func_name == "dict"
-            or func_name == "print"
-            or func_name in self._class_layouts
-        ):
+            (func_name == "dict" or func_name == "print")
+            and func_name not in self.function_defs
+        ) or func_name in self._class_layouts:
             return (args_node, None)
         if func_name not in self.function_defs:
             raise NotImplementedError(
@@ -732,34 +733,41 @@ class TypedCallMixin:
 
         args_node, eval_order = self._bind_keyword_args(
             func_name, args_node, node[3] if len(node) > 3 else [])
-        # ONE gate for every builtin call (see _BUILTIN_ARITY)
-        _check_arity(_BUILTIN_ARITY, func_name, len(args_node))
+        # the name is the program's own (see _callee_is_bound): the
+        # builtin of that name, if there is one, is never called for it
+        bound = self._callee_is_bound(func_name)
+        if not bound:
+            # ONE gate for every builtin call (see _BUILTIN_ARITY)
+            _check_arity(_BUILTIN_ARITY, func_name, len(args_node))
 
-        # range(...) as a value: intercepted before the argument is
-        # converted, so the bare-range handler below never runs for it.
-        # len(range(<literals>)) folds to its count, list(range(<literals>))
-        # to the equivalent list literal.
-        if (
-            func_name in ("len", "list")
-            and len(args_node) == 1
-            and _is_range_call(args_node[0])
-        ):
-            span = _range_const_span(args_node[0])
-            if func_name == "len":
-                if span is not None:
-                    return (
-                        I64,
-                        ir.const_(ir.IntType(64),
-                                  _range_len(span[0], span[1], span[2])),
+            # range(...) as a value: intercepted before the argument is
+            # converted, so the bare-range handler below never runs for it.
+            # len(range(<literals>)) folds to its count, list(range(<literals>))
+            # to the equivalent list literal. Only the builtin range: a
+            # range the program defines is an ordinary call of it
+            if (
+                func_name in ("len", "list")
+                and len(args_node) == 1
+                and _is_range_call(args_node[0])
+                and not self._callee_is_bound("range")
+            ):
+                span = _range_const_span(args_node[0])
+                if func_name == "len":
+                    if span is not None:
+                        return (
+                            I64,
+                            ir.const_(ir.IntType(64),
+                                      _range_len(span[0], span[1], span[2])),
+                        )
+                elif span is not None and _range_len(
+                    span[0], span[1], span[2]
+                ) <= 65536:
+                    values = _range_values(span[0], span[1], span[2])
+                    return self._convert_node(
+                        ["list", [["const", v] for v in values]]
                     )
-            elif span is not None and _range_len(
-                span[0], span[1], span[2]
-            ) <= 65536:
-                values = _range_values(span[0], span[1], span[2])
-                return self._convert_node(
-                    ["list", [["const", v] for v in values]]
-                )
-            raise NotImplementedError(_RANGE_AS_VALUE)
+                raise NotImplementedError(_RANGE_AS_VALUE)
+
 
         if func_name in self._c_externs:
             return self._emit_c_extern_call(
@@ -828,6 +836,14 @@ class TypedCallMixin:
                 cls = self._call_ret_class.get(mangled)
                 return (_inst_kind(cls) if cls else INSTANCE, call)
             return self._note_classed_list(node, (ret_kind, call))
+
+        if bound:
+            # a module function, or a variable of the program: through
+            # the function or through the variable's value - every arm
+            # below answers a BUILTIN of the callee's name
+            return self._call_program_name(
+                func_node, args_node, node, eval_order
+            )
 
         if func_name == "print":
             kwargs = node[3] if len(node) > 3 else []
@@ -1399,16 +1415,97 @@ class TypedCallMixin:
             _range_const_span(node)
             raise NotImplementedError(_RANGE_AS_VALUE)
 
-        # The callee is this function's own variable - a parameter or a
-        # local that has the name of a module-level function: the call
-        # goes through its VALUE (the object-call path of the caller),
-        # never to the module's function. `v(2)` inside
-        # `def g(v): return v(2)` beside a module-level `def v(a)` called
-        # the module's function and printed its answer for the
-        # parameter's. `_scope_rebound` names what the function being
-        # converted rebinds (_forget_module_bindings); at module level it
-        # is empty and every named call is what it was.
-        if func_name in self._scope_rebound and func_name in self.variables:
+    def _callee_is_bound(self, name: str) -> bool:
+        """Is the called name the program's own, in the scope the call is
+        written in? A called name resolves like any read of it
+        (_load_var): to the enclosing function's own variable first (its
+        parameters and every name its body binds - `_scope_rebound`,
+        local throughout the function, also where no slot is declared
+        yet), then to a module-level binding (a def, or a variable the
+        module's code has bound by this statement), and only then to a
+        builtin. It used to be the other way round for a builtin: the
+        builtin arms came first, whatever the program had bound under
+        the name - `def sum(n) -> int` and `sum(7)` boxed the argument
+        and called the builtin on it (a segfault), `def str(n) -> int`
+        and `str(7)` printed 7, `len = 5` and `len("abc")` printed 3,
+        and `def g(len): return len([1, 2])` printed the builtin's
+        answer for the parameter's.
+
+        `fmt` is never the program's: the front end lowers every
+        f-string to a call of that name, which nothing tells from a call
+        of a variable or function of the program that happens to be
+        called `fmt` (the converter's own `_call_named` has a local
+        `fmt` AND f-strings) - it stays the builtin for both."""
+        if name == "fmt":
+            return False
+        if name in self._scope_rebound:
+            return True
+        if name in self.var_kinds and not self._is_comp_retired(name):
+            return True
+        return name in self.variables or name in self.function_defs
+
+    def _not_callable_text(self, name: str, own: bool) -> str:
+        """CPython's TypeError for a called non-callable, and what the
+        name is: its slot is of a kind that holds no function, so the
+        error is a fact at compile time (a dynamic slot is checked at
+        run time, by the function-value dispatch). `own`: the name is a
+        variable of the function being converted; else it is a module
+        variable (also one a function reads)."""
+        type_name = self._operand_type_name(
+            (self.var_kinds.get(name), None), ["name", name]
+        )
+        if own:
+            what = "' is a variable of the function '"
+            what += _source_name(self.current_function.name) + "'"
+        else:
+            what = "' is a module variable"
+        if name in _BUILTIN_ARITY:
+            # a reader would look for the builtin: say that it is not it
+            what += ", not the builtin"
+        return "'" + type_name + "' object is not callable: '" + name + what
+
+    def _call_program_name(self, func_node, args_node, node, eval_order):
+        """A call of a name the program binds (_callee_is_bound): a
+        module function, or a variable - through the function, or
+        through the variable's VALUE (the object-call path of the
+        caller), never the builtin of that name."""
+        func_name = func_node[1]
+        if func_name in self._scope_rebound:
+            # The callee is this function's own variable - a parameter
+            # or a local (also one that has the name of a module-level
+            # function): the call goes through its VALUE, never to the
+            # module's function. `v(2)` inside `def g(v): return v(2)`
+            # beside a module-level `def v(a)` called the module's
+            # function and printed its answer for the parameter's.
+            # `_scope_rebound` names what the function being converted
+            # rebinds (_forget_module_bindings); at module level it is
+            # empty and every named call is what it was.
+            if func_name not in self.variables:
+                # assigned later in the body: local throughout the
+                # function (Python raises UnboundLocalError)
+                raise NameError(self._unbound_local_message(func_name))
+            if self.var_kinds.get(func_name) != OBJ:
+                # a slot of a kind that holds no function
+                raise TypeError(self._not_callable_text(func_name, True))
+            return None
+        if func_name in self.static_funcs:
+            # the argument count of the MODULE's function is a fact
+            # here, before any argument is converted (a no-parameter
+            # function called with one used to die on the parameter
+            # list of the coercion below)
+            if len(args_node) != len(self.static_funcs[func_name][0]):
+                raise NotImplementedError(
+                    f"call to '{func_name}' with {len(args_node)} args "
+                    f"(expected {len(self.static_funcs[func_name][0])})")
+        if func_name not in self.static_funcs and func_name not in self.functions:
+            # a module-level variable (no def under the name): through
+            # its value when it is dynamic; a slot of a kind that holds
+            # no function is refused here
+            if (
+                func_name not in self.variables
+                or self.var_kinds.get(func_name, OBJ) != OBJ
+            ):
+                raise TypeError(self._not_callable_text(func_name, False))
             return None
 
         if func_name in self.static_funcs:

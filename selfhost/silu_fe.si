@@ -800,6 +800,7 @@ class Parser:
             else:
                 stmts.append(["line", t.line])
                 stmts.append(st)
+        fe_check_layout(stmts)
         return ["module", stmts]
 
     # ------------- statements -------------
@@ -2437,6 +2438,207 @@ def fe_claim_names(bound: object, names: object, label: str) -> None:
         else:
             dyn_get(bound, 0).append(nm)
             dyn_get(bound, 1).append(label)
+
+# ---- the module's own layout ----
+# Three facts hold between statements, which one statement cannot see
+# (the reference front end's importer._flag_module_layout walks the
+# same statements): a def inside one of the module's compound
+# statements, a second def or class of a name the module's top level
+# already defined, and a module-level read of a function the module
+# defines further down. Each compiled to another answer than CPython's
+# (`if c: def f` answered the other branch's f, two `def f` the second
+# one, a call above its def ran where CPython raises NameError).
+
+def fe_layout_error(line: object, msg: str) -> None:
+    # a statement's line marker is the position; same exit path as
+    # Parser.error
+    print("M4 error line", line, ":", msg)
+    raise SystemExit(1)
+
+
+def fe_extend(dst: object, src: object) -> None:
+    for i, x in enumerate(src):
+        dst.append(x)
+
+
+def fe_layout_same(a: object, b: object) -> bool:
+    # two definition nodes with the same shape, node for node, the
+    # line markers aside (the reference front end compares the two
+    # ASTs without positions)
+    if hoist_is_scalar(a) or hoist_is_scalar(b):
+        if hoist_is_scalar(a) != hoist_is_scalar(b):
+            return False
+        if a == b:
+            return True
+        return False
+    if hoist_is_node(a) and dyn_head(a) == "line":
+        if not hoist_is_node(b):
+            return False
+        if dyn_head(b) == "line":
+            return True
+        return False
+    if hoist_is_node(b) and dyn_head(b) == "line":
+        return False
+    if dyn_len(a) != dyn_len(b):
+        return False
+    for i, x in enumerate(a):
+        if not fe_layout_same(x, dyn_get(b, i)):
+            return False
+    return True
+
+
+def fe_layout_reads_into(node: object, shadow: object, reads: object) -> None:
+    # every name under node that the scope containing it evaluates: a
+    # ["name", n] not under a lambda (its body is a function's) and, in
+    # a comprehension, not one its own targets bind. A list without a
+    # head (call arguments, tuple elements) is walked through
+    if hoist_is_scalar(node):
+        return
+    op: object = dyn_head(node)
+    if isinstance(op, str):
+        if op == "lambda":
+            return
+        if op == "name":
+            nm: object = dyn_get(node, 1)
+            if isinstance(nm, str) and not hg_in_list(shadow, nm):
+                reads.append(nm)
+            return
+        if op == "list_comp" or op == "set_comp" or op == "dict_comp":
+            inner = []
+            fe_extend(inner, shadow)
+            gens: object = dyn_get(node, 2)
+            for i, gen in enumerate(gens):
+                fe_layout_reads_into(dyn_get(gen, 1), inner, reads)
+                hoist_target_names(dyn_get(gen, 0), inner)
+                conds: object = dyn_get(gen, 2)
+                for k, cond in enumerate(conds):
+                    fe_layout_reads_into(cond, inner, reads)
+            fe_layout_reads_into(dyn_get(node, 1), inner, reads)
+            return
+    for i, child in enumerate(node):
+        fe_layout_reads_into(child, shadow, reads)
+
+
+def fe_layout_flag_uses(expr: object, line: object, bound: object, defs: object) -> None:
+    # a read of a function the module defines, where no statement of
+    # the module's own scope bound that name yet
+    reads = []
+    fe_layout_reads_into(expr, [], reads)
+    for i, nm in enumerate(reads):
+        if hg_in_list(defs, nm) and not hg_in_list(bound, nm):
+            fe_layout_error(line, "'" + nm + "' is used at module level before its def statement: CPython raises NameError there")
+
+
+def fe_layout_walk(stmts: object, bound: object, defs: object, defined: object, nested: bool) -> object:
+    # one block of the module's own scope, in source order, with the
+    # names the statements before it bound; nested says the block is
+    # the body of a compound statement. Returns every name these
+    # statements bind.
+    all_binds = []
+    known = []
+    fe_extend(known, bound)
+    line: object = 0
+    for i, st in enumerate(stmts):
+        if not hoist_is_node(st):
+            continue
+        op: object = dyn_head(st)
+        binds = []
+        if op == "line":
+            line = dyn_get(st, 1)
+            continue
+        if op == "func_def" or op == "class_def" or op == "enum_def":
+            kind: str = "function"
+            if op != "func_def":
+                kind = "class"
+            nm: object = dyn_get(st, 1)
+            if nested:
+                fe_layout_error(line, "a def inside a control-flow statement at module level is not compiled: define it on the module's top level")
+            # a definition the same as the first changes nothing any
+            # plane can answer (the flattened converter repeats its five
+            # _builtin_ helpers); two different ones do
+            dup: int = 0
+            for j, pair in enumerate(defined):
+                if dyn_get(pair, 0) == nm and not fe_layout_same(dyn_get(pair, 2), st):
+                    dup = 1
+            if dup == 1:
+                fe_layout_error(line, "a " + kind + " '" + nm + "' is defined twice at module level")
+            if dup == 0:
+                defined.append([nm, kind, st])
+            binds.append(nm)
+        elif op == "if" or op == "while":
+            fe_layout_flag_uses(dyn_get(st, 1), line, known, defs)
+            more = fe_layout_walk(dyn_get(st, 2), known, defs, defined, True)
+            fe_extend(binds, more)
+            if dyn_len(st) > 3:
+                more = fe_layout_walk(dyn_get(st, 3), known, defs, defined, True)
+                fe_extend(binds, more)
+        elif op == "for":
+            fe_layout_flag_uses(dyn_get(st, 2), line, known, defs)
+            target = []
+            hoist_target_names(dyn_get(st, 1), target)
+            fe_extend(binds, target)
+            inner = []
+            fe_extend(inner, known)
+            fe_extend(inner, target)
+            if dyn_len(st) > 3:
+                more = fe_layout_walk(dyn_get(st, 3), inner, defs, defined, True)
+                fe_extend(binds, more)
+            if dyn_len(st) > 4:
+                more = fe_layout_walk(dyn_get(st, 4), inner, defs, defined, True)
+                fe_extend(binds, more)
+        elif op == "match":
+            fe_layout_flag_uses(dyn_get(st, 1), line, known, defs)
+            cases: object = dyn_get(st, 2)
+            for j, cs in enumerate(cases):
+                captured = []
+                hoist_pattern_names(dyn_get(cs, 1), captured)
+                fe_extend(binds, captured)
+                inner = []
+                fe_extend(inner, known)
+                fe_extend(inner, captured)
+                guard: object = dyn_get(cs, 2)
+                if hoist_is_node(guard):
+                    fe_layout_flag_uses(guard, line, inner, defs)
+                if dyn_len(cs) > 3:
+                    more = fe_layout_walk(dyn_get(cs, 3), inner, defs, defined, True)
+                    fe_extend(binds, more)
+        else:
+            # a simple statement reads its names before it binds (an
+            # annotation is metadata, not a read; an import reads none)
+            if op != "import" and op != "from_import" and op != "c_extern":
+                value: object = st
+                if op == "ann_assign":
+                    value = dyn_get(st, 2)
+                fe_layout_flag_uses(value, line, known, defs)
+                if op == "multi_assign":
+                    subs: object = dyn_get(st, 1)
+                    for j, sub in enumerate(subs):
+                        hoist_collect_bound([sub], binds)
+                else:
+                    hoist_collect_bound([st], binds)
+            else:
+                pairs: object = dyn_get(st, 1)
+                if op == "from_import":
+                    pairs = dyn_get(st, 2)
+                for j, pair in enumerate(pairs):
+                    alias: object = dyn_get(pair, 1)
+                    if not isinstance(alias, str) or len(alias) == 0:
+                        alias = dyn_get(pair, 0)
+                    if isinstance(alias, str) and alias != "*":
+                        binds.append(alias)
+        fe_extend(known, binds)
+        fe_extend(all_binds, binds)
+    return all_binds
+
+
+def fe_check_layout(stmts: object) -> None:
+    # every parsed module (the entry file and each imported one) is
+    # checked before anything is expanded or hoisted
+    defs = []
+    for i, st in enumerate(stmts):
+        if hoist_is_node(st) and dyn_head(st) == "func_def":
+            defs.append(dyn_get(st, 1))
+    fe_layout_walk(stmts, [], defs, [], False)
 
 def fe_hoist_nested(mod: object, seen: list[str], stack: list[str], alias_names: list[str], alias_exports: object, bound: object, own: object) -> object:
     stmts = dyn_get(mod, 1)

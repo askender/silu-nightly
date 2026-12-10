@@ -1048,14 +1048,11 @@ def test_wave9_range_loop_stops_at_the_end_of_the_int_range(ir2c_bin, tmp_path):
 #  the words of the refusal)
 #  the refusal)
 REFUSALS = [
-    # the same name defined twice: the later definition wins in Python
-    R(('''\
-    def f(n: int) -> int:
-        return n + 1
-    def f(n: int) -> int:
-        return n * 10
-    print(f(3))
-    ''', "cpython-runs", "ir2c: function 'f' is defined twice"), "function_twice"),
+    # the same name defined twice: the later definition wins in Python. (A
+    # function, a class, an enum or main defined twice at MODULE level is
+    # refused by the three front ends when they parse the module - see
+    # tests/test_wave9_names.py - and never reaches ir2c; the ones here
+    # are inside a class.)
     R(('''\
     class P:
         x: int
@@ -1067,23 +1064,6 @@ REFUSALS = [
     print(p.get())
     ''', "interp", "ir2c: class 'P': method 'get' is defined twice"), "method_twice"),
     R(('''\
-    class P:
-        x: int
-    class P:
-        y: str
-    p = P("a")
-    print(p.y)
-    ''', "interp", "ir2c: class 'P' is defined twice"), "class_twice"),
-    R(('''\
-    class K(Enum):
-        A = 0
-    class K(Enum):
-        A = 7
-    def f(k: K) -> int:
-        return k
-    print(f(K.A))
-    ''', "interp", "ir2c: enum 'K' is defined twice"), "enum_twice"),
-    R(('''\
     class E(Enum):
         A = 0
         A = 1
@@ -1093,12 +1073,6 @@ REFUSALS = [
     def main(n: int) -> int:
         return n
     ''', "interp", "ir2c: main() takes no parameters"), "main_with_a_parameter"),
-    R(('''\
-    def main() -> int:
-        return 1
-    def main() -> int:
-        return 2
-    ''', "interp", "ir2c: function 'main' is defined twice"), "main_twice"),
     R(('''\
     def main() -> int:
         return 1

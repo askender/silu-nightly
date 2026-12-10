@@ -296,9 +296,9 @@ STORE_REFUSED = [
      "def f(items: list[C]) -> int:\n    items.append(5)\n    return len(items)\nprint(f(xl))\n",
      "cannot coerce i64 to instance:C"),
     ("append_method_param_list",
-     "class M:\n    z: int\n    def put(self, items: list[C]) -> int:\n"
+     "class MM:\n    z: int\n    def put(self, items: list[C]) -> int:\n"
      "        items.append(5)\n        return len(items)\n"
-     "m = M(1)\nprint(m.put(xl))\n",
+     "m = MM(1)\nprint(m.put(xl))\n",
      "cannot coerce i64 to instance:C"),
     # --- insert / extend: not supported on a typed list at all, so the
     #     element is never stored unchecked
@@ -386,9 +386,9 @@ STORE_RUNTIME = [
      "class E:\n    x: int\nev = pick(E(7))\n"
      "def g(p: C) -> int:\n    return p.x\nprint(g(ev))\n"),
     ("store_runtime_method_param_other_class",
-     "class M:\n    z: int\n"
+     "class MM:\n    z: int\n"
      "    def get(self, p: C) -> int:\n        return p.x\n"
-     "m2 = M(1)\nclass E:\n    x: int\nev = pick(E(7))\n"
+     "m2 = MM(1)\nclass E:\n    x: int\nev = pick(E(7))\n"
      "print(m2.get(ev))\n"),
     ("store_runtime_return_other_class",
      "def g() -> C:\n    return ev\nclass E:\n    x: int\nev = pick(E(7))\n"
@@ -478,7 +478,7 @@ STALE_RECORD = [
 KEEP_WORKING = [
     # the comprehension target is the class: a field read, methods
     ("comprehension_field_read", "print([t.x for t in xl])\n"),
-    ("comprehension_method", "class M:\n    z: int\n"
+    ("comprehension_method",
      "def twice(v: C) -> int:\n    return v.x * 2\n"
      "print([twice(t) for t in xl])\n"),
     ("comprehension_filtered", "print([t.x for t in xl if t.x > 1])\n"),
@@ -486,9 +486,9 @@ KEEP_WORKING = [
     ("field_read", "print(xl[0].x, xl[1].x, xl.pop().x)\n"),
     ("field_read_name", "e = xl[0]\nprint(e.x)\n"),
     ("field_read_name_chain", "e = xl[0]\ne2 = e\nprint(e2.x, e2 is e, e2 == xl[0])\n"),
-    ("method_call", "class M:\n    z: int\n    def add(self, k: int) -> int:\n"
+    ("method_call", "class MM:\n    z: int\n    def add(self, k: int) -> int:\n"
      "        return self.z + k\n"
-     "ml: list[M] = [M(3)]\nprint(ml[0].add(4))\n"),
+     "ml: list[MM] = [MM(3)]\nprint(ml[0].add(4))\n"),
     ("field_read_holder_list", "print(h.items[0].x, h.items[1].x)\n"),
     ("field_arith", "print(xl[0].x + 1, xl[0].x * 2, -xl[0].x)\n"),
     ("field_list_pass", "print(use(h.items))\n"),
@@ -590,10 +590,10 @@ KEEP_WORKING = [
      "    print(tag, len(items))\n    return total\n"
      "print(show(pick([C(4), C(5)]), 'n'))\n"),
     ("param_method_dynamic",
-     "class M:\n    z: int\n"
+     "class MM:\n    z: int\n"
      "    def total(self, items: list[C]) -> int:\n"
      "        t = 0\n        for it in items:\n            t += it.x\n"
-     "        return t\nm2 = M(0)\nprint(m2.total(pick([C(4), C(5)])))\n"),
+     "        return t\nm2 = MM(0)\nprint(m2.total(pick([C(4), C(5)])))\n"),
     ("declared_from_dynamic_instances", "ys2: list[C] = pick([C(7)])\nprint(ys2[0].x)\n"),
     ("rebind_to_dynamic_instances", "yl = pick([C(7), C(8)])\nprint(yl[1].x, len(yl))\n"),
     ("concat_dynamic_instances", "z = xl + pick([C(3)])\nprint(len(z), z[2].x)\n"),
@@ -611,22 +611,22 @@ KEEP_WORKING = [
     ("dynamic_into_param",
      "def g(p: C) -> int:\n    return p.x\nprint(g(di))\n"),
     ("dynamic_into_method_param",
-     "class M:\n    z: int\n"
+     "class MM:\n    z: int\n"
      "    def get(self, p: C) -> int:\n        return p.x\n"
-     "m2 = M(1)\nprint(m2.get(di))\n"),
+     "m2 = MM(1)\nprint(m2.get(di))\n"),
     ("dynamic_into_return",
      "def g() -> C:\n    return di\nprint(g().x)\n"),
     ("dynamic_into_typed_function",
      "def g(p: C) -> int:\n    return p.x\nprint(g(pick(c)))\n"),
     ("loop_target_two_classed_lists",
-     "class M:\n    z: int\nml: list[M] = [M(4)]\n"
+     "class MM:\n    z: int\nml: list[MM] = [MM(4)]\n"
      "for t in xl:\n    print(t.x)\nfor t in ml:\n    print(t.z)\n"),
     ("loop_target_word_name_ints",
      "t = xl[0]\nfor t in [1, 2]:\n    pass\nprint(t + 1)\n"),
     ("dynamic_callee_appends_instance",
      "def put(o):\n    o.append(C(9))\nput(xl)\nprint(len(xl), xl[2].x)\n"),
     ("dynamic_callee_reads_only",
-     "def size(o) -> int:\n    return len(o)\nprint(size(xl), xl[0].x)\n"),
+     "def counter(o) -> int:\n    return len(o)\nprint(counter(xl), xl[0].x)\n"),
     ("function_returns_its_list_param",
      "def g(items: list[C]) -> list[C]:\n    return items\n"
      "ys2 = g(xl)\nprint(ys2[0].x)\nys3: list[C] = g(xl)\nprint(ys3[1].x)\n"),

@@ -377,6 +377,32 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
     编译期点名拒绝，动态值运行期抛，没人调用的函数里编译成一次不会
     执行的抛错。此前 ir2c 直接去调同名内建/函数/构造器（答 2）。
     `def str(n: int) -> int` 这类程序自己定义的同名函数照常被调用。
+- **调用点的名字解析**（2026-12-10 起，两个 typed 平面与 Rust 神谕一致）：
+  调用 `name(args)` 的 `name` 按**读它**的规则解析——先是所在函数的
+  形参/局部量，再是模块级绑定（该名字的 `def`，或模块任何位置对它的
+  赋值），以上都没有才是内建。`def len(x: int) -> int: return 42` 之后
+  `print(len(7))` 打印 42（此前三个编译平面都答内建的答案；`def sum` 段错误）。
+  - 被调名字的槽装不下函数（int/float/str/list）→ 编译期拒绝，文案是
+    CPython 的 `TypeError` 加上这个名字是什么：`len = 5` 之后
+    `print(len("abc"))` → `'int' object is not callable: 'len' is a module
+    variable, not the builtin`；函数里的局部量或被注解为 int 的形参 →
+    `... 'len' is a variable of the function 'g', not the builtin`。
+  - 槽是动态值 → 运行期检查：`TypeError: 'int' object is not callable
+    (line N)`，退出码 1。经形参/局部量/模块变量调用函数（含零参）照常支持；
+    实参数量不对也是运行期报错（`g = inc; g()` → `TypeError: inc() takes
+    exactly one argument (0 given)`，此前编译期拒绝 `call to unknown
+    function 'g'`）。
+  - 模块层的调用按**该语句之前**的绑定解析：`print(sum([1, 2]))` 写在
+    模块的 `sum = 5` 之上时仍是内建。
+  - 已知边界：函数体里按名字调用一个模块在**其后**才赋值的内建名
+    （`def g(): return len("ab")`，模块先 `print(g())` 再 `len = 5`）——
+    CPython 在那里用的是内建，编译平面拒绝整个程序（读与调用都解析到
+    模块变量）。`fmt` 永远是 f-string 的内建，用户 `def fmt` 不会被调用；
+    用户 `def pow` 与 libc 的 `pow` 相撞（同上一条"仍开着"）。
+  - Rust 神谕不降级"经函数自己的变量"与"经动态模块变量"的调用，按它
+    自己的理由拒绝（`'f' is a variable of the function 'g' and is called:
+    a call through a function's own variable is not lowered here`）；模块
+    变量的拒绝文案与 typed 平面逐字相同。
 
 ## 6. 语句与控制流
 
@@ -409,6 +435,9 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
 | `input()` | 有 | 一致 | 一致 |
 | 文档字符串 / pass / 三引号 | 有 | 一致 | 一致 |
 | 单行块 `if x: print(1)` | 有 | 按 CPython 运行 | 响亮拒绝（三个前端一致，`one-line suites are not part of Silu`；2026-12-07 起 Python 前端也拒绝） |
+| 模块级控制流里的 `def`（if/elif/else/while/for/match 的体内，含嵌套与 `@export`） | 有（执行到才绑定） | 按 CPython 运行（参考平面） | 响亮拒绝（三个前端一致，2026-12-10 起：`a def inside a control-flow statement at module level is not compiled: define it on the module's top level`；此前编译平面把两支的 def 都收下，答后一支的） |
+| 模块级同名的 `def` / `class` 定义两次（两次定义不同） | 有（后一个覆盖前一个） | 按 CPython 运行 | 响亮拒绝（`a function 'f' is defined twice at module level`、`a class 'C' is ...`，def 与 class 同名同理；此前调用点一律答后一个定义）。**逐节点相同的重复定义不拒**（压平器生成的转换器自己重复了五个 `_builtin_` 辅助函数），编译时取后一个 |
+| 模块层在 `def` 之前读函数名（调用或作值；含模块级 if/for 体内的语句与推导式） | 运行到时 `NameError` | 按 CPython 运行 | 响亮拒绝（`'g' is used at module level before its def statement: CPython raises NameError there`；入口文件与被导入的文件同一规则；此前编译平面照常运行该函数）。只管模块层的直接读：函数体里读后定义的名字不在其内 |
 | `import m as a` | 有 | 支持 | 支持 |
 | `from m import x as y` | 有 | 响亮拒绝 | 响亮拒绝（内联导入无法绑定别名；`from c import fn as f` 这一种受支持） |
 

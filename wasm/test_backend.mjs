@@ -154,10 +154,7 @@ const TRAP_PROBES = [
   ["nonlist_append", "q = 5\nq.append(1)\nprint(q)\n"],
   // a call written before the definition of its function: NameError -
   // the callee is looked up before an argument evaluates
-  ["call_before_def", "print(f(1))\n\ndef f(x):\n    return x + 1\n"],
   ["call_before_def_in_function", "def h():\n    return f(1)\n\nprint(h())\n\ndef f(x):\n    return x + 1\n"],
-  ["call_before_def_args_not_evaluated", "def p():\n    print('side')\n    return 1\n\nprint(f(p()))\n\ndef f(x):\n    return x\n"],
-  ["call_before_def_in_loop", "for i in range(2):\n    print(g(i))\n\ndef g(i):\n    return i * 2\n"],
   // the callee is looked up lexically: a parameter of the function the
   // call is written in is never a function (a TypeError once it ran)
   ["param_shadows_builtin", "def g(len):\n    return len([1, 2])\n\nprint(g(5))\n"],
@@ -193,21 +190,30 @@ const REFUSE_PROBES = [
   ["main_takes_args", "def main(n):\n    print(n)\n    return 0\n", "main() takes 1 argument(s); the program entry calls it with none"],
   ["main_annotated_arg", "def main(n: int) -> int:\n    return n\n", "main() takes 1 argument(s); the program entry calls it with none"],
   ["main_rebound", "def main():\n    print(1)\n    return 0\n\nmain = 5\n", "a function name cannot be rebound by an assignment: 'main'"],
-  ["main_in_if", "c = 1\nif c:\n    def main():\n        return 0\n", "main is defined inside a control-flow statement at module level"],
   ["main_answers_record", "class Rec:\n    x: int\n\ndef main():\n    return Rec(1)\n", "cannot tell from a record pointer"],
   // a function's name is never a module variable here, as on the typed planes
   ["fn_name_rebound", "def f():\n    return 1\n\nf = 5\n", "a function name cannot be rebound by an assignment: 'f'"],
-  // two definitions would go out under one name (the assembler refused it)
-  ["fn_defined_twice", "def f(x):\n    return x + 1\n\nprint(f(1))\n\ndef f(x):\n    return x * 10\n", "is defined twice at module level"],
-  // any function, not only main: one in an if body is no function here,
-  // and the program calls it (a definition nobody calls is skipped - see
-  // the must-match probes)
-  ["fn_in_if", "x = 1\nif x == 1:\n    def g():\n        return 1\n\nprint(g())\n", "is defined inside a control-flow statement at module level"],
   // $rv is every function's return slot
   ["local_named_rv", "def f():\n    rv = 1\n    return rv\n\nprint(f())\n", "the name 'rv' of a parameter or local"],
-  // until its definition runs, the name is the builtin
-  ["builtin_named_fn_before_def", "print(len('ab'))\n\ndef len(x):\n    return 42\n", "a call of 'len' written before its definition"],
   ["fn_as_value", "def f():\n    return 1\n\ng = f\nprint(1)\n", "'f' as a value"],
+];
+
+// Front-end refusals: a module's own layout - a def inside one of its
+// control-flow statements, a second def of a name the top level defined, a
+// module-level read of a function defined further down - is refused by the
+// three front ends when they parse the module (the typed round's layout
+// rules, shared with silu_fe's twins in silu/importer.py and the Rust
+// oracle). silu_fe exits non-zero with "M4 error line N : ...": nothing
+// reaches the backend, and CPython's program is refused on purpose.
+const PARSE_REFUSE_PROBES = [
+  ["call_before_def", "print(f(1))\n\ndef f(x):\n    return x + 1\n", "'f' is used at module level before its def statement"],
+  ["call_before_def_args_not_evaluated", "def p():\n    print('side')\n    return 1\n\nprint(f(p()))\n\ndef f(x):\n    return x\n", "'f' is used at module level before its def statement"],
+  ["call_before_def_in_loop", "for i in range(2):\n    print(g(i))\n\ndef g(i):\n    return i * 2\n", "'g' is used at module level before its def statement"],
+  ["main_in_if", "c = 1\nif c:\n    def main():\n        return 0\n", "a def inside a control-flow statement at module level is not compiled"],
+  ["fn_in_if", "x = 1\nif x == 1:\n    def g():\n        return 1\n\nprint(g())\n", "a def inside a control-flow statement at module level is not compiled"],
+  ["fn_in_if_uncalled", "x = 0\nif x == 1:\n    def g():\n        return 1\n\nprint('ok')\n", "a def inside a control-flow statement at module level is not compiled"],
+  ["fn_defined_twice", "def f(x):\n    return x + 1\n\nprint(f(1))\n\ndef f(x):\n    return x * 10\n", "a function 'f' is defined twice at module level"],
+  ["builtin_named_fn_before_def", "print(len('ab'))\n\ndef len(x):\n    return 42\n", "'len' is used at module level before its def statement"],
 ];
 
 // Loud-trap probes for unsupported dynamic shapes: CPython succeeds, but
@@ -267,9 +273,6 @@ const MATCH_PROBES = [
   ["membership_kinds", 'print(1 in ["a"], None in ["a"], "a" in [1], None in [0], True in [1, 2], 1 in {"a": 2}, 1 in {1: 1.5}, "x" in {1: 1.5}, 1 in [1.0], None in [1.0])\n'],
   ["membership_kinds_not_in", 'xs = ["a"]\nprint(1 not in xs, None not in xs, "a" not in xs)\n'],
   ["membership_order_effects", 'def f():\n    print("f")\n    return 1\ndef g():\n    print("g")\n    return ["a"]\nprint(f() in g())\n'],
-  // a function defined inside a control-flow statement at module level
-  // and never called: the definition binds a name nothing reads
-  ["fn_in_if_uncalled", "x = 0\nif x == 1:\n    def g():\n        return 1\n\nprint('ok')\n"],
 ];
 
 let trapPass = 0;
@@ -314,6 +317,24 @@ for (const [name, src, want] of refuseList) {
   } catch (e) {
     failures.push("refuse:" + name);
     console.log(`FAIL refuse:${name}: ${String(e.message).slice(0, 140)}`);
+  }
+}
+
+let parsePass = 0;
+const parseList = argv.length ? [] : PARSE_REFUSE_PROBES;
+for (const [name, src, want] of parseList) {
+  try {
+    const fe = spawnSync(REPO + "silu_fe", { input: src, maxBuffer: 1 << 26 });
+    const msg = (fe.stdout.toString() + fe.stderr.toString()).trim();
+    if (fe.status === 0) throw new Error("expected a front-end refusal, got exit 0");
+    if (!msg.includes("M4 error line ") || !msg.includes(want)) {
+      throw new Error(`refusal text mismatch: want ${JSON.stringify(want)}, got ${JSON.stringify(msg.slice(0, 120))}`);
+    }
+    parsePass++;
+    console.log(`PARSE-REFUSE ${name} (${msg.slice(0, 80)})`);
+  } catch (e) {
+    failures.push("parse-refuse:" + name);
+    console.log(`FAIL parse-refuse:${name}: ${String(e.message).slice(0, 140)}`);
   }
 }
 
@@ -403,7 +424,7 @@ for (const [name, src] of entryList) {
   }
 }
 
-console.log(`--- L2 gate: ${pass}/${files.length} match${trapList.length ? ` + ${trapPass}/${trapList.length} trap + ${refusePass}/${refuseList.length} refuse + ${loudPass}/${loudList.length} loud + ${matchPass}/${matchList.length} match + ${entryPass}/${entryList.length} entry` : ""} ---`);
+console.log(`--- L2 gate: ${pass}/${files.length} match${trapList.length ? ` + ${trapPass}/${trapList.length} trap + ${refusePass}/${refuseList.length} refuse + ${parsePass}/${parseList.length} parse-refuse + ${loudPass}/${loudList.length} loud + ${matchPass}/${matchList.length} match + ${entryPass}/${entryList.length} entry` : ""} ---`);
 if (failures.length) {
   console.log("failures:", failures.join(", "));
   process.exit(1);

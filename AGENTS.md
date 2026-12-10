@@ -927,6 +927,24 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   `rec_<类>__<方法>`，运行时不得有 `rec_` / `en_` 开头的标识符。改 `selfhost/ir2c.si` 的运行时后
   把探针电池全量重跑一遍。带副作用的 None 写成 `({ ...; (T*)0; })`（`({ ...; 0; })` 是 int，clang
   拒绝传给指针形参）。
+- **被调名字 = 读这个名字（2026-12-10）**：调用点 `name(args)` 的 `name` 按 `_load_var` 的规则
+  解析——所在函数自己的变量（`_scope_rebound`：形参与体内绑定名）→ 模块级绑定（def，或模块任何
+  位置对它的赋值）→ 内建（`silu/typed_call.py::_callee_is_bound`；神谕 `callee_is_bound` 镜像）。
+  **新增任何"按内建名作答"的臂**（调用臂、for 头/推导式迭代对象、折叠、调用答案的种类推断、
+  定值分析里的循环必跑证明）都要先问这一句；漏问的后果是把用户的函数/变量当内建（`def sum` 段
+  错误）。`fmt` 是唯一例外（f-string 的降级目标，恒为内建）。被调名字的槽种类装不下函数时编译期
+  拒绝，文案用 `_not_callable_text(name, own)`：own=true 是函数自己的变量，false 是模块变量
+  （函数体里读模块变量也是 false）。
+- **模块级布局规约在解析期**：def 在模块级复合语句里、同名 def/class 第二次（定义不同）、
+  模块层在 def 之前读函数名——三条都只进 `silu/importer.py::_front_end_refusal`（`_flag_module_layout`
+  打标记、表先答标记）与两个孪生的 `parse_module` 末尾（`fe_check_layout` / `fe_check_layout`），
+  解释器不跑。新增模块级规约时三处同形；**先确认压平器生成的 `typed_codegen_flat.si` 仍然过**
+  （它有五个逐节点相同的重复定义）。神谕对同名 def 只转换**最后一个**（镜像 Python 平面的
+  `function_defs` dict），用户 main 的函数体最后发射（镜像 `pop` + 插回）。
+- **并行开发的两笔在组合树上验（2026-12-10）**：新的共享关卡会让下游后端自己的"按名拒绝"测试到不了
+  后端——第 9 轮的 C 后端与被调名解析各自全绿，合起来 `tests/test_wave9_ir2c.py` 红 4 例（模块级同名
+  def/class/enum/main 被前端先拒）。并行的分支落地前，把各方相关的测试文件在三笔合一的树上跑一遍。
+
 
 ## 已知坑
 
