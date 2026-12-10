@@ -214,6 +214,7 @@ MATCH_CPYTHON += [
 # there were refused at their return before wave 9)
 _L = _head("li")
 _G = "def get():\n    return a2\n"
+_ID = "def idem(v):\n    return v\n"
 _HOP = "def f(t: list[int]) -> object:\n    return t\ndef h() -> object:\n    return f(a2)\n"
 _FLUSH = (
     "def flush(out: object, lit: list[str]) -> list[str]:\n"
@@ -265,6 +266,48 @@ MATCH_CPYTHON += [
     ("ret_hop_elem_li", _L + _HOP + "print(h()[0], h()[1])\n"),
     ("ret_hop_print_li", _L + _HOP + "print(h(), a2)\n"),
     ("ret_hop_rebind_li", _L + _HOP + "b = h()\nb = []\na2[0] = 9\nprint(a2, b)\n"),
+    # a function of the TYPED ABI answering what a function of the dynamic
+    # ABI answers: its callers take the answer for the container itself,
+    # so the copy is refused where they would see it apart from what it is
+    # a copy of (ret_typed_abi_li below). A copy of a container the
+    # function made itself and gave to nobody is the only one left after
+    # the answer. (Wave 9: the first form of that check refused every
+    # such answer - `function_returns_dynamic_instances` of
+    # tests/test_wave7_inst_elem.py went red on it.)
+    ("ret_typed_lit_li",
+     _L + _ID + "def g() -> list[int]:\n    return idem([7])\nb = g()\nb[0] = 9\n"
+     "print(b, a)\n"),
+    ("ret_typed_two_calls_li",
+     _L + _ID + "def g() -> list[int]:\n    return idem([7])\nb = g()\nc = g()\n"
+     "c[0] = 9\nprint(b, c)\n"),
+    ("ret_typed_local_li",
+     _L + _ID + "def g() -> list[int]:\n    t = [7]\n    return idem(t)\n"
+     "b = g()\nb.append(9)\nprint(b)\n"),
+    ("ret_typed_via_li",
+     _L + _ID + "def g() -> list[int]:\n    t = [7]\n    ys = idem(t)\n"
+     "    return ys\nprint(g())\n"),
+    ("ret_typed_viatyped_li",
+     _L + _ID + "def g() -> list[int]:\n    t = [7]\n    ys: list[int] = idem(t)\n"
+     "    return ys\nb = g()\nb[0] = 9\nprint(b)\n"),
+    ("ret_typed_changed_inside_li",
+     _L + _ID + "def g() -> list[int]:\n    t = [7]\n    ys = idem(t)\n"
+     "    ys.append(9)\n    return ys\nprint(g())\n"),
+    # the container the argument builds itself: a comprehension, a
+    # slice, a concatenation
+    ("ret_typed_comp_li",
+     _L + _ID + "def g() -> list[int]:\n    return idem([x for x in a])\n"
+     "b = g()\nb[0] = 9\nprint(b, a)\n"),
+    ("ret_typed_slice_li",
+     _L + _ID + "def g() -> list[int]:\n    return idem(a[:])\n"
+     "b = g()\nb[0] = 9\nprint(b, a)\n"),
+    ("ret_typed_concat_li",
+     _L + _ID + "def g() -> list[int]:\n    return idem(a + [9])\nprint(g(), a)\n"),
+    ("comp_typed_change_li",
+     _L + _ID + "def h():\n    ys: list[int] = idem([x for x in a])\n    ys[0] = 9\n"
+     "    print(ys, a)\nh()\n"),
+    ("slice_typed_change_li",
+     _L + _ID + "def h():\n    ys: list[int] = idem(a[:])\n    ys[0] = 9\n"
+     "    print(ys, a)\nh()\n"),
 ]
 del _L
 

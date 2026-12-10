@@ -66,6 +66,8 @@ tools/gates.sh --no-pytest                   # 只跑平面门禁 + 电池（分
 tools/gates.sh --no-pytest --wasm            # 再加 wasm 层（约 2 分钟）：push 触发的 CI 不跑
                                              #   wasm 作业，只有这里跑；需要 node、wabt 的
                                              #   wat2wasm、~/wasi-sdk，缺了明确报 SKIP
+tools/pytest_per_file.sh > /tmp/pytest-each.txt     # 全量 pytest，每个测试文件一个进程（约 2 小时；
+                                                   #   新增编译期拒绝的提交落地前必跑），末行列红文件
 python3 tools/regen_rust_prefix.py            # 改运行时发射器后重生成 rs 前缀快照（--check 只校验）
 export PATH="$HOME/.cargo/bin:$PATH"        # cargo 常不在默认 PATH
 $PY312 reference/diff_harness.py ir fe rustfe    # 前端 IR 平面，36/36
@@ -899,6 +901,24 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   越界读）。发射器里新建的 builder 局部量名字以 `builder` 结尾（压平器只认 `BUILDER_RECV`/`*builder`）；能位运算
   判定的浮点性质不要写浮点常量（孪生渲染不同）。改 `pyobj_runtime.py` / `typed_*.py` 后的重建链不变：
   `ensure_siluc()` → `tools/regen_rust_prefix.py` → `cargo build`。
+- **新增编译期拒绝的提交，落地前跑全量逐文件 pytest（2026-12-10）**：`tools/pytest_per_file.sh`
+  （每个 `tests/test_*.py` 一个 pytest 进程，末行列红文件）。语料（36 个 `.ll`）、探针电池、示例与
+  手挑的测试文件集盖不住所有合法形状——2744198 拒了 `def f(): return z` 这个 getter，
+  `tests/test_rust_return_types.py` 红、main 的 CI 红了约 13 小时，四个平面门禁全绿。
+- **动态 ABI 的答案是脱钩副本，按调用点追踪（2026-12-10）**：`_detach_answer`（逐函数、调用环迭代到
+  不动点）给出函数答案可能是谁的副本；typed ABI 的判据是 `static_funcs`（raw 答案 + 无 pyobj 形参），
+  不是"返回注解是容器"——它的答案是容器本身（`_detach_identity`）。调用点把答案记成副本记录，与
+  `b = a` 同一套 `_detach_*` 事件：只读（print / 下标 / len / 循环 / 传给只读函数 / 绑名只读 / 接进
+  typed 名字）接受；副本或源被原地改、之后另一边又被读才拒，点名 holder、源、谁改的。新增"答案的
+  消费路径"同步补 `_detach_answer_read_record`；新增"返回里出现的表达式种类"同步补
+  `_detach_value_terms` 与神谕的 `answer_value`；方法的 self 字段项映射到调用点的 receiver。神谕
+  镜像必须连绑定表（`answer_binds` ↔ `_detach_answer_bindings`）一起镜像。typed ABI 的函数答出这样一个
+  副本：只在源的副本在函数返回后还活着或副本已陈旧时拒（`_detach_copy_is_seen` = `stale` or
+  `_detach_source_lives`）——实参是函数自己造的容器（字面量、推导式、切片、拼接、内建的新容器）时
+  没有别人持有源，照常编译。
+- **回归矩阵：主线 vs 分支逐格对拍（2026-12-10）**：新加编译期拒绝后，把形状 × 源 × 绑定方式 × 用法
+  排成矩阵在两棵树上各跑一遍、逐格比判决（`match` / `REFUSE` / `WRONG`），比手挑测试文件更能抓到
+  过宽拒绝（第 9 轮抓到 44 格）。矩阵头部的函数必须两边都编译得了，否则每格都是同一个拒绝。
 
 ## 已知坑
 

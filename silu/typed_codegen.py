@@ -10473,14 +10473,15 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
 
     def _alias_arg_form(self, arg: Any, ctx: list) -> str:
         """what the VALUE of an argument is when it is no name: "own" -
-        nobody's object (a literal, a number, the answer of an operator,
-        of a builtin that only reads, of a function of the program that
-        answers no copy, of a callee this check does not follow);
-        "call" - the answer of a function of the program, a copy of
-        which the call site follows by its id; "field" - the typed
-        container field of an instance; "elem" - an element of what the
-        name at the bottom of the expression holds (the entry's seventh
-        slot); "other" - a value this check cannot place"""
+        nobody's object (a literal, a comprehension, a slice, a number,
+        the answer of an operator, of a builtin that only reads, of a
+        function of the program that answers no copy, of a callee this
+        check does not follow); "call" - the answer of a function of the
+        program, a copy of which the call site follows by its id;
+        "field" - the typed container field of an instance; "elem" - an
+        element of what the name at the bottom of the expression holds
+        (the entry's seventh slot); "other" - a value this check cannot
+        place"""
         if not (isinstance(arg, (list, tuple)) and len(arg) >= 1):
             return "own"
         if not isinstance(arg[0], str):
@@ -10488,7 +10489,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         tag = arg[0]
         if tag in (
             "const", "const_b", "list", "tuple", "set", "dict", "line",
-            "mark_bound", "funcref",
+            "mark_bound", "funcref", "list_comp", "set_comp", "dict_comp",
         ) or tag in _ALIAS_OPERATOR_TAGS:
             return "own"
         if tag == "call":
@@ -10521,6 +10522,14 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 return "field"
             return "own"
         if tag == "subscript" and len(arg) >= 2:
+            # a slice is a container the expression builds itself; an
+            # element may be one somebody else holds
+            if (
+                isinstance(arg[2], (list, tuple))
+                and len(arg[2]) >= 1
+                and arg[2][0] == "slice"
+            ):
+                return "own"
             return "elem"
         return "other"
 
@@ -12487,8 +12496,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         the function is: a copy whose content is already not what its
         source holds (stale), one the function changed in place while
         its source lives on, and any such answer of a function of the
-        TYPED ABI (its callers take its answer for the container itself,
-        which this check does not follow)"""
+        TYPED ABI its callers would see apart from what it is a copy of
+        (they take its answer for the container itself, which this
+        check does not follow: _detach_copy_is_seen)"""
         if fname is None:
             return
         value = note[3][0]
@@ -12499,7 +12509,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             if not self._detach_is_container(st["table"].get(name)):
                 rec = st["byname"].get(name)
                 if rec is not None and not rec["dead"]:
-                    if typed_abi:
+                    if typed_abi and self._detach_copy_is_seen(st, rec):
                         raise NotImplementedError(
                             "cannot compile the return of '" + name + "' from "
                             "the function '" + fname + "': '" + name + "' holds "
@@ -12517,7 +12527,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 # scope keeps would be a second one
                 self._detach_return_kept(st, name, note[2], fname)
                 for rec in st["suspect"].get(name, []):
-                    if rec.get("answer") is not None and not rec["dead"]:
+                    if (
+                        rec.get("answer") is not None
+                        and not rec["dead"]
+                        and self._detach_copy_is_seen(st, rec)
+                    ):
                         raise NotImplementedError(
                             "cannot compile the return of '" + name + "' from "
                             "the function '" + fname + "': '" + name + "' holds "
@@ -12539,17 +12553,31 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             return
         if typed_abi and note[3][2] is not None:
             callee = self._detach_call_of(value)
-            if callee is not None and self._detach_answer(callee) is not None:
-                raise NotImplementedError(
-                    "cannot compile the return of the answer of '" + callee
-                    + "' from the function '" + fname + "': that answer is a "
-                    "detached COPY of a typed container, and '" + fname
-                    + "' answers the container itself (it is of the typed "
-                    "ABI), so its callers would take the copy for the "
-                    "container. Give '" + callee + "' a typed return "
-                    "annotation (a function answering a typed container "
-                    "shares the container)"
-                )
+            for rec in st["ans"].get(note[3][2], []):
+                if self._detach_copy_is_seen(st, rec):
+                    if callee is None:
+                        callee = rec["answer"]
+                    raise NotImplementedError(
+                        "cannot compile the return of the answer of '" + callee
+                        + "' from the function '" + fname + "': that answer is a "
+                        "detached COPY of a typed container, and '" + fname
+                        + "' answers the container itself (it is of the typed "
+                        + "ABI), so its callers would take the copy for the "
+                        + "container. Give '" + callee + "' a typed return "
+                        + "annotation (a function answering a typed container "
+                        + "shares the container)"
+                    )
+
+    def _detach_copy_is_seen(self, st: Dict[str, Any], rec: Dict[str, Any]) -> bool:
+        """would the callers of a function of the typed ABI see the copy
+        `rec` it answers apart from the container the program says they
+        get? They take its answer for the container itself, and this
+        check does not follow it into them: so when what it is a copy of
+        lives on after the answer (_detach_source_lives), and when the
+        copy is stale - its source changed in place after the copy was
+        made. A copy of a container the function made itself and gave to
+        nobody is the only one left after the answer: none can"""
+        return rec["stale"] or self._detach_source_lives(st, rec)
 
     def _detach_call_of(self, value: Any) -> Any:
         """the function of the module whose answer `value` is, when the

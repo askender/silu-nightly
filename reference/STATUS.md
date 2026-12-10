@@ -3,13 +3,14 @@
 > 交接快照：当前状态、未决事项、调查现场、关键教训。
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
-> **换客户端第一站 = §四 顶部（2026-12-10，夜间第 7 轮已收口、第 8 轮进行中）**：
-> 已全部推 `nightly main`（50 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> **换客户端第一站 = §四 顶部（2026-12-10，夜间第 7、8 轮已收口、第 9 轮进行中）**：
+> 已全部推 `nightly main`（51 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
 > `ll` 36/36×2、前缀快照 `const_prefix.ll` 565,157 B / `tagged_prefix.ll` 8,881 B、探针电池
 > 445×6=2,670 格零发现，32 `parity` / 7 `panicmsg` 基线。GitHub CI：`d39b995`、`9832a35`、
 > `5b633ce` 绿（最后一个在单 runner 上跑了 64 分钟）；其间与 `05fd45d` 的红见下面"CI 更正"；
 > `b7467d3` 起 fast 层分两片并行，`a5cd43c`、`ee95000`（33 + 25 分钟）、`6d8d964`（36 + 24）、
-> `6afcadb`（36 + 36）、`4068280`（31 + 29）两片都绿（单 runner 时 64 分钟），`67f6db9` 绿；更新的结论以
+> `6afcadb`（36 + 36）、`4068280`（31 + 29）两片都绿（单 runner 时 64 分钟），`67f6db9`、`40a4a9c`、`91d5edc`、`fe86f42` 绿；**`2744198`、`9f06237`、`ffa0777` 红**（同一条：
+> `tests/test_rust_return_types.py` 5 例——2744198 的规则 ⑥ 拒了 getter 形状，修复与教训见 §四首条）；更新的结论以
 > `gh run list -R askender/silu-nightly --limit 3` 为准）：
 > - 第 1–4 波（18 笔，`4af99fe..7aab417`）已全部推 `nightly main` 且 CI 绿。
 > - 第 5 波已落地（6 笔，`483100a..e788398`）：①`wave5-typed-slots`（`483100a`）；
@@ -1889,6 +1890,77 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **CI 回归修复：动态 ABI 的答案按调用点追踪，脱钩副本只在"被看见"时拒绝（2026-12-10，夜间第 9 轮
+  `wave9-alias-ret`；`silu/typed_codegen.py` +1904/−146、`silu-conv.rs` +1161/−26、
+  `tests/test_wave8_alias_assign.py` 371 → 521 项；语料 36 个 `.ll` 自举与神谕两平面逐字节不变；
+  新工具 `tools/pytest_per_file.sh`）**
+  **回归**：2744198（alias-assign）的规则 ⑥ 在 `return` 处一刀切拒绝"动态 ABI 的函数答出 typed 容器"，
+  不看调用方拿答案做什么——`z: dict[str, int] = {"a": 1}` / `def f(): return z` / `print(f())` 这个
+  最普通的 getter 在 pybuild、siluc1、神谕三个平面全被拒；`tests/test_rust_return_types.py` 5 例红
+  （mod_rawdict_si/ss/param、mod_list_int/str），main 的 CI 自 2744198 起连续三次红
+  （48469169154、48541829827、48545261841），约 13 小时。**漏网原因**：语料（36 个 `.ll`）、电池
+  （445 探针）、92 程序两树对拍、手挑的 29 个 pytest 文件都没有这个形状；`tools/gates.sh` 的全量
+  pytest 层没跑就落地了。
+  **修法**：①**答案来源摘要**（`_detach_answer`，逐函数算、调用环迭代到不动点）：函数的答案可能是
+  谁的副本——模块级容器、形参、实例的 typed 字段、另一个函数的答案（经"动态 ABI 函数答出 typed ABI
+  函数的答案"与"方法答出 receiver 的字段"两条链）；typed ABI 的判据是 `static_funcs`（raw 答案 +
+  无 pyobj 形参），它的答案是容器本身（`_detach_identity`）。②**调用点副本记录**
+  （`_detach_answer_keep`）：每个调用点把答案记成一条副本记录，进既有的 `_detach_*` 追踪器，与
+  `b = a` 的副本同一套事件——只读用法接受；副本或源被原地改、之后另一边又被读才点名拒绝
+  （holder、源、谁改的）。③**神谕镜像**（`answer_*` 家族 25 个函数：`ASrc`、`ANSWER_SRCS` 备忘 +
+  `ANSWER_CYCLE` 不动点、绑定表 `answer_binds`、`answer_typed_abi`、`call_copy_names`），够不到的
+  形状按名 bail。
+  **数字**：`tests/test_rust_return_types.py` 5 failed → 33 passed；六个相关文件 2,759 passed /
+  104 skipped；`tools/gates.sh --no-pytest` 本地层全绿（ir 37/37×2、ll 36/36×2、前缀 565,157 B、
+  电池 2,670 格 0 findings、parity 32 / panicmsg 7）；全量逐文件 pytest 第一版（`_detach_return` 的
+  typed ABI 分支还是一刀切）：135 个文件、10,642 passed / 2 failed——红的就是下述过宽拒绝；修正后
+  14 个相关测试文件逐个进程复跑：2,459 passed / 0 failed in 14 files, one process each（含 `test_asan_compiler.py` 38 passed、`test_semantics_vs_cpython.py` 467、`test_wave8_alias_assign.py` 521）。
+  **全量 pytest 抓到的过宽拒绝**：第一版的 typed ABI 返回检查只问"被调函数*可能*答副本"，不看这次
+  调用的副本是谁的——`def g() -> list[C]: return pick([C(7)])`（实参是函数自己造的字面量，没有别人
+  持有源）被拒，`tests/test_wave7_inst_elem.py` 的 `function_returns_dynamic_instances` 2 例红。
+  主会话回归矩阵（`def g() -> list[int]: return get(…)` × 源 9 种 × 被调 2 种 × 绑定 3 种 × 调用方
+  用法 2 种 + 陈旧副本 + 模块级 getter + 动态 ABI 调用方，136 格，主线 vs 第一版逐格对拍）：44 格
+  主线编译且答对、第一版拒。**修正**：拒绝条件改为"副本的源在函数返回后还活着（`_detach_source_lives`：
+  模块级名字、形参、别人也持有的容器）或副本已陈旧"（`_detach_copy_is_seen`），三个分支（直接答出
+  调用、经动态名字、经 typed 名字）同一谓词；推导式与切片是表达式自己造的容器，参数形态归 `own`
+  （此前归"无法定位"）。修正后矩阵与主线逐格一致；95 个仓内程序修正前后 `.ll` 逐字节相同；
+  `function_returns_dynamic_instances` 两个 typed 平面编译且 = CPython。神谕对这一族形状本来就整族
+  拒绝（`returning a boxed value from a list:int function`，主线相同），未动。
+  主会话独立探针：`/tmp/wave9_ci2` 28 个（s01–s10 在 pybuild/siluc1/神谕全拒；a01–a18 两个转换器
+  平面接受 16 个且 = CPython）+ `/tmp/wave9_hop` 7 个（只读链 `keys(f())` 现在 = CPython；
+  `f().append(3); print(z)` 点名拒绝；返回注解是 typed 容器的函数答容器本身 = 解释器）；两树对拍：
+  main 与本提交都接受的 84 个程序 `.ll` 逐字节相同、无新拒绝；对上一个绿提交 fe86f42 的 92 个程序
+  无新拒绝、无新接受。
+  **仍开着（响亮，不答错）**：神谕对三类只读形状仍拒、两个转换器平面接受——模块级名字留着副本而
+  函数里读源（a02）、`for k in f():` 对答案的循环（a03）、读过源之后函数里再读（a17）；神谕旧缺口
+  （下标基座是调用、`print(容器)`、`-> object` 推断、对答案调方法、typed 形参传非名字实参、
+  `f()[0] = 9`）；a09（typed dict 字面量传 typed dict 形参 `cannot unbox into rawdict_si`，主线旧
+  拒绝）；`b = get(); b += [9]` 接受、答案 = 解释器（aug 重绑定是已文档化的语言决策）。
+  **仍开着（静默错答案，主线同错，回归矩阵与探针族新发现——本提交不修，各单独一笔）**：
+  ①**typed 名字从动态值解箱绑定是副本、无人追踪**：`def f(v):` / `ys: list[int] = v` / `ys[0] = 9` /
+  `print(v[0], ys[0])` + `f([7])` → `7 9`（CPython `9 9`）；同族：做副本之后源被改（`v[0] = 5` 后读
+  `ys`）、模块级动态列表、动态局部量转手、typed ABI 函数答出它；矩阵里的 `t = [7]` /
+  `ys: list[int] = get(t)` / `t[0] = 5` / `return ys`（答 7 应 5）。只读用法与 `list(v)` 是对的。
+  这是 typed↔dynamic 交接的最后一个方向（第 7 轮调用边界、第 8 轮赋值别名、本轮函数答案）。
+  ②**被调函数把自己的形参存起来**（`def getk(v): keep.append(v); return v`）：typed 返回 / typed 名字
+  接到的是副本，`keep[0]` 看不到修改（`def g() -> list[int]: return getk([7])`；函数里与模块层的
+  `ys: list[int] = getk([7])`；`t = [7]; keep.append(t); return get(t)`）。调用摘要的 `esc` 把"返回"
+  也算进去，需要一个新的"留存"集合。两族与"typed 容器视图盒"提案同根。
+  **教训**：(a) **新增编译期拒绝的提交，落地前跑全量逐文件 pytest**（`tools/pytest_per_file.sh`）——
+  语料/电池/示例/手挑文件集盖不住合法形状；(b) "答案"是逐函数的属性，不是逐返回语句的属性——先算
+  摘要再查调用点；(c) 神谕镜像要连绑定表一起镜像，只镜像布尔判断会把一切变成 Unknown；(d) typed
+  ABI 的判据是 `static_funcs`，不是"返回注解是容器"；(e) 方法的 self 字段项映射到调用点的
+  receiver；(f) 调用环迭代到不动点，"cycle = Unknown"会拒掉所有递归方法；(g) 代理报告里的
+  "修前静默错答案"要用主会话自己的探针复核——报告说 typed hop 等四条在 main 上答错，主会话同形状
+  探针在 main 上是响亮拒绝（文案里因此不写"修了 main 的四个静默错答案"）；(h) **按名字的拒绝条件要问
+  "这一次的副本是谁的"**——"函数可能答副本"是函数级事实，拒不拒要看调用点的源是否还活着；
+  (i) **回归矩阵（主线 vs 分支逐格）是找过宽拒绝的办法**：矩阵头里的函数必须两边都能编译，否则
+  每一格都是同一个拒绝；手挑的测试文件集抓不到这类过宽，全量逐文件 pytest 抓到了。
+  **给用户的结构建议（未动手，需裁决）**：这套静态"脱钩副本"分析已让 `typed_codegen.py` 连续两轮
+  各增约两千行（2744198 +1,984、本提交 +1,904），靠按名字的内建/方法行为表与保守近似工作；
+  ir2c 本轮改成"带类型的标量列表交给动态层 = 同一个 List 的视图"（见 ir2c 条目）提示了根治方向——
+  动态层增加一个"typed 容器视图"盒子，让动态 ABI 的答案权且就是容器本身，`_detach_*` 追踪器与
+  规则 ⑥ 整体退役。这是输出变化的表示层改动（双实现同提交 + 重钉版本），列为下一轮优先级 A 的候选。
 - [x] **共享运行时三族静默错答案：find 族 start/end、元组上的 list 方法、动态 dict 数值键（2026-12-10，夜间第 9 轮
   `wave9-runtime`；语料 36 个 `.ll` 仅 `selfhost_silu_fe.ll` 的 42 行把元组构造器的 `list_append` 换名
   `pyobj_push`，其余 35 个逐字节不变；前缀快照 557,270 → 565,157 B；电池 parity 35 → 32、cells 507 与

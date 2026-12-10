@@ -5,6 +5,81 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Converter: a function of the dynamic ABI answers a typed container
+again; the copy it makes is refused only where the program can see it
+apart from the original (`silu/typed_codegen.py`; the self-hosted twin
+regenerated; the Rust oracle's answer analysis in
+`reference/rust/src/bin/silu-conv.rs`; tests in
+`tests/test_wave8_alias_assign.py`, 371 -> 521 tests).
+
+2744198 refused every answer of a typed container by a function of the
+dynamic ABI at its return, whatever the caller did with it - among them
+the plain getter (`z: dict[str, int] = {"a": 1}` / `def f(): return z` /
+`print(f())`), refused on both converter planes and on the oracle. Five
+cases of `tests/test_rust_return_types.py` were red on main from that
+commit on (CI runs 48469169154, 48541829827 and 48545261841).
+
+The converter now works out per function what its answer may be a copy
+of - a module-level container, a parameter's, a typed field of an
+instance, what another function answers (through a dynamic-ABI function
+answering a typed-ABI function's answer, and through a method answering
+a field of its receiver) - and records at each call the copy the caller
+got, the way every other detached copy is followed. A copy nothing can
+tell from the original compiles and answers as CPython: printed,
+indexed, `len`, a loop over it, passed to a function that only reads
+it, bound to a name and only read, bound to a typed name. A copy the
+program sees twice is refused at the call, and the refusal names the
+names: changed in place and its source read after (`f()[0] = 9;
+print(a[0])`), its source changed and the copy read after, changed by a
+callee that forwards it, kept by another name, a field or a container,
+changed and dropped while the source lives on (`f().append(3);
+print(a)`). A function whose return annotation is the typed container
+answers the container itself, as before; one answering such a copy
+(`def g() -> list[int]: return f()`) is refused where its callers would
+see it apart from what it is a copy of - what the copy is of lives on
+after the answer (a module-level container, a parameter's, a container
+somebody else keeps), or the copy is stale - and compiles when the
+container is the function's own and given to nobody: `return f([7])`,
+`t = [7]; return f(t)`, a comprehension, a slice, a concatenation. The
+first form of that check refused every such answer. The full per-file
+run found it (`function_returns_dynamic_instances` of
+`tests/test_wave7_inst_elem.py`, 2 tests of 10,644), and a matrix of
+136 programs against main - what the function answers, from what, bound
+how - showed 44 cells main compiles and answers right; after the
+correction the matrix is main's cell for cell.
+
+The Rust oracle mirrors the analysis. It still refuses by name three
+read-only shapes both converter planes accept - a module-level name
+keeps the copy and a function reads the source, a loop over the answer,
+the source read and a function reading it after - loud, never wrong
+bytes; its other refusals on these shapes are older ones (a subscript
+whose base is a call, `print(dict)`, `-> object` inference, a method
+called on an answer).
+
+Bytes: main and this commit both accept 84 of 95 programs (examples,
+benchmarks, selfhost, wasm examples, irvm probes) - the 84 `.ll` files
+are byte-identical and no program is newly refused; against the last
+green commit (fe86f42), of 92 programs none is newly refused and none
+newly accepted. Corpus 36/36 on both planes; battery 445 probes x 6
+planes, 0 findings.
+
+`tools/pytest_per_file.sh` is the full pytest layer with one pytest
+process per test file. The corpus, the battery and the examples held
+none of the getter shapes, and no plane gate saw the red file; that
+layer did - and it saw the over-refusal above on the first form of this
+commit (135 files, 10,642 passed, 2 failed, both that shape). On the
+final tree the 14 test files that pin these words, audit the
+converter's source or gate its semantics ran again, one process each:
+2,459 passed / 0 failed in 14 files, one process each（含 `test_asan_compiler.py` 38 passed、`test_semantics_vs_cpython.py` 467、`test_wave8_alias_assign.py` 521）.
+
+Open, found by the same probes and wrong on main the same way (not this
+commit's): a typed name bound from a dynamic value is an unboxed copy
+nobody follows (`def f(v):` / `ys: list[int] = v` / `ys[0] = 9` /
+`print(v[0], ys[0])` prints `7 9` for CPython's `9 9`), and a callee
+that keeps its parameter (`def getk(v): keep.append(v); return v`)
+makes the copy it answers a second object beside what it keeps. Both
+are the same root as the detached-copy tracker and are listed in
+`reference/STATUS.md` as its next targets.
 Runtime: three families of silent wrong answers in the shared runtime
 (`silu/pyobj_runtime.py`; the string range helpers are emitted from
 `silu/typed_codegen.py`, where the rest of the string runtime lives; the
