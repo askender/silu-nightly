@@ -722,7 +722,7 @@
     },
     "func/list_params/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: expected str argument, got list:int"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported call: list"
     },
     "func/list_params/rust": {
       "verdict": "REJECT",
@@ -1307,10 +1307,6 @@
     "pin/match/str_count/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: method base type"
-    },
-    "pin/match/str_count_dynamic_receiver/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported method: .count on a dynamic value"
     },
     "pin/match/str_count_dynamic_receiver/rust": {
       "verdict": "REJECT",

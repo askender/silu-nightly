@@ -24,7 +24,7 @@ verify` 会把这类分歧当成对拍差异报出来。
 | 方面 | CPython | Silu 编译平面 | Silu 解释器 |
 |---|---|---|---|
 | 整数 | 任意精度 bigint | 有符号 i64 | 与 CPython 一致（bigint） |
-| 超范围运算 | 正确结果 | panic（默认）/回绕（`SILU_CHECKS=0`） | 正确的 bigint 结果 |
+| 超范围运算 | 正确结果 | panic（默认）/回绕（`SILU_CHECKS=0`）；C 后端 ir2c 的 `+` `-` `*`、一元负号、`abs`、装箱整数 2026-12-10 起 panic（文案同 `.ll` 平面，没有 `SILU_CHECKS=0` 开关；此前静默回绕），`<<` / `>>` 在 ir2c 上响亮拒绝 | 正确的 bigint 结果 |
 | `2 ** -1` | `0.5` | panic `int pow with negative exponent`（`bool` 即 int：`True ** n` 的 `n` 是运行期负数时同样 panic；常量 `True ** -1` 得 `1.0`） | `0.5` |
 | 动态值的 `**`（`x: object = 3; x ** 37`） | 精确整数 / float | 两个操作数都是 int/bool 盒且指数非负时精确计算（2026-12-09 起），结果超出 i64 panic `OverflowError: integer overflow in mul`；任一侧是 float 盒或指数为负时答 float（`x ** -1` 得 `0.5`） | 与 CPython 一致 |
 | `INT64_MIN // -1` / `INT64_MIN % -1` | `9223372036854775808` / `0` | `//` panic `OverflowError: integer overflow in floordiv`；`%` 得 `0`（2026-12-06 起） | 与 CPython 一致 |
@@ -104,7 +104,8 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
   `start`/`end` 参数（2026-11-28 起四平面实现）**：负数从尾部数、
   超界钳制、答案为绝对码点下标——与 CPython 一致（此前编译平面
   静默截断多余参数）。ir2c 的 C 后端同样支持（typed 与动态接收者；
-  2026-12-07 重写起）。
+  2026-12-07 重写起）；动态接收者上的 `count` / `index`（str、list、
+  tuple）2026-12-10 起支持（此前 `.count` 响亮拒绝）。
   - 钳制规则自 2026-12-10 起是 CPython 的全部规则（规则只写在运行时
     `rawstr_adjust_range` 一处）：`end` 钳进 `[0, len]`、`start` 只钳
     下限，**`start > end` 找不到**（`find`/`rfind` 答 `-1`、`index`
@@ -112,8 +113,9 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
     答 `start`（`find`）或 `end`（`rfind`）——`"hello".find("", 5)` 是
     `5`、`"hello".find("", 6)` 是 `-1`、`"hello".rfind("", 0, 100)` 是
     `5`。此前两个转换器把 `start` 封顶到长度、把空针答成字节偏移
-    （`"aéb".find("", 3)` 答 `4`），`index` 在这些窗口里不抛。
-    **残余**：ir2c 仍是旧规则（`"hello".find("", 6)` 答 `5`）；
+    （`"aéb".find("", 3)` 答 `4`），`index` 在这些窗口里不抛。C 后端
+    ir2c 同日起同规则（此前把 `start` 也钳到末尾，`"hello".find("", 6)`
+    答 `5`）；
     list/tuple 上的 `.index(x, start[, end])` 在编译平面被派进 str
     路径而响亮拒绝。
 - 支持的核心面（三平面与 CPython 一致）：`split(sep)`（字面分隔、
@@ -151,6 +153,14 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
     实参是函数里自己造、没交给别人的容器时（`return f([7])`、
     `return f(t)`（`t = [7]`）、`return f([x for x in a])`、`return f(a[:])`）
     没有别人持有源，照常编译。
+  - **C 后端 ir2c**（2026-12-10 起）：带类型的标量列表（int / float /
+    bool / str 元素）作为动态值交出时是**同一个列表的视图**——
+    `d: object = xs; d.append(3)` 让 `xs` 也变，函数的答案、字面量元素、
+    `append` 的实参、`[row] * n`、切片都不拷贝（此前拷贝进盒子，typed
+    名字看不到改动）。往这种视图里放别的元素种类运行期 `TypeError`；
+    元素不是标量的 typed 列表（记录、列表的列表）与 JSON 节点的数组只被
+    只读地包装，通过动态值读写其元素响亮拒绝。
+    `d: object = xs; d += [7]` 原地扩展（同 CPython；解释器重绑）。
 - **dict 键序是插入序**，与 CPython 一致（`.items()` / `.keys()` /
   `.values()` / `print(d)` 同序）。
 - **动态 dict 的数值键（2026-12-10 起，与 CPython 一致）**：数值相等
@@ -169,6 +179,10 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
     （`dictionary keys changed during iteration`），Silu 同样 panic
     （消息为 `dictionary modified during iteration`）——行为一致，仅
     消息不同。只改值（`d[k] = v * 10`）永远合法，后续迭代读到新值。
+    大小变了（插入、删除、`pop`、`clear`）时消息是 `dictionary changed
+    size during iteration`。C 后端 ir2c 2026-12-10 起按这两条执行（此前
+    只比大小：先删后插、大小不变的 churn 照跑到底；只改值在 16 / 32 / 64
+    键的表上重建了表，循环只访问到 9 个键）。
   - list 循环按活动长度走（循环体 `append` 的元素会被访问到，
     `pop` 缩短循环），与 CPython 的 list 迭代器一致。
   - str 循环迭代进入循环时的内容（快照），与 CPython 一致。
@@ -186,7 +200,9 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
   （`AttributeError: 'tuple' object has no attribute 'append'`、
   `TypeError: 'tuple' object does not support item assignment`、
   `TypeError: 'tuple' object doesn't support item deletion`；此前
-  `t.append(3)` 静默把元组当 list 追加，`count`/`index` 被拒）。
+  `t.append(3)` 静默把元组当 list 追加，`count`/`index` 被拒）。C 后端
+  ir2c 同日起：`t.pop()` 是 `AttributeError: 'tuple' object has no
+  attribute 'pop'`（此前它把元组改成 `(1,)` 并退出 0）。
   `extend` / `remove` / `sort` 对任何动态值仍是编译期拒绝（见下）。
 - **set**：`len` / `in` / `add` / `discard` / 并交差可用（配
   `sorted(list(s))` 比较）；`print(s)` / `str(s)` / `repr(s)` 输出
@@ -342,9 +358,25 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
   - 仍开着（同一根因：模块变量槽的 LLVM 符号就是源码名）：模块变量取了
     **运行时符号**的名字（`printf = 5`、`malloc = 5`、`create_int = 5`、
     `exit = 5`、`silu_true = 5`）时 pybuild 以光名字拒绝、神谕的 .ll 被
-    clang 拒绝、siluc1 不拒绝——用到的程序段错误。C 后端 ir2c 对
-    `-> object: return 7` / `return True` 仍答 0，并拒绝
-    `def main(): return None`。
+    clang 拒绝、siluc1 不拒绝——用到的程序段错误。
+  - **C 后端 ir2c 的入口与 `SystemExit`**（2026-12-10 起）：`main()` 的
+    实参、`main` 既是函数又是模块变量，编译期点名拒绝（`.ll` 平面见上，
+    文案不同）。`-> object` 的 main 返回 int / bool 时退出码取其值
+    （此前一律 0），`return None` 可编译（此前拒绝）。
+    `raise SystemExit(x)` 与解释器、CPython 一致：x 是 int / bool 时是
+    退出码；其它值打到 **stderr** 并退出 1（str 原样，两个实参按元组）；
+    无实参、`None`、裸 `raise SystemExit` 退出 0。`.ll` 平面对非 int
+    实参 panic `TypeError: expected an int value`，裸 `raise SystemExit`
+    编译期拒绝。`raise X(msg)` 在 ir2c 上仍是"X: msg"打到 **stdout**、
+    退出 1（与其它编译平面同一形状，`tests/test_raise.py`）。
+  - **ir2c 上被调名按词法解析**（2026-12-10 起，与 CPython 的查找顺序
+    一致）：先找所在函数的形参/局部量，再找模块级绑定，最后才是程序
+    的函数、类与内建。命中的值不是函数时在调用处 `TypeError`
+    （`len = 5; len([1])`、`def g(len): return len([1, 2])`、形参叫
+    `Node`）——能在编译期证明的（值的一种已知、且所在函数被调用）
+    编译期点名拒绝，动态值运行期抛，没人调用的函数里编译成一次不会
+    执行的抛错。此前 ir2c 直接去调同名内建/函数/构造器（答 2）。
+    `def str(n: int) -> int` 这类程序自己定义的同名函数照常被调用。
 
 ## 6. 语句与控制流
 

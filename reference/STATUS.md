@@ -4,13 +4,13 @@
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
 > **换客户端第一站 = §四 顶部（2026-12-10，夜间第 7、8 轮已收口、第 9 轮进行中）**：
-> 已全部推 `nightly main`（51 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> 已全部推 `nightly main`（52 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
 > `ll` 36/36×2、前缀快照 `const_prefix.ll` 565,157 B / `tagged_prefix.ll` 8,881 B、探针电池
 > 445×6=2,670 格零发现，32 `parity` / 7 `panicmsg` 基线。GitHub CI：`d39b995`、`9832a35`、
 > `5b633ce` 绿（最后一个在单 runner 上跑了 64 分钟）；其间与 `05fd45d` 的红见下面"CI 更正"；
 > `b7467d3` 起 fast 层分两片并行，`a5cd43c`、`ee95000`（33 + 25 分钟）、`6d8d964`（36 + 24）、
 > `6afcadb`（36 + 36）、`4068280`（31 + 29）两片都绿（单 runner 时 64 分钟），`67f6db9`、`40a4a9c`、`91d5edc`、`fe86f42` 绿；**`2744198`、`9f06237`、`ffa0777` 红**（同一条：
-> `tests/test_rust_return_types.py` 5 例——2744198 的规则 ⑥ 拒了 getter 形状，修复与教训见 §四首条）；更新的结论以
+> `tests/test_rust_return_types.py` 5 例——2744198 的规则 ⑥ 拒了 getter 形状，修复与教训见 §四 里它上面那条）；更新的结论以
 > `gh run list -R askender/silu-nightly --limit 3` 为准）：
 > - 第 1–4 波（18 笔，`4af99fe..7aab417`）已全部推 `nightly main` 且 CI 绿。
 > - 第 5 波已落地（6 笔，`483100a..e788398`）：①`wave5-typed-slots`（`483100a`）；
@@ -1890,6 +1890,106 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **C 后端 ir2c：wave9 残留形状收口（2026-12-10，夜间第 9 轮 `wave9-ir2c`；
+  `selfhost/ir2c.si` +846/−169，新测试 `tests/test_wave9_ir2c.py` 170 项——
+  116 项在修前的 ir2c 上红（54 项通过：不涉本轮形状的程序与三条源码级
+  不变量）；`.ll` 平面一行未动）**：真 CPython / 参考解释器对拍，
+  逐条先复现（修前输出）、再改、再验证。按根因分七组：
+
+  **① 非 BMP 码点**：`len("😀")` 答 6、`"😀"[0]` 是半个字符、`ord` 答 65533、
+  `chr(128512)` 是三字节碎片。根因：ir2c 的 JSON 读取器把前端送来的
+  `\uD83D\uDE00` 代理对当两个字符（各编成 3 字节 CESU-8）；`chr` 只会 1–3 字节。
+  **修法**：`Json.string()` 合并代理对；`str_chr` 补 4 字节臂。
+  **② 整数溢出静默回绕**：`9223372036854775807 + 1` 打印 `-9223372036854775808`。
+  **修法**：运行时 `silu_add/sub/mul/neg`（`__builtin_*_overflow`，文案同 `.ll`
+  平面：`OverflowError: integer overflow in add|sub|mul`），`abs`、装箱世界的
+  `p_add/p_sub/p_mul/p_neg` 同走；range 循环变量的最后一步溢出即结束（原来回绕
+  成负数，`i < stop` 又成立，死循环）。`<<`/`>>` 在 ir2c 上本来就点名拒绝，`**`
+  本来就查。**③ `chr`/`ord` 不校验、`abs(-0.0)`**：`chr(-1)` 答一个字节 → CPython
+  文案的 `ValueError`；`ord("")`/`ord("ab")` → `TypeError`；`abs` 的 float 臂用
+  `fabs`。
+  **④ 列表被拷贝**（两处根因）：(a) 带类型的标量列表交给动态层时被拷贝进盒子
+  （`plist_ints` 一族），`a = [inner]; a[0].append(2)` 改的是副本 → 改成**同一个
+  List 的视图**（`plist_view`，盒子 `i` 字记元素种类 PK_INT/…/PK_FOREIGN，元素
+  经 `p_at` 装箱、经 `p_raw` 按槽的种类写回；放别的种类运行期 `TypeError`）。
+  (b) 算出来的列表（字面量、运算、函数答案）一律 `plist_copy` → 函数**答案**加
+  逃逸分析：被调方读得到调用方够得着的东西（指针类形参、字段、模块容器、元素、
+  调这样的函数）就登记 `UNFRESH`，其答案按视图装箱；只有"自己造列表"的函数
+  的答案仍是拷贝（从头就是动态的名字随后还要放别的元素种类）。
+  **⑤ 带副作用的 None 被丢**：`r = xs.append(2)` 整个调用消失、`return None` 的
+  函数被拒 → `eval_none`（每个"把 None 换成常量"的地方先跑它的副作用），
+  `VOID_FUNCS`/`VOID_METHODS` 定值分析，`return None` 不算"有值返回"。
+  **⑥ dict 循环**：看门狗只比大小 → 版本计数 `ver`（插入/删除/clear 各加一），
+  两种文案跟 `.ll` 平面：数量变了 `changed size`、数量没变键集合变了
+  `modified`（`silu_dict_loop_error(count_moved)`，电池的 panicmsg 对拍要求
+  同文案）；顺带抓到同一段里的第二个静默错答案——`dict_set` 在探查之前做负载
+  检查，只改值的 `d[k] = k * 10` 在 16/32/64 键时重建表，循环开头的槽号快照
+  失效，只访问了 9 个键 → 只在**插入**时扩表。
+  **⑦ `SystemExit` 与入口**：`raise SystemExit("bye")` 的退出码是指针低字节
+  （37/66/73），list/空串 exit 0 → 按 CPython：int/bool 是退出码，其它值打
+  stderr 退出 1，无参/`None`/裸 `raise SystemExit` 退出 0；`-> object` 的 main
+  返回 int/bool 时退出码取其值，`return None` 可编译。`.ll` 平面现状：非 int
+  实参 panic `TypeError: expected an int value`，裸 `raise SystemExit` 编译期拒绝
+  （本轮未动）。
+
+  **坏码与静默错答案的其余三条**：**B2** 类名直接当 C 标识符（39 个名字里 21 个
+  clang 拒）→ 记录类 `rec_<名>`、枚举成员 `en_<枚举>_<成员>`、方法
+  `rec_<类>__<方法>`；名字是内建类型名的类/枚举点名拒绝；两个枚举成员拼出同一个
+  C 名、枚举成员定义两次点名拒绝。**B3** 同名 class/enum/function/method 定义
+  两次、`def main(n: int)`、`main` 既是函数又是模块变量 → 编译期点名拒绝（不做
+  "后一个胜出"）。**被调名按词法解析**（b05/b06/b14）：形参/局部量 → 模块级绑定
+  → 才是函数/类/内建；命中的值不可调用 → `TypeError: '<类型>' object is not
+  callable`（编译期能证明的编译期拒绝，动态值运行期抛，没人调用的函数里编译成
+  不会执行的抛错）；`def str(n: int) -> int` 照常调用。
+
+  **协调者补充两条**：`find/rfind/index` 的 start 越过末尾（原来把 start 也钳到
+  末尾：`"hello".find("", 6)` 答 5）→ `str_cp_start` 只在下侧钳制；范围循环对空针
+  立即回答，不再读 `data[len]`（越界 1 字节）；约 76,000 次调用的差分（8 串 × 11
+  针 × start/end 组合 × 5 个方法）与 CPython 逐字相同。元组：`t.index/t.count`
+  可用，`t.pop()` → `AttributeError`。
+
+  **电池当场抓到的两条回归**（改运行时后重跑电池的收获，都在修前后端的"被
+  接受"格里）：动态值 `t[-1]` 走 `(void)list_get(...); return p_at(o, i)`——
+  `list_get` 归一化了返回值却没被用，`p_at` 拿 -1 直接读数组前一个字（越界读，
+  答 `None`）→ `pget` 自己归一化并判界；动态 str 的 `.count`/`.index` 变成
+  运行期 panic（原来 `.count` 响亮拒绝）→ `p_occurrences`/`p_index` 认 str
+  接收者（`str_count`/`str_index`），非 str 实参 `TypeError: must be str, not %s`。
+
+  **新不变量（`tests/test_wave9_ir2c.py`）**：运行时没有任何标识符以 `rec_` /
+  `en_` 开头；typed 世界的运行时行里带动态族名字（`OBJ_FNS`）的只有
+  `list_put` 与 `silu_same_list` 两行；生成的 C 里类名确实是 `rec_*`。
+
+  **仍开着（响亮拒绝，不是错字节）**：类名叫内建类型名（`class str:`）；`class
+  main:` 编译通过且与 CPython 一致，但解释器把它当入口调用（rc 1）；带类型标量
+  列表的切片（`xs[0:2]`）、`list(d)`、`del d[k]`、内建当值传递（`g(len)`）、
+  lambda 作实参；视图里放别的元素种类、通过动态值读写 foreign 列表；函数名被
+  重绑成变量后**之前**发生的调用照常编译、之后的调用点名拒绝（`.ll` 平面对重绑
+  本身拒绝）；先删后插、大小不变的 churn 与其它编译平面一致 panic（比 CPython
+  3.12 严，已有文档）；`10 ** 20` 等在解释器上是 bigint。ir2c 编不了自己的源码
+  （既有）。
+
+  **教训**：(a) **剥离 pass 按 `OBJ_FNS` 的子串匹配整行**——给元组加 `p_count(`
+  时它命中了 `str_cp_count(`，`str_find`（调用它）从每个不用动态值的程序里消失
+  （BADCODE）；改名 `p_occurrences(`，并钉下"typed 世界只有两行带族名"的不变量。
+  改运行时后**把旧探针全量重跑一遍**，这条就是重跑抓到的。(b) 一个 `({ 干活; 0; })`
+  是 int 不是空指针常量，clang 拒绝传给指针形参——None 带副作用时写成
+  `({ ...; (T*)0; })`。(c) CPython 3.12 对"先删后插"的检测随表而异（2 键 int
+  字典 raise，3 键 str 字典照跑）；参照 = CPython 的测试要选 CPython 确实 raise
+  的那张表，Silu 的规则（键集合变了就 panic）单独钉。(d) 被调名的词法规则不能
+  把没人调用的函数编译期拒绝——它的形参种类是猜的，调用不会执行。(e) 视图 vs
+  拷贝的分界不能只看"读出来的 / 算出来的"：函数答案要看被调方是否读得到调用方
+  够得着的东西。
+  **数字**：电池基线 `tools/probe_battery_baseline.json` 只动 ir2c 节（+1/−5 行：删
+  `pin/match/str_count_dynamic_receiver/ir2c`，刷新 `func/list_params/ir2c` 的 why），cells 507 → 506；
+  ir2c 平面 MATCH 200 / REJECT 238 / PANIC 6 / SILENT 0 / DIFF 1（已文档化）/ BADCODE 0 / CRASH 0；
+  rc=0 ALL GATES GREEN（ruff、ir 37/37 ×2、ll 36/36 ×2、前缀快照 current（const 565157 B）、电池 445×6=2,670 格 0 findings、parity 32 / panicmsg 7 基线内）；
+  全量逐文件 pytest：21 个与 C 后端相关的测试文件逐个进程 0 红（test_wave9_ir2c 170、test_ir2c_semantics 92、test_asan_ir2c 31+2 skipped、test_wave5_ir2c_kinds 110、test_wave8_entry_exit_code 605、test_wave8_alias_assign 499、test_semantics_vs_cpython 467、test_asan_compiler 38、test_ir_invariants 190、test_repr_equivalence 15、test_probe_battery 47、test_import 78、test_fstrings 48、test_frontend_agreement 127、test_nested_defs 73、test_selfhost_m4 64）；rebase 到修复之上后 test_wave9_ir2c 复跑 170 passed。
+  主会话独立探针（rebase 到 ffa0777 之后）：`/tmp/wave9_rt` f1/f3/f6（find 窗口）与 t5/t6（元组
+  index/count、`t.pop()` → AttributeError）= CPython；`/tmp/wave9_dl` 22 个 dict 循环（2–341 键，含
+  只改值的 dl_d016 等）= CPython；`/tmp/wave9_i2c` 12 个（非 BMP、溢出 `OverflowError`、视图
+  `d: object = xs; d.append(3)`、带副作用的 None、dict 循环 RuntimeError、`raise SystemExit("bye")`
+  rc=1、`-> object` 的 main 返回 7 → 退出码 7、重复 def 与 `len = 5; len([1, 2])` 编译期点名拒绝、
+  动态元组 `t[-1]`）全部与交付说明一致。
 - [x] **CI 回归修复：动态 ABI 的答案按调用点追踪，脱钩副本只在"被看见"时拒绝（2026-12-10，夜间第 9 轮
   `wave9-alias-ret`；`silu/typed_codegen.py` +1904/−146、`silu-conv.rs` +1161/−26、
   `tests/test_wave8_alias_assign.py` 371 → 521 项；语料 36 个 `.ll` 自举与神谕两平面逐字节不变；

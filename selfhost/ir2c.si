@@ -108,10 +108,21 @@ class Json:
                 elif nxt == "r":
                     out = out + "\r"
                 elif nxt == "u":
+                    # a code point above U+FFFF rides as its two
+                    # surrogates (\uD83D\uDE00): they are ONE character.
+                    # Appended one by one they stored two lone surrogates
+                    # (CESU-8), so "a<U+1F600>b" counted 8 characters and
+                    # its C literal was UTF-8 that clang refuses
                     hexs: str = self.src[self.pos + 2 : self.pos + 6]
                     cp: int = int(hexs, 16)
-                    out = out + chr(cp)
                     self.pos += 4
+                    if cp >= 55296 and cp <= 56319 and self.pos + 8 <= len(self.src):
+                        if self.src[self.pos + 2] == "\\" and self.src[self.pos + 3] == "u":
+                            low: int = int(self.src[self.pos + 4 : self.pos + 8], 16)
+                            if low >= 56320 and low <= 57343:
+                                cp = 65536 + (cp - 55296) * 1024 + (low - 56320)
+                                self.pos += 6
+                    out = out + chr(cp)
                 else:
                     out = out + nxt
                 self.pos += 2
@@ -393,6 +404,33 @@ def anno_type(anno: JValue) -> str:
     return "int"
 
 
+# the names a class or an enum may not take: they are the builtin types
+# (an annotation of that name is the builtin, never the class)
+RESERVED_TYPE_NAMES: list[str] = ["int", "float", "bool", "str", "bytes", "object", "list", "dict", "tuple", "set", "none", "obj", "any", "func"]
+
+
+def c_class(name: str) -> str:
+    # the C name of a record class - its type, its constructor, its
+    # methods' names start with it: the source name behind a prefix no
+    # identifier of the runtime has (tests/test_wave9_ir2c.py checks
+    # that). The source name used to be the C identifier too: a class
+    # `Str`, `DictI`, `main`, `index`, `free` or `printf` was a
+    # redefinition, or was taken for the prelude's own type, and clang
+    # rejected the file
+    return "rec_" + name
+
+
+def c_method(fn_name: str) -> str:
+    # the C name of a method or a constructor: FnInfo.name is
+    # "<class>__<method>" there
+    return "rec_" + fn_name
+
+
+def c_enum_const(enum_name: str, member: str) -> str:
+    # the C name of an enum member (prefix `en_`, see c_class)
+    return "en_" + enum_name + "_" + member
+
+
 def cty(ty: str) -> str:
     if ty == "int" or ty == "bool" or ty == "any" or ty == "?":
         return "int64_t"
@@ -410,7 +448,7 @@ def cty(ty: str) -> str:
         return "DictI*"
     if ty == "dict" or ty.startswith("dict:"):
         return "Dict*"
-    return ty + "*"
+    return c_class(ty) + "*"
 
 
 def is_obj_ty(ty: str) -> bool:
@@ -583,6 +621,201 @@ def calls_a_function(node: JValue, locs: list[str]) -> int:
         if calls_a_function(elem(node, i), locs) == 1:
             return 1
         i += 1
+    return 0
+
+
+def python_type_name(ty: str) -> str:
+    # the name CPython gives a value's kind in a TypeError
+    if ty == "none":
+        return "NoneType"
+    if is_list_ty(ty):
+        return "list"
+    if is_dict_ty(ty):
+        return "dict"
+    return ty
+
+
+def count_calls(node: JValue, fname: str, mname: str) -> int:
+    # the calls in this tree whose callee is the function `fname` (a
+    # plain name) or the method `mname` (any receiver)
+    if node.kind != JKind.ARR:
+        return 0
+    n: int = 0
+    # (an empty array - an empty argument list - has no tag)
+    if len(node.arr) > 0 and tag(node) == "call":
+        callee: JValue = elem(node, 1)
+        if tag(callee) == "name" and callee.arr[1].s == fname:
+            n += 1
+        if mname != "" and tag(callee) == "attribute" and callee.arr[2].s == mname:
+            n += 1
+    i: int = 0
+    while i < len(node.arr):
+        n += count_calls(elem(node, i), fname, mname)
+        i += 1
+    return n
+
+
+def fn_is_called(fn: FnInfo) -> bool:
+    # whether the module or any body of it calls fn: a function nothing
+    # calls cannot raise at run time
+    fname: str = fn.name
+    mname: str = ""
+    if fn.cls != "":
+        mname = fn.name[len(fn.cls) + 2:]
+        fname = ""
+    top: JValue = elem(MOD_ROOT[0], 1)
+    i: int = 0
+    total: int = 0
+    while i < len(top.arr):
+        st: JValue = elem(top, i)
+        t: str = tag(st)
+        if t == "func_def" or t == "class_def":
+            total += count_calls(elem(st, 3), fname, mname)
+        else:
+            total += count_calls(st, fname, mname)
+        i += 1
+    return total > 0
+
+
+def tree_reads_reachable(node: JValue, bad: list[str], out: list[str]) -> int:
+    # What in this tree can carry a container the CALLER of the enclosing
+    # function reaches another way: "name:<n>" - a name of bad (a parameter
+    # of a pointer kind, a module variable), "attr" - a field read, "sub" -
+    # an element read, "call:<f>" - a call of the function f. An annotated
+    # assignment's annotation is not an expression (list[int] is no
+    # subscript); an enum member is no field read
+    if node.kind != JKind.ARR or len(node.arr) == 0:
+        return 0
+    if node.arr[0].kind != JKind.STR:
+        i0: int = 0
+        while i0 < len(node.arr):
+            tree_reads_reachable(elem(node, i0), bad, out)
+            i0 += 1
+        return 0
+    t: str = tag(node)
+    if t == "func_def" or t == "class_def" or t == "enum_def":
+        return 0
+    if t == "name":
+        if names_has(bad, node.arr[1].s):
+            out.append("name:" + node.arr[1].s)
+        return 0
+    if t == "attribute":
+        base: JValue = node.arr[1]
+        if tag(base) == "name" and find_enum(base.arr[1].s) is not None:
+            return 0
+        out.append("attr")
+        return 0
+    if t == "call":
+        callee: JValue = elem(node, 1)
+        if tag(callee) == "name":
+            if find_func(callee.arr[1].s) is not None:
+                out.append("call:" + callee.arr[1].s)
+        else:
+            # a method: what it answers may be a field of its receiver
+            tree_reads_reachable(callee.arr[1], bad, out)
+        i: int = 2
+        while i < len(node.arr):
+            tree_reads_reachable(elem(node, i), bad, out)
+            i += 1
+        return 0
+    if t == "subscript":
+        out.append("sub")
+    if t == "ann_assign":
+        tree_reads_reachable(elem(node, 2), bad, out)
+        return 0
+    i2: int = 0
+    while i2 < len(node.arr):
+        tree_reads_reachable(elem(node, i2), bad, out)
+        i2 += 1
+    return 0
+
+
+def module_name_kind(name: str) -> str:
+    # the kind of the module variable name where the module's top-level
+    # statements declare it: its annotation, else the literal it is first
+    # assigned; "" when neither tells
+    top: JValue = elem(MOD_ROOT[0], 1)
+    i: int = 0
+    while i < len(top.arr):
+        st: JValue = elem(top, i)
+        t: str = tag(st)
+        if t == "ann_assign" and len(st.arr) >= 2 and st.arr[1].kind == JKind.STR and st.arr[1].s == name:
+            return anno_type(st.arr[3])
+        if t == "assign" and len(st.arr) >= 2 and st.arr[1].kind == JKind.STR and st.arr[1].s == name:
+            return literal_ty(st.arr[2])
+        i += 1
+    return ""
+
+
+def fn_reasons(fn: FnInfo) -> str:
+    # why the result of fn may be a container the caller reaches another
+    # way - its reasons joined by ";" ("" for a function that reads
+    # nothing reachable and calls no function of the program)
+    bad: list[str] = []
+    locs: list[str] = []
+    pi: int = 0
+    while pi < len(fn.params):
+        locs.append(fn.params[pi])
+        if is_ptr_ty(fn.param_types[pi]):
+            bad.append(fn.params[pi])
+        pi += 1
+    collect_assigned_names(fn.body, locs)
+    reads: list[str] = []
+    collect_reads(fn.body, reads)
+    i: int = 0
+    while i < len(reads):
+        # a name read here and bound by the module is a module variable:
+        # one that is (or may be) a container carries what the caller
+        # reaches - a scalar one does not
+        if not names_has(locs, reads[i]) and names_has(MODULE_ASSIGNED, reads[i]):
+            mk: str = module_name_kind(reads[i])
+            if mk == "" or is_list_ty(mk) or is_dict_ty(mk) or find_class(mk) is not None:
+                bad.append(reads[i])
+        i += 1
+    out: list[str] = []
+    tree_reads_reachable(fn.body, bad, out)
+    return ";".join(out)
+
+
+def fn_unfresh_by(reasons: str, fname: str) -> bool:
+    # whether these reasons make the function fname one whose result the
+    # caller may reach another way: anything but the call of a function
+    # that builds its own result; a call of itself never answers
+    if reasons == "":
+        return False
+    parts: list[str] = reasons.split(";")
+    k: int = 0
+    while k < len(parts):
+        if parts[k].startswith("call:"):
+            g: str = parts[k][5:]
+            if g == fname or names_has(UNFRESH, g):
+                return True
+        else:
+            return True
+        k += 1
+    return False
+
+
+def find_unfresh_functions() -> int:
+    # UNFRESH: every function whose result may be a container the caller
+    # reaches another way - to a fixpoint (a function that calls one of
+    # them and answers its result is one too)
+    UNFRESH.clear()
+    reasons: list[str] = []
+    i: int = 0
+    while i < len(FUNCS):
+        reasons.append(fn_reasons(FUNCS[i]))
+        i += 1
+    changed: bool = True
+    while changed:
+        changed = False
+        i = 0
+        while i < len(FUNCS):
+            if not names_has(UNFRESH, FUNCS[i].name):
+                if fn_unfresh_by(reasons[i], FUNCS[i].name):
+                    UNFRESH.append(FUNCS[i].name)
+                    changed = True
+            i += 1
     return 0
 
 
@@ -827,7 +1060,7 @@ MOD_LATE: list[str] = []
 MOD_ROOT: list[JValue] = []
 # the dynamic-value (PObj) family of the runtime: a program whose code
 # mentions none of these gets the family stripped from its prelude
-OBJ_FNS: list[str] = ["PObj", "pmake(", "pint(", "pfloat(", "pbool(", "pstr(", "plist(", "ptuple(", "pnil(", "pget(", "p_slice(", "p_iadd(", "p_add(", "p_mul(", "p_cmp(", "p_index(", "plen(", "p_is(", "p_truthy(", "pstr_of(", "prepr_str(", "p_eq(", "p_eq_str(", "p_in_list(", "pset(", "pappend(", "p_insert(", "p_extend(", "p_pop(", "plist_strs(", "plist_ints(", "plist_bools(", "plist_floats(", "obj_to_", "obj_as_", "p_sub(", "p_tdiv(", "p_fdiv(", "p_mod(", "p_neg(", "p_pos(", "ipow_dyn(", "p_type_name(", "pinst(", "p_is_inst(", "obj_as_inst(", "list_put(", "silu_same_list("]
+OBJ_FNS: list[str] = ["PObj", "pmake(", "pint(", "pfloat(", "pbool(", "pstr(", "plist(", "ptuple(", "pnil(", "pget(", "p_slice(", "p_iadd(", "p_add(", "p_mul(", "p_cmp(", "p_index(", "p_occurrences(", "plen(", "p_is(", "p_truthy(", "pstr_of(", "prepr_str(", "p_eq(", "p_eq_str(", "p_in_list(", "pset(", "pappend(", "p_insert(", "p_extend(", "p_pop(", "plist_view(", "obj_to_", "obj_as_", "p_sub(", "p_tdiv(", "p_fdiv(", "p_mod(", "p_neg(", "p_pos(", "ipow_dyn(", "p_type_name(", "pinst(", "p_is_inst(", "obj_as_inst(", "list_put(", "silu_same_list(", "silu_exit_box(", "silu_not_callable_box("]
 # (the last two belong to the write-back of an unboxed dynamic list: the
 # generated code names silu_same_list only next to an obj_as_list_* call)
 
@@ -865,6 +1098,15 @@ def obj_binop(t: str) -> str:
     if t == "%":
         return "p_mod"
     raise ValueError("ir2c: unsupported " + t + " on a dynamic value")
+
+
+def ovf_fn(t: str) -> str:
+    # the checked C runtime function for int `a t b`
+    if t == "+":
+        return "silu_add"
+    if t == "-":
+        return "silu_sub"
+    return "silu_mul"
 
 
 # ---------- C emission ----------
@@ -984,6 +1226,15 @@ class Gen:
     # the user functions it called
     seal_calls: list[str]
     sealing: bool
+    # C texts (of this conversion) denoting a typed list that is READ
+    # FROM MEMORY - a variable, a field, an element: a list somebody else
+    # holds too. Given as a dynamic value it is a VIEW of the typed list
+    # (one object). A typed list that is the result of a computation (a
+    # literal, a call of a function building one, an operator) is copied
+    # into a true dynamic list instead: nobody else holds it, and a list
+    # a name is dynamic from the start has to take other element kinds
+    # (`xf = [0.0]; xf[0] = 2`)
+    existing: list[str]
 
     def emit(self, line: str) -> int:
         pad: str = "    "
@@ -1057,6 +1308,27 @@ class Gen:
             i += 1
         return '"' + out + '"'
 
+    def eval_none(self, a: TE) -> str:
+        # C text evaluating the WORK of a None value (a call that returns
+        # nothing: xs.append(2), xs.clear(), a void function) whose own
+        # value is then a constant. Every place that replaces such a value
+        # by a constant - the None box, a null pointer, the text "None",
+        # false - puts this text first: `r = xs.append(2)` used to become
+        # `v_r = pnil();` and the append never ran
+        if a.ty != "none" or not self.does_work(a.text):
+            return ""
+        return "(void)(" + a.text + "); "
+
+    def null_ptr(self, a: TE, want: str) -> str:
+        # the C text of None for a pointer slot of type want. A bare `0`
+        # is a null pointer constant; once the work of the value runs
+        # first the result is an int, and clang refuses to pass that to a
+        # pointer parameter - so the cast is written out
+        pre: str = self.eval_none(a)
+        if pre == "":
+            return "0"
+        return "({ " + pre + "(" + cty(want) + ")0; })"
+
     def cond_text(self, a: TE) -> str:
         # Python truthiness: empty containers are false even though the
         # C pointer is non-null
@@ -1065,6 +1337,9 @@ class Gen:
         if a.none_src != "":
             # a pointer slot that may hold None: None is false
             return "(" + a.none_src + " && " + self.cond_text(te(a.none_src, a.ty)) + ")"
+        if a.ty == "none":
+            # None is false (the value has no C form: only its work runs)
+            return "0" if not self.does_work(a.text) else "({ " + self.eval_none(a) + "0; })"
         if a.ty == "str":
             return "((" + a.text + ")->cp != 0)"
         if a.ty.startswith("dict:") or a.ty == "dict":
@@ -1087,28 +1362,31 @@ class Gen:
             return "pbool(" + a.text + ")"
         if a.ty == "str":
             return "pstr(" + a.text + ")"
-        if a.ty == "list:str" or a.ty == "list":
-            # static str lists carry raw Str* elements; box each one
-            return "plist_strs(" + a.text + ")"
-        if a.ty == "list:int":
-            return "plist_ints(" + a.text + ")"
-        if a.ty == "list:bool":
-            return "plist_bools(" + a.text + ")"
-        if a.ty == "list:float":
-            return "plist_floats(" + a.text + ")"
-        if a.ty.startswith("list:") and find_class(a.ty[5:]) is None:
-            # a typed list of any other element kind: the box wraps its
-            # List (marked as shared - the typed value keeps it too)
-            return "plist_wrap(" + a.text + ")"
+        if is_list_ty(a.ty):
+            # a typed list as a dynamic value. One READ FROM MEMORY (a
+            # variable, a field, an element) is a VIEW of the typed
+            # list's own storage - one object with its holder. It used to
+            # be copied into boxes, so what was changed through the box
+            # never reached the typed name (`a = [inner]` stored a copy
+            # of inner, `return data` returned one). A typed list that is
+            # the result of a computation is copied into a true dynamic
+            # list (nobody else holds it - and it has to take other
+            # element kinds once a dynamic name holds it). A list of
+            # another element kind (records, lists) is a foreign list:
+            # its elements cannot go through the box (loud)
+            if self.existing_list(a) or view_kind(a.ty) == "PK_FOREIGN":
+                return "plist_view(" + a.text + ", " + view_kind(a.ty) + ")"
+            return "plist_copy(" + a.text + ", " + view_kind(a.ty) + ")"
         if a.ty == "JValue" and json_node_class() is not None:
             return "pjv(" + a.text + ")"
         if find_class(a.ty) is not None:
             # an instance: its box carries the pointer and the class name
             return "pinst((void*)(" + a.text + "), " + self.lit(a.ty) + ")"
         if a.ty == "none":
-            # the None constant is the nil value
+            # the None constant is the nil value; a None that does work
+            # (a call returning nothing) runs for that work, in order
             if self.does_work(a.text):
-                return "({ (void)(" + a.text + "); pnil(); })"
+                return "({ " + self.eval_none(a) + "pnil(); })"
             return "pnil()"
         # a dict, a class instance, a list of instances, a function ref:
         # no boxed form exists. The old silent pnil() answered "None" for
@@ -1271,6 +1549,7 @@ class Gen:
         # expression uses
         nm: str = self.uniq("q")
         self.seq_parts.append(ctyv(v.ty) + " " + nm + " = (" + v.text + ");")
+        self.named_value(v, nm)
         return nm
 
     def seq_stmt(self, text: str) -> int:
@@ -1502,13 +1781,13 @@ class Gen:
         if vt == "str":
             return "pstr((Str*)(" + raw + "))"
         if vt == "list:int":
-            return "plist_ints((List*)(" + raw + "))"
+            return "plist_view((List*)(" + raw + "), PK_INT)"
         if vt == "list:bool":
-            return "plist_bools((List*)(" + raw + "))"
+            return "plist_view((List*)(" + raw + "), PK_BOOL)"
         if vt == "list:float":
-            return "plist_floats((List*)(" + raw + "))"
+            return "plist_view((List*)(" + raw + "), PK_FLOAT)"
         if vt == "list" or vt == "list:str":
-            return "plist_strs((List*)(" + raw + "))"
+            return "plist_view((List*)(" + raw + "), PK_STR)"
         raise ValueError("ir2c: a " + bt + " value has no dynamic form (needed by get()/pop() without a default)")
     # ---- variable table ----
 
@@ -1700,7 +1979,31 @@ class Gen:
         r: TE = self.expr_value(node)
         if self.sealing and may_hold_dyn(r.ty):
             self.seal_dyn = True
+        if is_list_ty(r.ty) and not self.probing:
+            t: str = tag(node)
+            if t == "name" or t == "attribute" or t == "subscript":
+                # a typed list read from memory (see existing)
+                self.note_existing(r.text)
+                if r.none_src != "":
+                    self.note_existing(r.none_src)
         return r
+
+    def note_existing(self, text: str) -> int:
+        if not names_has(self.existing, text):
+            self.existing.append(text)
+        return 0
+
+    def existing_list(self, a: TE) -> bool:
+        # whether the typed list value a was read from memory (see the
+        # field existing): boxed, it stays one object with its holder
+        return names_has(self.existing, a.text)
+
+    def named_value(self, v: TE, nm: str) -> int:
+        # the value v is named nm from here on: a typed list read from
+        # memory is still one under that name
+        if is_list_ty(v.ty) and self.existing_list(v):
+            self.note_existing(nm)
+        return 0
 
     def note_call(self, fname: str) -> int:
         # a call of the user function fname (the same discovery)
@@ -1794,7 +2097,7 @@ class Gen:
             if tag(node.arr[1]) == "name":
                 base_nm: str = node.arr[1].arr[1].s
                 if find_enum(base_nm) is not None:
-                    return te(base_nm + "_" + node.arr[2].s, "int")
+                    return te(c_enum_const(base_nm, node.arr[2].s), "int")
                 vt2: str = self.var_type(base_nm)
                 if find_class(vt2) is not None:
                     fc: ClassInfo = find_class(vt2)
@@ -1826,6 +2129,9 @@ class Gen:
                 raise ValueError("ir2c: unsupported unary " + t + " on " + a0.ty)
             rty_u: str = "int" if a0.ty == "bool" else a0.ty
             if t == "-":
+                if rty_u == "int":
+                    # 0 - INT64_MIN leaves i64: loud, not a wrap
+                    return self.rt_call1("silu_neg", a0, "int", False)
                 return te("(-" + a0.text + ")", rty_u)
             return te("(" + a0.text + ")", rty_u)
         if t == "+" or t == "-" or t == "*" or t == "%" or t == "//" or t == "/" or t == "**":
@@ -1965,7 +2271,7 @@ class Gen:
             if not has_field(find_class(bt), "arr"):
                 raise ValueError("ir2c: indexing an instance of " + bt + " (the class has no arr field)")
             idx = self.seq_idx_te(idx)
-            return te("(" + bt + "*)list_get((" + base.text + ")->arr, " + idx.text + ")", bt)
+            return te("(" + c_class(bt) + "*)list_get((" + base.text + ")->arr, " + idx.text + ")", bt)
         if is_dict_ty(bt):
             self.check_key(bt, idx)
             if dict_int_keys(bt):
@@ -2074,10 +2380,11 @@ class Gen:
             raise ValueError("ir2c: unsupported % on " + a.ty + " and " + b.ty)
         if not (is_num_ty(a.ty) and is_num_ty(b.ty)):
             raise ValueError("ir2c: unsupported " + t + " on " + a.ty + " and " + b.ty)
-        ty: str = "int"
         if a.ty == "float" or b.ty == "float":
-            ty = "float"
-        return self.c_op(t, a, b, ty)
+            return self.c_op(t, a, b, "float")
+        # int + - * go through the checked runtime functions (a bare C
+        # operator wrapped silently on a result outside i64)
+        return self.rt_call2(ovf_fn(t), a, b, "int", False)
 
     def as_double(self, a: TE) -> TE:
         if a.ty == "float":
@@ -2554,7 +2861,9 @@ class Gen:
             if tv.ty == "any" or fv.ty == "any":
                 # discovery: a branch whose kind is not known yet
                 return te("0", "any")
-            if tv.ty != fv.ty:
+            # two branches of different kinds - or a None one, which has
+            # no C value of its own: both are boxed (None is the nil box)
+            if tv.ty != fv.ty or tv.ty == "none":
                 return te("(" + self.cond_text(cond0) + " ? " + self.box_store(tv) + " : " + self.box_store(fv) + ")", "obj")
             return te("(" + self.cond_text(cond0) + " ? " + tv.text + " : " + fv.text + ")", tv.ty)
         raise ValueError("ir2c: unsupported expression: " + t)
@@ -2669,7 +2978,7 @@ class Gen:
                 hi: str = dn + "->len"
                 if n == 3:
                     hi = "str_cp_clamp(" + dn + ", " + ans[2] + ")"
-                text = fn_r + "(" + dn + ", " + ans[0] + ", str_cp_clamp(" + dn + ", " + ans[1] + "), " + hi + ")"
+                text = fn_r + "(" + dn + ", " + ans[0] + ", str_cp_start(" + dn + ", " + ans[1] + "), " + hi + ")"
         elif mname == "find" or mname == "rfind" or mname == "index":
             fn_f: str = "str_find"
             fn_fr: str = "str_find_range"
@@ -2684,7 +2993,7 @@ class Gen:
                 hi2: str = dn + "->len"
                 if n == 3:
                     hi2 = "str_cp_clamp(" + dn + ", " + ans[2] + ")"
-                text = fn_fr + "(" + dn + ", " + ans[0] + ", str_cp_clamp(" + dn + ", " + ans[1] + "), " + hi2 + ")"
+                text = fn_fr + "(" + dn + ", " + ans[0] + ", str_cp_start(" + dn + ", " + ans[1] + "), " + hi2 + ")"
         elif mname == "count":
             text = "str_count(" + dn + ", " + ans[0] + ")"
         elif mname == "join":
@@ -2751,17 +3060,31 @@ class Gen:
                 fnf: FnInfo = find_func(target)
                 if fnf is not None:
                     self.note_call(target)
-                    return self.result_te(fnf, self.checked_result(fnf, self.bind_call("fn_" + target, fnf.ret, None, args, kwargs, fnf.params, fnf.param_types, None, 0, target, False)))
+                    rf: TE = self.checked_result(fnf, self.bind_call("fn_" + target, fnf.ret, None, args, kwargs, fnf.params, fnf.param_types, None, 0, target, False))
+                    self.note_unfresh(fnf, rf)
+                    return self.result_te(fnf, rf)
                 raise ValueError("ir2c: unknown function ref: " + target)
+            # Python looks the callee's NAME up lexically: a parameter or
+            # local of the enclosing function, then a module variable, and
+            # only then a function, a class or a builtin of that name. A
+            # value found there is not callable - `len = 5`, a parameter
+            # called `len`, a local that shadows a class - and the call
+            # used to reach the builtin, the function or the constructor
+            # of that name instead (`len([1, 2])` answered 2)
+            lex: str = self.lexical_callee(nm)
+            if lex != "" and not lex.startswith("func:"):
+                return self.not_callable(nm, lex, callee)
             if find_class(nm) is not None:
                 # a record constructor: the fields are the parameters,
                 # their declared defaults fill what the call leaves out
                 bc3: ClassInfo = find_class(nm)
-                return self.bind_call(nm + "__new", nm, None, args, kwargs, bc3.field_names, bc3.field_types, jarr(bc3.field_defaults), 0, nm, True)
+                return self.bind_call(c_method(nm + "__new"), nm, None, args, kwargs, bc3.field_names, bc3.field_types, jarr(bc3.field_defaults), 0, nm, True)
             fn: FnInfo = find_func(nm)
             if fn is not None:
                 self.note_call(nm)
-                return self.result_te(fn, self.checked_result(fn, self.bind_call("fn_" + nm, fn.ret, None, args, kwargs, fn.params, fn.param_types, None, 0, nm, False)))
+                r: TE = self.checked_result(fn, self.bind_call("fn_" + nm, fn.ret, None, args, kwargs, fn.params, fn.param_types, None, 0, nm, False))
+                self.note_unfresh(fn, r)
+                return self.result_te(fn, r)
             return self.builtin_call(nm, args, has_kw)
         if tag(callee) == "attribute":
             cls: str = self.class_of_expr(callee.arr[1])
@@ -2776,16 +3099,57 @@ class Gen:
                         raise ValueError("ir2c: method '" + m + "' is not defined")
                     self.note_call(m)
                     recv: TE = self.expr(callee.arr[1])
-                    return self.result_te(fn2, self.checked_result(fn2, self.bind_call(m, fn2.ret, recv, args, kwargs, fn2.params, fn2.param_types, None, 1, m, False)))
+                    r2: TE = self.checked_result(fn2, self.bind_call(c_method(m), fn2.ret, recv, args, kwargs, fn2.params, fn2.param_types, None, 1, m, False))
+                    self.note_unfresh(fn2, r2)
+                    return self.result_te(fn2, r2)
             return self.method_call(callee.arr[1], callee.arr[2].s, args, kwargs)
         raise ValueError("ir2c: unsupported call target: " + tag(callee))
 
+    def lexical_callee(self, nm: str) -> str:
+        # the type of the variable the callee's name is bound to here - a
+        # local of the enclosing scope, else a module variable - or ""
+        # when no variable has that name (a function, a class, a builtin)
+        if self.var_declared(nm):
+            return self.var_type(nm)
+        i: int = 0
+        while i < len(self.g_names):
+            if self.g_names[i] == nm:
+                return self.g_types[i]
+            i += 1
+        return ""
+
+    def not_callable(self, nm: str, vt: str, callee: JValue) -> TE:
+        # a call of a value that is no function: TypeError, as CPython
+        # raises it at the call. Provable kinds are refused at compile
+        # time with CPython's words; a dynamic value is checked at run
+        # time (its kind is known there alone); in a function nothing
+        # calls the raise cannot happen - the kind such a parameter takes
+        # is a guess, so the call is a raise that never runs
+        if self.cur_fn != "<module>" and not fn_is_called(find_func(self.cur_fn)):
+            return te("silu_not_callable()", "int")
+        if self.probing or vt == "" or vt == "?" or vt == "any":
+            return te("0", "any")
+        if is_obj_ty(vt):
+            return te("silu_not_callable_box(" + self.expr(callee).text + ")", "int")
+        raise ValueError("ir2c: TypeError: '" + python_type_name(vt) + "' object is not callable (the name '" + nm + "' is a value here, not the function, class or builtin of that name)")
+
+    def note_unfresh(self, fn: FnInfo, r: TE) -> int:
+        # the list a function answers may be one the caller reaches another
+        # way (its argument, a field, a module variable, an element): boxed
+        # as a dynamic value it is a VIEW of that list, as a name's read is
+        # (see existing). It used to be a copy whatever the callee did:
+        # `d: object = id(xs); d.append(3)` left xs unchanged
+        if not self.probing and is_list_ty(fn.ret) and names_has(UNFRESH, fn.name):
+            self.note_existing(r.text)
+        return 0
+
     def result_te(self, fn: FnInfo, r: TE) -> TE:
-        # a call result while the callee's result type is unknown: the
-        # value has the unknown type "any" (accepted everywhere during
-        # discovery; never in a real conversion, where the callee's own
-        # conversion rejects it first)
-        if r.ty == "none" and fn.ret == "none" and body_has_value_return(fn.body):
+        # a call result while the callee's result type is unknown (the
+        # callee returns a value that has no known kind yet): the value
+        # has the unknown type "any", accepted everywhere during
+        # discovery. In a real conversion the callee's type is final: a
+        # function without a result answers None (`return None` is one)
+        if self.probing and r.ty == "none" and fn.ret == "none" and body_has_value_return(fn.body):
             return te(r.text, "any")
         return r
 
@@ -2930,11 +3294,13 @@ class Gen:
                     if is_list_ty(pt_i) and o.ty == "obj" and fresh_list:
                         self.check_list_lit_for_slot(anode, pt_i)
                     if writes_back[k3]:
-                        # a marked box only wraps a list owned elsewhere
-                        # (a JSON node's element array, a typed value's
-                        # List): there is nothing to write back into
-                        # (refused before the callee runs)
-                        self.seq_stmt("if (" + names[k3] + "->i) silu_shared_list(" + names[k3] + ");")
+                        # a foreign box only wraps a list owned elsewhere
+                        # (a JSON node's element array): there is nothing
+                        # to write back into (refused before the callee
+                        # runs). A view of a typed list of this parameter's
+                        # kind IS that list: the callee changes the
+                        # caller's object itself, nothing goes back
+                        self.seq_stmt("if ((" + names[k3] + "->i) == PK_FOREIGN) silu_shared_list(" + names[k3] + ");")
                         # the callee works on this copy; it is still at
                         # hand after the call, when its content goes back
                         copy: str = self.uniq("cp")
@@ -2970,13 +3336,14 @@ class Gen:
             # second view of the same list, read after the first was
             # changed. Checked at run time (which lists are the same is
             # not known here); two lists that are both written back are
-            # compared once
+            # compared once. (Not for a view of a typed list: both
+            # parameters are then that one list itself, as in Python)
             k6: int = 0
             while k6 < len(wb_op):
                 k7: int = 0
                 while k7 < len(oper):
                     if k7 != wb_op[k6] and (not writes_back[k7] or k7 > wb_op[k6]) and slot[k7] >= 0 and oper[k7].ty == "obj" and unboxes_dyn(ptypes[slot[k7] + skip]):
-                        self.seq_stmt("if (" + wb_box[k6] + " == " + names[k7] + ") silu_same_list(" + self.c_string(src_name) + ");")
+                        self.seq_stmt("if (" + wb_box[k6] + " == " + names[k7] + " && (" + names[k7] + "->i) == PK_BOX) silu_same_list(" + self.c_string(src_name) + ");")
                     k7 += 1
                 k6 += 1
             # the call, then every changed copy back into its box: the
@@ -2988,7 +3355,7 @@ class Gen:
                 self.seq_stmt(ctyv(ret) + " " + res + " = " + call + ";")
             k8: int = 0
             while k8 < len(wb_copy):
-                self.seq_stmt(writeback_fn(wb_kind[k8]) + "(" + wb_box[k8] + ", " + wb_copy[k8] + ");")
+                self.seq_stmt("if ((" + wb_box[k8] + "->i) != " + view_kind(wb_kind[k8]) + ") " + writeback_fn(wb_kind[k8]) + "(" + wb_box[k8] + ", " + wb_copy[k8] + ");")
                 k8 += 1
             if ret == "none":
                 return te(self.seq_wrap("(void)0"), ret)
@@ -3045,12 +3412,13 @@ class Gen:
                 # a str function and segfaulted
                 raise ValueError("ir2c: None cannot be used as str")
             # None into a pointer parameter (or field) is the null pointer
-            return "0"
+            # (the work of a None a call produced runs first)
+            return self.null_ptr(a, pt)
         if pt == "obj":
-            if (a.ty == "list:int" or a.ty == "list:bool" or a.ty == "list:float") and not fresh_list:
-                # boxing copies the list: what the callee appends would
-                # not reach the caller's variable
-                raise ValueError("ir2c: passing " + a.ty + " into untyped list/object parameter is not supported")
+            # a typed list (annotated, so not promoted to a dynamic slot)
+            # is passed as a view: what the callee appends reaches the
+            # caller's list (it used to be refused, or - for str lists -
+            # passed as a copy)
             if not is_obj_ty(a.ty):
                 text = self.box_store(a)
         elif owned:
@@ -3302,7 +3670,7 @@ class Gen:
             if a4.ty == "bool":
                 return te_own("((" + a4.text + ") ? str_of(\"True\") : str_of(\"False\"))")
             if a4.ty == "none":
-                return te_own("str_of(\"None\")")
+                return te_own("({ " + self.eval_none(a4) + "str_of(\"None\"); })")
             # obj values and containers (a dict used to be "unsupported")
             return te(self.repr_text(a4, True), "str")
         if nm == "repr":
@@ -3311,6 +3679,9 @@ class Gen:
             ar: TE = self.expr(elem(args, 0))
             if ar.none_src != "":
                 return te("({ " + ctyv(ar.ty) + " _n = " + ar.none_src + "; _n ? (" + self.repr_text(te("_n", ar.ty), False) + ") : str_of(\"None\"); })", "str")
+            if ar.ty == "none":
+                # repr(None) is "None"; a None a call produced runs first
+                return TE("({ " + self.eval_none(ar) + "str_of(\"None\"); })", "str", True, "", "")
             return TE(self.repr_text(ar, False), "str", True, "", "")
         if nm == "abs":
             if n != 1:
@@ -3321,7 +3692,11 @@ class Gen:
             if not is_num_ty(aa.ty):
                 raise ValueError("ir2c: abs() unsupported on " + aa.ty)
             an: str = self.seq_decl(aa)
-            return te(self.seq_wrap("(" + an + " < 0 ? -(" + an + ") : " + an + ")"), "float" if aa.ty == "float" else "int")
+            if aa.ty == "float":
+                # fabs: `x < 0 ? -x : x` kept the sign of -0.0 (CPython
+                # answers 0.0)
+                return te(self.seq_wrap("fabs(" + an + ")"), "float")
+            return te(self.seq_wrap("(" + an + " < 0 ? silu_neg(" + an + ") : " + an + ")"), "int")
         if nm == "bool":
             if n != 1:
                 raise ValueError("ir2c: bool() takes 1 argument")
@@ -3403,14 +3778,14 @@ class Gen:
             a5: TE = self.expr(elem(args, 0))
             if a5.ty != "str":
                 raise ValueError("ir2c: ord() takes a str, got " + a5.ty)
-            return te("str_ord0(" + a5.text + ")", "int")
+            return te("str_ord(" + a5.text + ")", "int")
         # chr
         if n != 1:
             raise ValueError("ir2c: chr() takes 1 argument")
         a6: TE = self.expr(elem(args, 0))
         if a6.ty != "int" and a6.ty != "bool":
             raise ValueError("ir2c: chr() takes an int, got " + a6.ty)
-        return te_own("str_chr1(" + a6.text + ")")
+        return te_own("str_chr(" + a6.text + ")")
 
     def method_call(self, recv_node: JValue, mname: str, args: JValue, kwargs: JValue) -> TE:
         # a method of a str / list / dict / dynamic value. The method
@@ -3501,10 +3876,10 @@ class Gen:
             vn2: str = self.seq_decl(pts[1])
             if pts[1].ty == vt:
                 pv: str = self.uniq("pv")
-                self.seq_stmt("int64_t " + pv + " = " + self.val_text(te(vn2, vt), vt, "the default of pop()") + "; if (" + sn + " >= 0) { " + pv + " = " + raw + "; " + dn + "->ents[" + sn + "].used = 2; " + dn + "->cnt--; " + dn + "->tombs++; }")
+                self.seq_stmt("int64_t " + pv + " = " + self.val_text(te(vn2, vt), vt, "the default of pop()") + "; if (" + sn + " >= 0) { " + pv + " = " + raw + "; " + dn + "->ents[" + sn + "].used = 2; " + dn + "->cnt--; " + dn + "->tombs++; " + dn + "->ver++; }")
                 return te(self.seq_wrap(self.dict_value_read(bt, pv, True).text), vt)
             rv: str = self.uniq("rv")
-            self.seq_stmt("PObj* " + rv + " = " + sn + " >= 0 ? (" + self.slot_box_text(bt, raw) + ") : (" + self.box_store(te(vn2, pts[1].ty)) + "); if (" + sn + " >= 0) { " + dn + "->ents[" + sn + "].used = 2; " + dn + "->cnt--; " + dn + "->tombs++; }")
+            self.seq_stmt("PObj* " + rv + " = " + sn + " >= 0 ? (" + self.slot_box_text(bt, raw) + ") : (" + self.box_store(te(vn2, pts[1].ty)) + "); if (" + sn + " >= 0) { " + dn + "->ents[" + sn + "].used = 2; " + dn + "->cnt--; " + dn + "->tombs++; " + dn + "->ver++; }")
             return te(self.seq_wrap(rv), "obj")
         # setdefault(k, v): the table's value (v itself once stored); the
         # stored value is a copy where the slot owns its text
@@ -3562,6 +3937,8 @@ class Gen:
                 return te(self.seq_wrap("(void)0"), "none")
             if mname == "index" and n == 1:
                 return self.rt_call2("p_index", recv, te(self.box_te(pts[0]), "obj"), "int", False)
+            if mname == "count" and n == 1:
+                return self.rt_call2("p_occurrences", recv, te(self.box_te(pts[0]), "obj"), "int", False)
             if mname == "pop" and n == 0:
                 return self.rt_call1("p_pop", recv, "obj", False)
             raise ValueError("ir2c: unsupported method: ." + mname + " on a dynamic value")
@@ -3724,13 +4101,18 @@ class Gen:
                 self.emit(fl)
             return 0
         if val.ty == "none":
+            # None as a value: the work of producing it (a call that
+            # returns nothing, `r = xs.append(2)`) is evaluated here, in
+            # order. The whole value used to be replaced by the constant
+            # pnil(): the append never ran
+            pre: str = self.eval_none(val)
             if want != "" and is_ptr_ty(want):
                 # x: str = None (a list / dict / instance kind likewise):
                 # the null pointer; every later read of x checks it
                 self.names.append(nm)
                 self.types.append(want)
                 self.decls.append(cty(want) + " v_" + nm + ";")
-                self.emit("v_" + nm + " = 0;")
+                self.emit(pre + "v_" + nm + " = 0;")
                 self.mark_none(nm)
                 fl2: str = self.flag_set(nm)
                 if fl2 != "":
@@ -3738,7 +4120,7 @@ class Gen:
                 return 0
             # None has no static kind of its own: the slot is dynamic
             want = "obj"
-            val = te("pnil()", "obj")
+            val = te("({ " + pre + "pnil(); })", "obj")
         if want == "":
             want = val.ty
             if self.probing:
@@ -3843,6 +4225,7 @@ class Gen:
         self.tmp_seq += 1
         self.decls.append(cty(v.ty) + " " + nm + ";")
         self.emit(nm + " = " + v.text + ";")
+        self.named_value(v, nm)
         return te(nm, v.ty)
 
     def check_key(self, bt: str, key: TE) -> int:
@@ -3891,11 +4274,12 @@ class Gen:
             if want == "list" or want == "list:str":
                 return "obj_as_list_str(" + val.text + ")"
             if find_class(want) is not None:
-                return "(" + want + "*)(intptr_t)obj_as_inst(" + val.text + ", " + self.lit(want) + ")"
+                return "(" + c_class(want) + "*)(intptr_t)obj_as_inst(" + val.text + ", " + self.lit(want) + ")"
         if val.ty == "none" and (find_class(want) is not None or want == "str" or is_list_ty(want) or want == "dict" or want.startswith("dict:")):
             # None in a pointer slot is the null pointer; every read of a
-            # variable that may hold it is checked (see may_none)
-            return "0"
+            # variable that may hold it is checked (see may_none). The
+            # work of a None a call produced runs first
+            return self.null_ptr(val, want)
         raise ValueError("ir2c: cannot store a " + val.ty + " value into " + where + " (a " + want + " slot)")
 
     def emit_store(self, base: TE, key: TE, val: TE, base_node: JValue) -> int:
@@ -4146,6 +4530,14 @@ class Gen:
                 if self.cur_ret == "obj":
                     self.emit("return " + self.box_store(rv) + ";")
                     return 0
+                if rv.ty == "none":
+                    # `return None`, or a value that is None because a
+                    # call returns nothing (`return xs.clear()`): a
+                    # function without a result returns here too. It used
+                    # to be refused as "a value of an unresolved type"
+                    # (`def main(): return None` did not compile)
+                    self.emit(self.eval_none(rv) + "return;")
+                    return 0
                 if self.cur_ret == "none":
                     raise ValueError("ir2c: the result type of function '" + self.cur_fn + "' cannot be determined (it returns a value of an unresolved type; annotate the function with `-> T`)")
                 if rv.none_src != "":
@@ -4220,29 +4612,37 @@ class Gen:
             self.dead = True
             return 0
         if t == "raise":
-            # raise SystemExit(n) -> exit(n); raise X(msg) -> panic:
-            # print "X: msg" and exit(1) (Rust panic! shape - the
-            # exception object never propagates)
+            # No exception propagates - the language has no handler - so a
+            # raise ends the program here.
+            #   raise SystemExit(x) is CPython's exit protocol: an int (or
+            #   bool) x is the exit status; any other value is printed to
+            #   stderr and the status is 1; no argument, or None, is
+            #   status 0. (Every value used to be cast to int: the status
+            #   of `raise SystemExit("bye")` was the low byte of the
+            #   string's pointer.)
+            #   raise X(args) prints "X: args" and exits 1 - on stdout,
+            #   like every compiled plane (tests/test_raise.py).
+            # A bare raise, and an exception object held in a variable,
+            # have no C form: refused by name (it used to exit 1 silently)
             ex: JValue = stmt.arr[1]
             if ex.kind == JKind.NIL:
-                self.emit("exit(1);")
+                raise ValueError("ir2c: a bare raise is not part of Silu")
+            if tag(ex) == "name":
+                exn: str = ex.arr[1].s
+                if exn == "SystemExit":
+                    self.emit("exit(0);")
+                    return 0
+                self.gen_raise(exn, jarr([]))
                 return 0
             if tag(ex) == "call" and tag(ex.arr[1]) == "name":
                 exc_name: str = ex.arr[1].arr[1].s
-                if exc_name == "SystemExit":
-                    code: TE = self.expr(elem(ex.arr[2], 0))
-                    self.emit("exit((int)(" + code.text + "));")
-                    return 0
                 exc_args: JValue = ex.arr[2]
-                if len(exc_args.arr) > 0:
-                    self.emit('printf("' + exc_name + ': ");')
-                else:
-                    self.emit('printf("' + exc_name + '");')
-                self.gen_print(exc_args, None)
-                self.emit("exit(1);")
+                if exc_name == "SystemExit":
+                    self.gen_system_exit(exc_args)
+                    return 0
+                self.gen_raise(exc_name, exc_args)
                 return 0
-            self.emit("exit(1);")
-            return 0
+            raise ValueError("ir2c: raise takes `raise X(...)` (an exception object held in a variable is not a value here)")
         if t == "match":
             self.gen_match(stmt)
             return 0
@@ -4252,6 +4652,76 @@ class Gen:
         # with, del, tuple unpack, comprehensions - that no C lowering
         # exists for; name the node instead of exiting silently
         raise ValueError("ir2c: unsupported statement: " + t)
+
+    def gen_raise(self, name: str, args: JValue) -> int:
+        # raise X(args) in the shape every compiled plane has (a Rust
+        # panic!): "X: args" on stdout, then exit 1
+        if len(args.arr) > 0:
+            self.emit('printf("' + name + ': ");')
+        else:
+            self.emit('printf("' + name + '");')
+        self.gen_print(args, None)
+        self.emit("exit(1);")
+        return 0
+
+    def gen_system_exit(self, args: JValue) -> int:
+        # raise SystemExit(...) as CPython runs it at interpreter exit
+        if len(args.arr) == 0:
+            self.emit("exit(0);")
+            return 0
+        if len(args.arr) > 1:
+            # SystemExit(2, "message"): the arguments print as a tuple
+            self.emit("silu_exit_message(" + self.tuple_text(args) + ");")
+            return 0
+        a: TE = self.print_operand(elem(args, 0))
+        # the work of a None value (a call that returns nothing) runs
+        # first; the value itself is None: status 0
+        pre: str = self.eval_none(a)
+        if a.ty == "none":
+            self.emit(pre + "exit(0);")
+            return 0
+        if a.ty == "int" or a.ty == "bool":
+            self.emit("{ " + pre + "exit((int)(" + a.text + ")); }")
+            return 0
+        if is_obj_ty(a.ty):
+            # a dynamic value: an int or bool is the status, None is 0,
+            # anything else is printed (silu_exit_box)
+            self.emit(pre + "silu_exit_box(" + a.text + ", 1);")
+            return 0
+        # a str is the message itself; any other value prints as str(x)
+        msg: str = self.repr_text(a, True)
+        if a.none_src != "":
+            # a pointer slot that holds None here: status 0
+            self.emit("if (" + a.none_src + ") silu_exit_message(" + msg + "); else exit(0);")
+            return 0
+        self.emit(pre + "silu_exit_message(" + msg + ");")
+        return 0
+
+    def tuple_text(self, args: JValue) -> str:
+        # C text (a Str*) of the arguments as CPython shows a tuple:
+        # (2, 'msg'). Each argument is evaluated once, left to right,
+        # before the next one; a value that may be None shows None
+        acc: str = self.uniq("ta")
+        self.decls.append("Str* " + acc + ";")
+        self.emit(acc + " = str_of(\"(\");")
+        i: int = 0
+        while i < len(args.arr):
+            a: TE = self.print_operand(elem(args, i))
+            pre: str = self.eval_none(a)
+            if pre != "":
+                self.emit(pre)
+            txt: str = "str_of(\"None\")"
+            if a.ty != "none":
+                if a.none_src != "":
+                    txt = "(" + a.none_src + " ? " + self.repr_text(te(a.none_src, a.ty), False) + " : str_of(\"None\"))"
+                else:
+                    txt = self.repr_text(a, False)
+            if i > 0:
+                self.emit(acc + " = str_concat(" + acc + ", str_of(\", \"));")
+            self.emit(acc + " = str_concat(" + acc + ", " + txt + ");")
+            i += 1
+        self.emit(acc + " = str_concat(" + acc + ", str_of(\")\"));")
+        return acc
 
     def print_operand(self, node: JValue) -> TE:
         # an argument of print(): a variable that may hold None arrives
@@ -4268,6 +4738,7 @@ class Gen:
         self.tmp_seq += 1
         self.decls.append(ctyv(v.ty) + " " + nm + ";")
         self.emit(nm + " = " + v.text + ";")
+        self.named_value(v, nm)
         return TE(nm, v.ty, v.own, v.none_var, v.none_src)
 
     def print_stmt(self, a: TE) -> str:
@@ -4439,7 +4910,7 @@ class Gen:
             return self.bind_for_target(target, elem, iv, False)
         cntv: str = self.uniq("en")
         self.decls.append("int64_t " + cntv + ";")
-        self.emit(cntv + " = " + estart.text + " + " + iv + ";")
+        self.emit(cntv + " = silu_add(" + estart.text + ", " + iv + ");")
         return self.bind_for_target(target, elem, cntv, True)
 
     def range_arg(self, a: TE) -> TE:
@@ -4456,7 +4927,10 @@ class Gen:
     def gen_dict_for(self, stmt: JValue, recv_node: JValue, mode: str) -> int:
         # for k in d / for k in d.keys() / for v in d.values() / for k, v
         # in d.items(). CPython walks a dict in insertion order and
-        # raises RuntimeError when it changes size under the loop. The
+        # raises RuntimeError when its key set changes under the loop (a
+        # key inserted or deleted - the size alone was compared here), in
+        # the .ll planes' two forms: the count moved is `changed size`,
+        # the same count with other keys is `modified`. The
         # old loop walked the hash table's slot array (hash order:
         # `list(d)` came out scrambled), took the receiver expression
         # once per mention, and copied a str value three times per step
@@ -4500,16 +4974,21 @@ class Gen:
         self.decls.append("int64_t " + cv + ";")
         self.decls.append("int64_t " + nv + ";")
         self.decls.append("int64_t* " + ov + ";")
+        fv: str = self.uniq("fv")
+        self.decls.append("int64_t " + fv + ";")
         self.emit(cv + " = (" + d.text + ")->cnt;")
         # the live entries' slots, in insertion order, fixed at loop start
         self.emit(ov + " = (int64_t*)malloc(sizeof(int64_t) * (" + cv + " + 1));")
         self.emit(nv + " = " + order + "(" + d.text + ", " + ov + ");")
+        # the dict's version at loop start (see `ver` in the runtime)
+        self.emit(fv + " = (" + d.text + ")->ver;")
         self.emit("for (" + iv + " = 0; " + iv + " < " + nv + "; " + iv + "++) {")
         self.indent += 1
-        self.emit("if ((" + d.text + ")->cnt != " + cv + ") { fprintf(stderr, \"RuntimeError: dictionary changed size during iteration\\n\"); exit(1); }")
+        self.emit("if ((" + d.text + ")->ver != " + fv + ") silu_dict_loop_error((" + d.text + ")->cnt != " + cv + ");")
         self.emit("int64_t " + sl + " = " + ov + "[" + iv + "];")
         # (the slot numbers stay valid: the table only moves its entries
-        # when it grows, and a growth changes the count)
+        # when it grows, and it grows on an insertion alone, which changes
+        # the version)
         self.emit("if ((" + d.text + ")->ents[" + sl + "].used != 1) continue;")
         if kn != "":
             if intk:
@@ -4519,7 +4998,7 @@ class Gen:
         if vn != "":
             self.bind_loop_var(vn, self.dict_value_read(bt, "(" + d.text + ")->ents[" + sl + "].val", True))
         self.gen_loop_body(body, tnames)
-        self.emit("if ((" + d.text + ")->cnt != " + cv + ") { fprintf(stderr, \"RuntimeError: dictionary changed size during iteration\\n\"); exit(1); }")
+        self.emit("if ((" + d.text + ")->ver != " + fv + ") silu_dict_loop_error((" + d.text + ")->cnt != " + cv + ");")
         self.indent -= 1
         self.emit("}")
         self.emit("free(" + ov + ");")
@@ -4562,10 +5041,15 @@ class Gen:
             # a hidden counter drives the loop; the loop variable receives
             # the counter's value at the top of every iteration. It used to
             # BE the counter, so after `for i in range(3): pass` it was one
-            # past the last value (3 where CPython keeps 2)
+            # past the last value (3 where CPython keeps 2). The step is
+            # added with an overflow check: one step past the last value
+            # the counter can leave i64 (`range(.., 4)` ending near
+            # INT64_MAX); the wrap went negative and the loop never ended.
+            # On overflow the counter is set to the stop value: the loop
+            # condition ends it there (a C `continue` still runs this part)
             rc: str = self.uniq("ri")
             self.decls.append("int64_t " + rc + ";")
-            self.emit("for (" + rc + " = " + rstart.text + "; (" + rstep.text + " > 0 ? " + rc + " < " + rstop.text + " : " + rc + " > " + rstop.text + "); " + rc + " += " + rstep.text + ") {")
+            self.emit("for (" + rc + " = " + rstart.text + "; (" + rstep.text + " > 0 ? " + rc + " < " + rstop.text + " : " + rc + " > " + rstop.text + "); (__builtin_add_overflow(" + rc + ", " + rstep.text + ", &" + rc + ") ? (void)(" + rc + " = " + rstop.text + ") : (void)0)) {")
             self.indent += 1
             self.emit(rv + " = " + rc + ";")
             fl: str = self.flag_set(target.arr[1].s)
@@ -4640,7 +5124,7 @@ class Gen:
             self.decls.append("int64_t " + iv4 + ";")
             self.emit("for (" + iv4 + " = 0; " + iv4 + " < ((" + it.text + ")->arr)->len; " + iv4 + "++) {")
             self.indent += 1
-            self.for_element(target, te("(" + it.ty + "*)list_get((" + it.text + ")->arr, " + iv4 + ")", it.ty), iv4, is_en, estart)
+            self.for_element(target, te("(" + c_class(it.ty) + "*)list_get((" + it.text + ")->arr, " + iv4 + ")", it.ty), iv4, is_en, estart)
             self.gen_loop_body(body, tnames)
             self.indent -= 1
             self.emit("}")
@@ -4769,10 +5253,26 @@ class Gen:
             i2 += 1
         mf: FnInfo = find_func("main")
         if mf is not None:
+            # The entry calls main() with no arguments. One that takes a
+            # parameter, or whose name the module also binds as a variable
+            # (`main = 5` after the def: CPython raises TypeError when the
+            # entry calls it), has no C form: the call was emitted with a
+            # missing argument, or ran the function CPython would not
+            if len(mf.params) > 0:
+                raise ValueError("ir2c: main() takes no parameters (the entry calls it with no arguments)")
+            rebound: list[str] = []
+            collect_assigned_names(top, rebound)
+            if names_has(rebound, "main"):
+                raise ValueError("ir2c: the name 'main' is both a function and a module variable here")
             # the exit status is main()'s value when it is an int
-            # (anything else exits 0)
+            # (anything else exits 0) - as the reference interpreter runs
+            # the entry: a dynamic value that is an int or bool is the
+            # status too (`-> object` used to exit 0 whatever it returned)
             if mf.ret == "int" or mf.ret == "bool":
                 self.emit("return (int)fn_main();")
+            elif mf.ret == "obj":
+                self.emit("silu_exit_box(fn_main(), 0);")
+                self.emit("return 0;")
             else:
                 self.emit("fn_main();")
                 self.emit("return 0;")
@@ -4970,7 +5470,7 @@ class Gen:
         self.param_count = len(fn.params)
         self.cur_ret = fn.ret
         self.cur_fn = fn.name
-        sig: str = cty(fn.ret) + " " + fn.name + "(" + cls.name + "* v_self"
+        sig: str = cty(fn.ret) + " " + c_method(fn.name) + "(" + c_class(cls.name) + "* v_self"
         self.names.append("self")
         self.types.append(cls.name)
         params: list[str] = fn.params
@@ -5046,13 +5546,26 @@ def collect(mod: JValue) -> int:
     stmts: JValue = elem(mod, 1)
     # pass 1: class skeletons + enums, so self/mutual field annotations
     # resolve (Node.left: Node sees Node already registered)
+    # A class, an enum, a function or a method defined twice is refused by
+    # name: in C the second definition is a redefinition clang rejects
+    # (BADCODE) - or, for a name bound both by a function and by
+    # something else, a silently wrong program
     i0: int = 0
     while i0 < len(stmts.arr):
         st0: JValue = elem(stmts, i0)
         t0: str = tag(st0)
         if t0 == "class_def":
+            if find_class(st0.arr[1].s) is not None:
+                raise ValueError("ir2c: class '" + st0.arr[1].s + "' is defined twice")
+            if names_has(RESERVED_TYPE_NAMES, st0.arr[1].s):
+                # `class str:` - an annotation `str` is the builtin
+                raise ValueError("ir2c: class '" + st0.arr[1].s + "': the name is a builtin type here")
             CLASSES.append(ClassInfo(st0.arr[1].s, [], [], [], [], []))
         elif t0 == "enum_def":
+            if find_enum(st0.arr[1].s) is not None:
+                raise ValueError("ir2c: enum '" + st0.arr[1].s + "' is defined twice")
+            if names_has(RESERVED_TYPE_NAMES, st0.arr[1].s):
+                raise ValueError("ir2c: enum '" + st0.arr[1].s + "': the name is a builtin type here")
             e0: EnumInfo = EnumInfo(st0.arr[1].s, [], [])
             j0: int = 0
             auto0: int = 0
@@ -5065,6 +5578,18 @@ def collect(mod: JValue) -> int:
                     if mv0.kind == JKind.ARR and len(mv0.arr) >= 2 and tag(mv0) == "const":
                         # explicit value rides as a ("const", n) node
                         mval0 = mv0.arr[1].n
+                ei2: int = 0
+                while ei2 < len(ENUMS):
+                    mj: int = 0
+                    while mj < len(ENUMS[ei2].member_names):
+                        # enum A, member B_C and enum A_B, member C are
+                        # both en_A_B_C in C
+                        if c_enum_const(ENUMS[ei2].name, ENUMS[ei2].member_names[mj]) == c_enum_const(e0.name, mname0):
+                            raise ValueError("ir2c: enum '" + e0.name + "': member '" + mname0 + "' has one C name with '" + ENUMS[ei2].name + "." + ENUMS[ei2].member_names[mj] + "'")
+                        mj += 1
+                    ei2 += 1
+                if names_has(e0.member_names, mname0):
+                    raise ValueError("ir2c: enum '" + e0.name + "': member '" + mname0 + "' is defined twice")
                 e0.member_names.append(mname0)
                 e0.member_vals.append(mval0)
                 auto0 += 1
@@ -5109,6 +5634,8 @@ def collect(mod: JValue) -> int:
                     if len(bs.arr[2].arr) == 0:
                         raise ValueError("ir2c: class '" + c.name + "': method '" + elem_str(bs, 1) + "' must take 'self'")
                     mangled: str = c.name + "__" + elem_str(bs, 1)
+                    if find_func(mangled) is not None:
+                        raise ValueError("ir2c: class '" + c.name + "': method '" + elem_str(bs, 1) + "' is defined twice")
                     c.method_names.append(elem_str(bs, 1))
                     fn: FnInfo = FnInfo(mangled, [], [], "none", None, c.name, False)
                     fn.body = bs.arr[3]
@@ -5123,6 +5650,8 @@ def collect(mod: JValue) -> int:
                     raise ValueError("ir2c: class '" + c.name + "': unsupported statement '" + bt + "' in class body")
                 j2 += 1
         elif t == "func_def":
+            if find_func(elem_str(st, 1)) is not None:
+                raise ValueError("ir2c: function '" + elem_str(st, 1) + "' is defined twice")
             fn2: FnInfo = FnInfo(elem_str(st, 1), [], [], "none", None, "", False)
             fn2.body = st.arr[3]
             fill_signature(fn2, st.arr[2], st.arr[4], st.arr[5])
@@ -5319,11 +5848,64 @@ def body_returns_none(node: JValue) -> bool:
     return False
 
 
+# the methods that change their receiver and answer None
+VOID_METHODS: list[str] = ["append", "clear", "insert", "reverse", "extend", "update"]
+# the functions without a return annotation whose every `return` answers
+# None: no value, None, or a call that answers None (find_void_functions)
+VOID_FUNCS: list[str] = []
+# the functions whose result may be a container the caller reaches another
+# way (find_unfresh_functions), and the names the module binds
+UNFRESH: list[str] = []
+MODULE_ASSIGNED: list[str] = []
+
+
+def void_call(node: JValue) -> bool:
+    # a call whose value is None on every path: a method that changes
+    # its receiver and answers None, or a call of a function without a
+    # result (VOID_FUNCS)
+    if node.kind != JKind.ARR or len(node.arr) < 2 or tag(node) != "call":
+        return False
+    callee: JValue = node.arr[1]
+    if tag(callee) == "attribute":
+        return names_has(VOID_METHODS, callee.arr[2].s)
+    if tag(callee) == "name" and find_class(callee.arr[1].s) is None:
+        return names_has(VOID_FUNCS, callee.arr[1].s)
+    return False
+
+
+def void_value(node: JValue) -> bool:
+    # a `return` value that is None on every path
+    return is_none_const(node) or void_call(node)
+
+
+def find_void_functions() -> int:
+    # the functions without a return annotation that answer None on every
+    # path, to a fixed point: `return g()` answers None once g does. A
+    # call of theirs IS the value None (`x = f()` binds None); while the
+    # result type of a function is still unknown its calls are typed
+    # "any" during discovery, so the two must be told apart
+    changed: bool = True
+    while changed:
+        changed = False
+        i: int = 0
+        while i < len(FUNCS):
+            fn: FnInfo = FUNCS[i]
+            if fn.ret == "none" and not names_has(VOID_FUNCS, fn.name) and not body_has_value_return(fn.body):
+                VOID_FUNCS.append(fn.name)
+                changed = True
+            i += 1
+    return 0
+
+
 def body_has_value_return(node: JValue) -> bool:
-    # whether a body has a `return` with a value
+    # whether a body has a `return` whose value is not None on every
+    # path. `return None` and `return xs.append(2)` (a call that answers
+    # None) return None exactly as a bare `return` does - they used to
+    # count as a value return, and `def main(): return None` was refused
+    # as "a value of an unresolved type"
     if node.kind != JKind.ARR:
         return False
-    if len(node.arr) >= 2 and node.arr[0].kind == JKind.STR and node.arr[0].s == "return" and node.arr[1].kind != JKind.NIL:
+    if len(node.arr) >= 2 and node.arr[0].kind == JKind.STR and node.arr[0].s == "return" and node.arr[1].kind != JKind.NIL and not void_value(node.arr[1]):
         return True
     i: int = 0
     while i < len(node.arr):
@@ -5442,7 +6024,7 @@ def discover_rets(g: Gen) -> int:
         PARAM_KEYS.clear()
         PARAM_KINDS.clear()
         n_forced: int = len(SLOT_OBJ) + len(DICT_OBJ) + len(PARAM_FORCE_OBJ)
-        mgx: Gen = Gen("", 0, [], [], g.lits, [], [], [], "none", "", [], 0, 0, "<module>", [], [], [], False, [], [], "", False, [], False, False, False, [], False)
+        mgx: Gen = Gen("", 0, [], [], g.lits, [], [], [], "none", "", [], 0, 0, "<module>", [], [], [], False, [], [], "", False, [], False, False, False, [], False, [])
         mgx.probing = True
         mgx.gen_module(top)
         g.g_names = []
@@ -5454,7 +6036,7 @@ def discover_rets(g: Gen) -> int:
             # every function, annotated or not: the variables assigned
             # several kinds are looked for in all of them (only the result
             # type is an unannotated function's business)
-            pg: Gen = Gen("", 0, [], [], g.lits, [], g.g_names, g.g_types, "none", "", [], 0, 0, "", [], [], [], False, [], [], "", False, [], False, False, False, [], False)
+            pg: Gen = Gen("", 0, [], [], g.lits, [], g.g_names, g.g_types, "none", "", [], 0, 0, "", [], [], [], False, [], [], "", False, [], False, False, False, [], False, [])
             pg.probing = True
             if fnp.cls == "":
                 pg.gen_func(fnp)
@@ -5996,9 +6578,9 @@ def body_uses_as_str(node: JValue, name: str) -> bool:
 # ---------- typed list parameters and dynamic lists ----------
 # A dynamic list (a box holding PObj* elements) and a typed list (raw
 # int64 slots) are two representations of one Python object. A call can
-# only hand a typed list parameter a COPY of a dynamic list (obj_as_list_*,
-# like the other way round plist_ints...), where Python passes the object
-# itself. So whatever the callee changes has to reach the caller's list:
+# only hand a typed list parameter a COPY of a dynamic list (obj_as_list_*),
+# where Python passes the object itself. So whatever the callee changes
+# has to reach the caller's list:
 #
 # * a callee that only reads the parameter keeps the code it always had;
 # * after a call of a callee that changes it, the copy is written back
@@ -6013,9 +6595,14 @@ def body_uses_as_str(node: JValue, name: str) -> bool:
 # * checked at run time (which lists are the same is not known at compile
 #   time): the list written back is not the box another typed list
 #   parameter of the call was unboxed from - a second view again - and is
-#   not a box that only wraps the List of a typed value or of a JSON node
-#   (pjv and plist_wrap mark such a box): a typed alias of that list
-#   would be that second view too.
+#   not a box of a foreign list (pjv's element arrays, kind PK_FOREIGN):
+#   a typed alias of that list would be that second view too.
+#
+# The other way round there is no copy: a typed scalar list given as a
+# dynamic value is a VIEW of the typed list (plist_view), and such a view
+# given for a typed list parameter of its kind is that list itself
+# (obj_as_list_*): the callee changes the caller's object, nothing is
+# written back.
 
 # per function and typed container parameter ("<function>|<index>"), what
 # the function does to the parameter's object:
@@ -6062,6 +6649,20 @@ def unboxes_dyn(pt: str) -> bool:
     # a typed list parameter a dynamic list can be unboxed into (the
     # element kinds obj_as_list_* knows)
     return pt == "list:int" or pt == "list:bool" or pt == "list:float" or pt == "list:str" or pt == "list"
+
+
+def view_kind(lt: str) -> str:
+    # the PObj kind (plist_view) of the dynamic view of a typed list of
+    # type lt: PK_FOREIGN for a list whose elements are no scalars
+    if lt == "list:int":
+        return "PK_INT"
+    if lt == "list:bool":
+        return "PK_BOOL"
+    if lt == "list:float":
+        return "PK_FLOAT"
+    if lt == "list:str" or lt == "list":
+        return "PK_STR"
+    return "PK_FOREIGN"
 
 
 def writeback_fn(pt: str) -> str:
@@ -6560,7 +7161,7 @@ def discover_sealing(g: Gen) -> int:
     i = 0
     while i < len(FUNCS):
         fn: FnInfo = FUNCS[i]
-        sg: Gen = Gen("", 0, [], [], g.lits, [], g.g_names, g.g_types, "none", "", [], 0, 0, "", [], [], [], False, [], [], "", False, [], False, False, False, [], False)
+        sg: Gen = Gen("", 0, [], [], g.lits, [], g.g_names, g.g_types, "none", "", [], 0, 0, "", [], [], [], False, [], [], "", False, [], False, False, False, [], False, [])
         sg.probing = True
         sg.sealing = True
         if fn.cls == "":
@@ -6605,7 +7206,9 @@ RUNTIME: list[str] = [
     "#include <math.h>",
     "#pragma STDC FP_CONTRACT OFF",
     "typedef struct { int64_t len, cap, cp; char* data; } Str;",
-    "typedef struct { int64_t len, cap; int64_t* items; } List;",
+    # view: the dynamic box of this list once it was given as a dynamic
+    # value (plist_view) - the typed list keeps ONE such identity
+    "typedef struct { int64_t len, cap; int64_t* items; struct SiluBox* view; } List;",
     "static void* silu_malloc(size_t n) { if (n <= 64) { static char* bump = 0; static size_t left = 0; if (n == 0) n = 1; if (left < n) { bump = malloc(65536); if (!bump) { fprintf(stderr, \"oom\\n\"); exit(1); } left = 65536; } left -= n; void* p = bump; bump += n; return p; } void* p = malloc(n ? n : 1); if (!p) { fprintf(stderr, \"oom\\n\"); exit(1); } return p; }",
     "static Str* str_new(const char* s, int64_t n) {",
     "    Str* r = silu_malloc(sizeof(Str));",
@@ -6680,13 +7283,16 @@ RUNTIME: list[str] = [
     "static int64_t str_to_i64(Str* s) { return str_to_i64_base(s, 10); }",
     "static double str_to_f64(Str* s) { double v = 0; if (np_parse_float((const unsigned char*)s->data, s->len, &v)) { fprintf(stderr, \"ValueError: invalid literal for float()\\n\"); exit(1); } return v; }",
     "static int64_t f64_to_i64(double v) { if (v != v) { fprintf(stderr, \"ValueError: cannot convert float NaN to integer\\n\"); exit(1); } if (!(v >= -9223372036854775808.0 && v < 9223372036854775808.0)) { fprintf(stderr, \"OverflowError: cannot convert float to int (out of i64 range)\\n\"); exit(1); } return (int64_t)v; }",
-    "static int64_t str_ord0(Str* s) { unsigned char b = (unsigned char)s->data[0]; if (b < 0x80) return b; if (b < 0xE0) return ((b & 0x1F) << 6) | ((unsigned char)s->data[1] & 0x3F); if (b < 0xF0) return ((b & 0x0F) << 12) | (((unsigned char)s->data[1] & 0x3F) << 6) | ((unsigned char)s->data[2] & 0x3F); return ((b & 0x07) << 18) | (((unsigned char)s->data[1] & 0x3F) << 12) | (((unsigned char)s->data[2] & 0x3F) << 6) | ((unsigned char)s->data[3] & 0x3F); }",
-    "static Str* str_chr1(int64_t cp) { char buf[4]; int64_t n; if (cp < 0x80) { buf[0] = (char)cp; n = 1; } else if (cp < 0x800) { buf[0] = (char)(0xC0 | (cp >> 6)); buf[1] = (char)(0x80 | (cp & 0x3F)); n = 2; } else { buf[0] = (char)(0xE0 | (cp >> 12)); buf[1] = (char)(0x80 | ((cp >> 6) & 0x3F)); buf[2] = (char)(0x80 | (cp & 0x3F)); n = 3; } return str_new(buf, n); }",
+    # chr() and ord() check their argument like CPython (chr(-1) was a
+    # byte, ord("") 0, ord("ab") 97), and chr encodes the four bytes of a
+    # code point above U+FFFF (it stopped at three)
+    "static int64_t str_ord(Str* s) { if (s->cp != 1) { fprintf(stderr, \"TypeError: ord() expected a character, but string of length %lld was found\\n\", (long long)s->cp); exit(1); } unsigned char b = (unsigned char)s->data[0]; if (b < 0x80) return b; if (b < 0xE0) return ((b & 0x1F) << 6) | ((unsigned char)s->data[1] & 0x3F); if (b < 0xF0) return ((b & 0x0F) << 12) | (((unsigned char)s->data[1] & 0x3F) << 6) | ((unsigned char)s->data[2] & 0x3F); return ((b & 0x07) << 18) | (((unsigned char)s->data[1] & 0x3F) << 12) | (((unsigned char)s->data[2] & 0x3F) << 6) | ((unsigned char)s->data[3] & 0x3F); }",
+    "static Str* str_chr(int64_t cp) { char buf[4]; int64_t n; if (cp < 0 || cp > 0x10FFFF) { fprintf(stderr, \"ValueError: chr() arg not in range(0x110000)\\n\"); exit(1); } if (cp < 0x80) { buf[0] = (char)cp; n = 1; } else if (cp < 0x800) { buf[0] = (char)(0xC0 | (cp >> 6)); buf[1] = (char)(0x80 | (cp & 0x3F)); n = 2; } else if (cp < 0x10000) { buf[0] = (char)(0xE0 | (cp >> 12)); buf[1] = (char)(0x80 | ((cp >> 6) & 0x3F)); buf[2] = (char)(0x80 | (cp & 0x3F)); n = 3; } else { buf[0] = (char)(0xF0 | (cp >> 18)); buf[1] = (char)(0x80 | ((cp >> 12) & 0x3F)); buf[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); buf[3] = (char)(0x80 | (cp & 0x3F)); n = 4; } return str_new(buf, n); }",
     "static Str* str_from_i64(int64_t v) { char buf[32]; snprintf(buf, 32, \"%lld\", (long long)v); return str_of(buf); }",
     "static void py_float_repr(double v, char* out) { if (v != v) { strcpy(out, \"nan\"); return; } uint64_t bits; memcpy(&bits, &v, 8); int neg = (bits >> 63) != 0; uint64_t abits = bits & 0x7fffffffffffffffULL; double av; memcpy(&av, &abits, 8); if (abits == 0x7ff0000000000000ULL) { strcpy(out, neg ? \"-inf\" : \"inf\"); return; } if (abits == 0) { strcpy(out, neg ? \"-0.0\" : \"0.0\"); return; } char ebuf[40]; int p; for (p = 1; p <= 17; p++) { snprintf(ebuf, 40, \"%.*e\", p - 1, av); if (strtod(ebuf, 0) == av) break; } char* ep = strchr(ebuf, 'e'); int eneg = (ep[1] == '-'); int exp = 0; for (char* q = ep + 2; *q; q++) exp = exp * 10 + (*q - '0'); if (eneg) exp = -exp; char digs[24]; int nd = 0; for (char* q = ebuf; q < ep; q++) if (*q != '.') digs[nd++] = *q; while (nd > 1 && digs[nd - 1] == '0') nd--; int decpt = exp + 1; char* w = out; if (neg) *w++ = '-'; if (decpt <= -4 || decpt > 16) { *w++ = digs[0]; if (nd > 1) { *w++ = '.'; memcpy(w, digs + 1, nd - 1); w += nd - 1; } strcpy(w, ep); } else if (decpt <= 0) { *w++ = '0'; *w++ = '.'; for (int k = 0; k < -decpt; k++) *w++ = '0'; memcpy(w, digs, nd); w += nd; *w = 0; } else if (decpt >= nd) { memcpy(w, digs, nd); w += nd; for (int k = 0; k < decpt - nd; k++) *w++ = '0'; *w++ = '.'; *w++ = '0'; *w = 0; } else { memcpy(w, digs, decpt); w += decpt; *w++ = '.'; memcpy(w, digs + decpt, nd - decpt); w += nd - decpt; *w = 0; } }",
     "static Str* str_from_f64(double v) { char buf[40]; py_float_repr(v, buf); return str_of(buf); }",
     "static double f64_pow(double a, double b) { if (a == 0.0 && b < 0.0) { fprintf(stderr, \"ZeroDivisionError: 0.0 cannot be raised to a negative power\\n\"); exit(1); } double r = pow(a, b); uint64_t ab, eb, rb; memcpy(&ab, &a, 8); memcpy(&eb, &b, 8); memcpy(&rb, &r, 8); ab &= 0x7fffffffffffffffULL; eb &= 0x7fffffffffffffffULL; rb &= 0x7fffffffffffffffULL; if (ab < 0x7ff0000000000000ULL && eb < 0x7ff0000000000000ULL) { if (rb == 0x7ff0000000000000ULL) { fprintf(stderr, \"OverflowError: (34, '%s')\\n\", strerror(34)); exit(1); } if (r != r) { fprintf(stderr, \"ValueError: negative number cannot be raised to a fractional power\\n\"); exit(1); } } return r; }",
-    "static List* list_new(void) { List* l = silu_malloc(sizeof(List)); l->len = 0; l->cap = 0; l->items = 0; return l; }",
+    "static List* list_new(void) { List* l = silu_malloc(sizeof(List)); l->len = 0; l->cap = 0; l->items = 0; l->view = 0; return l; }",
     "static void list_push(List* l, int64_t v) { if (l->len == l->cap) { int64_t nc = l->cap ? l->cap * 2 : 8; int64_t* ni = silu_malloc(nc * 8); if (l->len) memcpy(ni, l->items, l->len * 8); l->items = ni; l->cap = nc; } l->items[l->len++] = v; }",
     "static int64_t list_get(List* l, int64_t i) { if (i < 0) i += l->len; if (i < 0 || i >= l->len) { fprintf(stderr, \"IndexError: list index out of range\\n\"); exit(1); } return l->items[i]; }",
     "static void list_set(List* l, int64_t i, int64_t v) { if (i < 0) i += l->len; if (i < 0 || i >= l->len) { fprintf(stderr, \"IndexError: list assignment index out of range\\n\"); exit(1); } l->items[i] = v; }",
@@ -6694,6 +7300,15 @@ RUNTIME: list[str] = [
     "static void list_set_f(List* l, int64_t i, double v) { if (i < 0) i += l->len; if (i < 0 || i >= l->len) { fprintf(stderr, \"IndexError: list assignment index out of range\\n\"); exit(1); } int64_t b = 0; memcpy(&b, &v, 8); l->items[i] = b; }",
     "static double bits_f(int64_t b) { double d; memcpy(&d, &b, 8); return d; }",
     "static int64_t bits_i(double d) { int64_t b; memcpy(&b, &d, 8); return b; }",
+    # int +, -, * and unary - are checked: a result outside i64 is a loud
+    # OverflowError with the typed planes' text (CPython grows the
+    # number). C's signed overflow is undefined behaviour, and the bare
+    # operators used to wrap silently here
+    "static void silu_overflow(const char* op) { fprintf(stderr, \"OverflowError: integer overflow in %s\\n\", op); exit(1); }",
+    "static int64_t silu_add(int64_t a, int64_t b) { int64_t r; if (__builtin_add_overflow(a, b, &r)) silu_overflow(\"add\"); return r; }",
+    "static int64_t silu_sub(int64_t a, int64_t b) { int64_t r; if (__builtin_sub_overflow(a, b, &r)) silu_overflow(\"sub\"); return r; }",
+    "static int64_t silu_mul(int64_t a, int64_t b) { int64_t r; if (__builtin_mul_overflow(a, b, &r)) silu_overflow(\"mul\"); return r; }",
+    "static int64_t silu_neg(int64_t a) { int64_t r; if (__builtin_sub_overflow(0, a, &r)) silu_overflow(\"sub\"); return r; }",
     # str-keyed dict: an open-addressing table. used: 0 empty, 1 live,
     # 2 tombstone. A deleted key keeps its slot as a tombstone so the
     # probe chains of the keys that collided with it stay reachable:
@@ -6702,13 +7317,17 @@ RUNTIME: list[str] = [
     # dict_grow renumbers it, so it never exceeds the table size by more
     # than the inserts since the last grow
     "typedef struct { Str* key; int64_t val; int used; int64_t seq; } DEnt;",
-    "typedef struct { DEnt* ents; int64_t cap, cnt, tombs, seq; } Dict;",
-    "static Dict* dict_new(void) { Dict* d = silu_malloc(sizeof(Dict)); d->cap = 16; d->cnt = 0; d->tombs = 0; d->seq = 0; d->ents = silu_malloc(sizeof(DEnt) * 16); memset(d->ents, 0, sizeof(DEnt) * 16); return d; }",
+    # ver counts the changes of the KEY SET: every insertion, every
+    # deletion. A loop over the dict compares it (gen_dict_for) - the size
+    # alone was compared, and `for k in d: d.pop(k); d[k + k] = 1` ran on
+    # with a stale snapshot where CPython raises
+    "typedef struct { DEnt* ents; int64_t cap, cnt, tombs, seq, ver; } Dict;",
+    "static Dict* dict_new(void) { Dict* d = silu_malloc(sizeof(Dict)); d->cap = 16; d->cnt = 0; d->tombs = 0; d->seq = 0; d->ver = 0; d->ents = silu_malloc(sizeof(DEnt) * 16); memset(d->ents, 0, sizeof(DEnt) * 16); return d; }",
     "static int64_t str_hash(Str* s) { int64_t h = 1469598103934665603LL; for (int64_t i = 0; i < s->len; i++) { h ^= (unsigned char)s->data[i]; h *= 1099511628211LL; } return h & 0x7fffffffffffffffLL; }",
     "static Str* str_repr_escape(Str* s);",
     "static int dict_by_seq(const void* a, const void* b) { int64_t x = ((const DEnt*)a)->seq, y = ((const DEnt*)b)->seq; return x < y ? -1 : (x > y ? 1 : 0); }",
     "static void dict_grow(Dict* d) { int64_t nc = d->cap * 2; DEnt* ne = silu_malloc(sizeof(DEnt) * nc); memset(ne, 0, sizeof(DEnt) * nc); DEnt* live = silu_malloc(sizeof(DEnt) * (d->cnt + 1)); int64_t n = 0; for (int64_t i = 0; i < d->cap; i++) if (d->ents[i].used == 1) live[n++] = d->ents[i]; qsort(live, (size_t)n, sizeof(DEnt), dict_by_seq); for (int64_t i = 0; i < n; i++) { int64_t j = str_hash(live[i].key) % nc; while (ne[j].used) j = (j + 1) % nc; live[i].seq = i; ne[j] = live[i]; } d->ents = ne; d->cap = nc; d->tombs = 0; d->seq = n; }",
-    "static void dict_set(Dict* d, Str* k, int64_t v) { if ((d->cnt + d->tombs) * 2 >= d->cap) dict_grow(d); int64_t j = str_hash(k) % d->cap; while (d->ents[j].used == 2 || (d->ents[j].used == 1 && !str_eq(d->ents[j].key, k))) j = (j + 1) % d->cap; if (!d->ents[j].used) { d->ents[j].used = 1; d->ents[j].key = k; d->ents[j].seq = d->seq++; d->cnt++; } d->ents[j].val = v; }",
+    "static void dict_set(Dict* d, Str* k, int64_t v) { int64_t h = str_hash(k); int64_t j = h % d->cap; while (d->ents[j].used == 2 || (d->ents[j].used == 1 && !str_eq(d->ents[j].key, k))) j = (j + 1) % d->cap; if (!d->ents[j].used) { if ((d->cnt + d->tombs) * 2 >= d->cap) { dict_grow(d); j = h % d->cap; while (d->ents[j].used) j = (j + 1) % d->cap; } d->ents[j].used = 1; d->ents[j].key = k; d->ents[j].seq = d->seq++; d->cnt++; d->ver++; } d->ents[j].val = v; }",
     # the slot holding key k, or -1
     "static int64_t dict_slot(Dict* d, Str* k) { int64_t j = str_hash(k) % d->cap; while (d->ents[j].used) { if (d->ents[j].used == 1 && str_eq(d->ents[j].key, k)) return j; j = (j + 1) % d->cap; } return -1; }",
     "static void silu_key_error(Str* k) { Str* r = str_repr_escape(k); fprintf(stderr, \"KeyError: \"); fwrite(r->data, 1, r->len, stderr); fprintf(stderr, \"\\n\"); exit(1); }",
@@ -6732,8 +7351,13 @@ RUNTIME: list[str] = [
     # beyond-length capped at cp) and matches start only at code point
     # boundaries; answers are ABSOLUTE cp indexes
     "static int64_t str_cp_clamp(Str* s, int64_t idx) { if (idx < 0) idx += s->cp; if (idx < 0) idx = 0; if (idx > s->cp) idx = s->cp; return str_cp_off(s, idx); }",
-    "static int64_t str_find_range(Str* s, Str* sub, int64_t lo, int64_t hi) { for (int64_t i = lo; i + sub->len <= hi; i++) { if ((((unsigned char)s->data[i]) & 0xC0) == 0x80) continue; int match = 1; for (int64_t j = 0; j < sub->len; j++) if (s->data[i+j] != sub->data[j]) { match = 0; break; } if (match) return str_cp_count(s, i); } return -1; }",
-    "static int64_t str_rfind_range(Str* s, Str* sub, int64_t lo, int64_t hi) { for (int64_t i = hi - sub->len; i >= lo; i--) { if ((((unsigned char)s->data[i]) & 0xC0) == 0x80) continue; int match = 1; for (int64_t j = 0; j < sub->len; j++) if (s->data[i+j] != sub->data[j]) { match = 0; break; } if (match) return str_cp_count(s, i); } return -1; }",
+    # the START of a range is clamped below only, as CPython does
+    # (ADJUST_INDICES): a start past the end is never <= end, so nothing
+    # is found there. Clamped to the end like the end itself (the old
+    # way), `"hello".find("", 6)` answered 5 where CPython says -1
+    "static int64_t str_cp_start(Str* s, int64_t idx) { if (idx < 0) idx += s->cp; if (idx < 0) idx = 0; if (idx > s->cp) return s->len + 1; return str_cp_off(s, idx); }",
+    "static int64_t str_find_range(Str* s, Str* sub, int64_t lo, int64_t hi) { for (int64_t i = lo; i + sub->len <= hi; i++) { if (sub->len == 0) return str_cp_count(s, i); if ((((unsigned char)s->data[i]) & 0xC0) == 0x80) continue; int match = 1; for (int64_t j = 0; j < sub->len; j++) if (s->data[i+j] != sub->data[j]) { match = 0; break; } if (match) return str_cp_count(s, i); } return -1; }",
+    "static int64_t str_rfind_range(Str* s, Str* sub, int64_t lo, int64_t hi) { for (int64_t i = hi - sub->len; i >= lo; i--) { if (sub->len == 0) return str_cp_count(s, i); if ((((unsigned char)s->data[i]) & 0xC0) == 0x80) continue; int match = 1; for (int64_t j = 0; j < sub->len; j++) if (s->data[i+j] != sub->data[j]) { match = 0; break; } if (match) return str_cp_count(s, i); } return -1; }",
     "static int64_t str_rfind(Str* s, Str* sub) { for (int64_t i = s->len - sub->len; i >= 0; i--) { int match = 1; for (int64_t j = 0; j < sub->len; j++) if (s->data[i + j] != sub->data[j]) { match = 0; break; } if (match) return str_cp_count(s, i); } return -1; }",
     "static int64_t str_count(Str* s, Str* sub) { if (sub->len == 0) return s->cp + 1; int64_t n = 0; for (int64_t i = 0; i + sub->len <= s->len; ) { int match = 1; for (int64_t j = 0; j < sub->len; j++) if (s->data[i + j] != sub->data[j]) { match = 0; break; } if (match) { n++; i += sub->len; } else i++; } return n; }",
     "static int str_starts_range(Str* s, Str* p, int64_t lo, int64_t hi) { if (lo + p->len > hi) return 0; for (int64_t j = 0; j < p->len; j++) if (s->data[lo+j] != p->data[j]) return 0; return 1; }",
@@ -6744,7 +7368,7 @@ RUNTIME: list[str] = [
 
 
     "static Str* str_join(List* l, Str* sep) { int64_t total = 0; for (int64_t i = 0; i < l->len; i++) { if (i) total += sep->len; total += ((Str*)l->items[i])->len; } char* buf = silu_malloc(total); int64_t o = 0; for (int64_t i = 0; i < l->len; i++) { Str* s = (Str*)l->items[i]; if (i) { memcpy(buf + o, sep->data, sep->len); o += sep->len; } memcpy(buf + o, s->data, s->len); o += s->len; } return str_new(buf, total); }",
-    "typedef struct { int tag; int64_t i; double f; Str* s; List* items; } PObj; /* 0 nil 1 int 2 float 3 bool 4 str 5 list 6 tuple */",
+    "typedef struct SiluBox { int tag; int64_t i; double f; Str* s; List* items; } PObj; /* 0 nil 1 int 2 float 3 bool 4 str 5 list 6 tuple */",
     "static PObj* pmake(int tag) { PObj* o = silu_malloc(sizeof(PObj)); o->tag = tag; o->i = 0; o->f = 0; o->s = 0; o->items = 0; return o; }",
     "static int64_t obj_to_i64(PObj* o) { if (o->tag == 4) return str_to_i64(o->s); if (o->tag == 2) return f64_to_i64(o->f); return o->i; }",
     "static int64_t obj_to_i64_base(PObj* o, int b) { return o->tag == 4 ? str_to_i64_base(o->s, b) : obj_to_i64(o); }",
@@ -6755,6 +7379,40 @@ RUNTIME: list[str] = [
     "static PObj* pstr(Str* v) { PObj* o = pmake(4); o->s = v; return o; }",
     "static PObj* plist(List* v) { PObj* o = pmake(5); o->items = v; return o; }",
     "static PObj* ptuple(List* v) { PObj* o = pmake(6); o->items = v; return o; }",
+    # What the int64 slots of a list box (tag 5) hold - the box's kind, in i:
+    #   PK_BOX     PObj* elements: a list that is dynamic from the start
+    #   PK_FOREIGN the elements of a list owned elsewhere that are no boxes
+    #              (a JSON node's element array, a typed list of records):
+    #              they cannot be read or written through the box (loud)
+    #   PK_INT, PK_BOOL, PK_FLOAT, PK_STR
+    #              a VIEW of a typed list: the very List the typed value
+    #              holds, with its raw slots. A typed list given as a
+    #              dynamic value used to be COPIED into boxes (plist_ints
+    #              and its siblings): `a = [inner]; a[0].append(2)` changed
+    #              the copy and the typed name saw nothing. Now they are
+    #              one object: an element is boxed as it is read through
+    #              the box, and written back in the slot's own form (a
+    #              value of another kind is a loud TypeError). And a
+    #              typed list has ONE box: boxed a second time it is the
+    #              same object again (so `a[0] is a[1]` holds for two
+    #              elements that are the same typed list)
+    "enum { PK_BOX = 0, PK_FOREIGN = 1, PK_INT = 2, PK_BOOL = 3, PK_FLOAT = 4, PK_STR = 5 };",
+    "static PObj* plist_view(List* v, int64_t kind) { if (v->view && v->view->i == kind) return v->view; PObj* o = pmake(5); o->items = v; o->i = kind; v->view = o; return o; }",
+    "static int64_t obj_as_i64(PObj* o);",
+    "static int64_t obj_as_bool(PObj* o);",
+    "static double obj_as_f64(PObj* o);",
+    "static Str* obj_as_str(PObj* o);",
+    "static PObj* pnil(void);",
+    "static void silu_shared_list(PObj* o);",
+    "static void silu_foreign_list(PObj* o) { (void)o; fprintf(stderr, \"ir2c: this list is only wrapped by the dynamic value holding it (a typed list of records or of lists, or the element array of a JSON node); reading or changing its elements through that value is not supported\\n\"); exit(1); }",
+    # the box v stored into the list box o in o's own element form
+    "static int64_t p_raw(PObj* o, PObj* v) { switch (o->i) { case PK_INT: return obj_as_i64(v); case PK_BOOL: return obj_as_bool(v); case PK_FLOAT: return bits_i(obj_as_f64(v)); case PK_STR: return (int64_t)(intptr_t)obj_as_str(v); case PK_FOREIGN: silu_foreign_list(o); return 0; } return (int64_t)v; }",
+    # element i of the list box o as a box
+    "static PObj* p_at(PObj* o, int64_t i) { int64_t r = o->items->items[i]; switch (o->i) { case PK_FOREIGN: silu_foreign_list(o); return pnil(); case PK_INT: return pint(r); case PK_BOOL: return pbool(r); case PK_FLOAT: return pfloat(bits_f(r)); case PK_STR: return pstr((Str*)(intptr_t)r); default: return r ? (PObj*)(intptr_t)r : pnil(); } }",
+    # ... and a typed list that is the result of a computation (a literal,
+    # a concatenation), which nobody else holds, is copied into a true
+    # dynamic list: that one takes elements of other kinds afterwards
+    "static PObj* plist_copy(List* l, int64_t kind) { PObj* v = pmake(5); v->items = l; v->i = kind; List* o = list_new(); for (int64_t i = 0; i < l->len; i++) list_push(o, (int64_t)p_at(v, i)); return plist(o); }",
     # an instance (tag 7): the pointer in i, the class name in s - so a
     # value of a class type can travel through a dynamic parameter and
     # `isinstance(o, P)` can answer
@@ -6765,30 +7423,34 @@ RUNTIME: list[str] = [
     "static const char* p_type_name(PObj* o) { switch (o->tag) { case 0: return \"NoneType\"; case 1: return \"int\"; case 2: return \"float\"; case 3: return \"bool\"; case 4: return \"str\"; case 6: return \"tuple\"; case 7: return o->s->data; default: return \"list\"; } }",
     "static int p_is(PObj* o, int tag) { return o->tag == tag; }",
     "static int64_t plen(PObj* o) { return o->tag == 4 ? o->s->cp : ((o->tag == 5 || o->tag == 6) ? o->items->len : 0); }",
-    "static PObj* pget(PObj* o, int64_t i) { if (o->tag == 5 || o->tag == 6) { PObj* e = (PObj*)list_get(o->items, i); return e ? e : pnil(); } if (o->tag == 4) return pstr(str_at(o->s, i)); fprintf(stderr, \"TypeError: '%s' object is not subscriptable\\n\", p_type_name(o)); exit(1); return pnil(); }",
-    "static PObj* p_slice(PObj* o, int64_t lo, int has_lo, int64_t hi, int has_hi, int64_t step) { if (o->tag == 4) return pstr(str_slice_step(o->s, lo, has_lo, hi, has_hi, step)); if (o->tag != 5 && o->tag != 6) { fprintf(stderr, \"TypeError: object is not subscriptable\\n\"); exit(1); } if (step == 0) { fprintf(stderr, \"ValueError: slice step cannot be zero\\n\"); exit(1); } int64_t n = o->items->len; if (step > 0) { if (!has_lo) lo = 0; else { if (lo < 0) lo += n; if (lo < 0) lo = 0; if (lo > n) lo = n; } if (!has_hi) hi = n; else { if (hi < 0) hi += n; if (hi < 0) hi = 0; if (hi > n) hi = n; } } else { if (!has_lo) lo = n - 1; else { if (lo < 0) lo += n; if (lo < -1) lo = -1; if (lo >= n) lo = n - 1; } if (!has_hi) hi = -1; else { if (hi < 0) hi += n; if (hi < -1) hi = -1; if (hi >= n) hi = n - 1; } } List* out = list_new(); for (int64_t i = lo; step > 0 ? i < hi : i > hi; i += step) list_push(out, o->items->items[i]); return o->tag == 6 ? ptuple(out) : plist(out); }",
+    # the index is normalised and checked here: p_at takes a slot number (a
+    # negative index used to reach it as it was, one word before the items)
+    "static PObj* pget(PObj* o, int64_t i) { if (o->tag == 5 || o->tag == 6) { if (i < 0) i += o->items->len; if (i < 0 || i >= o->items->len) { fprintf(stderr, \"IndexError: list index out of range\\n\"); exit(1); } return p_at(o, i); } if (o->tag == 4) return pstr(str_at(o->s, i)); fprintf(stderr, \"TypeError: '%s' object is not subscriptable\\n\", p_type_name(o)); exit(1); return pnil(); }",
+    "static PObj* p_slice(PObj* o, int64_t lo, int has_lo, int64_t hi, int has_hi, int64_t step) { if (o->tag == 4) return pstr(str_slice_step(o->s, lo, has_lo, hi, has_hi, step)); if (o->tag != 5 && o->tag != 6) { fprintf(stderr, \"TypeError: object is not subscriptable\\n\"); exit(1); } if (step == 0) { fprintf(stderr, \"ValueError: slice step cannot be zero\\n\"); exit(1); } int64_t n = o->items->len; if (step > 0) { if (!has_lo) lo = 0; else { if (lo < 0) lo += n; if (lo < 0) lo = 0; if (lo > n) lo = n; } if (!has_hi) hi = n; else { if (hi < 0) hi += n; if (hi < 0) hi = 0; if (hi > n) hi = n; } } else { if (!has_lo) lo = n - 1; else { if (lo < 0) lo += n; if (lo < -1) lo = -1; if (lo >= n) lo = n - 1; } if (!has_hi) hi = -1; else { if (hi < 0) hi += n; if (hi < -1) hi = -1; if (hi >= n) hi = n - 1; } } List* out = list_new(); for (int64_t i = lo; step > 0 ? i < hi : i > hi; i += step) list_push(out, o->items->items[i]); return o->tag == 6 ? ptuple(out) : plist_view(out, o->i); }",
     "static Str* str_repr_escape(Str* s) { int has_sq = 0, has_dq = 0; for (int64_t i = 0; i < s->len; i++) { if (s->data[i] == '\\'') has_sq = 1; if (s->data[i] == '\"') has_dq = 1; } char q = (has_sq && !has_dq) ? '\"' : '\\''; char* buf = silu_malloc((size_t)(s->len * 4 + 4)); int64_t w = 0; buf[w++] = q; for (int64_t i = 0; i < s->len; i++) { unsigned char c = (unsigned char)s->data[i]; if (c == '\\\\') { buf[w++] = '\\\\'; buf[w++] = '\\\\'; } else if (c == '\\n') { buf[w++] = '\\\\'; buf[w++] = 'n'; } else if (c == '\\r') { buf[w++] = '\\\\'; buf[w++] = 'r'; } else if (c == '\\t') { buf[w++] = '\\\\'; buf[w++] = 't'; } else if (c == (unsigned char)q) { buf[w++] = '\\\\'; buf[w++] = q; } else if (c < 0x20 || c == 0x7f) { static const char hx[] = \"0123456789abcdef\"; buf[w++] = '\\\\'; buf[w++] = 'x'; buf[w++] = hx[c >> 4]; buf[w++] = hx[c & 15]; } else { buf[w++] = (char)c; } } buf[w++] = q; return str_new(buf, w); }",
     "static Str* prepr_str(PObj* o);",
     "static PObj* pstr_of(PObj* o) { switch (o->tag) { case 0: return pstr(str_of(\"None\")); case 1: return pstr(str_from_i64(o->i)); case 2: return pstr(str_from_f64(o->f)); case 3: return pstr(str_of(o->i ? \"True\" : \"False\")); case 4: return pstr(o->s); case 5: case 6: return pstr(prepr_str(o)); default: return pstr(str_of(\"None\")); } }",
-    "static Str* prepr_str(PObj* o) { if (o->tag == 4) return str_repr_escape(o->s); if (o->tag == 5 || o->tag == 6) { Str* acc = str_of(o->tag == 6 ? \"(\" : \"[\"); for (int64_t i = 0; i < o->items->len; i++) { if (i > 0) acc = str_add(acc, str_of(\", \")); PObj* e = (PObj*)o->items->items[i]; acc = str_add(acc, prepr_str(e ? e : pnil())); } if (o->tag == 6 && o->items->len == 1) acc = str_add(acc, str_of(\",\")); acc = str_add(acc, str_of(o->tag == 6 ? \")\" : \"]\")); return acc; } return pstr_of(o)->s; }",
+    "static Str* prepr_str(PObj* o) { if (o->tag == 4) return str_repr_escape(o->s); if (o->tag == 5 || o->tag == 6) { Str* acc = str_of(o->tag == 6 ? \"(\" : \"[\"); for (int64_t i = 0; i < o->items->len; i++) { if (i > 0) acc = str_add(acc, str_of(\", \")); acc = str_add(acc, prepr_str(p_at(o, i))); } if (o->tag == 6 && o->items->len == 1) acc = str_add(acc, str_of(\",\")); acc = str_add(acc, str_of(o->tag == 6 ? \")\" : \"]\")); return acc; } return pstr_of(o)->s; }",
     "static PObj* pjv(void* jv);",
-    "static int p_eq(PObj* a, PObj* b) { if ((a->tag == 1 || a->tag == 2 || a->tag == 3) && (b->tag == 1 || b->tag == 2 || b->tag == 3)) { if (a->tag == 2 || b->tag == 2) return (a->tag == 2 ? a->f : (double)a->i) == (b->tag == 2 ? b->f : (double)b->i); return a->i == b->i; } if (a->tag != b->tag) return 0; switch (a->tag) { case 4: return str_eq(a->s, b->s); case 5: case 6: { if (a->items->len != b->items->len) return 0; for (int64_t i = 0; i < a->items->len; i++) if (!p_eq((PObj*)list_get(a->items, i), (PObj*)list_get(b->items, i))) return 0; return 1; } case 7: return a->i == b->i; default: return 1; } }",
+    "static int p_eq(PObj* a, PObj* b) { if ((a->tag == 1 || a->tag == 2 || a->tag == 3) && (b->tag == 1 || b->tag == 2 || b->tag == 3)) { if (a->tag == 2 || b->tag == 2) return (a->tag == 2 ? a->f : (double)a->i) == (b->tag == 2 ? b->f : (double)b->i); return a->i == b->i; } if (a->tag != b->tag) return 0; switch (a->tag) { case 4: return str_eq(a->s, b->s); case 5: case 6: { if (a->items->len != b->items->len) return 0; for (int64_t i = 0; i < a->items->len; i++) if (!p_eq(p_at(a, i), p_at(b, i))) return 0; return 1; } case 7: return a->i == b->i; default: return 1; } }",
     "static int p_eq_str(PObj* o, Str* s) { return o->tag == 4 && str_eq(o->s, s); }",
-    "static int p_cmp(PObj* a, PObj* b) { if ((a->tag == 1 || a->tag == 2 || a->tag == 3) && (b->tag == 1 || b->tag == 2 || b->tag == 3)) { if (a->tag == 2 || b->tag == 2) { double fa = a->tag == 2 ? a->f : (double)a->i; double fb = b->tag == 2 ? b->f : (double)b->i; return fa < fb ? -1 : (fa > fb ? 1 : 0); } return a->i < b->i ? -1 : (a->i > b->i ? 1 : 0); } if (a->tag == 4 && b->tag == 4) return str_cmp(a->s, b->s); if ((a->tag == 5 && b->tag == 5) || (a->tag == 6 && b->tag == 6)) { int64_t n = a->items->len < b->items->len ? a->items->len : b->items->len; for (int64_t i = 0; i < n; i++) { int c = p_cmp((PObj*)list_get(a->items, i), (PObj*)list_get(b->items, i)); if (c != 0) return c; } return a->items->len < b->items->len ? -1 : (a->items->len > b->items->len ? 1 : 0); } fprintf(stderr, \"TypeError: unsupported comparison\\n\"); exit(1); return 0; }",
-    "static PObj* p_add(PObj* a, PObj* b) { if ((a->tag == 1 || a->tag == 3) && (b->tag == 1 || b->tag == 3)) return pint(a->i + b->i); if ((a->tag == 1 || a->tag == 2 || a->tag == 3) && (b->tag == 1 || b->tag == 2 || b->tag == 3)) return pfloat((a->tag == 2 ? a->f : (double)a->i) + (b->tag == 2 ? b->f : (double)b->i)); if (a->tag == 4 && b->tag == 4) return pstr(str_concat(a->s, b->s)); if (a->tag == 5 && b->tag == 5) { List* l = list_new(); for (int64_t i = 0; i < a->items->len; i++) list_push(l, list_get(a->items, i)); for (int64_t i = 0; i < b->items->len; i++) list_push(l, list_get(b->items, i)); return plist(l); } if (a->tag == 6 && b->tag == 6) { List* l = list_new(); for (int64_t i = 0; i < a->items->len; i++) list_push(l, list_get(a->items, i)); for (int64_t i = 0; i < b->items->len; i++) list_push(l, list_get(b->items, i)); return ptuple(l); } fprintf(stderr, \"TypeError: unsupported operand type(s) for +\\n\"); exit(1); return pnil(); }",
+    "static int p_cmp(PObj* a, PObj* b) { if ((a->tag == 1 || a->tag == 2 || a->tag == 3) && (b->tag == 1 || b->tag == 2 || b->tag == 3)) { if (a->tag == 2 || b->tag == 2) { double fa = a->tag == 2 ? a->f : (double)a->i; double fb = b->tag == 2 ? b->f : (double)b->i; return fa < fb ? -1 : (fa > fb ? 1 : 0); } return a->i < b->i ? -1 : (a->i > b->i ? 1 : 0); } if (a->tag == 4 && b->tag == 4) return str_cmp(a->s, b->s); if ((a->tag == 5 && b->tag == 5) || (a->tag == 6 && b->tag == 6)) { int64_t n = a->items->len < b->items->len ? a->items->len : b->items->len; for (int64_t i = 0; i < n; i++) { int c = p_cmp(p_at(a, i), p_at(b, i)); if (c != 0) return c; } return a->items->len < b->items->len ? -1 : (a->items->len > b->items->len ? 1 : 0); } fprintf(stderr, \"TypeError: unsupported comparison\\n\"); exit(1); return 0; }",
+    "static PObj* p_add(PObj* a, PObj* b) { if ((a->tag == 1 || a->tag == 3) && (b->tag == 1 || b->tag == 3)) return pint(silu_add(a->i, b->i)); if ((a->tag == 1 || a->tag == 2 || a->tag == 3) && (b->tag == 1 || b->tag == 2 || b->tag == 3)) return pfloat((a->tag == 2 ? a->f : (double)a->i) + (b->tag == 2 ? b->f : (double)b->i)); if (a->tag == 4 && b->tag == 4) return pstr(str_concat(a->s, b->s)); if (a->tag == 5 && b->tag == 5) { int same = a->i == b->i && a->i != PK_FOREIGN; List* l = list_new(); for (int64_t i = 0; i < a->items->len; i++) list_push(l, same ? a->items->items[i] : (int64_t)p_at(a, i)); for (int64_t i = 0; i < b->items->len; i++) list_push(l, same ? b->items->items[i] : (int64_t)p_at(b, i)); return same ? plist_view(l, a->i) : plist(l); } if (a->tag == 6 && b->tag == 6) { List* l = list_new(); for (int64_t i = 0; i < a->items->len; i++) list_push(l, list_get(a->items, i)); for (int64_t i = 0; i < b->items->len; i++) list_push(l, list_get(b->items, i)); return ptuple(l); } fprintf(stderr, \"TypeError: unsupported operand type(s) for +\\n\"); exit(1); return pnil(); }",
     # CPython's message names the value: "ValueError: 9 is not in list"
     "static void silu_not_in_list_s(Str* repr) { fprintf(stderr, \"ValueError: \"); fwrite(repr->data, 1, repr->len, stderr); fprintf(stderr, \" is not in list\\n\"); exit(1); }",
     "static void silu_not_in_list_i(int64_t v) { fprintf(stderr, \"ValueError: %lld is not in list\\n\", (long long)v); exit(1); }",
     "static void silu_not_in_list_f(double v) { char b[40]; py_float_repr(v, b); fprintf(stderr, \"ValueError: %s is not in list\\n\", b); exit(1); }",
-    "static int64_t p_index(PObj* o, PObj* v) { if (o->tag != 5 && o->tag != 6) { fprintf(stderr, \"TypeError: object has no index()\\n\"); exit(1); } for (int64_t i = 0; i < o->items->len; i++) { PObj* e = (PObj*)o->items->items[i]; if (p_eq(e ? e : pnil(), v)) return i; } silu_not_in_list_s(v->tag == 4 ? str_repr_escape(v->s) : pstr_of(v)->s); return -1; }",
+    "static int64_t p_index(PObj* o, PObj* v) { if (o->tag == 4) { if (v->tag != 4) { fprintf(stderr, \"TypeError: must be str, not %s\\n\", p_type_name(v)); exit(1); } return str_index(o->s, v->s); } if (o->tag != 5 && o->tag != 6) { fprintf(stderr, \"TypeError: object has no index()\\n\"); exit(1); } for (int64_t i = 0; i < o->items->len; i++) { if (p_eq(p_at(o, i), v)) return i; } silu_not_in_list_s(v->tag == 4 ? str_repr_escape(v->s) : pstr_of(v)->s); return -1; }",
+    # count() of a list or a tuple: the elements equal to v; of a str: the occurrences of v
+    "static int64_t p_occurrences(PObj* o, PObj* v) { if (o->tag == 4) { if (v->tag != 4) { fprintf(stderr, \"TypeError: must be str, not %s\\n\", p_type_name(v)); exit(1); } return str_count(o->s, v->s); } if (o->tag != 5 && o->tag != 6) { fprintf(stderr, \"TypeError: object has no count()\\n\"); exit(1); } int64_t n = 0; for (int64_t i = 0; i < o->items->len; i++) if (p_eq(p_at(o, i), v)) n++; return n; }",
     "static int64_t list_index_i(List* l, int64_t v) { for (int64_t i = 0; i < l->len; i++) if (l->items[i] == v) return i; silu_not_in_list_i(v); return -1; }",
     "static int64_t list_index_s(List* l, Str* v) { for (int64_t i = 0; i < l->len; i++) if (str_eq((Str*)(intptr_t)l->items[i], v)) return i; silu_not_in_list_s(str_repr_escape(v)); return -1; }",
     "static int64_t list_index_f(List* l, double v) { for (int64_t i = 0; i < l->len; i++) { double d; memcpy(&d, &l->items[i], 8); if (d == v) return i; } silu_not_in_list_f(v); return -1; }",
     "static void list_remove_i(List* l, int64_t v) { for (int64_t i = 0; i < l->len; i++) if (l->items[i] == v) { for (int64_t k = i; k + 1 < l->len; k++) l->items[k] = l->items[k + 1]; l->len--; l->items[l->len] = 0; return; } silu_not_in_list_i(v); }",
     "static void list_remove_s(List* l, Str* v) { for (int64_t i = 0; i < l->len; i++) if (str_eq((Str*)(intptr_t)l->items[i], v)) { for (int64_t k = i; k + 1 < l->len; k++) l->items[k] = l->items[k + 1]; l->len--; l->items[l->len] = 0; return; } silu_not_in_list_s(str_repr_escape(v)); }",
     "static void list_remove_f(List* l, double v) { for (int64_t i = 0; i < l->len; i++) { double d; memcpy(&d, &l->items[i], 8); if (d == v) { for (int64_t k = i; k + 1 < l->len; k++) l->items[k] = l->items[k + 1]; l->len--; l->items[l->len] = 0; return; } } silu_not_in_list_f(v); }",
-    "static PObj* p_pop(PObj* o) { if (o->tag != 5 && o->tag != 6) { fprintf(stderr, \"AttributeError: object has no attribute 'pop'\\n\"); exit(1); } if (o->items->len == 0) { fprintf(stderr, \"IndexError: pop from empty list\\n\"); exit(1); } o->items->len--; PObj* e = (PObj*)o->items->items[o->items->len]; o->items->items[o->items->len] = 0; return e ? e : pnil(); }",
-    "static int p_in_list(PObj* needle, PObj* hay) { if (hay->tag != 5 && hay->tag != 6) { fprintf(stderr, \"TypeError: argument is not iterable\\n\"); exit(1); } for (int64_t i = 0; i < hay->items->len; i++) { PObj* e = (PObj*)hay->items->items[i]; if (p_eq(needle, e ? e : pnil())) return 1; } return 0; }",
+    "static PObj* p_pop(PObj* o) { if (o->tag != 5) { fprintf(stderr, \"AttributeError: '%s' object has no attribute 'pop'\\n\", p_type_name(o)); exit(1); } if (o->items->len == 0) { fprintf(stderr, \"IndexError: pop from empty list\\n\"); exit(1); } o->items->len--; PObj* e = p_at(o, o->items->len); o->items->items[o->items->len] = 0; return e; }",
+    "static int p_in_list(PObj* needle, PObj* hay) { if (hay->tag != 5 && hay->tag != 6) { fprintf(stderr, \"TypeError: argument is not iterable\\n\"); exit(1); } for (int64_t i = 0; i < hay->items->len; i++) { if (p_eq(needle, p_at(hay, i))) return 1; } return 0; }",
     "static Str* str_mod(Str* fmt, int64_t v) { char buf[64]; const char* f = fmt->data; char* o = buf; while (*f) { if (*f == '%' && f[1]) { f++; if (*f == 'd') { o += sprintf(o, \"%lld\", (long long)v); } else if (*f == 'x') { o += sprintf(o, \"%llx\", (unsigned long long)v); } else if (*f == 's') { o += sprintf(o, \"%lld\", (long long)v); } else { int w = 0; while (*f >= '0' && *f <= '9') { w = w * 10 + (*f - '0'); f++; } if (*f == 'x') { o += sprintf(o, \"%0*llx\", w, (unsigned long long)v); } else { o += sprintf(o, \"%lld\", (long long)v); } } f++; } else { *o++ = *f++; } } *o = 0; return str_of(buf); }",
     "static int str_in_str(Str* needle, Str* hay) { if (needle->len == 0) return 1; for (int64_t i = 0; i + needle->len <= hay->len; i++) if (memcmp(hay->data + i, needle->data, needle->len) == 0) return 1; return 0; }",
     "static int str_in_list(Str* s, List* l) { for (int64_t i = 0; i < l->len; i++) if (str_eq(s, (Str*)list_get(l, i))) return 1; return 0; }",
@@ -6806,14 +7468,10 @@ RUNTIME: list[str] = [
     "static int64_t list_count_f(List* l, double v) { int64_t n = 0; for (int64_t i = 0; i < l->len; i++) { double d; memcpy(&d, &l->items[i], 8); if (d == v) n++; } return n; }",
     "static void list_reverse(List* l) { for (int64_t i = 0, j = l->len - 1; i < j; i++, j--) { int64_t t = l->items[i]; l->items[i] = l->items[j]; l->items[j] = t; } }",
     "static int p_truthy(PObj* o) { switch (o->tag) { case 0: return 0; case 1: case 3: return o->i != 0; case 2: return o->f != 0; case 4: return o->s->cp != 0; case 5: case 6: return o->items->len != 0; case 7: return 1; default: return 0; } }",
-    "static PObj* plist_strs(List* l) { List* o = list_new(); for (int64_t i = 0; i < l->len; i++) list_push(o, (int64_t)pstr((Str*)list_get(l, i))); return plist(o); }",
-    "static PObj* plist_ints(List* l) { List* o = list_new(); for (int64_t i = 0; i < l->len; i++) list_push(o, (int64_t)pint(list_get(l, i))); return plist(o); }",
-    "static PObj* plist_bools(List* l) { List* o = list_new(); for (int64_t i = 0; i < l->len; i++) list_push(o, (int64_t)pbool(list_get(l, i))); return plist(o); }",
-    "static PObj* plist_floats(List* l) { List* o = list_new(); for (int64_t i = 0; i < l->len; i++) { double d; int64_t b = list_get(l, i); memcpy(&d, &b, 8); list_push(o, (int64_t)pfloat(d)); } return plist(o); }",
-    "static void pset(PObj* o, int64_t i, PObj* v) { if (o->tag != 5) { fprintf(stderr, \"TypeError: '%s' object does not support item assignment\\n\", p_type_name(o)); exit(1); } if (i < 0) i += o->items->len; if (i < 0 || i >= o->items->len) { fprintf(stderr, \"IndexError: list assignment index out of range\\n\"); exit(1); } o->items->items[i] = (int64_t)v; }",
-    "static void pappend(PObj* l, PObj* v) { if (l->tag != 5) { fprintf(stderr, \"AttributeError: '%s' object has no attribute 'append'\\n\", p_type_name(l)); exit(1); } list_push(l->items, (int64_t)v); }",
-    "static void p_insert(PObj* l, int64_t i, PObj* v) { if (l->tag != 5) { fprintf(stderr, \"AttributeError: '%s' object has no attribute 'insert'\\n\", p_type_name(l)); exit(1); } list_insert(l->items, i, (int64_t)v); }",
-    "static void p_extend(PObj* l, PObj* b) { if (l->tag != 5) { fprintf(stderr, \"AttributeError: '%s' object has no attribute 'extend'\\n\", p_type_name(l)); exit(1); } if (b->tag != 5 && b->tag != 6) { fprintf(stderr, \"TypeError: '%s' object is not iterable\\n\", p_type_name(b)); exit(1); } int64_t n = b->items->len; for (int64_t i = 0; i < n; i++) list_push(l->items, b->items->items[i]); }",
+    "static void pset(PObj* o, int64_t i, PObj* v) { if (o->tag != 5) { fprintf(stderr, \"TypeError: '%s' object does not support item assignment\\n\", p_type_name(o)); exit(1); } if (i < 0) i += o->items->len; if (i < 0 || i >= o->items->len) { fprintf(stderr, \"IndexError: list assignment index out of range\\n\"); exit(1); } o->items->items[i] = p_raw(o, v); }",
+    "static void pappend(PObj* l, PObj* v) { if (l->tag != 5) { fprintf(stderr, \"AttributeError: '%s' object has no attribute 'append'\\n\", p_type_name(l)); exit(1); } list_push(l->items, p_raw(l, v)); }",
+    "static void p_insert(PObj* l, int64_t i, PObj* v) { if (l->tag != 5) { fprintf(stderr, \"AttributeError: '%s' object has no attribute 'insert'\\n\", p_type_name(l)); exit(1); } list_insert(l->items, i, p_raw(l, v)); }",
+    "static void p_extend(PObj* l, PObj* b) { if (l->tag != 5) { fprintf(stderr, \"AttributeError: '%s' object has no attribute 'extend'\\n\", p_type_name(l)); exit(1); } if (b->tag != 5 && b->tag != 6) { fprintf(stderr, \"TypeError: '%s' object is not iterable\\n\", p_type_name(b)); exit(1); } int64_t n = b->items->len; for (int64_t i = 0; i < n; i++) list_push(l->items, p_raw(l, p_at(b, i))); }",
     # list + list / list * n build a NEW list: the operands keep their
     # elements and aliases see nothing. Same-representation lists (one
     # element kind in the raw int64 slots) stay raw; other mixes meet in
@@ -6824,8 +7482,8 @@ RUNTIME: list[str] = [
     # xs sees the new elements); tuples/strings/numbers fall to p_add and
     # yield a fresh value
     "static List* list_extend(List* a, List* b) { int64_t n = b->len; for (int64_t i = 0; i < n; i++) list_push(a, b->items[i]); return a; }",
-    "static PObj* p_iadd(PObj* a, PObj* b) { if (a->tag == 5 && (b->tag == 5 || b->tag == 6)) { int64_t n = b->items->len; for (int64_t i = 0; i < n; i++) list_push(a->items, list_get(b->items, i)); return a; } return p_add(a, b); }",
-    "static PObj* p_mul(PObj* a, PObj* b) { int an = a->tag == 1 || a->tag == 2 || a->tag == 3, bn = b->tag == 1 || b->tag == 2 || b->tag == 3; if (an && bn) { if (a->tag == 2 || b->tag == 2) return pfloat((a->tag == 2 ? a->f : (double)a->i) * (b->tag == 2 ? b->f : (double)b->i)); return pint(a->i * b->i); } PObj* s = 0; PObj* o = 0; if (a->tag >= 4 && a->tag <= 6) { s = a; o = b; } else if (b->tag >= 4 && b->tag <= 6) { s = b; o = a; } if (s && (o->tag == 1 || o->tag == 3)) { if (s->tag == 4) return pstr(str_repeat(s->s, o->i)); List* l = list_new(); for (int64_t k = 0; k < o->i; k++) for (int64_t i = 0; i < s->items->len; i++) list_push(l, list_get(s->items, i)); return s->tag == 6 ? ptuple(l) : plist(l); } if (s) fprintf(stderr, \"TypeError: can't multiply sequence by non-int of type '%s'\\n\", o->tag == 2 ? \"float\" : (o->tag == 0 ? \"NoneType\" : (o->tag == 4 ? \"str\" : \"list\"))); else fprintf(stderr, \"TypeError: unsupported operand type(s) for *\\n\"); exit(1); return pnil(); }",
+    "static PObj* p_iadd(PObj* a, PObj* b) { if (a->tag == 5 && (b->tag == 5 || b->tag == 6)) { int64_t n = b->items->len; int same = a->i == b->i && a->i != PK_FOREIGN; for (int64_t i = 0; i < n; i++) list_push(a->items, same ? b->items->items[i] : p_raw(a, p_at(b, i))); return a; } return p_add(a, b); }",
+    "static PObj* p_mul(PObj* a, PObj* b) { int an = a->tag == 1 || a->tag == 2 || a->tag == 3, bn = b->tag == 1 || b->tag == 2 || b->tag == 3; if (an && bn) { if (a->tag == 2 || b->tag == 2) return pfloat((a->tag == 2 ? a->f : (double)a->i) * (b->tag == 2 ? b->f : (double)b->i)); return pint(silu_mul(a->i, b->i)); } PObj* s = 0; PObj* o = 0; if (a->tag >= 4 && a->tag <= 6) { s = a; o = b; } else if (b->tag >= 4 && b->tag <= 6) { s = b; o = a; } if (s && (o->tag == 1 || o->tag == 3)) { if (s->tag == 4) return pstr(str_repeat(s->s, o->i)); List* l = list_new(); for (int64_t k = 0; k < o->i; k++) for (int64_t i = 0; i < s->items->len; i++) list_push(l, list_get(s->items, i)); return s->tag == 6 ? ptuple(l) : plist_view(l, s->i); } if (s) fprintf(stderr, \"TypeError: can't multiply sequence by non-int of type '%s'\\n\", o->tag == 2 ? \"float\" : (o->tag == 0 ? \"NoneType\" : (o->tag == 4 ? \"str\" : \"list\"))); else fprintf(stderr, \"TypeError: unsupported operand type(s) for *\\n\"); exit(1); return pnil(); }",
     # INT64_MIN // -1 has no int64 answer: the typed planes panic with
     # this text (the wrap printed -9223372036854775808 where CPython says
     # 9223372036854775808). INT64_MIN % -1 is 0 - and a / or % by -1 is
@@ -6840,11 +7498,11 @@ RUNTIME: list[str] = [
     "static void p_type_err(const char* op) { fprintf(stderr, \"TypeError: unsupported operand type(s) for %s\\n\", op); exit(1); }",
     "static int p_isnum(PObj* o) { return o->tag == 1 || o->tag == 2 || o->tag == 3; }",
     "static double p_fval(PObj* o) { return o->tag == 2 ? o->f : (double)o->i; }",
-    "static PObj* p_sub(PObj* a, PObj* b) { if (p_isnum(a) && p_isnum(b)) { if (a->tag == 2 || b->tag == 2) return pfloat(p_fval(a) - p_fval(b)); return pint(a->i - b->i); } p_type_err(\"-\"); return pnil(); }",
+    "static PObj* p_sub(PObj* a, PObj* b) { if (p_isnum(a) && p_isnum(b)) { if (a->tag == 2 || b->tag == 2) return pfloat(p_fval(a) - p_fval(b)); return pint(silu_sub(a->i, b->i)); } p_type_err(\"-\"); return pnil(); }",
     "static PObj* p_tdiv(PObj* a, PObj* b) { if (p_isnum(a) && p_isnum(b)) { if (p_fval(b) == 0.0) { fprintf(stderr, \"ZeroDivisionError: division by zero\\n\"); exit(1); } return pfloat(p_fval(a) / p_fval(b)); } p_type_err(\"/\"); return pnil(); }",
     "static PObj* p_fdiv(PObj* a, PObj* b) { if (p_isnum(a) && p_isnum(b)) { if (a->tag != 2 && b->tag != 2) return pint(silu_fdiv(a->i, b->i)); return pfloat(silu_ffdiv(p_fval(a), p_fval(b))); } p_type_err(\"//\"); return pnil(); }",
     "static PObj* p_mod(PObj* a, PObj* b) { if (p_isnum(a) && p_isnum(b)) { if (a->tag != 2 && b->tag != 2) return pint(silu_imod(a->i, b->i)); return pfloat(silu_fmod(p_fval(a), p_fval(b))); } p_type_err(\"%\"); return pnil(); }",
-    "static PObj* p_neg(PObj* a) { if (a->tag == 2) return pfloat(-a->f); if (p_isnum(a)) return pint(-a->i); p_type_err(\"unary -\"); return pnil(); }",
+    "static PObj* p_neg(PObj* a) { if (a->tag == 2) return pfloat(-a->f); if (p_isnum(a)) return pint(silu_neg(a->i)); p_type_err(\"unary -\"); return pnil(); }",
     "static PObj* p_pos(PObj* a) { if (a->tag == 2) return a; if (p_isnum(a)) return pint(a->i); p_type_err(\"unary +\"); return pnil(); }",
     # a dynamic value stored into a typed slot (list[int], an int
     # parameter): unbox with a runtime check instead of reinterpreting
@@ -6855,12 +7513,16 @@ RUNTIME: list[str] = [
     "static double obj_as_f64(PObj* o) { if (o->tag == 2) return o->f; fprintf(stderr, \"TypeError: a float is required, got %s\\n\", p_type_name(o)); exit(1); return 0; }",
     "static Str* obj_as_str(PObj* o) { if (o->tag == 4) return o->s; fprintf(stderr, \"TypeError: a str is required, got %s\\n\", p_type_name(o)); exit(1); return 0; }",
     "static Str* obj_as_str_at(PObj* o, const char* where) { if (o->tag == 4) return o->s; fprintf(stderr, \"TypeError: a str is required, got %s (%s)\\n\", p_type_name(o), where); exit(1); return 0; }",
-    # ... and a boxed list stored into a typed list slot: a NEW raw list
-    # holding the unboxed elements (the box keeps its own)
-    "static List* obj_as_list_int(PObj* o) { if (o->tag != 5) { fprintf(stderr, \"TypeError: a list is required, got %s\\n\", p_type_name(o)); exit(1); } List* l = list_new(); for (int64_t i = 0; i < o->items->len; i++) list_push(l, obj_as_i64((PObj*)list_get(o->items, i))); return l; }",
-    "static List* obj_as_list_bool(PObj* o) { if (o->tag != 5) { fprintf(stderr, \"TypeError: a list is required, got %s\\n\", p_type_name(o)); exit(1); } List* l = list_new(); for (int64_t i = 0; i < o->items->len; i++) list_push(l, obj_as_bool((PObj*)list_get(o->items, i))); return l; }",
-    "static List* obj_as_list_float(PObj* o) { if (o->tag != 5) { fprintf(stderr, \"TypeError: a list is required, got %s\\n\", p_type_name(o)); exit(1); } List* l = list_new(); for (int64_t i = 0; i < o->items->len; i++) list_push_f(l, obj_as_f64((PObj*)list_get(o->items, i))); return l; }",
-    "static List* obj_as_list_str(PObj* o) { if (o->tag != 5) { fprintf(stderr, \"TypeError: a list is required, got %s\\n\", p_type_name(o)); exit(1); } List* l = list_new(); for (int64_t i = 0; i < o->items->len; i++) list_push(l, (int64_t)obj_as_str((PObj*)list_get(o->items, i))); return l; }",
+    # ... and a boxed list stored into a typed list slot: a list of boxes
+    # is unboxed into a NEW raw list (the box keeps its own); a view of a
+    # typed list of exactly this kind is that list itself (nothing to
+    # unbox, nothing to write back after the call); a view of another
+    # kind, or a foreign list, is loud
+    "static void silu_list_kind(PObj* o, int64_t k) { if (o->i == PK_FOREIGN) silu_shared_list(o); fprintf(stderr, \"ir2c: a typed list parameter takes a list of %s, but the dynamic list given is a view of a typed list of %s (a typed list has one element kind here)\\n\", k == PK_INT ? \"int\" : (k == PK_BOOL ? \"bool\" : (k == PK_FLOAT ? \"float\" : \"str\")), o->i == PK_INT ? \"int\" : (o->i == PK_BOOL ? \"bool\" : (o->i == PK_FLOAT ? \"float\" : \"str\"))); exit(1); }",
+    "static List* obj_as_list_int(PObj* o) { if (o->tag != 5) { fprintf(stderr, \"TypeError: a list is required, got %s\\n\", p_type_name(o)); exit(1); } if (o->i == PK_INT) return o->items; if (o->i != PK_BOX) silu_list_kind(o, PK_INT); List* l = list_new(); for (int64_t i = 0; i < o->items->len; i++) list_push(l, obj_as_i64(p_at(o, i))); return l; }",
+    "static List* obj_as_list_bool(PObj* o) { if (o->tag != 5) { fprintf(stderr, \"TypeError: a list is required, got %s\\n\", p_type_name(o)); exit(1); } if (o->i == PK_BOOL) return o->items; if (o->i != PK_BOX) silu_list_kind(o, PK_BOOL); List* l = list_new(); for (int64_t i = 0; i < o->items->len; i++) list_push(l, obj_as_bool(p_at(o, i))); return l; }",
+    "static List* obj_as_list_float(PObj* o) { if (o->tag != 5) { fprintf(stderr, \"TypeError: a list is required, got %s\\n\", p_type_name(o)); exit(1); } if (o->i == PK_FLOAT) return o->items; if (o->i != PK_BOX) silu_list_kind(o, PK_FLOAT); List* l = list_new(); for (int64_t i = 0; i < o->items->len; i++) list_push_f(l, obj_as_f64(p_at(o, i))); return l; }",
+    "static List* obj_as_list_str(PObj* o) { if (o->tag != 5) { fprintf(stderr, \"TypeError: a list is required, got %s\\n\", p_type_name(o)); exit(1); } if (o->i == PK_STR) return o->items; if (o->i != PK_BOX) silu_list_kind(o, PK_STR); List* l = list_new(); for (int64_t i = 0; i < o->items->len; i++) list_push(l, (int64_t)obj_as_str(p_at(o, i))); return l; }",
     # ... and after a callee changed such a copy, it goes back INTO the
     # box it came from: the box's own List, so every alias of the caller's
     # list sees the change (plist_writeback_*; the box was checked by the
@@ -6875,12 +7537,9 @@ RUNTIME: list[str] = [
     # list parameter of that call was unboxed from (checked at run time:
     # which lists are the same is not known at compile time)
     "static void silu_same_list(const char* fn) { fprintf(stderr, \"ir2c: '%s' is called with one and the same dynamic list for more than one of its list parameters, and changes one of them\\n\", fn); exit(1); }",
-    # ... nor may it be a box that only wraps a list owned elsewhere: the
-    # element array of a JSON node (pjv) or the List of a typed value
-    # (plist_wrap). Both are marked in i - unused by every list
-    # operation: written back, they would hold boxes among typed slots,
+    # ... nor may it be a box of a foreign list (kind PK_FOREIGN, see
+    # plist_view): written back, it would hold boxes among typed slots,
     # and the typed value would be a second view of the list
-    "static PObj* plist_wrap(List* v) { PObj* o = pmake(5); o->items = v; o->i = 1; return o; }",
     "static void silu_shared_list(PObj* o) { fprintf(stderr, \"ir2c: the dynamic list passed for a typed list parameter only wraps the list of a typed value, or of a JSON node; changing it through that parameter is not supported\\n\"); exit(1); }",
     # a local read before any assignment on the path (definite
     # assignment analysis, see Gen.gen_stmt): CPython's message verbatim
@@ -6888,12 +7547,12 @@ RUNTIME: list[str] = [
     "static void silu_name_error(const char* name) { fprintf(stderr, \"NameError: name '%s' is not defined\\n\", name); exit(1); }",
     # int-keyed dict: the same table shape (tombstones, insertion seq)
     "typedef struct { int64_t key, val; int used; int64_t seq; } IEnt;",
-    "typedef struct { IEnt* ents; int64_t cap, cnt, tombs, seq; } DictI;",
-    "static DictI* dicti_new(void) { DictI* d = silu_malloc(sizeof(DictI)); d->cap = 16; d->cnt = 0; d->tombs = 0; d->seq = 0; d->ents = silu_malloc(sizeof(IEnt) * 16); memset(d->ents, 0, sizeof(IEnt) * 16); return d; }",
+    "typedef struct { IEnt* ents; int64_t cap, cnt, tombs, seq, ver; } DictI;",
+    "static DictI* dicti_new(void) { DictI* d = silu_malloc(sizeof(DictI)); d->cap = 16; d->cnt = 0; d->tombs = 0; d->seq = 0; d->ver = 0; d->ents = silu_malloc(sizeof(IEnt) * 16); memset(d->ents, 0, sizeof(IEnt) * 16); return d; }",
     "static int64_t ihash(int64_t k) { uint64_t x = (uint64_t)k; x ^= x >> 33; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33; return (int64_t)(x & 0x7fffffffffffffffLL); }",
     "static int dicti_by_seq(const void* a, const void* b) { int64_t x = ((const IEnt*)a)->seq, y = ((const IEnt*)b)->seq; return x < y ? -1 : (x > y ? 1 : 0); }",
     "static void dicti_grow(DictI* d) { int64_t nc = d->cap * 2; IEnt* ne = silu_malloc(sizeof(IEnt) * nc); memset(ne, 0, sizeof(IEnt) * nc); IEnt* live = silu_malloc(sizeof(IEnt) * (d->cnt + 1)); int64_t n = 0; for (int64_t i = 0; i < d->cap; i++) if (d->ents[i].used == 1) live[n++] = d->ents[i]; qsort(live, (size_t)n, sizeof(IEnt), dicti_by_seq); for (int64_t i = 0; i < n; i++) { int64_t j = ihash(live[i].key) % nc; while (ne[j].used) j = (j + 1) % nc; live[i].seq = i; ne[j] = live[i]; } d->ents = ne; d->cap = nc; d->tombs = 0; d->seq = n; }",
-    "static void dicti_set(DictI* d, int64_t k, int64_t v) { if ((d->cnt + d->tombs) * 2 >= d->cap) dicti_grow(d); int64_t j = ihash(k) % d->cap; while (d->ents[j].used == 2 || (d->ents[j].used == 1 && d->ents[j].key != k)) j = (j + 1) % d->cap; if (!d->ents[j].used) { d->ents[j].used = 1; d->ents[j].key = k; d->ents[j].seq = d->seq++; d->cnt++; } d->ents[j].val = v; }",
+    "static void dicti_set(DictI* d, int64_t k, int64_t v) { int64_t h = ihash(k); int64_t j = h % d->cap; while (d->ents[j].used == 2 || (d->ents[j].used == 1 && d->ents[j].key != k)) j = (j + 1) % d->cap; if (!d->ents[j].used) { if ((d->cnt + d->tombs) * 2 >= d->cap) { dicti_grow(d); j = h % d->cap; while (d->ents[j].used) j = (j + 1) % d->cap; } d->ents[j].used = 1; d->ents[j].key = k; d->ents[j].seq = d->seq++; d->cnt++; d->ver++; } d->ents[j].val = v; }",
     "static int64_t dicti_slot(DictI* d, int64_t k) { int64_t j = ihash(k) % d->cap; while (d->ents[j].used) { if (d->ents[j].used == 1 && d->ents[j].key == k) return j; j = (j + 1) % d->cap; } return -1; }",
     "static int64_t dicti_get(DictI* d, int64_t k) { int64_t j = dicti_slot(d, k); if (j < 0) { fprintf(stderr, \"KeyError: %lld\\n\", (long long)k); exit(1); return 0; } return d->ents[j].val; }",
     "static Str* dicti_get_str(DictI* d, int64_t k) { return (Str*)(intptr_t)dicti_get(d, k); }",
@@ -6901,18 +7560,21 @@ RUNTIME: list[str] = [
     "static int64_t silu_file_exists(Str* s) { char* b = silu_malloc(s->len + 1); memcpy(b, s->data, s->len); b[s->len] = 0; FILE* f = fopen(b, \"r\"); if (f) { fclose(f); return 1; } return 0; }",
     "static int64_t dicti_has(DictI* d, int64_t k) { return dicti_slot(d, k) >= 0; }",
     "static int64_t dict_get_or(Dict* d, Str* k, int64_t def) { int64_t j = dict_slot(d, k); return j >= 0 ? d->ents[j].val : def; }",
-    "static int64_t dict_del(Dict* d, Str* k) { int64_t j = dict_slot(d, k); if (j < 0) { silu_key_error(k); return 0; } int64_t v = d->ents[j].val; d->ents[j].used = 2; d->cnt--; d->tombs++; return v; }",
-    "static int64_t dict_pop_or(Dict* d, Str* k, int64_t def) { int64_t j = dict_slot(d, k); if (j < 0) return def; int64_t v = d->ents[j].val; d->ents[j].used = 2; d->cnt--; d->tombs++; return v; }",
+    "static int64_t dict_del(Dict* d, Str* k) { int64_t j = dict_slot(d, k); if (j < 0) { silu_key_error(k); return 0; } int64_t v = d->ents[j].val; d->ents[j].used = 2; d->cnt--; d->tombs++; d->ver++; return v; }",
+    "static int64_t dict_pop_or(Dict* d, Str* k, int64_t def) { int64_t j = dict_slot(d, k); if (j < 0) return def; int64_t v = d->ents[j].val; d->ents[j].used = 2; d->cnt--; d->tombs++; d->ver++; return v; }",
     "static Str* dict_get_str(Dict* d, Str* k) { return (Str*)(intptr_t)dict_get(d, k); }",
     "static int64_t dict_setdefault(Dict* d, Str* k, int64_t v) { int64_t j = dict_slot(d, k); if (j >= 0) return d->ents[j].val; dict_set(d, k, v); return v; }",
-    "static void dict_clear(Dict* d) { memset(d->ents, 0, sizeof(DEnt) * d->cap); d->cnt = 0; d->tombs = 0; d->seq = 0; }",
-    "static int64_t dicti_del(DictI* d, int64_t k) { int64_t j = dicti_slot(d, k); if (j < 0) { fprintf(stderr, \"KeyError: %lld\\n\", (long long)k); exit(1); return 0; } int64_t v = d->ents[j].val; d->ents[j].used = 2; d->cnt--; d->tombs++; return v; }",
-    "static int64_t dicti_pop_or(DictI* d, int64_t k, int64_t def) { int64_t j = dicti_slot(d, k); if (j < 0) return def; int64_t v = d->ents[j].val; d->ents[j].used = 2; d->cnt--; d->tombs++; return v; }",
+    "static void dict_clear(Dict* d) { memset(d->ents, 0, sizeof(DEnt) * d->cap); d->cnt = 0; d->tombs = 0; d->seq = 0; d->ver++; }",
+    "static int64_t dicti_del(DictI* d, int64_t k) { int64_t j = dicti_slot(d, k); if (j < 0) { fprintf(stderr, \"KeyError: %lld\\n\", (long long)k); exit(1); return 0; } int64_t v = d->ents[j].val; d->ents[j].used = 2; d->cnt--; d->tombs++; d->ver++; return v; }",
+    "static int64_t dicti_pop_or(DictI* d, int64_t k, int64_t def) { int64_t j = dicti_slot(d, k); if (j < 0) return def; int64_t v = d->ents[j].val; d->ents[j].used = 2; d->cnt--; d->tombs++; d->ver++; return v; }",
     "static int64_t dicti_setdefault(DictI* d, int64_t k, int64_t v) { int64_t j = dicti_slot(d, k); if (j >= 0) return d->ents[j].val; dicti_set(d, k, v); return v; }",
-    "static void dicti_clear(DictI* d) { memset(d->ents, 0, sizeof(IEnt) * d->cap); d->cnt = 0; d->tombs = 0; d->seq = 0; }",
+    "static void dicti_clear(DictI* d) { memset(d->ents, 0, sizeof(IEnt) * d->cap); d->cnt = 0; d->tombs = 0; d->seq = 0; d->ver++; }",
     # the live entries' slot numbers in insertion order, into out (the
     # caller provides room for cnt + 1); the count returned
     "static int64_t dict_order(Dict* d, int64_t* out) { int64_t* pos = silu_malloc(sizeof(int64_t) * (d->seq + 1)); for (int64_t s = 0; s <= d->seq; s++) pos[s] = -1; for (int64_t i = 0; i < d->cap; i++) if (d->ents[i].used == 1) pos[d->ents[i].seq] = i; int64_t k = 0; for (int64_t s = 0; s < d->seq; s++) if (pos[s] >= 0) out[k++] = pos[s]; return k; }",
+    # what a loop over a dict says when its key set changed under it (gen_dict_for): the .ll planes' words,
+    # by their two cases - the count moved, or the same count with other keys
+    "static void silu_dict_loop_error(int64_t count_moved) { if (count_moved) fprintf(stderr, \"RuntimeError: dictionary changed size during iteration\\n\"); else fprintf(stderr, \"RuntimeError: dictionary modified during iteration\\n\"); exit(1); }",
     "static int64_t dicti_order(DictI* d, int64_t* out) { int64_t* pos = silu_malloc(sizeof(int64_t) * (d->seq + 1)); for (int64_t s = 0; s <= d->seq; s++) pos[s] = -1; for (int64_t i = 0; i < d->cap; i++) if (d->ents[i].used == 1) pos[d->ents[i].seq] = i; int64_t k = 0; for (int64_t s = 0; s < d->seq; s++) if (pos[s] >= 0) out[k++] = pos[s]; return k; }",
     "static int64_t ipow_i(int64_t b, int64_t e) { if (e < 0) { fprintf(stderr, \"TypeError: int pow with negative exponent\\n\"); exit(1); } int64_t r = 1; while (e > 0) { if (e & 1) { if (__builtin_mul_overflow(r, b, &r)) { fprintf(stderr, \"OverflowError: integer exponentiation overflow\\n\"); exit(1); } } e >>= 1; if (e > 0) { if (__builtin_mul_overflow(b, b, &b)) { fprintf(stderr, \"OverflowError: integer exponentiation overflow\\n\"); exit(1); } } } return r; }",
     "static PObj* ipow_dyn(int64_t b, int64_t e) { if (e < 0) { if (b == 0) { fprintf(stderr, \"ZeroDivisionError: 0.0 cannot be raised to a negative power\\n\"); exit(1); } return pfloat(pow((double)b, (double)e)); } return pint(ipow_i(b, e)); }",
@@ -6929,6 +7591,15 @@ RUNTIME: list[str] = [
     "static void silu_print_str(Str* s) { fwrite(s->data, 1, s->len, stdout); }",
     "static void silu_print_bool(int64_t v) { fputs(v ? \"True\" : \"False\", stdout); }",
     "static void silu_print_f64(double v) { char buf[40]; py_float_repr(v, buf); fputs(buf, stdout); }",
+    # the exit protocol: raise SystemExit(x) for a value that is not an
+    # int prints x and exits 1 (stderr - CPython's stream); a dynamic
+    # value is an int or bool: the status, None or anything a main()
+    # returns as object: 0 (as_message 0), else printed (as_message 1)
+    "static void silu_exit_message(Str* s) { fwrite(s->data, 1, s->len, stderr); fputc('\\n', stderr); exit(1); }",
+    "static void silu_exit_box(PObj* o, int64_t as_message) { if (!o) exit(0); if (o->tag == 1 || o->tag == 3) exit((int)o->i); if (as_message && o->tag != 0) silu_exit_message((pstr_of(o))->s); exit(0); }",
+    # a call of a value that is no function (see Gen.not_callable)
+    "static int64_t silu_not_callable(void) { fprintf(stderr, \"TypeError: object is not callable\\n\"); exit(1); return 0; }",
+    "static int64_t silu_not_callable_box(PObj* o) { fprintf(stderr, \"TypeError: '%s' object is not callable\\n\", p_type_name(o)); exit(1); return 0; }",
 ]
 
 
@@ -6943,7 +7614,14 @@ def main() -> int:
     infer_rets()
     infer_rets()
     infer_rets()
-    gen: Gen = Gen("", 0, [], [], [], [], [], [], "none", "", [], 0, 0, "", [], [], [], False, [], [], "", False, [], False, False, False, [], False)
+    # which functions answer None on every path (a call of theirs is the
+    # value None) - before the discovery rounds type their callers
+    find_void_functions()
+    # which functions answer a container the caller may reach another way:
+    # their result is boxed as a view of it, never as a copy
+    collect_assigned_names(elem(root, 1), MODULE_ASSIGNED)
+    find_unfresh_functions()
+    gen: Gen = Gen("", 0, [], [], [], [], [], [], "none", "", [], 0, 0, "", [], [], [], False, [], [], "", False, [], False, False, False, [], False, [])
     top: JValue = elem(root, 1)
     # The module body is generated FIRST, into its own Gen: the variable
     # table it builds is then the one every function sees. Functions used
@@ -6971,7 +7649,7 @@ def main() -> int:
     discover_sealing(gen)
     seal_names: list[str] = cn_copy(gen.g_names)
     seal_types: list[str] = cn_copy(gen.g_types)
-    mg: Gen = Gen("", 0, [], [], gen.lits, [], [], [], "none", "", [], 0, 0, "<module>", [], [], [], False, [], [], "", False, [], False, False, False, [], False)
+    mg: Gen = Gen("", 0, [], [], gen.lits, [], [], [], "none", "", [], 0, 0, "<module>", [], [], [], False, [], [], "", False, [], False, False, False, [], False, [])
     mg.gen_module(top)
     gen.g_names = []
     gen.g_types = []
@@ -7003,14 +7681,14 @@ def main() -> int:
         parts: list[str] = []
         m: int = 0
         while m < len(ei.member_names):
-            parts.append(ei.name + "_" + ei.member_names[m] + " = " + gen.show_int(ei.member_vals[m]))
+            parts.append(c_enum_const(ei.name, ei.member_names[m]) + " = " + gen.show_int(ei.member_vals[m]))
             m += 1
         gen.emit("enum { " + ", ".join(parts) + " };")
         e += 1
     # forward declarations
     j: int = 0
     while j < len(CLASSES):
-        gen.emit("typedef struct " + CLASSES[j].name + " " + CLASSES[j].name + ";")
+        gen.emit("typedef struct " + c_class(CLASSES[j].name) + " " + c_class(CLASSES[j].name) + ";")
         j += 1
     j = 0
     while j < len(FUNCS):
@@ -7033,7 +7711,7 @@ def main() -> int:
     j = 0
     while j < len(CLASSES):
         c: ClassInfo = CLASSES[j]
-        gen.emit("struct " + c.name + " {")
+        gen.emit("struct " + c_class(c.name) + " {")
         k2: int = 0
         while k2 < len(c.field_names):
             gen.emit("    " + cty(c.field_types[k2]) + " " + c.field_names[k2] + ";")
@@ -7045,17 +7723,16 @@ def main() -> int:
     if json_node_class() is not None:
         # JValue (the JSON-node class) bridges into the dynamic layer;
         # programs without it never index class instances dynamically
-        gen.emit("PObj* pjv(void* jv) { JValue* j = (JValue*)jv;")
-        gen.emit("    if (j->kind == JKind_BOOL) return pint(j->n);")
-        gen.emit("    if (j->kind == JKind_NUM) return pint(j->n);")
-        gen.emit("    if (j->kind == JKind_STR) return pstr(j->s);")
+        gen.emit("PObj* pjv(void* jv) { " + c_class("JValue") + "* j = (" + c_class("JValue") + "*)jv;")
+        gen.emit("    if (j->kind == " + c_enum_const("JKind", "BOOL") + ") return pint(j->n);")
+        gen.emit("    if (j->kind == " + c_enum_const("JKind", "NUM") + ") return pint(j->n);")
+        gen.emit("    if (j->kind == " + c_enum_const("JKind", "STR") + ") return pstr(j->s);")
         # an array node's list box IS the node's typed element array (its
-        # slots hold JValue*, not boxes). i - unused by every list
-        # operation, 1 on every box that only wraps a foreign list (see
-        # plist_wrap) - marks it: a typed copy written back into it would
-        # store boxes among the node's elements (bind_call refuses)
-        gen.emit("    if (j->kind == JKind_ARR) { PObj* o = pmake(5); o->items = j->arr; o->i = 1; return o; }")
-        gen.emit("    if (j->kind == JKind_OBJ) return pstr(j->key);")
+        # slots hold JValue*, not boxes): a foreign list (see plist_view)
+        # - a typed copy written back into it would store boxes among
+        # the node's elements (bind_call refuses)
+        gen.emit("    if (j->kind == " + c_enum_const("JKind", "ARR") + ") return plist_view(j->arr, PK_FOREIGN);")
+        gen.emit("    if (j->kind == " + c_enum_const("JKind", "OBJ") + ") return pstr(j->key);")
         gen.emit("    return pnil(); }")
     # prototypes for methods and constructors (used before defined)
     j = 0
@@ -7063,7 +7740,7 @@ def main() -> int:
         fn4: FnInfo = FUNCS[j]
         if fn4.cls != "":
             cl: ClassInfo = find_class(fn4.cls)
-            psig: str = cty(fn4.ret) + " " + fn4.name + "(" + cl.name + "* v_self"
+            psig: str = cty(fn4.ret) + " " + c_method(fn4.name) + "(" + c_class(cl.name) + "* v_self"
             pi3: int = 1
             while pi3 < len(fn4.params):
                 pt3: str = fn4.param_types[pi3]
@@ -7076,7 +7753,7 @@ def main() -> int:
     j = 0
     while j < len(CLASSES):
         c3: ClassInfo = CLASSES[j]
-        csig: str = c3.name + "* " + c3.name + "__new("
+        csig: str = c_class(c3.name) + "* " + c_method(c3.name + "__new") + "("
         pi4: int = 0
         while pi4 < len(c3.field_names):
             if pi4 > 0:
@@ -7101,7 +7778,7 @@ def main() -> int:
     j = 0
     while j < len(CLASSES):
         c2: ClassInfo = CLASSES[j]
-        sig2: str = c2.name + "* " + c2.name + "__new("
+        sig2: str = c_class(c2.name) + "* " + c_method(c2.name + "__new") + "("
         k3: int = 0
         while k3 < len(c2.field_names):
             if k3 > 0:
@@ -7112,7 +7789,7 @@ def main() -> int:
             sig2 = sig2 + "void"
         sig2 = sig2 + ")"
         gen.emit(sig2 + " {")
-        gen.emit("    " + c2.name + "* o = silu_malloc(sizeof(" + c2.name + "));")
+        gen.emit("    " + c_class(c2.name) + "* o = silu_malloc(sizeof(" + c_class(c2.name) + "));")
         k4: int = 0
         while k4 < len(c2.field_names):
             gen.emit("    o->" + c2.field_names[k4] + " = a" + gen.show_int(k4) + ";")

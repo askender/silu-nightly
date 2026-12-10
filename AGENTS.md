@@ -919,6 +919,14 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
 - **回归矩阵：主线 vs 分支逐格对拍（2026-12-10）**：新加编译期拒绝后，把形状 × 源 × 绑定方式 × 用法
   排成矩阵在两棵树上各跑一遍、逐格比判决（`match` / `REFUSE` / `WRONG`），比手挑测试文件更能抓到
   过宽拒绝（第 9 轮抓到 44 格）。矩阵头部的函数必须两边都编译得了，否则每格都是同一个拒绝。
+- **ir2c 的剥离 pass 按 `OBJ_FNS` 的子串匹配整行（2026-12-10）**：不用动态值的程序里，运行时行只要
+  含动态族名字（`p_(`、`pstr_of(`、`obj_to_`…）就被剥掉——新增运行时函数名先确认它不含族名子串
+  （`p_count(` 曾命中 `str_cp_count(`，`str_find` 从每个 typed 程序里消失 = BADCODE；现名
+  `p_occurrences(`）；不变量"typed 世界只有 `list_put` 与 `silu_same_list` 两行带族名"钉在
+  `tests/test_wave9_ir2c.py`。记录类的 C 名是 `rec_<名>`、枚举成员 `en_<枚举>_<成员>`、方法
+  `rec_<类>__<方法>`，运行时不得有 `rec_` / `en_` 开头的标识符。改 `selfhost/ir2c.si` 的运行时后
+  把探针电池全量重跑一遍。带副作用的 None 写成 `({ ...; (T*)0; })`（`({ ...; 0; })` 是 int，clang
+  拒绝传给指针形参）。
 
 ## 已知坑
 

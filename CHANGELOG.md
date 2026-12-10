@@ -5,6 +5,109 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+C backend (`selfhost/ir2c.si`): the shapes that still answered wrongly,
+emitted a C file clang rejects, or crashed are fixed or refused by name
+(`tests/test_wave9_ir2c.py`, 170 programs, every expected answer taken
+from CPython or the reference interpreter at test time; 116 of them are
+red on the backend before this round; the `.ll` planes are untouched).
+
+- A code point outside the BMP is one character. The JSON reader of the
+  backend took a `\uD83D\uDE00` pair as two characters and emitted its
+  bytes with a shift: `len("😀")` was 6, `"😀"[0]` was a broken half,
+  `ord` answered 65533, `chr(128512)` a three-byte fragment.
+- Integer overflow is an `OverflowError` with the words of the `.ll`
+  planes: `+`, `-`, `*`, unary `-`, `abs`, the augmented forms and the
+  boxed operations of the dynamic layer (`9223372036854775807 + 1`
+  printed `-9223372036854775808`). The last step of a `range` loop
+  variable that overflows ends the loop (it wrapped negative and the
+  loop never ended). `<<` / `>>` are refused by name as before.
+- `chr()` and `ord()` check their argument (`chr(-1)` answered a byte).
+  `abs(-0.0)` is `0.0` (it kept the sign).
+- A list is one object. A typed scalar list (`list[int]`, `list[float]`,
+  `list[bool]`, `list[str]`) handed to the dynamic layer is a view of
+  the very list - `d: object = xs; d.append(3)` changes `xs` - whether
+  it is read through a name, a field, an element, or a function's
+  result; it used to be copied into boxes and the typed name saw
+  nothing. A list literal's element, an `append` argument and a
+  function's answer are never copied (the dynamic list was duplicated
+  at those points). A function's result is a copy only when the
+  function builds the list itself (nothing the caller reaches: a
+  parameter, a field, a module container, an element) - a
+  dynamic-from-the-start name then still takes other element kinds.
+  Storing another kind into a view is a run-time `TypeError`; a typed
+  list of records or of lists, and the element array of a JSON node,
+  are wrapped read-only and refused loudly when read or changed through
+  the dynamic value.
+- A None that does work runs: `r = xs.append(2)` dropped the whole
+  call, `r = f()` of a function without `return` was refused, `return
+  None` in a function was refused. Every place that replaces such a
+  value by a constant (the None box, a null pointer, `False`, the text
+  `None`) evaluates the work first.
+- A dict loop stops when a key is inserted or deleted under it, with
+  the two messages of the `.ll` planes: the count moved is
+  `RuntimeError: dictionary changed size during iteration`, the same
+  count with other keys is `RuntimeError: dictionary modified
+  during iteration` (the loop compared the size alone, and
+  `for k in d: d.pop(k); d[k + k] = 1` ran on where CPython raises).
+  And a value overwrite no longer rebuilds the table: `d[k] = k * 10`
+  under a loop over a dict of 16, 32 or 64 keys rebuilt it (the load
+  check ran before the probe), the loop's snapshot of slots then named
+  other entries, and 9 of 16 keys were visited.
+- `raise SystemExit(x)` is CPython's exit protocol: an int or bool `x`
+  is the status; any other value is printed to stderr and the status
+  is 1 (a str as it is, two arguments as a tuple); no argument, `None`
+  or a bare `raise SystemExit` is status 0. Every value used to be cast
+  to int: the status of `raise SystemExit("bye")` was the low byte of
+  the string's pointer (37, 66, 73 ...), a list or an empty string was
+  status 0. The `.ll` planes answer `TypeError: expected an int value`
+  for a non-int argument and refuse the bare form at compile time;
+  `raise X(msg)` stays `X: msg` on stdout with status 1 on every
+  compiled plane (`tests/test_raise.py`).
+- The entry follows the reference interpreter: a `main()` that returns
+  `object` and answers an int or bool makes that the status
+  (`-> object: return 7` was 0), `def main(): return None` compiles.
+  `main()` with a parameter, and `main` bound both by a `def` and by a
+  module variable, are refused by name (the call was emitted with a
+  missing argument).
+- A class, an enum, a function or a method defined twice is refused by
+  name (C has one definition per name: clang rejected the file).
+- A record class and an enum member get C names of their own behind
+  `rec_` / `en_`. The source name was the C identifier too: `class
+  Str:`, `class list:`, `class DictI:`, `class int64_t:`, `class
+  main:`, `class index:` ... redefined a type or a function of the
+  prelude or of the C library (21 of the 39 names tried were a C file
+  clang rejects). A class or an enum whose name is a builtin type
+  (`class str:`) is refused by name: an annotation of that name is the
+  builtin, never the class. Two enum members that spell one C name
+  (`A.B_C` and `A_B.C`) and an enum member defined twice are refused.
+- The callee's NAME is looked up lexically, as Python does: a parameter
+  or local of the enclosing function, then a module variable, and only
+  then a function, a class or a builtin of that name. `len = 5;
+  len([1, 2])`, a parameter called `len` or `Node`, a function name
+  rebound to an int used to call the builtin, the function or the
+  constructor of that name and answer 2 / 3 / 4; now it is CPython's
+  `TypeError: '<type>' object is not callable` - refused at compile
+  time when the kind is known and the enclosing function is called,
+  raised at run time for a dynamic value, and a raise that never runs
+  in a function nothing calls (the kind of its parameter is a guess).
+  A function the program defines under a builtin's name is still
+  called (`def str(n: int) -> int: return 42; print(str(7))`).
+- `find` / `rfind` / `index` with a start past the end of the string,
+  or past the end argument: nothing is found there. The start was
+  clamped to the end like the end itself: `"hello".find("", 6)`
+  answered 5, `"hello".rfind("", 10, 5)` answered 5. (CPython clamps
+  the start below only.) A differential of about 76,000 calls over
+  eight strings and eleven needles is in the test.
+- `tuple.count(x)` / `tuple.index(x)` work; `t.pop()` on a tuple is
+  `AttributeError: 'tuple' object has no attribute 'pop'` (it removed
+  the element and exited 0). On a dynamic receiver `.count` / `.index`
+  now dispatch too: str `count` / `index` used to be refused (`.count`)
+  or to answer for lists only.
+- Two shapes the probe battery caught while re-running it against the
+  new runtime, both present in the pre-round backend's accepted cells:
+  a dynamic `t[-1]` read one word BEFORE the element array (no bounds
+  check, answered `None` - `pget` now normalises and checks the index),
+  and `.count` / `.index` on a dynamic str (see above).
 Converter: a function of the dynamic ABI answers a typed container
 again; the copy it makes is refused only where the program can see it
 apart from the original (`silu/typed_codegen.py`; the self-hosted twin
