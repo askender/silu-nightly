@@ -310,6 +310,14 @@ def test_lossy_reads_are_pinned(cid, src, out, plane):
     assert fn(src) == (0, out), f"{cid} [{plane}]"
 
 
+def _masked(text):
+    """the harness's ll mask: the target triple and datalayout come from
+    the build host's llvmlite (the embedded prefix was extracted on an
+    arm64 mac), and the two serializers differ on the trailing newline -
+    environment, not converter semantics (`diff_harness._canonical_ll`)"""
+    return dh._canonical_ll(text.encode()).decode()
+
+
 @pytest.mark.parametrize("cid,src", PARITY, ids=[c[0] for c in PARITY])
 def test_three_planes_emit_the_same_bytes(cid, src):
     """Byte parity: the Python plane, the self-hosted twin (the same
@@ -317,10 +325,10 @@ def test_three_planes_emit_the_same_bytes(cid, src):
     py = _py_ll(src)
     assert dh._verifier_error(py) is None, f"{cid}: the module does not verify"
     twin = _twin_ll(src)
-    assert twin == py, f"{cid} [selfhosted] differs from python"
+    assert _masked(twin) == _masked(py), f"{cid} [selfhosted] differs from python"
     rc, rust = _rust_ll(src)
     assert rc == 0, f"{cid} [rust]: {rust}"
-    assert rust == py, f"{cid} [rust] differs from python"
+    assert _masked(rust) == _masked(py), f"{cid} [rust] differs from python"
 
 
 @pytest.mark.parametrize("cid,src", ORACLE_BAILS,

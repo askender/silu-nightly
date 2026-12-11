@@ -901,10 +901,15 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   越界读）。发射器里新建的 builder 局部量名字以 `builder` 结尾（压平器只认 `BUILDER_RECV`/`*builder`）；能位运算
   判定的浮点性质不要写浮点常量（孪生渲染不同）。改 `pyobj_runtime.py` / `typed_*.py` 后的重建链不变：
   `ensure_siluc()` → `tools/regen_rust_prefix.py` → `cargo build`。
-- **新增编译期拒绝的提交，落地前跑全量逐文件 pytest（2026-12-10）**：`tools/pytest_per_file.sh`
-  （每个 `tests/test_*.py` 一个 pytest 进程，末行列红文件）。语料（36 个 `.ll`）、探针电池、示例与
-  手挑的测试文件集盖不住所有合法形状——2744198 拒了 `def f(): return z` 这个 getter，
-  `tests/test_rust_return_types.py` 红、main 的 CI 红了约 13 小时，四个平面门禁全绿。
+- **编译期拒绝/接受面变化的提交，落地前跑全量逐文件 pytest（2026-12-10，12-11 补）**：
+  `tools/pytest_per_file.sh`（每个 `tests/test_*.py` 一个 pytest 进程，末行列红文件）。语料
+  （36 个 `.ll`）、探针电池、示例与手挑的测试文件集盖不住所有形状——2744198 拒了
+  `def f(): return z` 这个 getter，`tests/test_rust_return_types.py` 红、main 的 CI 红了约 13 小时；
+  第 11 轮的 dict 解箱（20ceea5）接受了一条旧拒绝形状，`tests/test_wave5_typed_slots.py` 的
+  MUST_REJECT 钉变红、CI 的两个 fast 分片各红一处。**接受面扩大与拒绝一样要跑全量**：旧的
+  MUST_REJECT/REFUSED 表就是"新接受"的第一批受害者。**测试里比 `.ll` 字节要过
+  `diff_harness._canonical_ll`**（target triple/datalayout 来自构建宿主的 llvmlite，嵌入前缀是
+  arm64 mac 上抽的）——裸比字符串在本机绿、在 Linux CI 红（20ceea5 的 `ret_si` 就是这样）。
 - **动态 ABI 的答案是脱钩副本，按调用点追踪（2026-12-10）**：`_detach_answer`（逐函数、调用环迭代到
   不动点）给出函数答案可能是谁的副本；typed ABI 的判据是 `static_funcs`（raw 答案 + 无 pyobj 形参），
   不是"返回注解是容器"——它的答案是容器本身（`_detach_identity`）。调用点把答案记成副本记录，与

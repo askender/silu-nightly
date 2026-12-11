@@ -155,6 +155,11 @@ def _no_signal(rc, plane):
 # -----------------------------------------------------------------------
 
 MATCH_CPYTHON = [
+    (
+        "dyn_dict_arg_into_dict_si_param",
+        "def f(d: dict[str, int]) -> int:\n    return d['a']\n"
+        "def mk():\n    return {'a': 1}\nprint(f(mk()))\n",
+    ),
     # --- a dynamic value of the RIGHT kind still binds
     (
         "dyn_list_into_unannotated_name",
@@ -439,8 +444,6 @@ MUST_REJECT = [
     ("assign_int_name_into_list_int", "q: list[int] = [1]\nn: int = 2\nq = n\n", "cannot coerce i64 to rawlist_i64"),
     # a call the inference proved to return an int is a static kind too
     ("assign_int_call_into_list_int", "def mk():\n    return 7\nq: list[int] = [1]\nq = mk()\nprint(q)\n", "cannot coerce i64 to rawlist_i64"),
-    # no unboxer exists for these raw kinds: refused, as a TypeError
-    ("dyn_dict_into_dict_param", "def f(d: dict[str, int]) -> int:\n    return d['a']\ndef mk():\n    return {'a': 1}\nprint(f(mk()))\n", "cannot unbox into rawdict_si"),
     # --- C. module-level re-annotation with a kind change
     ("reannotate_int_then_str", 'a = 1\na: str = "x"\nprint(a)\n', _REDECL + "i64 and cannot be redeclared as rawstr"),
     ("reannotate_int_ann_then_str", 'a: int = 1\na: str = "x"\nprint(a)\n', _REDECL + "i64 and cannot be redeclared as rawstr"),
