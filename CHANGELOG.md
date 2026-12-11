@@ -4,7 +4,7 @@ All notable changes, organized by version tag.
 
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
-### Unreleased (1.25.1)
+### v1.25.1 (2026-12-11)
 Converter: a dynamic container bound into a typed slot is an unboxed copy
 that the detached-alias check now follows (`silu/typed_codegen.py`; the
 self-hosted twin regenerated; no emission changes - 94 hand-written

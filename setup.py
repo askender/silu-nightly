@@ -2,7 +2,7 @@ from setuptools import setup, find_packages
 
 setup(
     name="silu",
-    version="1.25.0",
+    version="1.25.1",
     packages=find_packages(),
     entry_points={
         "console_scripts": [

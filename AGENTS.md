@@ -325,8 +325,8 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   新增的钉会进探针电池——ir2c 还错的形状先别钉，否则电池红。
   **wasm 后端同错两个形状**（与 ir2c 线索 6/7 相同：函数内 `w = words[1]`
   得垃圾长度、`for i in range(n)` 之后读循环变量 trap），见 STATUS §四。
-- **打磨轮全清单收口（2026-12-04，STATUS §3.39 / §四）**：v1.25.0 是
-  最新已发 tag；main 领先 v1.25.0（是否发新 tag 由用户裁决）。
+- **打磨轮全清单收口（2026-12-04，STATUS §3.39 / §四）**：v1.25.1 是
+  最新已发 tag（2026-12-11）。
   **电池二轮 P1 清单 ①–⑪ + 同名二次 ann_assign + `dict[str,str].get(k)`
   一参响亮拒绝 + 矩阵探针扩充全部完成**：
   - **探针电池 `tools/probe_battery.py`**：已扩充至 **301 个真 Python
