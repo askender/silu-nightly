@@ -455,8 +455,11 @@ REFUSED += [
     ("ret_typed_abi_li",
      _L + "def f():\n    return a2\ndef g() -> list[int]:\n    return f()\nc = g()\n"
           "c[0] = 9\nprint(a2[0])\n",
-     ["return of the answer of 'f' from the function 'g'", "detached COPY",
-      "answers the container itself"]),
+     # wave 10: the answer of g's call is followed at each call site now
+     # (the copy of a2 exists from g's return on) - the refusal names
+     # the call of 'g' and the typed name 'c' that holds the copy
+     ["call of 'g'", "detached COPY of 'a2' (a typed list)",
+      "held by the typed name 'c'"]),
     # bound to a typed name: the copy is the name's object from there
     ("ret_typed_changed_li", _L + _G + "c: list[int] = get()\nc[0] = 9\nprint(a2[0])\n",
      ["call of 'get'", "detached COPY of 'a2' (a typed list)",

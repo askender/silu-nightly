@@ -995,6 +995,24 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   格式化 panic 的运行时函数不再需要挪创建点，但新前缀函数仍须
   `regen_rust_prefix.py` + cargo build，且文案常量打印在创建它的
   函数之后（前缀快照的边界不变量）。
+- **解箱副本（动态 → typed）也由同一个追踪器跟随**（2026-12-12）：任何
+  "动态值解箱进 typed 槽"的发射点（`ys: list[int] = <动态值>`、typed 结果
+  函数返回它、`object` 字段/动态元素/callee 答案）在编译平面上都是
+  `pylist_to_rawlist` 的**拷贝**；`_detach_bind`（typed 目标且 typed 来源为
+  空）与 `_detach_return`（结果为 raw 容器的调用答案）建 `unbox` 记录。
+  源的身份：名字的 provenance 标签；动态名字当前绑定的 `("d", name,
+  serial)`（每次重绑定退休，`_detach_dyn_rebind`；`_detach_dyn_lives` 说它
+  是否活过作用域）；`object` 字段名；动态元素的名字；callee 的 `kp`（存进
+  模块级动态容器的形参——`esc` 含 `return v`，**不能**当留存用）。只增长
+  容器的变更（`append/insert/add/extend/push`）仍记 `fg`（wave 7 的
+  copy-back 规则读它，语义不变），另记 `fs` = 重写元素内容的变更；
+  `_detach_change(..., structural)` 对"fg 有而 fs 无"的标签跳过"元素拷贝"。**copy 模式
+  （`_detach_value_terms(..., True)`）只为动态种类（None/OBJ）的形参产生
+  `["a", i]` 项**——int/str 形参曾被当成容器拷贝，语料 ir2c/wasm_backend/
+  nested_fn 被错拒。结果种类（`_detach_ret_kind`）非空 = 调用点已存在拷贝
+  （在 callee 的 return 解箱）；动态结果 = 拷贝只在调用方的解箱处。新增
+  "解箱进 typed 槽"的路径必须补记录，否则又是一族静默错答案。钉板
+  `tests/test_wave10_unboxed_copy.py`。
 
 ## 已知坑
 

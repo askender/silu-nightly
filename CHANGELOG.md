@@ -5,6 +5,29 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Converter: a dynamic container bound into a typed slot is an unboxed copy
+that the detached-alias check now follows (`silu/typed_codegen.py`; the
+self-hosted twin regenerated; no emission changes - 94 hand-written
+programs byte-identical). `ys: list[int] = v` unboxes
+(`pylist_to_rawlist` copies) where CPython binds the one object, and
+nothing followed the copy: a program that changed `ys` and then read `v`
+(or the other way round) compiled and answered wrongly on both typed
+planes (`def f(v): ys: list[int] = v; ys[0] = 9; print(v[0], ys[0])`
+printed 7 9; CPython prints 9 9). The copy is a record of the same check,
+carrying the identity of the dynamic object it is of - a parameter's, a
+module-level name's, a fresh literal held by a dynamic name (its current
+binding, retired on re-binding), an `object` field, an element of a
+dynamic list, or what a callee KEEPS in a dynamic container
+(`keep.append(v)`: the new `kp` summary fact; `fs` tells a change that
+only grows a container from one that rewrites an element). It is refused
+exactly where the program would see the two apart - one changed and the
+other read, a function that changes it and gives the change to nobody
+while the source lives, a typed-result function answering it while the
+source lives - and a typed-result answer is followed from each call site
+(`_detach_answer_copy`). The 136-cell regression matrix keeps every
+verdict but the two wrong ones, now refused. Tests
+`tests/test_wave10_unboxed_copy.py`.
+
 builtins: a builtin that cannot eat the kind it is handed refuses
 like CPython - never a segfault. `sum("ab")`, `sum(5)`,
 `sum({"a": 1})` segfaulted on both compiled planes; `list_sum` now

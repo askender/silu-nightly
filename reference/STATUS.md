@@ -4,7 +4,7 @@
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
 > **换客户端第一站 = §四 顶部（2026-12-11，夜间第 7、8、9 轮已收口、第 10 轮进行中）**：
-> 已全部推 `nightly main`（56 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> 已全部推 `nightly main`（57 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
 > `ll` 36/36×2、前缀快照 `const_prefix.ll` 565,157 B / `tagged_prefix.ll` 8,881 B、探针电池
 > 445×6=2,670 格零发现，32 `parity` / 7 `panicmsg` 基线。GitHub CI：`d39b995`、`9832a35`、
 > `5b633ce` 绿（最后一个在单 runner 上跑了 64 分钟）；其间与 `05fd45d` 的红见下面"CI 更正"；
@@ -1890,6 +1890,33 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **解箱副本（动态 → typed）无人追踪：两族静默错答案根治（2026-12-11，
+  §四）**：typed 名字从动态值绑定（`ys: list[int] = v`、typed 结果函数
+  返回它、`object` 字段/动态元素/callee 答案解箱）在编译平面上是**拷贝**
+  （`pylist_to_rawlist`），CPython 绑同一个对象；反方向（typed → 动态）自
+  第 8 轮由 `_detach_*` 跟随，本方向无人跟随——`def f(v): ys: list[int]
+  = v; ys[0] = 9; print(v[0], ys[0])` 在两个 typed 平面打 `7 9`（CPython
+  `9 9`）；被调函数留存形参（`keep.append(v); return v`）时 typed 结果
+  再解箱一次，`ys.append(9); print(keep[0])` 打 `[7]`（CPython `[7, 9]`）。
+  现在同一追踪器建 **unbox 记录**：源的身份取名字的 provenance、动态名字
+  当前绑定的序列 `("d", name, serial)`（重绑定即退休，`_detach_dyn_rebind`；
+  `_detach_dyn_lives` 判它是否活过作用域）、`object` 字段名、动态元素，
+  以及 callee 的 **`kp`**（它把形参存进哪个动态容器——`esc` 把 `return v`
+  也算进去，不能当"留存"）；摘要另加 **`fs`**（只增长容器：append/insert/
+  add/extend/push——元素的拷贝不被它改写）。只增改若这些事件：改副本读源、
+  改源读副本、函数改副本而源活（"gives the change to nobody"）、typed 结果
+  答案并源活（调用点逐次跟随：`_detach_answer_copy`，结果种类决定调用点
+  是否解箱）。**只读用法、`list(v)`、源随作用域消亡、动态绑定照常编译**。
+  探针 u01-u12/d01-d18：12 个静默错答案 → 全部点名拒绝；语料 94 个
+  手写程序 `.ll` 逐字节不变；136 格回归矩阵仅 `loc_id_viat_stale`、
+  `loc_loc_viat_stale`（WRONG → 拒绝）与 `locesc_*` 一族（只读也被保守
+  拒绝：其"改副本读 keep"兄弟在改前实测答 `[7]` 应 `[9]`）；新矩阵 65 格
+  零静默错答案；新钉 `tests/test_wave10_unboxed_copy.py`（57 项）。神谕
+  在这些形状上要么 bail（u03/u12/d02/d04/d11/d17），要么接受后运行期响亮
+  `TypeError`（u01 等），无静默错答案，未改。
+
+  **门禁**：rc=0 ALL GATES GREEN（ruff、ir 37/37 ×2、ll 36/36 ×2、前缀快照 current（const 567,684 B）、电池 445×6=2,670 格 0 findings）；本笔不改发射：95 个仓内程序 .ll 与落地前逐字节一致。
+  **测试**：11 个受影响测试文件逐个进程全绿：test_wave10_unboxed_copy 57 passed + 2 skipped、test_wave8_alias_assign 521、test_wave7_inst_elem 449、test_alias_close_replays 3、test_rust_return_types 33、test_ir_invariants 190、test_scope_audit 3、test_typed_codegen 105、test_repr_equivalence 15、test_lint 1、test_flatten_codegen 2。
 - [x] **内建实参种类（2026-12-11，第 10 轮 `wave10-builtin-kinds`）**：
   263 探针 × 7 平面的矩阵把"内建 × 实参种类"扫穿：两个 typed 平面
   11 个 SIGSEGV（全是 `sum` 族——`list_sum` 把任何盒当 list 结构读）

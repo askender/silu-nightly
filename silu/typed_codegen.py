@@ -974,6 +974,12 @@ _ALIAS_STORE_ARG_METHODS = {
     "append": True, "insert": True, "add": True, "setdefault": True,
     "update": True, "extend": True, "push": True, "__setitem__": True,
 }
+# of those, the ones that add an element and rewrite nothing: a copy
+# that is OF an element the receiver already held stays what it is
+_ALIAS_STRUCTURAL_METHODS = {
+    "append": True, "insert": True, "add": True, "extend": True,
+    "push": True,
+}
 # methods that answer an element of their receiver
 _ALIAS_ELEM_METHODS = {
     "get": True, "pop": True, "setdefault": True, "__getitem__": True,
@@ -9857,6 +9863,18 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             # the callee summaries it read has changed since it did):
             # _alias_close must replay it - see _alias_close
             "due": True,
+            # the tags whose ELEMENT CONTENT it rewrites (`xs[0] = v`,
+            # `xs.sort()`): `fg` says it changes an object, `fs` that a
+            # rewrite is among the changes - a tag of `fg` outside `fs`
+            # is only grown or shrunk (`keep.append(v)`)
+            "fs": {},
+            # the parameters it KEEPS (stores in a container or a field
+            # that lives on after the call): index -> the keeper (`keep`
+            # of `keep.append(v)`). A plain `return v` is not keeping:
+            # the copy comes back in the answer and the parameter is
+            # gone - esc says that, and only esc is propagated by the
+            # closure
+            "kp": {},
         }
         self._alias_recs[fname] = rec
         # a summary that calls this one read the state "callee missing"
@@ -10048,10 +10066,17 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                             elif tag not in rec["fg"]:
                                 rec["fg"][tag] = True
                                 changed = True
+                                if tag not in rec["fs"]:
+                                    rec["fs"][tag] = True
                 # what the callee changes anywhere it runs
                 for tag in crec["fg"]:
                     if tag not in rec["fg"]:
                         rec["fg"][tag] = True
+                        changed = True
+                # ... and which of those a callee REWRITES
+                for tag in crec["fs"]:
+                    if tag not in rec["fs"]:
+                        rec["fs"][tag] = True
                         changed = True
                 if crec["fu"] and not rec["fu"]:
                     rec["fu"] = True
@@ -10205,14 +10230,20 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             ctx[1]["dv"] = dv
         dv.append([kind, name, tags, extra, ctx[3][0]])
 
-    def _alias_mutate_tags(self, tags: list, ctx: list, name: Any, stored: bool) -> None:
+    def _alias_mutate_tags(
+        self, tags: list, ctx: list, name: Any, stored: bool,
+        structural: bool,
+    ) -> None:
         """the objects behind these provenances are changed in place
         (`name`: the name the change goes through, when it is one;
         `stored`: nothing changed YET - the value was kept by somebody
-        else, and the walk counts on a change through that alias later)"""
+        else, and the walk counts on a change through that alias later;
+        `structural`: the change adds or drops ELEMENTS unread
+        (`xs.append(v)`, `xs.extend(...)`, `del xs[i]`) - no element a
+        copy may be of has its content rewritten)"""
         rec = ctx[1]
         if not stored:
-            self._detach_note(ctx, "m", name, tags, None)
+            self._detach_note(ctx, "m", name, tags, 1 if structural else None)
         if len(tags) > 0:
             rec["ev"].append(["m", list(tags)])
         for tag in tags:
@@ -10224,6 +10255,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     rec["chg"] = True
             else:
                 rec["fg"][tag] = True
+                if not structural and not stored:
+                    rec["fs"][tag] = True
 
     def _alias_stored_tags(
         self, tags: list, ctx: list, name: Any, holder: Any
@@ -10239,8 +10272,27 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         for tag in tags:
             if tag[0] == "p":
                 rec["esc"][tag[1]] = True
+                if holder and len(holder) > 0:
+                    # stored in a container or a field that lives on: it
+                    # is KEPT, not only escaped (a plain `return v` comes
+                    # here with holder None). Whether the keeper's names
+                    # are module-level decides whether a call site can
+                    # follow the copy by them
+                    names = holder
+                    if (
+                        isinstance(holder, tuple)
+                        and len(holder) >= 2
+                        and holder[0] == "field"
+                        and isinstance(holder[1], (list, tuple))
+                    ):
+                        names = holder[1]
+                    module = True
+                    for nm in names:
+                        if ctx[2]["fname"] is not None and nm in ctx[2]["local"]:
+                            module = False
+                    rec["kp"][tag[1]] = [names, module]
             else:
-                self._alias_mutate_tags([tag], ctx, name, True)
+                self._alias_mutate_tags([tag], ctx, name, True, False)
 
     def _alias_stored_arg(self, node: Any, ctx: list, holder: Any) -> Any:
         """an expression whose VALUE is kept by someone else (`holder`:
@@ -10948,6 +11000,22 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             [
                 None, self._detach_value_kind(value, ctx),
                 self._detach_value_what(value, ctx), fresh, ans,
+                # what the value IS when it is no name: "own" (nobody's
+                # object: a literal, an operator's, a builtin's answer -
+                # an unbox of it copies nothing anybody reaches), "call",
+                # "field", "elem", "other"
+                self._alias_arg_form(value, ctx),
+                # ... and, for an attribute, its name (an `object` field
+                # holds an object whoever holds the instance reaches)
+                value[2]
+                if (
+                    isinstance(value, (list, tuple)) and len(value) >= 3
+                    and value[0] == "attribute" and isinstance(value[2], str)
+                )
+                else "",
+                # ... and, for an element, the name of the container it
+                # comes out of
+                self._alias_root_name(value) or "",
             ],
         )
         # after the value's walk: what the names inside it hold is known
@@ -11079,7 +11147,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         `node.mutating_method()`: the object behind a name, a field, or
         an object this walk cannot place"""
         if self._alias_is_name(node):
-            self._alias_mutate_tags(self._alias_tags_of(node[1], ctx), ctx, node[1], False)
+            self._alias_mutate_tags(
+                self._alias_tags_of(node[1], ctx), ctx, node[1], False, False
+            )
             return
         if (
             isinstance(node, (list, tuple))
@@ -11091,7 +11161,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             # copy of a typed container it was given is followed there)
             self._alias_mutate_tags(
                 self._alias_field_tags(base_tags, node[2], ctx), ctx,
-                self._alias_root_name(node), False,
+                self._alias_root_name(node), False, False,
             )
             if not self._alias_is_name(node[1]):
                 self._alias_expr(node[1], ctx)
@@ -11106,6 +11176,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             self._alias_mutate_tags(
                 self._alias_value_tags(node[1], ctx), ctx,
                 node[1][1] if self._alias_is_name(node[1]) else None, False,
+                False,
             )
             if not self._alias_is_name(node[1]):
                 # the container changed may be the copy a call answered
@@ -11342,7 +11413,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         if self._alias_is_name(node):
             for tag in self._alias_tags_of(node[1], ctx):
                 if tag[0] != "p":
-                    self._alias_mutate_tags([tag], ctx, node[1], False)
+                    self._alias_mutate_tags([tag], ctx, node[1], False, False)
             return
         if self._detach_is_container(kind) or not self._alias_field_kept(
             node, ctx, holder
@@ -11390,7 +11461,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         reads_recv = name in _ALIAS_READ_METHODS and not user_named
         if recv_tags is not None:
             if not reads_recv:
-                self._alias_mutate_tags(recv_tags, ctx, recv[1], False)
+                self._alias_mutate_tags(
+                    recv_tags, ctx, recv[1], False,
+                    name in _ALIAS_STRUCTURAL_METHODS and not user_named,
+                )
         elif reads_recv:
             self._detach_note(ctx, "R", None, None, [self._alias_expr(recv, ctx)])
         else:
@@ -11658,7 +11732,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     # typed or dynamic - a new binding for the
                     # detached-alias check
                     self._alias_mutate_tags(
-                        self._alias_tags_of(st[1][1], ctx), ctx, None, True
+                        self._alias_tags_of(st[1][1], ctx), ctx, None, True,
+                        False,
                     )
                     self._detach_note(ctx, "r", st[1][1], None, None)
                 else:
@@ -12093,12 +12168,17 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         return "dict" if kind in RAWDICT_KINDS else "list"
 
     def _detach_ids(self, st: Dict[str, Any], name: Any, tags: Any) -> List[Any]:
-        """what an event may refer to: the walk's provenances, and every
-        object the typed container name it goes through may hold"""
+        """what an event may refer to: the walk's provenances, every
+        object the typed container name it goes through may hold, and -
+        for a DYNAMIC name - the identity of the object its current
+        binding holds (("d", name, serial))"""
         ids: List[Any] = list(tags) if tags else []
         if name is not None and name in st["grp"]:
             for one in st["grp"][name]:
                 ids.append(("n", one))
+        serial = st["dyn"].get(name) if name is not None else None
+        if serial is not None:
+            ids.append(("d", name, serial))
         return ids
 
     def _detach_share(
@@ -12201,6 +12281,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 old = st["byname"].pop(name, None)
                 if old is not None:
                     self._detach_release(st, old, name)
+            # a dynamic name re-bound: the object of its previous binding
+            # is nobody's through this name from here on
+            self._detach_dyn_rebind(st, name)
             if self._detach_is_container(st["table"].get(name)):
                 # a typed container name: one object from this binding on
                 groups: List[Any] = []
@@ -12219,6 +12302,37 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     self._detach_supersede(st, name, arec, was_held)
                     arec["grp"] = groups[0]
                     st["own"][groups[0]] = not arec["escaped"]
+                elif not fresh and len(src) == 0:
+                    # bound from a DYNAMIC value (an unannotated name, a
+                    # dynamic field or element, the answer of a function
+                    # of the dynamic ABI whose record the call has not
+                    # made): the compiled program unboxes it - a COPY,
+                    # not the object the program says it binds. A value
+                    # the expression built itself (a literal, an
+                    # operator's, a builtin's answer, a comprehension) is
+                    # nobody's: no copy anybody could miss
+                    form = note[3][1][5] if len(note[3][1]) > 5 else "own"
+                    ans_id = note[3][1][4] if len(note[3][1]) > 4 else None
+                    field = note[3][1][6] if len(note[3][1]) > 6 else ""
+                    source = vname is not None
+                    if form == "field" or form == "elem" or form == "other":
+                        source = True
+                    if form == "call" and ans_id is not None:
+                        source = True
+                    if field != "":
+                        # an object field: what the instance holds, and
+                        # whoever holds the instance reaches
+                        source = True
+                    if source:
+                        arec = self._detach_unbox_make(st, ans_id)
+                        if arec is not None:
+                            arec["grp"] = groups[0]
+                            st["own"][groups[0]] = not arec["escaped"]
+                            self._detach_adopt(st, arec, [name], top)
+                        else:
+                            self._detach_unbox_copy(
+                                st, note, name, groups[0], ans_id
+                            )
                 # from this binding to the end of the statement list it is
                 # in, the name holds this object (a list it may or may not
                 # have run through keeps the union afterwards)
@@ -12259,6 +12373,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         list of its own - a read of it is no copy's (its provenance tags
         stay what they were)"""
         st["rebound"][name] = True
+        self._detach_dyn_rebind(st, name)
 
     def _detach_rebind(self, st: Dict[str, Any], note: list) -> None:
         """the name is re-bound to something the check does not follow (a
@@ -12270,9 +12385,212 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             rec = st["byname"].pop(name, None)
             if rec is not None:
                 self._detach_release(st, rec, name)
+        self._detach_dyn_rebind(st, name)
         if self._detach_is_container(st["table"].get(name)):
             st["n"] += 1
             st["grp"][name] = [st["n"]]
+
+    def _detach_dyn_rebind(self, st: Dict[str, Any], name: Any) -> None:
+        """a DYNAMIC (non typed container) name takes a new binding: the
+        object of its previous one is no more reachable through it. The
+        identity ("d", name, serial) is retired - copies whose source it
+        was keep to the other tags of their source, and die when no tag
+        is left and nothing ever saw them apart"""
+        if (
+            name is None
+            or not isinstance(name, str)
+            or self._detach_is_container(st["table"].get(name))
+        ):
+            return
+        st["n"] += 1
+        st["dyn"][name] = st["n"]
+        for rec in st["copies"]:
+            if rec["dead"]:
+                continue
+            pruned: List[Any] = []
+            dropped = False
+            for tag in rec["src"]:
+                if tag[0] == "d" and tag[1] == name:
+                    dropped = True
+                    continue
+                pruned.append(tag)
+            if not dropped:
+                continue
+            rec["src"] = pruned
+            if (
+                len(pruned) == 0
+                and not rec["changed"]
+                and not rec["stale"]
+                and not rec["escaped"]
+                and rec.get("answer") is None
+                and rec.get("unbox") is not None
+            ):
+                # the fresh object the name held was this copy's only
+                # source, and nothing happened in between: the copy and
+                # its source can never be seen apart
+                rec["dead"] = True
+
+    def _detach_dyn_lives(self, st: Dict[str, Any], name: Any) -> bool:
+        """does the object a dynamic name holds live on after the scope?
+        A parameter's does (the caller may hold it), a module-level
+        name's does (the module's own code outlives nothing - its names
+        live to the end), a function local's only when its object
+        escaped (stored in a keeper, handed to a callee that may keep
+        one)"""
+        if st["fname"] is None:
+            return True
+        if name in st["params"]:
+            return True
+        if name not in st["local"]:
+            return True
+        return st["dyn_open"].get(name, False) is True
+
+    def _detach_unbox_make(self, st: Dict[str, Any], ans: Any) -> Any:
+        """the record for the copy a call answered, made at this first
+        sight of it - an UNBOX (a typed name bound from the answer, a
+        typed ABI returning it). The call itself made no record when the
+        copy is of a DYNAMIC argument's object or of what the callee
+        keeps: for a dynamic binding of the answer that is no copy at
+        all (the answer is the object itself), the copy only comes to
+        be here. Answers the record, or None"""
+        got = self._detach_ans_records(st, ans)
+        if len(got) > 0:
+            return got[0]
+        call = st["ansc"].get(ans)
+        if call is None:
+            return None
+        answer = self._detach_answer(call[0])
+        if answer is None:
+            return None
+        return self._detach_answer_make(
+            st, answer[0], answer[1], call[1], call[0], ans, True
+        )
+
+    def _detach_unbox_copy(
+        self, st: Dict[str, Any], note: list, name: str, group: Any,
+        ans_id: Any,
+    ) -> Any:
+        """the typed container name `name` is bound from a plain DYNAMIC
+        value (no call's answer): the compiled program unboxes it - a
+        detached COPY of the object the value evaluates to. The record
+        of it, followed like every copy from here. `ans_id`: the value is
+        a call's answer whose terms named no source - of what the call
+        is of, only an argument that is not the expression's own object
+        can be the answer (a callee of the dynamic ABI answers its
+        argument); a fresh answer is nobody's copy"""
+        tags = note[2] if note[2] else []
+        vname = note[3][1][0]
+        vwhat = note[3][1][2]
+        if ans_id is not None and vname is None and vwhat is None:
+            call = st["ansc"].get(ans_id)
+            if call is None:
+                return None
+            other = False
+            for entry in call[1] if call[1] else []:
+                form_e = entry[5] if len(entry) > 5 else "own"
+                arg_e = entry[2] if len(entry) > 2 else None
+                if arg_e is not None or form_e in (
+                    "elem", "field", "other", "if"
+                ):
+                    other = True
+            if not other:
+                # the answer is a container the callee made itself:
+                # nobody else holds it
+                return None
+        src: List[Any] = []
+        what = ""
+        unknown = False
+        open_ = False
+        if vname is not None:
+            for tag in tags:
+                src.append(tag)
+            if len(src) == 0:
+                serial = st["dyn"].get(vname)
+                if serial is not None:
+                    # the fresh object the dynamic name holds: known by
+                    # its current binding alone
+                    src.append(("d", vname, serial))
+                else:
+                    src.append(("u", None))
+                    unknown = True
+            what = "'" + vname + "'"
+        else:
+            for tag in tags:
+                src.append(tag)
+            if len(src) == 0:
+                src.append(("u", None))
+                unknown = True
+            if isinstance(vwhat, str) and len(vwhat) > 0:
+                what = vwhat
+            else:
+                field = note[3][1][6] if len(note[3][1]) > 6 else ""
+                root = note[3][1][7] if len(note[3][1]) > 7 else ""
+                if isinstance(field, str) and len(field) > 0:
+                    what = "the field '" + field + "' of an instance"
+                elif isinstance(root, str) and len(root) > 0:
+                    what = "an element of the dynamic name '" + root + "'"
+                else:
+                    what = "a value this check cannot place"
+        for tag in src:
+            if tag[0] in ("g", "k", "p"):
+                open_ = True
+        if len(src) > 0 and unknown is False:
+            unknown = True
+            for tag in src:
+                if tag != ("u", None):
+                    unknown = False
+        noun = self._detach_noun(st["table"].get(name))
+        st["n"] += 1
+        rec = {
+            "id": st["n"], "src": src, "names": [], "changed": False,
+            "stale": False, "escaped": False, "dead": False,
+            "unknown": unknown, "open": open_, "noun": noun,
+            "what": what, "who": name, "holder": None, "of": None,
+            "srcn": [vname] if vname is not None else [],
+            "unbox": True, "grp": group, "typed": [],
+        }
+        st["copies"].append(rec)
+        mine = st["suspect"].setdefault(name, [])
+        if rec not in mine:
+            mine.append(rec)
+        if name not in rec["typed"]:
+            rec["typed"].append(name)
+        st["own"][group] = True
+        return rec
+
+    def _detach_unbox_refusal(self, rec: Dict[str, Any], why: str, name: Any) -> str:
+        """the refusal for an unbox copy (a typed container name bound
+        from a dynamic value): who holds the copy, of what, and what the
+        program does that the copy would not follow"""
+        noun = rec["noun"]
+        who = "'" + rec["who"] + "'"
+        what = rec["what"]
+        through = ""
+        if name is not None and name != rec["who"] and name not in rec["srcn"]:
+            through = " (through '" + name + "')"
+        if why == "changed-call":
+            deed = (
+                "the function changes that copy in place and gives the "
+                "change to nobody: " + what + " would stay as it was"
+            )
+        elif why == "changed-read":
+            deed = (
+                "the program changes " + who + " in place" + through
+                + " and then reads " + what
+            )
+        else:
+            deed = (
+                "the program changes " + what + " in place and then reads "
+                + who + through
+            )
+        return (
+            "cannot compile the assignment of " + what + " (a dynamic "
+            + noun + ") to the typed name " + who + ": " + who + " holds "
+            "a detached COPY of the " + noun + " - " + deed + ", and they "
+            "would not be one object. Give " + what + " the same typed "
+            "kind (names of the typed kind share the " + noun + "), or "
+            "change the " + noun + " through one name only"
+        )
 
     def _detach_refuse(self, rec: Dict[str, Any], why: str, name: Any) -> None:
         """the refusal, naming the names: which name (or container) got
@@ -12281,6 +12599,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         if rec.get("answer") is not None:
             raise NotImplementedError(
                 self._detach_answer_refusal(rec, why)
+            )
+        if rec.get("unbox") is not None:
+            raise NotImplementedError(
+                self._detach_unbox_refusal(rec, why, name)
             )
         if rec.get("of") is not None:
             raise NotImplementedError(
@@ -12648,6 +12970,24 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                             "answering a typed " + rec["noun"] + " shares the "
                             + rec["noun"] + ")"
                         )
+                    if (
+                        rec.get("unbox") is not None
+                        and rec.get("answer") is None
+                        and not rec["dead"]
+                        and self._detach_copy_is_seen(st, rec)
+                    ):
+                        raise NotImplementedError(
+                            "cannot compile the return of '" + name + "' from "
+                            "the function '" + fname + "': '" + name + "' holds "
+                            "a detached COPY of the " + rec["noun"] + " "
+                            + rec["what"] + " (the program binds the dynamic "
+                            + rec["noun"] + " to the typed name) - the caller "
+                            "would get the copy, not the " + rec["noun"] + " "
+                            "the program says it gets. Give " + rec["what"]
+                            + " the same typed kind (names of the typed kind "
+                            "share the " + rec["noun"] + "), or change the "
+                            + rec["noun"] + " through one name only"
+                        )
             return
         if self._detach_is_container(kind):
             # a typed container field of an instance: as it is for the
@@ -12656,10 +12996,39 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             return
         if typed_abi and note[3][2] is not None:
             callee = self._detach_call_of(value)
+            # the answer is UNBOXED here (the typed ABI): the record for
+            # a copy of a dynamic argument's object comes to be at this
+            # return when the call itself made none. A copy whose source
+            # is a NAMED keeper (a dynamic container the callee stored
+            # its argument in) is followed at each call site like any
+            # other copy - refused here only when its content already
+            # is not what the program says; one of a typed container is
+            # refused here (wave 9: the callers would take the copy for
+            # the container)
+            self._detach_unbox_make(st, note[3][2])
             for rec in st["ans"].get(note[3][2], []):
-                if self._detach_copy_is_seen(st, rec):
+                keeper = rec.get("keeper")
+                refuse = rec["stale"] or (
+                    self._detach_copy_is_seen(st, rec) and keeper is None
+                )
+                if refuse:
                     if callee is None:
                         callee = rec["answer"]
+                    if rec.get("typedabi") is not None:
+                        callee = rec["answer"]
+                        raise NotImplementedError(
+                            "cannot compile the return of the answer of '"
+                            + callee + "' from the function '" + fname
+                            + "': that answer is a detached COPY of "
+                            + rec["what"] + " - it comes to be where '"
+                            + callee + "' answers the dynamic value as a "
+                            "typed container - and '" + fname + "' answers "
+                            "the container itself (its result is typed), so "
+                            "its callers would take the copy for the "
+                            "container. Keep and answer the container in "
+                            "names of one kind, or change it through one "
+                            "name only"
+                        )
                     raise NotImplementedError(
                         "cannot compile the return of the answer of '" + callee
                         + "' from the function '" + fname + "': that answer is a "
@@ -12746,10 +13115,16 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         """does the source of the copy live on after the function
         answers (a module-level name, a parameter, an instance field,
         an unknown one - or a typed container of this scope that
-        somebody else may hold)?"""
+        somebody else may hold)? A ("d", name, serial) source lives by
+        what the name is (a parameter's and a module-level name's
+        object does; a local's only when its object escaped)"""
         if rec["unknown"]:
             return True
         for tag in rec["src"]:
+            if tag[0] == "d":
+                if self._detach_dyn_lives(st, tag[1]):
+                    return True
+                continue
             if tag[0] != "n":
                 return True
             if st["own"].get(tag[1], False) is not True:
@@ -12926,18 +13301,22 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     break
 
     def _detach_change(
-        self, st: Dict[str, Any], name: Any, tags: Any, fname: Any
+        self, st: Dict[str, Any], name: Any, tags: Any, fname: Any,
+        structural: bool,
     ) -> None:
         """something is changed in place through `name` (None: a field,
-        an element, a target the walk cannot place)"""
+        an element, a target the walk cannot place). `structural`: the
+        change only adds or drops elements (`keep.append(v)`) - what a
+        copy of an element of that container holds stays what it is"""
         rec = st["byname"].get(name) if name is not None else None
         if rec is not None:
-            self._detach_change_copy(st, rec)
+            if not (structural and self._detach_kept_by(rec, name)):
+                self._detach_change_copy(st, rec)
             return
-        if name is not None:
+        if name is not None and not structural:
             for rec in st["live_src"].get(name, []):
                 self._detach_live_change(st, fname, rec, name)
-        elif fname is not None:
+        elif name is None and fname is not None:
             # what it changes cannot be placed: any copy the module left
             # behind may be reached by it
             self._detach_live_anything(st, fname)
@@ -12948,6 +13327,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         for rec in reached:
             if rec["dead"]:
                 continue
+            if structural and self._detach_kept_by(rec, name):
+                # a copy OF what the keeper holds: adding or dropping
+                # elements beside it rewrites nothing it is of
+                continue
             if rec in st["live"]:
                 self._detach_live_change(st, fname, rec, rec["who"])
             self._detach_change_copy(st, rec)
@@ -12956,6 +13339,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         loose = name is None or not self._detach_is_container(st["table"].get(name))
         for rec in st["copies"]:
             if rec["dead"] or rec in reached:
+                continue
+            if structural and self._detach_kept_by(rec, name):
                 continue
             # a copy a container keeps is reached through that container's
             # names (above) or by something this walk cannot place - a
@@ -12977,6 +13362,42 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         check's reach from here on; anything else was read"""
         rec = st["byname"].get(note[1])
         self._detach_keep(st, note)
+        if note[1] is not None:
+            # the object the DYNAMIC name holds lives on outside this
+            # scope's names now (returned, or in a keeper)
+            st["dyn_open"][note[1]] = True
+            holder = note[3]
+            if (
+                isinstance(holder, tuple)
+                and len(holder) >= 2
+                and holder[0] == "field"
+                and isinstance(holder[1], (list, tuple))
+            ):
+                holder = holder[1]
+            if holder and len(holder) > 0:
+                # an unbox copy OF this name's object: its source is in
+                # the keeper too - reached through the keeper's names
+                htags: List[Any] = []
+                for h in holder:
+                    if h in st["local"]:
+                        serial = st["dyn"].get(h)
+                        if serial is not None:
+                            htags.append(("d", h, serial))
+                    else:
+                        htags.append(("g", h))
+                for one in st["copies"]:
+                    if one.get("unbox") is None or one["dead"]:
+                        continue
+                    hit = False
+                    for tag in one["src"]:
+                        if tag[0] == "d" and tag[1] == note[1]:
+                            hit = True
+                            break
+                    if not hit:
+                        continue
+                    for tag in htags:
+                        if tag not in one["src"]:
+                            one["src"].append(tag)
         if rec is not None:
             rec["escaped"] = True
             return
@@ -13005,13 +13426,19 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         callee = note[3][0]
         entries = note[3][1]
         crec = self._alias_effects(callee)
+        if note[3][2] is not None:
+            # the unbox sites (a typed name bound from the answer, a
+            # typed ABI returning it) make the record for a copy of a
+            # DYNAMIC argument's object there - the call knows the
+            # callee and its entries for that
+            st["ansc"][note[3][2]] = [callee, entries]
         for passed in entries:
             index = passed[0]
             tags = passed[1]
             argname = passed[2] if len(passed) > 2 else None
             rec = st["byname"].get(argname) if argname is not None else None
             if index in crec["mut"]:
-                self._detach_change(st, argname, tags, st["fname"])
+                self._detach_change(st, argname, tags, st["fname"], False)
             else:
                 if rec is not None and (index in crec["esc"] or crec["unk"]):
                     rec["escaped"] = True
@@ -13023,6 +13450,19 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     # reach it unless the scope stores it itself)
                     for one in self._detach_held_answers(st, argname):
                         one["escaped"] = True
+                if argname is not None and crec["unk"]:
+                    # a construct of the callee this walk cannot read:
+                    # its object may live on in there
+                    st["dyn_open"][argname] = True
+                kept_in = crec["kp"].get(index) if index in crec["kp"] else None
+                if argname is not None and kept_in is not None:
+                    # a dynamic name the callee KEEPS (stores in a
+                    # module-level container: `keep.append(v)`): its
+                    # object lives on outside this scope. A plain
+                    # `return v` is no keeping - the copy comes back in
+                    # the answer and is followed from there
+                    if kept_in[1] is True:
+                        st["dyn_open"][argname] = True
                 # the callee at least received the value: it was read
                 self._detach_touch(st, argname, tags)
             # the argument is the copy a call answered: the callee did
@@ -13039,8 +13479,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 else:
                     self._detach_answer_read_record(st, one)
         for tag in crec["fg"]:
+            # a tag it only grows or shrinks rewrites no element's
+            # content (`keep.append(v)`)
             self._detach_change(
-                st, tag[1] if tag[0] == "g" else None, [tag], st["fname"]
+                st, tag[1] if tag[0] == "g" else None, [tag], st["fname"],
+                tag not in crec["fs"],
             )
         for tag in crec["tg"]:
             self._detach_touch(st, tag[1] if tag[0] == "g" else None, [tag])
@@ -13123,7 +13566,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
 
     def _detach_answer_of(self, key: str) -> Any:
         """_detach_answer / _detach_identity, read from the function's
-        own return statements"""
+        own return statements. A typed-ABI function gets a third slot:
+        what its answer is a detached COPY of, when its body binds a
+        dynamic value to a typed name and answers that (_detach_answer_copy)"""
         fname = key
         typed = False
         if len(key) > 0 and key[0] == "#":
@@ -13143,15 +13588,46 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         terms: List[Any] = []
         kept = False
         for value in returns:
-            got = self._detach_value_terms(value, env, [])
+            got = self._detach_value_terms(value, env, [], False)
             if got[1]:
                 kept = True
             for one in got[0]:
                 if one not in terms:
                     terms.append(one)
-        if len(terms) == 0:
+        if not typed:
+            if len(terms) == 0:
+                return None
+            return [terms, kept]
+        copies: List[Any] = []
+        ckept = False
+        for value in returns:
+            got = self._detach_value_terms(value, env, [], True)
+            if got[1]:
+                ckept = True
+            for one in got[0]:
+                if one not in copies:
+                    copies.append(one)
+        if len(terms) == 0 and len(copies) == 0:
             return None
-        return [terms, kept]
+        return [terms, kept, ([copies, ckept] if len(copies) > 0 else None)]
+
+    def _detach_answer_copy(self, fname: str) -> Any:
+        """what the answer of a call of the function `fname` may be a
+        detached COPY of. A function of the dynamic ABI boxes its answer:
+        its answer terms are what the copy is of. One of the typed ABI
+        answers the container itself - unless its body binds a DYNAMIC
+        value to a typed name (the unbox is a copy): then [terms, kept]
+        of what that copy is of (None: its answer is nobody's copy).
+        [terms, kept] in the function's own names"""
+        if fname not in self.static_funcs:
+            return self._detach_answer(fname)
+        if not self._detach_is_container(self._detach_ret_kind(fname)):
+            # a scalar answer has no object identity to see apart
+            return None
+        got = self._detach_answer_key("#" + fname)
+        if got is None or len(got) < 3:
+            return None
+        return got[2]
 
     def _detach_answer_env(self, fname: str) -> Dict[str, Any]:
         """what the answer analysis of the function `fname` reads its
@@ -13270,7 +13746,21 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     continue
                 self._detach_answer_bind(target, st[2] if len(st) >= 3 else None, bind)
             elif op == "ann_assign" and isinstance(st[1], str) and len(st) >= 4:
-                self._detach_answer_bind(st[1], st[2], bind)
+                # the annotation matters for the copy terms: a TYPED slot
+                # unboxes its value (a copy); a dynamic one does not
+                ann = st[3]
+                kind = self._annotation_kind(ann) if ann is not None else None
+                value2 = st[2] if len(st) >= 3 else None
+                if value2 is not None:
+                    cls = self._alias_ctor_of(value2) if isinstance(value2, (list, tuple)) else None
+                    if cls is not None:
+                        bind.setdefault(st[1], []).append([
+                            "ctor", cls, value2[2], value2[3] if len(value2) > 3 else [],
+                        ])
+                    elif kind is not None:
+                        bind.setdefault(st[1], []).append(["ann", value2, kind])
+                    else:
+                        bind.setdefault(st[1], []).append(["val", value2])
             elif op == "tuple_assign" and len(st) >= 3:
                 targets = st[1]
                 value = st[2]
@@ -13324,11 +13814,14 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                             bind.setdefault(name, []).append(["part", None])
 
     def _detach_value_terms(
-        self, value: Any, env: Dict[str, Any], stack: list
+        self, value: Any, env: Dict[str, Any], stack: list, copy: bool
     ) -> List[Any]:
         """what the VALUE of the expression may be, in the terms of
         _detach_answer: [the terms, whether it is a new container
-        keeping such copies]"""
+        keeping such copies]. `copy`: what it may be a detached COPY of
+        when the function's answer is unboxed at its return - a typed
+        container (a typed parameter's, a module-level one, a typed
+        field) is the answer itself, never a copy"""
         out: List[Any] = [[], False]
         if not (isinstance(value, (list, tuple)) and len(value) >= 1):
             return out
@@ -13336,17 +13829,25 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             return out
         tag = value[0]
         if tag == "name":
-            out[0] = self._detach_name_terms(value[1], env, stack)
+            out[0] = self._detach_name_terms(value[1], env, stack, copy)
         elif tag == "attribute" and len(value) >= 3:
-            out[0] = self._detach_field_terms(value[1], value[2], env, stack)
+            terms = self._detach_field_terms(value[1], value[2], env, stack)
+            if copy:
+                for one in terms:
+                    # a typed container field's object is the answer
+                    # itself (no copy); a dynamic field's is copied
+                    if not (one[0] == "f"):
+                        out[0].append(one)
+            else:
+                out[0] = terms
         elif tag == "call":
-            got = self._detach_call_terms(value, env, stack)
+            got = self._detach_call_terms(value, env, stack, copy)
             if got is not None:
                 out[0] = got[0]
                 out[1] = got[1]
         elif tag == "if_expr" and len(value) >= 4:
             for branch in [value[2], value[3]]:
-                got = self._detach_value_terms(branch, env, stack)
+                got = self._detach_value_terms(branch, env, stack, copy)
                 if got[1]:
                     out[1] = True
                 for one in got[0]:
@@ -13355,7 +13856,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         elif (tag == "and" or tag == "or") and len(value) >= 2:
             # the value is one of the operands
             for branch in value[1:]:
-                got = self._detach_value_terms(branch, env, stack)
+                got = self._detach_value_terms(branch, env, stack, copy)
                 if got[1]:
                     out[1] = True
                 for one in got[0]:
@@ -13374,7 +13875,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 for elem in value[1] if isinstance(value[1], (list, tuple)) else []:
                     elements.append(elem)
             for elem in elements:
-                got = self._detach_value_terms(elem, env, stack)
+                got = self._detach_value_terms(elem, env, stack, copy)
                 for one in got[0]:
                     if one not in held:
                         held.append(one)
@@ -13383,20 +13884,33 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 out[1] = True
         return out
 
-    def _detach_name_terms(self, name: str, env: Dict[str, Any], stack: list) -> List[Any]:
+    def _detach_name_terms(
+        self, name: str, env: Dict[str, Any], stack: list, copy: bool
+    ) -> List[Any]:
         """what a name of the function may hold: its parameter (a typed
         container: a copy of it; a dynamic one: that very object), every
         value it is bound to (the elements of an iterable are scalars or
         objects this analysis does not follow), or the module-level name
-        it reads"""
+        it reads. `copy`: what the name may be a detached COPY of, when
+        the function's answer is unboxed at its return - a TYPED
+        parameter's object is the answer itself (no copy), a DYNAMIC
+        parameter's is copied by the unbox, and a name bound to a typed
+        slot holds a copy of what its value is (the value's own terms)"""
         out: List[Any] = []
         params = env["params"]
         if name in params:
             index = params.index(name)
             kind = env["kinds"][index]
             if self._detach_is_container(kind):
-                out.append(["p", index, kind])
+                if not copy:
+                    out.append(["p", index, kind])
             elif not env["typed"]:
+                if not copy:
+                    out.append(["a", index])
+            elif copy and (kind is None or kind == OBJ):
+                # a DYNAMIC parameter answered by a function of the typed
+                # ABI: the return unboxes it - a copy of the argument's
+                # object (a scalar parameter is no container at all)
                 out.append(["a", index])
         if name in env["local"]:
             if name in stack:
@@ -13409,7 +13923,13 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             for entry in entries if entries is not None else []:
                 how = entry[0]
                 if how == "val":
-                    got = self._detach_value_terms(entry[1], env, stack)
+                    got = self._detach_value_terms(entry[1], env, stack, copy)
+                    for one in got[0]:
+                        if one not in out:
+                            out.append(one)
+                elif how == "ann":
+                    # a typed slot: it holds a COPY of what its value is
+                    got = self._detach_value_terms(entry[1], env, stack, False)
                     for one in got[0]:
                         if one not in out:
                             out.append(one)
@@ -13418,7 +13938,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             stack.pop()
         if name not in params and name not in env["local"]:
             kind = self._alias_module_kind(name)
-            out.append(["g", name, kind if self._detach_is_container(kind) else None])
+            kind = kind if self._detach_is_container(kind) else None
+            if not copy or kind is None:
+                out.append(["g", name, kind])
         return out
 
     def _detach_layout_field(self, cls: str, field: str) -> Any:
@@ -13513,7 +14035,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     value = pair[1]
             if value is None:
                 return [["u", None, None, unknown]]
-            got = self._detach_value_terms(value, env, stack)
+            got = self._detach_value_terms(value, env, stack, False)
             for one in got[0]:
                 if one not in out:
                     out.append(one)
@@ -13521,7 +14043,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             return [["u", None, None, unknown]]
         for store in env["stores"]:
             if store[0] == name and store[1] == field:
-                got = self._detach_value_terms(store[2], env, stack)
+                got = self._detach_value_terms(store[2], env, stack, False)
                 for one in got[0]:
                     if one not in out:
                         out.append(one)
@@ -13542,12 +14064,16 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         return None
 
     def _detach_call_terms(
-        self, value: Any, env: Dict[str, Any], stack: list
+        self, value: Any, env: Dict[str, Any], stack: list, copy: bool
     ) -> Any:
         """what the answer of a call in the function may be: what its
         callee answers (_detach_answer), in the terms of this function;
         None for a builtin's, a constructor's or an unknown callee's
-        answer"""
+        answer. `copy`: for the answer-copy terms of a function of the
+        typed ABI - a TYPED callee contributes what ITS answer is a
+        detached copy of (the unbox at its return), a DYNAMIC one what
+        its answer is (the argument's very object) plus where it KEEPS
+        that object"""
         func = value[1]
         args = value[2] if len(value) > 2 else []
         kwargs = value[3] if len(value) > 3 else []
@@ -13579,39 +14105,62 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 if got is None:
                     return None
                 return self._detach_map_terms(
-                    got, None, 1, args, kwargs, env, stack, recv
+                    got, None, 1, args, kwargs, env, stack, recv, copy
                 )
             skip = 1
             recv = func[1]
         else:
             return None
-        # a function of the typed ABI answers the container itself: what
-        # it IS (a dynamic-ABI function returning this call boxes it - a
-        # detached copy of that)
-        got = self._detach_identity(fname)
+        if copy:
+            # a function of the typed ABI answers a copy its own body
+            # made (the unbox at a typed binding); one of the dynamic
+            # ABI answers the object itself - plus where it keeps it
+            got = self._detach_answer_copy(fname)
+        else:
+            # a function of the typed ABI answers the container itself:
+            # what it IS (a dynamic-ABI function returning this call
+            # boxes it - a detached copy of that)
+            got = self._detach_identity(fname)
         if got is None:
             return None
-        return self._detach_map_terms(
+        mapped = self._detach_map_terms(
             got, _params_of(self.function_defs[fname][2]), skip, args, kwargs, env, stack,
-            recv,
+            recv, copy,
         )
+        if copy and fname not in self.static_funcs:
+            # where the callee KEEPS the parameter its answer came out
+            # of: the copy's source lives there too
+            kp = self._alias_effects(fname).get("kp")
+            for term in got[0]:
+                if term[0] != "a":
+                    continue
+                kept_in = kp.get(term[1]) if kp else None
+                if kept_in is None:
+                    continue
+                marker = ["D", kept_in]
+                if marker not in mapped[0]:
+                    mapped[0].append(marker)
+        return mapped
 
     def _detach_map_terms(
         self, got: list, params: Any, skip: int, args: Any, kwargs: Any,
-        env: Dict[str, Any], stack: list, recv: Any,
+        env: Dict[str, Any], stack: list, recv: Any, copy: bool
     ) -> Any:
         """the terms of a callee's answer in the terms of the function
         that calls it: its parameters are the arguments (`skip`: how
         many of the callee's parameters the call does not pass - a
         method's self; `params` None: the callee is not known to be one
-        function; `recv`: the receiver of a method call, None else)"""
+        function; `recv`: the receiver of a method call, None else).
+        `copy` maps what the callee's answer is a COPY of: what a term
+        names is the same object the callee named, so the argument's
+        identity terms are what the copy is of"""
         if params is not None:
             # the parameters the call passes (not a method's self)
             params = params[skip:]
         out: List[Any] = []
         for term in got[0]:
             how = term[0]
-            if how == "g" or how == "u":
+            if how == "g" or how == "u" or how == "D":
                 out.append(term)
                 continue
             index = term[1] - skip
@@ -13634,10 +14183,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             if arg is None:
                 continue
             if how == "p":
-                more = self._detach_value_terms(arg, env, stack)[0]
+                more = self._detach_value_terms(arg, env, stack, False)[0]
             elif how == "a":
                 if self._alias_is_name(arg):
-                    more = self._detach_name_terms(arg[1], env, stack)
+                    more = self._detach_name_terms(arg[1], env, stack, False)
                 else:
                     # the object of the argument itself: the call site
                     # knows whether that is a copy (_detach_entry_source)
@@ -13679,12 +14228,16 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 return passed
         return None
 
-    def _detach_term_source(self, st: Dict[str, Any], term: list, entries: list) -> List[Any]:
+    def _detach_term_source(
+        self, st: Dict[str, Any], term: list, entries: list, at_unbox: bool
+    ) -> List[Any]:
         """where the source of a copy the answer may be is, in the
         scope of the call site: ("ids", the provenances the walk's
         events know it by, whether it is unknown, whether other code
         reaches it too, how a refusal names it, its kind) or
-        ("rec", a copy this scope already follows whose source it is)"""
+        ("rec", a copy this scope already follows whose source it is).
+        A DYNAMIC name as the source is nameable only at an unbox (the
+        copy of its object comes to be there)"""
         out: List[Any] = []
         how = term[0]
         if how == "g":
@@ -13697,6 +14250,17 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     # a function: the module-level container, by its name
                     ids = [("g", name)]
                 out.append(("ids", ids, False, True, "'" + name + "'", kind))
+            elif at_unbox:
+                # a module-level DYNAMIC name: the copy the unbox makes
+                # is of the object the name holds, reached by its name
+                # (in the module's own code: by its current binding)
+                ids2: List[Any] = []
+                if st["fname"] is None:
+                    ids2 = self._detach_ids(st, name, [("g", name)])
+                else:
+                    ids2 = [("g", name)]
+                out.append(("ids", ids2, False, True,
+                            "'" + name + "'", None))
             elif st["fname"] is not None and name in st["local"]:
                 # a local of the function hides the module-level name:
                 # what the callee read is not reached from here by name
@@ -13713,13 +14277,45 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     if not rec["dead"] and ("rec", rec) not in out:
                         out.append(("rec", rec))
             return out
+        if how == "D":
+            # the object the callee KEEPS its parameter in (`keep` of
+            # keep.append(v)): [[the holder names], whether they are
+            # module-level]
+            holder = term[1]
+            if not (isinstance(holder, (list, tuple)) and len(holder) >= 2):
+                return out
+            names = holder[0]
+            if not (isinstance(names, (list, tuple)) and len(names) > 0):
+                return out
+            if holder[1] is True:
+                ids: List[Any] = []
+                for nm in names:
+                    if st["fname"] is None:
+                        # the module's own code: the name's current
+                        # binding is how its events identify it
+                        for one in self._detach_ids(st, nm, [("g", nm)]):
+                            if one not in ids:
+                                ids.append(one)
+                    else:
+                        ids.append(("g", nm))
+                out.append((
+                    "ids", ids, False, True,
+                    "the dynamic name '" + names[0] + "'", None,
+                ))
+            else:
+                out.append((
+                    "ids", [("u", None)], True, False,
+                    "a dynamic container of the function that keeps its "
+                    "argument", None,
+                ))
+            return out
         if how == "u":
             out.append(("ids", [("u", None)], True, False, term[3], term[2]))
             return out
         passed = self._detach_entry_of(entries, term[1])
         if passed is None:
             return out
-        return self._detach_entry_source(st, passed, how, term)
+        return self._detach_entry_source(st, passed, how, term, at_unbox)
 
     def _detach_typed_source(
         self, st: Dict[str, Any], name: str, tags: Any, kind: Any
@@ -13752,7 +14348,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 open_ = True
         return ("ids", ids, False, open_, "'" + name + "'", kind)
 
-    def _detach_entry_source(self, st: Dict[str, Any], passed: list, how: str, term: list) -> List[Any]:
+    def _detach_entry_source(
+        self, st: Dict[str, Any], passed: list, how: str, term: list,
+        at_unbox: bool,
+    ) -> List[Any]:
         """_detach_term_source of a term that is the callee's parameter
         `term[1]`: in the argument the call passed for it"""
         out: List[Any] = []
@@ -13761,7 +14360,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         if form0 == "if":
             # either of its branches
             for branch in passed[6] if len(passed) > 6 else []:
-                for one in self._detach_entry_source(st, branch, how, term):
+                for one in self._detach_entry_source(
+                    st, branch, how, term, at_unbox
+                ):
                     if one not in out:
                         out.append(one)
             return out
@@ -13794,6 +14395,33 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             rec = st["byname"].get(argname)
             if rec is not None and not rec["dead"]:
                 out.append(("rec", rec))
+                return out
+            if at_unbox and how == "a":
+                # a DYNAMIC argument: the answer IS the object its name
+                # holds - the copy the unbox makes is of that object,
+                # known by the name's provenance tags and, when it has
+                # none (a fresh literal), by the binding itself. A name
+                # of a scalar kind holds no container: nothing is unboxed
+                ids: List[Any] = []
+                if kind is not None and kind != OBJ:
+                    return out
+                for tag in passed[1] if passed[1] else []:
+                    ids.append(tag)
+                if len(ids) == 0:
+                    serial = st["dyn"].get(argname)
+                    if serial is not None:
+                        ids.append(("d", argname, serial))
+                    else:
+                        ids.append(("u", None))
+                unknown = True
+                open_ = False
+                for tag in ids:
+                    if tag != ("u", None):
+                        unknown = False
+                    if tag[0] in ("g", "k", "p"):
+                        open_ = True
+                out.append(("ids", ids, unknown, open_,
+                            "'" + argname + "'", None))
             return out
         if len(recs) > 0:
             # the object of the argument itself, a copy a call answered
@@ -13840,30 +14468,91 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         return out
 
     def _detach_answer_at(self, st: Dict[str, Any], note: list) -> None:
-        """the answer of the call of the note, at this call site"""
-        got = self._detach_answer(note[3][0])
+        """the answer of the call of the note, at this call site. A
+        function of the typed ABI answers a container it UNBOXED at its
+        return when its body binds a dynamic value to a typed name: its
+        answer-copy terms (_detach_answer_copy); one of the dynamic ABI
+        boxes its answer - its answer terms"""
+        callee = note[3][0]
+        got = self._detach_answer_copy(callee)
         if got is None:
             return
-        self._detach_answer_make(
-            st, got[0], got[1], note[3][1], note[3][0], note[3][2]
+        # an answer that is a RAW container (the function's result kind
+        # is typed): a copy of a dynamic argument's object comes to be at
+        # the callee's own return UNBOX - it exists from the call on, so
+        # the call site names it here. An answer of the dynamic
+        # representation is the object itself: its copy (if any) is the
+        # caller's unbox, followed there
+        typed_ret = self._detach_is_container(
+            self._detach_ret_kind(callee)
         )
+        rec = self._detach_answer_make(
+            st, got[0], got[1], note[3][1], callee, note[3][2], typed_ret
+        )
+        if rec is not None and typed_ret:
+            # the copy came to be where the callee unboxed (a typed
+            # return over a dynamic value): the refusal says so, not
+            # "give it a typed return annotation" (it has one)
+            rec["typedabi"] = callee
+
+    def _detach_kept_by(self, rec: Dict[str, Any], name: Any) -> bool:
+        """is the copy's source an element of the dynamic container
+        `name` (the callee kept its argument there)? Adding or dropping
+        elements of it rewrites nothing the copy is of"""
+        if name is None:
+            return False
+        kept = rec.get("keeper")
+        if kept is None:
+            return False
+        for one in kept:
+            if one == name:
+                return True
+        return False
 
     def _detach_answer_make(
         self, st: Dict[str, Any], terms: list, kept: bool, entries: list,
-        callee: str, ans: Any,
-    ) -> None:
+        callee: str, ans: Any, at_unbox: bool,
+    ) -> Any:
         """the copy the call `ans` of `callee` answered: a record of it
         is loose from here - nobody keeps it yet - until a binding, a
         store, a read, a change or the end of the statement says what
-        became of it"""
+        became of it. `at_unbox`: the record is made where the copy
+        comes to be (an unbox); a copy of a DYNAMIC argument's object
+        can be named only here - at the call the answer is that very
+        object (no copy), so the term is dropped"""
         src: List[Any] = []
         unknown = False
         open_ = False
         noun = ""
         what = ""
         twins: List[Any] = []
-        for term in terms:
-            for one in self._detach_term_source(st, term, entries):
+        allterms: List[Any] = list(terms) if terms else []
+        if at_unbox:
+            # the callee keeps the parameter the answer came out of: the
+            # copy's source lives in the keeper too
+            kp = self._alias_effects(callee).get("kp")
+            for term in terms if terms else []:
+                if term[0] != "a":
+                    continue
+                kept_in = kp.get(term[1]) if kp else None
+                if kept_in is None:
+                    continue
+                marker = ["D", kept_in]
+                if marker not in allterms:
+                    allterms.append(marker)
+        keeper: List[Any] = []
+        for term in allterms:
+            if term[0] == "D":
+                held = term[1]
+                if (
+                    isinstance(held, (list, tuple)) and len(held) >= 2
+                    and held[1] is True
+                    and isinstance(held[0], (list, tuple))
+                ):
+                    for one in held[0]:
+                        if one not in keeper:
+                            keeper.append(one)
+            for one in self._detach_term_source(st, term, entries, at_unbox):
                 if one[0] == "rec":
                     if one[1] not in twins:
                         twins.append(one[1])
@@ -13892,7 +14581,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             if noun == "":
                 noun = rec["noun"]
         if len(src) == 0:
-            return
+            return None
         if noun == "":
             noun = "container"
         st["n"] += 1
@@ -13902,11 +14591,12 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             "unknown": unknown, "open": open_, "noun": noun, "what": what,
             "who": callee, "holder": None, "srcn": [], "answer": callee,
             "kept": kept, "pin": None, "grp": None, "typed": [],
-            "of": None,
+            "of": None, "keeper": keeper if len(keeper) > 0 else None,
         }
         st["copies"].append(rec)
         st["ans"][ans] = [rec]
         st["loose"].append(rec)
+        return rec
 
     def _detach_ans_records(self, st: Dict[str, Any], ans: Any) -> List[Any]:
         """the records of the copy the call `ans` answered (None: the
@@ -14060,6 +14750,19 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             deed = "the program changes that copy in place and then reads " + what
         else:
             deed = "the program changes " + what + " in place and then reads that copy"
+        if rec.get("typedabi") is not None:
+            # the copy came to be at the callee's own unbox (a typed ABI
+            # whose body binds a dynamic value to a typed name): a typed
+            # return annotation is what it already has
+            return (
+                "cannot compile the call of '" + rec["answer"] + "': its answer "
+                "is a detached COPY of " + what + " (a typed " + noun + ")"
+                + where + " - " + deed + ", and they would not be one object. "
+                "The copy comes to be where '" + rec["answer"] + "' binds the "
+                "dynamic " + noun + " to a typed name. Keep and answer the "
+                + noun + " in names of one kind, or change it through one "
+                "name only"
+            )
         return (
             "cannot compile the call of '" + rec["answer"] + "': its answer is "
             "a detached COPY of " + what + " (a typed " + noun + ")" + where
@@ -14079,7 +14782,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             if self._detach_notes is None:
                 rec = {
                     "mut": {}, "esc": {}, "fg": {}, "fu": False, "unk": False,
-                    "ev": [], "tg": {}, "hz": {}, "dv": [],
+                    "ev": [], "tg": {}, "hz": {}, "dv": [], "kp": {},
+                    "fs": {},
                 }
                 bound: List[str] = []
                 _locals_of(self._module_stmt_list, bound)
@@ -14104,6 +14808,15 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             "fname": fname, "blocks": [],
             "ans": {}, "loose": [], "params": [], "local": {},
             "rebound": {},
+            # the current binding of every DYNAMIC (non typed container)
+            # name of the scope: name -> a serial that changes each time
+            # the name is re-bound. ("d", name, serial) is the identity
+            # of the object the name holds at that binding - the source
+            # an unbox copy (a typed name bound from a dynamic value) is
+            # a copy OF, when no provenance tag names it (a fresh
+            # literal). "dyn_open": the name's object escaped the scope
+            # (stored in a keeper, handed to a callee that may keep it)
+            "dyn": {}, "dyn_open": {}, "ansc": {},
         }
         if fname is not None:
             st["params"] = _params_of(self.function_defs[fname][2])
@@ -14111,6 +14824,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             _locals_of(self.function_defs[fname][3], bound)
             for name in bound:
                 st["local"][name] = True
+            for name in st["params"]:
+                st["n"] += 1
+                st["dyn"][name] = st["n"]
         if fname is not None:
             self._detach_live(st, fname)
         for note in notes:
@@ -14124,7 +14840,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             elif kind == "t":
                 self._detach_touch(st, note[1], note[2])
             elif kind == "m":
-                self._detach_change(st, note[1], note[2], fname)
+                self._detach_change(
+                    st, note[1], note[2], fname, note[3] == 1
+                )
             elif kind == "s":
                 self._detach_store(st, note)
             elif kind == "c":
@@ -14154,7 +14872,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 got = self._detach_method_terms(note[3][0])
                 if got is not None:
                     self._detach_answer_make(
-                        st, got[0], got[1], note[3][2], note[3][0], note[3][1]
+                        st, got[0], got[1], note[3][2], note[3][0], note[3][1],
+                        False,
                     )
         if fname is not None:
             # the scope is over: a copy a call answered that it changed
@@ -14188,6 +14907,39 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     raise NotImplementedError(
                         self._detach_derived_refusal(rec, "end", None)
                     )
+            # ... and so did an UNBOX copy (a typed name bound from a
+            # dynamic value): the change stays in the copy, what it is a
+            # copy of - a parameter's, a module-level name's, a keeper's
+            # object - stays as it was
+            for rec in st["copies"]:
+                if (
+                    rec.get("unbox") is not None and rec["changed"]
+                    and not rec["dead"] and self._detach_source_lives(st, rec)
+                ):
+                    noun = rec["noun"]
+                    if rec["holder"] is not None and len(rec["holder"]) > 0:
+                        kept = (
+                            "cannot compile the function '" + fname + "': it "
+                            "changes in place a detached COPY of the " + noun
+                            + " " + rec["what"] + ", kept by the dynamic name '"
+                            + rec["holder"][0] + "' - the change would not "
+                            "reach what the name holds, and they would not be "
+                            "one object. Keep the " + noun + " in names of one "
+                            "kind, or change it through one name only"
+                        )
+                    else:
+                        kept = (
+                            "cannot compile the function '" + fname + "': it "
+                            "changes in place a detached COPY of the " + noun
+                            + " " + rec["what"] + " (the " + noun + " the typed "
+                            "name '" + rec["who"] + "' holds) and gives the "
+                            "change to nobody: " + rec["what"] + " would stay "
+                            "as it was, and they would not be one object. Give "
+                            + rec["what"] + " the same typed kind (names of the "
+                            "typed kind share the " + noun + "), or change the "
+                            + noun + " through one name only"
+                        )
+                    raise NotImplementedError(kept)
             # ... and so did a copy a dynamic name holds of a MODULE-LEVEL
             # typed container (no copy-back after the call puts the change
             # where the program made it, as a parameter's copy has):
