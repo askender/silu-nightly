@@ -4529,10 +4529,23 @@ fn conv_ann_assign(b: &mut FnB, st: &Val) {
             match v {
                 Typed::Inst(r) | Typed::Str(r) => r,
                 Typed::Pyo(r) | Typed::PStr(r) => {
+                    // a dynamic answer of the annotated element kind is
+                    // unboxed to THAT kind (the Python plane's _unbox
+                    // dispatches the same way): the str conversion was
+                    // used for every list, so `ys: list[int] = get([7])`
+                    // read int elements as pointers (a run-time
+                    // "TypeError: expected str")
+                    let conv = if elem == "str" {
+                        "pylist_to_rawlist_str"
+                    } else if elem == "float" {
+                        "pylist_to_rawlist_f64"
+                    } else {
+                        "pylist_to_rawlist"
+                    };
                     let c = b.nx();
                     b.line(format!(
-                        "  %\"{}\" = call i8* @\"pylist_to_rawlist_str\"({{i32, i8*}}* {})",
-                        c, r));
+                        "  %\"{}\" = call i8* @\"{}\"({{i32, i8*}}* {})",
+                        c, conv, r));
                     format!("%\"{}\"", c)
                 }
                 _ => bail("local list init"),
@@ -16339,6 +16352,35 @@ fn eval_mod(b: &mut FnB, e: &Val, fslots: &[String]) -> Typed {
             return Typed::I64(format!("%\"{}\"", c));
         }
         if ia[0].head() != "name" {
+            // a call whose answer is a list: read the rawlist header
+            // (rawlist_len), not the char view a str-like i8* gets -
+            // `len(g())` for a `-> list[int]` g read a rawlist where a
+            // str header belongs and answered 0, while the Python plane
+            // calls rawlist_len there
+            if ia[0].head() == "call" && ia[0].get(1).head() == "name" {
+                let f = ia[0].get(1).get(1).str_of();
+                let key = if f == "__silu_user_main" {
+                    "main".to_string()
+                } else {
+                    f
+                };
+                let rty = FN_SIGS.with(|m| m.borrow().iter()
+                    .find(|(k, _, _)| k == &key)
+                    .map(|(_, _, r)| r.clone()));
+                if let Some(r) = rty {
+                    if r.starts_with("list:") {
+                        let av = eval_mod(b, &ia[0], &[]);
+                        if let Typed::Inst(v) = av {
+                            let c = b.nx();
+                            b.line(format!(
+                                "  %\"{}\" = call i64 @\"rawlist_len\"(i8* {})",
+                                c, v));
+                            return Typed::I64(format!("%\"{}\"", c));
+                        }
+                        bail("len call list");
+                    }
+                }
+            }
             // non-name arg: generic str-expression fallback (probe
             // t2/utf8_probe: len(LIT[0:14]) - evaluate, then the
             // rawstr field-3 cp load); anything else is unsupported

@@ -183,6 +183,26 @@ CPYTHON_CASES = [
             return z
         print(f(1))
     """),
+    # a typed local unboxed from a dynamic answer keeps the annotated
+    # element kind: the oracle unboxed every list with the str
+    # conversion, so `ys` held int elements read as pointers and the run
+    # died in "TypeError: expected str" (the Python plane answers 8)
+    ("unbox_answer_list_int", False, """\
+        def get(v):
+            return v
+        def g() -> int:
+            ys: list[int] = get([7])
+            return len(ys) + ys[0]
+        print(g())
+    """),
+    # len of a typed-ABI function's list answer reads the rawlist header
+    # (it read a rawlist where a str header belongs and answered 0)
+    ("len_of_list_answer", False, """\
+        a2: list[int] = [3, 4]
+        def g() -> list[int]:
+            return a2
+        print(len(g()))
+    """),
     ("mod_list_int", True, """\
         z: list[int] = [1, 2]
         def f():
