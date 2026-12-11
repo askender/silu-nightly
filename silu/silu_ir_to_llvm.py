@@ -119,6 +119,68 @@ _MODULE_MAIN_TEXT = (
     "literal here: the program entry owns the name main, and a value that may "
     "be a function would be called by the interpreter"
 )
+# the words of the reserved-name refusal (the Rust oracle's is the
+# same), joined as "'" + name + _RESERVED_NAME_TAIL - the flattened
+# twin has no str.format on a dynamic value
+_RESERVED_NAME_TAIL = (
+    "' is a name the generated code already uses (a runtime, C, or "
+    "entry symbol): choose another name for the module-level binding"
+)
+# converter-private names that the runtime prefix does not carry but
+# which become symbols of the generated program all the same (the
+# renamed entry / module-main variable, the funcref table): a user
+# binding of one would take the same symbol
+_RESERVED_ENTRY_NAMES = (
+    "__silu_user_main",
+    "__silu_main_var",
+    "silu_fn_table",
+)
+# C math functions clang folds on sight at the C prototype (verified
+# with this toolchain, -O1 and -O2, by compiling modules whose function
+# under the name returns a constant no libc call can answer). A
+# module-level `def` under one of these names with EXACTLY the C
+# prototype is emitted as an internal function with the source name,
+# and clang replaces every call of it with the real libc call - the
+# body never runs (`def sqrt(x: float) -> float: return 1.5` printed
+# 1.4142135623730951, and the printed answer followed libc when the
+# body said anything). Other prototypes under the same names are NOT
+# folded and stay legal (`def floor(x: float) -> int` answers 9, `def
+# abs(n: int) -> int` answers 42), and so is a module VARIABLE of the
+# name (a plain global, nothing to fold) and a def under a name whose
+# arity has no fold (`fma`). Refused for defs only, with the same
+# words as the rest of the reserved names.
+_RESERVED_LIBM_1ARG = (
+    "sqrt",
+    "exp",
+    "log",
+    "log2",
+    "log10",
+    "exp2",
+    "log1p",
+    "logb",
+    "sin",
+    "cos",
+    "tan",
+    "asin",
+    "acos",
+    "atan",
+    "sinh",
+    "cosh",
+    "tanh",
+    "erf",
+    "floor",
+    "ceil",
+    "round",
+    "trunc",
+    "nearbyint",
+    "rint",
+    "fabs",
+)
+_RESERVED_LIBM_2ARG = (
+    "atan2",
+    "fmod",
+    "remainder",
+)
 
 
 def _is_numeric_tag(builder, tag):
@@ -407,6 +469,7 @@ class SiluToLLVMConverter(PyobjRuntimeMixin):
         # from the generated entry point (C forbids calling main, and
         # the module defines a `main` symbol of its own).
         self._collect_function_defs(ir_data)
+        self._refuse_reserved_function_names()
         if "main" in self.function_defs:
             user_main = list(self.function_defs.pop("main"))
             user_main[1] = "__silu_user_main"
@@ -536,6 +599,13 @@ class SiluToLLVMConverter(PyobjRuntimeMixin):
         the same nodes."""
         bound = []
         self._module_bindings(ir_data, bound)
+        reserved = self._reserved_symbols()
+        for item in bound:
+            # a module variable `main` is renamed below, not refused
+            if item[0] != "main" and item[0] in reserved:
+                raise TypeError(
+                    "'" + item[0] + _RESERVED_NAME_TAIL
+                )
         self._renamed_module_main = False
         has_main = False
         for item in bound:
@@ -557,6 +627,84 @@ class SiluToLLVMConverter(PyobjRuntimeMixin):
         self._class_names(ir_data, classes)
         self._rename_module_main(ir_data, classes)
         self._renamed_module_main = True
+
+    def _reserved_symbols(self):
+        """Every symbol the generated program defines or declares before
+        the user part: the runtime functions, the C functions they call
+        and the runtime globals - taken from the module's own symbol
+        table, the same table the .ll renderer prints (never a
+        hand-maintained list) - plus the private entry names. A
+        module-level binding of one of these names would define a user
+        symbol of the same name: calls of the runtime would resolve to
+        it (the program jumps into its data), or clang would refuse the
+        module. The Rust oracle derives the same set from its prefix
+        snapshots and refuses the same names."""
+        reserved = set(self.module.globals.keys())
+        reserved.update(_RESERVED_ENTRY_NAMES)
+        return reserved
+
+    def _libm_anno_proves_other(self, anno):
+        """True when this annotation textually proves the slot is not a
+        plain float: another scalar kind (int/str/bool/...), a dynamic
+        slot (`object`), a container (`list[int]`), `-> None`. A
+        missing annotation proves nothing - its kind may still be
+        inferred float at the call sites - so the def refuses."""
+        if anno is None:
+            return False
+        if (
+            isinstance(anno, list) and len(anno) >= 2
+            and anno[0] == "name" and isinstance(anno[1], str)
+            and anno[1] == "float"
+        ):
+            return False
+        return True
+
+    def _libm_hijack(self, func_def):
+        """A def whose name and likely prototype clang replaces with
+        the real libc call: a C math name, arity-matched, where no
+        annotation proves another representation. Unannotated parts
+        may still resolve float at the call sites, so they refuse; an
+        int/str/`object`/container annotation proves a different
+        prototype and stays legal (`def floor(x: float) -> int`
+        answers 9)."""
+        name = func_def[1]
+        params = func_def[2]
+        if name in _RESERVED_LIBM_1ARG and len(params) == 1:
+            arity = 1
+        elif name in _RESERVED_LIBM_2ARG and len(params) == 2:
+            arity = 2
+        else:
+            return False
+        annos = func_def[4] if len(func_def) > 4 else ()
+        if len(annos) != arity:
+            return True
+        for anno in annos:
+            if self._libm_anno_proves_other(anno):
+                return False
+        return not self._libm_anno_proves_other(
+            func_def[5] if len(func_def) > 5 else None
+        )
+
+    def _refuse_reserved_function_names(self):
+        """A `def` whose name is one of the generated code's own symbols
+        (printf, pow, rawstr_append, __silu_user_main, ...) is refused
+        before the entry-point rename: a definition of the same symbol
+        would take over every call the runtime makes - or clash with
+        the declaration and be rejected by clang. Also a def of a C
+        math name whose prototype may be the C one (_libm_hijack):
+        there the hijack is silent - the program runs and answers
+        libc's number. `main` is exempt (the program entry is renamed
+        to __silu_user_main); a def of __silu_user_main itself is
+        refused, so `def main` and `def __silu_user_main` in one module
+        cannot silently drop the latter's body to the rename."""
+        reserved = self._reserved_symbols()
+        for func_name, func_def in self.function_defs.items():
+            if func_name == "main":
+                continue
+            if func_name in reserved or self._libm_hijack(func_def):
+                raise TypeError(
+                    "'" + func_name + _RESERVED_NAME_TAIL
+                )
 
     def _module_bindings(self, node, sink):
         """Append (name, form, value) for every name the MODULE scope

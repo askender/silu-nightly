@@ -9233,16 +9233,19 @@ fn rename_main_callsites(node: &mut Val) {
 }
 
 // every function symbol of the module: the top-level definitions, the
-// methods (Class__method) - nested ones arrive hoisted
-fn function_symbols(stmts: &[Val], class: Option<&str>, out: &mut Vec<String>) {
+// methods (Class__method) - nested ones arrive hoisted. The node rides
+// along so the reserved-name checks can read the def's annotations
+fn function_symbols(stmts: &[Val], class: Option<&str>,
+                    out: &mut Vec<(String, Val)>) {
     for st in stmts {
         let head = st.head();
         if head == "func_def" {
             let name = st.get(1).str_of();
-            out.push(match class {
+            let sym = match class {
                 Some(c) => format!("{}__{}", c, name),
                 None => name,
-            });
+            };
+            out.push((sym, st.clone()));
         } else if head == "class_def" {
             function_symbols(&st.get(3).items(), Some(&st.get(1).str_of()), out);
         } else if head != "lambda" && head != "module" && head != "class_def" {
@@ -9421,19 +9424,121 @@ fn class_names(node: &Val, out: &mut Vec<String>) {
     }
 }
 
+// py twin's _RESERVED_NAME_TAIL (silu/silu_ir_to_llvm.py): the refusal
+// word of the reserved-name check, joined as format!("'{}{}", name,
+// RESERVED_NAME_TEXT) the way REBIND_TEXT is
+const RESERVED_NAME_TEXT: &str = "' is a name the generated code already uses (a runtime, C, or entry symbol): choose another name for the module-level binding";
+
+// every symbol the runtime prefixes define, declare or reference,
+// derived from the emitted text itself (never a hand-maintained list) -
+// the same universe the py twin reads off its module's symbol table -
+// plus the private entry names the prefixes do not carry but the
+// generated program defines all the same
+fn reserved_symbols() -> Vec<String> {
+    let mut out = Vec::new();
+    for src in [CONST_PREFIX, TAGGED_PREFIX] {
+        let mut from = 0;
+        while let Some(hit) = src[from..].find("@\"") {
+            let start = from + hit + 2;
+            if let Some(end) = src[start..].find('"') {
+                out.push(src[start..start + end].to_string());
+            }
+            from = start;
+        }
+    }
+    for name in ["__silu_user_main", "__silu_main_var", "silu_fn_table"] {
+        out.push(name.to_string());
+    }
+    out
+}
+
+// the py twin's _RESERVED_LIBM_1ARG / _RESERVED_LIBM_2ARG
+// (silu/silu_ir_to_llvm.py): the C math functions clang folds on sight
+// at the C prototype. A module-level def under one of these names,
+// arity-matched, whose annotations do not prove another representation
+// is emitted as an internal function of that name and clang replaces
+// every call of it with the real libc call - the body never runs
+// (`def sqrt(x: float) -> float: return 1.5` printed libc's
+// 1.4142135623730951; a fully unannotated def folded too, the kinds
+// are inferred). An annotation of another kind proves a different
+// prototype and stays legal (`def floor(x: float) -> int` answers 9);
+// so does a module VARIABLE of the name. Defs only, same words.
+const RESERVED_LIBM_1ARG: [&str; 25] = [
+    "sqrt", "exp", "log", "log2", "log10", "exp2", "log1p", "logb",
+    "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh",
+    "tanh", "erf", "floor", "ceil", "round", "trunc", "nearbyint",
+    "rint", "fabs",
+];
+const RESERVED_LIBM_2ARG: [&str; 3] = ["atan2", "fmod", "remainder"];
+
+// the py twin's _libm_anno_proves_other: true when the annotation
+// textually proves the slot is not a plain float. A missing
+// annotation proves nothing - its kind may still be inferred float at
+// the call sites - so the def refuses
+fn libm_anno_proves_other(a: &Val) -> bool {
+    if matches!(a, Val::Null) {
+        return false;
+    }
+    !(a.head() == "name" && a.get(1).str_of() == "float")
+}
+
+// whether this func_def's name+prototype is one clang folds
+fn libm_hijack(fd: &Val) -> bool {
+    let name = fd.get(1).str_of();
+    let params = fd.get(2).items();
+    let (list, arity): (&[&str], usize) = if params.len() == 1 {
+        (&RESERVED_LIBM_1ARG, 1)
+    } else if params.len() == 2 {
+        (&RESERVED_LIBM_2ARG, 2)
+    } else {
+        return false;
+    };
+    if !list.contains(&name.as_str()) {
+        return false;
+    }
+    let annos = fd.get(4).items();
+    if annos.len() != arity {
+        return true;
+    }
+    for a in annos.iter() {
+        if libm_anno_proves_other(a) {
+            return false;
+        }
+    }
+    let ret = fd.get(5);
+    !libm_anno_proves_other(&ret)
+}
+
 fn module_name_clashes(stmts: &mut Vec<Val>) {
+    let reserved = reserved_symbols();
     let mut bound = Vec::new();
     for st in stmts.iter() { module_bindings(st, &mut bound); }
     let mut funcs = Vec::new();
     function_symbols(stmts, None, &mut funcs);
+    // a module-level binding of a name the generated code already uses
+    // (printf, pow, rawstr_append, __silu_user_main, ...): the user
+    // symbol would take over the runtime's calls or clash with the
+    // declaration - refused by name before anything is emitted
     for (name, _form, _value) in &bound {
-        if funcs.contains(name) {
+        if name != "main" && reserved.iter().any(|s| s == name) {
+            bail(&format!("'{}{}", name, RESERVED_NAME_TEXT));
+        }
+    }
+    for (f, fd) in &funcs {
+        if f != "main"
+            && (reserved.iter().any(|s| s == f) || libm_hijack(fd))
+        {
+            bail(&format!("'{}{}", f, RESERVED_NAME_TEXT));
+        }
+    }
+    for (name, _form, _value) in &bound {
+        if funcs.iter().any(|(f, _)| f == name) {
             bail(&format!("{}{}'", REBIND_TEXT, name));
         }
     }
     // a user `def main` is emitted under __silu_user_main: the calls of
     // `main(...)` the program writes follow (rename_main_callsites)
-    if funcs.iter().any(|f| f == "main") {
+    if funcs.iter().any(|(f, _)| f == "main") {
         for st in stmts.iter_mut() { rename_main_callsites(st); }
     }
     if !bound.iter().any(|b| b.0 == "main") { return; }

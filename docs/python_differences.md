@@ -355,10 +355,57 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
     局部量、与**方法**同名的模块变量不受影响。wasm 后端同样编译期拒绝
     （同一句文案，`wasm_backend refuse:` 前缀）；模块级同名函数定义两次
     在 wasm 后端也是编译期拒绝。
-  - 仍开着（同一根因：模块变量槽的 LLVM 符号就是源码名）：模块变量取了
-    **运行时符号**的名字（`printf = 5`、`malloc = 5`、`create_int = 5`、
-    `exit = 5`、`silu_true = 5`）时 pybuild 以光名字拒绝、神谕的 .ll 被
-    clang 拒绝、siluc1 不拒绝——用到的程序段错误。
+  - **模块层取了生成代码自己的符号名**（2026-12-11 起，两个 typed 平面与
+    Rust 神谕一致）：模块变量或模块级 `def` 的名字与运行时定义/声明的
+    符号相同（libc 的 `printf`、`malloc`、`free`、`exit`、`pow`、
+    `getchar`、`snprintf`、`strlen`…，运行时函数 `rawstr_append`、
+    `pyobj_eq`、`silu_panic`、`create_int`、`list_append`…，运行时全局
+    `silu_true`、`silu_false`、`char1_pool`、`cpoff_tab`、`pyoff_tab`、
+    `__silu_line`…，或转换器私有的入口名 `__silu_user_main`、
+    `__silu_main_var`、`silu_fn_table`）→ 编译期拒绝
+    `'printf' is a name the generated code already uses (a runtime, C, or
+    entry symbol): choose another name for the module-level binding`
+    （三个平面同一句文案；神谕输出带它自己的 `silu-conv:` 前缀）。此前
+    `printf = 5` + `print(printf)` 让 siluc1 的二进制把模块变量并进被调
+    符号、SIGBUS 死掉（`malloc = 5` 这类不被打印的静默接受，二进制是
+    地雷；`__silu_line = 5` 在 siluc1 上打出 2——运行时的行号计数器——
+    静默错答案）；pybuild 以 clang 报错的碎片（光一个符号名）拒绝；
+    神谕的 .ll 被 clang 拒绝。保留名全集**从发射的运行时文本推导**
+    （Python 平面读模块符号表——就是 .ll 渲染器打印的那张表；神谕扫它
+    内嵌的前缀快照），不是手维护的表。`main` 不在内：模块变量 `main`
+    仍改名（见上），`def main` 是入口。同名作**函数局部量/形参、嵌套
+    `def`、for 目标**照常编译 = CPython（局部量是 alloca，嵌套函数提升
+    为 `go__pow`，都不是模块符号）；**类名不进符号表**，`class printf`
+    照常编译；运行时文本里没有的名字（`abs`、`memcpy`、floor 返回 int
+    一类的其它原型、`atan2`/`fmod`/`hypot` 两参名）从来就没坏，照常编译
+    = CPython。**例外（clang 见名就折叠的 C 数学函数）**：模块级
+    `def` 取了 `_RESERVED_LIBM_1ARG`/`_RESERVED_LIBM_2ARG` 里的名字、
+    参数个数匹配、且**没有任何注解证明其它表示**（一元：
+    `sqrt`、`exp`、`log`、`log2`、`log10`、`exp2`、`log1p`、`logb`、
+    `sin`、`cos`、`tan`、`asin`、`acos`、`atan`、`sinh`、`cosh`、
+    `tanh`、`erf`、`floor`、`ceil`、`round`、`trunc`、`nearbyint`、
+    `rint`、`fabs`；二元：`atan2`、`fmod`、`remainder`）→ 同一句文案
+    拒绝：clang 会把对内部函数的调用整个换成真 libc 调用、函数体
+    从不运行——修前 `def sqrt(x: float) -> float: return 1.5` +
+    `print(sqrt(2.0))` 在三个平面都静默打出 `1.4142135623730951`
+    （函数体改成 2.8 也打 libc 答案；.ll 在 -O1 下被换、-O0 下按体
+    答——名字+原型就触发，与 alwaysinline 无关；**全无注解的 def
+    也折叠**——`def sqrt(x): return 42.5` 打 1.414，种类是从函数体
+    与调用点推断的）。有注解证明其它表示的照常编译 = CPython：
+    `def floor(x: float) -> int` 答 9、`def abs(n: int) -> int` 答
+    42、三参的 `def fma`、参数个数不符的 `def atan2(x: float)`。
+    这两张名单是**经验钉**（本工具链 clang -O1/-O2 实测会折叠的
+    名字，逐名探针验证），新门禁 2b 节把名单里每个名字在其可折叠
+    原型上于两个平面钉到拒绝。解释器不拒：它按 CPython 跑这些程序
+    （参考平面）。
+    新门禁 `tests/test_wave10_cnames.py` 从发射的 .ll 推导全集、
+    278 个合法标识符名逐个钉拒绝。
+  - 仍开着（同族但不同一位置）：C 后端 ir2c 与 wasm 后端对同一族形状
+    未做同样拒绝（不在本轮范围）；类方法改名的碰撞（类 `C` 的方法 `m`
+    发射 `C__m`，模块级 `def C__m` 会覆盖它——手写 `C__get` 的探针上
+    CPython 本就因注解 NameError，两平面按用户定义答 9）；
+    C 后端 ir2c 对 `-> object: return 7` / `return True` 仍答 0，并拒绝
+    `def main(): return None`。
   - **C 后端 ir2c 的入口与 `SystemExit`**（2026-12-10 起）：`main()` 的
     实参、`main` 既是函数又是模块变量，编译期点名拒绝（`.ll` 平面见上，
     文案不同）。`-> object` 的 main 返回 int / bool 时退出码取其值
@@ -398,7 +445,8 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
     （`def g(): return len("ab")`，模块先 `print(g())` 再 `len = 5`）——
     CPython 在那里用的是内建，编译平面拒绝整个程序（读与调用都解析到
     模块变量）。`fmt` 永远是 f-string 的内建，用户 `def fmt` 不会被调用；
-    用户 `def pow` 与 libc 的 `pow` 相撞（同上一条"仍开着"）。
+    用户 `def pow` 是模块层取了生成代码自己的符号名（2026-12-11 起按名
+    响亮拒绝，见上一节）。
   - Rust 神谕不降级"经函数自己的变量"与"经动态模块变量"的调用，按它
     自己的理由拒绝（`'f' is a variable of the function 'g' and is called:
     a call through a function's own variable is not lowered here`）；模块

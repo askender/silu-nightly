@@ -4,7 +4,7 @@
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
 > **换客户端第一站 = §四 顶部（2026-12-11，夜间第 7、8、9 轮已收口、第 10 轮进行中）**：
-> 已全部推 `nightly main`（53 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> 已全部推 `nightly main`（54 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
 > `ll` 36/36×2、前缀快照 `const_prefix.ll` 565,157 B / `tagged_prefix.ll` 8,881 B、探针电池
 > 445×6=2,670 格零发现，32 `parity` / 7 `panicmsg` 基线。GitHub CI：`d39b995`、`9832a35`、
 > `5b633ce` 绿（最后一个在单 runner 上跑了 64 分钟）；其间与 `05fd45d` 的红见下面"CI 更正"；
@@ -1890,6 +1890,58 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **模块层的名字与生成代码自己的符号同名 → 响亮拒绝（2026-12-11，第 10 轮
+  wave10-cnames）**：模块变量/模块级 def 取了运行时定义或声明的符号名
+  （libc `printf/malloc/free/exit/pow/getchar/snprintf/strlen`、运行时
+  `rawstr_append/pyobj_eq/silu_panic/create_int/list_append`、运行时全局
+  `silu_true/char1_pool/cpoff_tab/__silu_line`、私有入口名
+  `__silu_user_main/__silu_main_var/silu_fn_table`）时，两个 typed 平面与
+  Rust 神谕同一句文案拒绝（`'printf' is a name the generated code already
+  uses (a runtime, C, or entry symbol): choose another name for the
+  module-level binding`）。修前的实际行为（探针
+  /tmp/wave10_cnames/probes/，基线数字 base_*.txt）：`printf = 5` +
+  `print(printf)` 在 siluc1 上 SIGBUS（调用 `@"printf"` 解析到全局槽）、
+  pybuild 以 clang 碎片拒绝、神谕 BADCODE；`malloc = 5` 一族 siluc1 静默
+  接受（二进制是地雷）；`__silu_line = 5` 在 siluc1 上打出 2（行号计数
+  器，静默错答案）；`def pow` siluc1 SIGSEGV；`main = 6` +
+  `__silu_main_var = 5` 三个平面都答 `5 5`（main 改名占用了用户自己的
+  `__silu_main_var` 槽）；`def main` + `def __silu_user_main` 静默接受且
+  用户定义被改名覆盖；`def main` + `__silu_user_main = 5` 曾以错误的
+  rebind 文案拒绝。全集从发射的运行时文本推导：Python 平面在运行时创建
+  完成后读 `module.globals`（.ll 渲染器打印的同一张表）+ 三个私有入口名，
+  在 `convert()` 里 `function_defs` 逐名查（先于入口改名，`main` 豁免）、
+  `_module_name_clashes` 里模块绑定逐名查（先于 rebind 查，`main` 豁免——
+  它有自己的改名/字面量规则）；神谕扫内嵌前缀快照里每个 `@"` 名字 +
+  同三个私有名（`function_symbols` 顺带携带 func_def 节点供注解检查）。
+  **第二个机制（协调者升级的静默错答案）**：clang 对 C 数学函数名
+  **见名折叠**——模块级 def 取一元 25 名（`sqrt/exp/log/log2/log10/
+  exp2/log1p/logb/sin/cos/tan/asin/acos/atan/sinh/cosh/tanh/erf/floor/
+  ceil/round/trunc/nearbyint/rint/fabs`）或二元 3 名（`atan2/fmod/
+  remainder`）且没有注解证明其它表示（`-> int`、`(n: int)`、`->
+  object` 都算证明；**全无注解也算可疑**——种类从函数体/调用点推断出
+  float 时照样折叠，`def sqrt(x): return 42.5` 打 1.414）→ 同文案拒绝。
+  修前三个平面静默答 libc 的数（`def sqrt(x: float) -> float: return
+  1.5` 打 1.4142135623730951；体改 2.8 也打 1.414；同一份 .ll -O0 答
+  体、-O1 答 libc；与 alwaysinline 无关）。名单是本工具链的**经验钉**
+  （45 个候选名逐名探针矩阵，脚本 libm_probe*.sh）；`cbrt/hypot/
+  fdim/fmax/fmin/erfc/tgamma` 等与其它原型（`floor->int`、`abs->int`、
+  三参 `fma`）实测不折叠、照常编译 = CPython。wasm 平面对这一族本来就
+  对 → 拒绝只放进 .ll 转换器侧，**不进**三前端共享的
+  `_front_end_refusal`。函数局部量/形参/嵌套 def/for 目标照常编译 =
+  CPython（alloca 与提升名都不是模块符号）；类名不进符号表，
+  `class printf` 照常；模块**变量**取名 libm 名（`sqrt = 5`）是普通
+  全局、无折叠、照常。解释器不动（参考平面）。语料 36 .ll、ir 37/37
+  逐字节不变；新门禁 `tests/test_wave10_cnames.py`（108 项：从发射 .ll
+  推导全集 278 个合法名逐个钉 + libm 名单逐名钉 + 三平面同文案 +
+  局部量族 = CPython + 豁免钉）。
+  **仍开着**：ir2c 与 wasm 后端同族形状未做同样拒绝；类方法改名碰撞
+  （类 `C` 方法 `m` → `C__m`，模块级 `def C__m` 覆盖它——探针
+  m39_method_mangle：CPython 本就因注解 NameError，三平面答用户定义）；
+  `selfhost_build.py` 的 cargo 步骤失败时不失败整体（本轮观察到
+  E0308 后 rc=0、陈旧神谕二进制被保留——发现未修）。
+
+  **门禁**：rc=0 ALL GATES GREEN（ruff、ir 37/37 ×2、ll 36/36 ×2、前缀快照 current（const 565,157 B）、电池 445×6=2,670 格 0 findings）；95 个仓内程序 .ll 与集成树逐字节 0 差异。
+  **测试**：9 个受影响测试文件逐个进程全绿：test_wave10_cnames 108、test_rust_return_types 33、test_ir_invariants 190、test_repr_equivalence 15、test_asan_runtime 241、test_lint 1、test_flatten_codegen 2、test_scope_audit 3、test_typed_codegen 105。
 - [x] **调用点的名字解析 + 模块布局三条共享关卡拒绝 + 神谕镜像 main 调用点改名
   （2026-12-10，夜间第 9 轮 `wave9-names`；`silu/typed_call.py`、`silu/typed_codegen.py`、孪生重生成、
   `silu/importer.py`、`selfhost/silu_fe.si`、`reference/rust/src/main.rs`、`reference/rust/src/bin/silu-conv.rs`；

@@ -5,6 +5,19 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+Fixed: a module-level name that is one of the generated code's own
+symbols (`printf`, `malloc`, `pow`, `rawstr_append`, `__silu_line`,
+`silu_true`, ... or the private entry names `__silu_user_main`,
+`__silu_main_var`, `silu_fn_table`) is refused at compile time on the
+Python plane, the self-hosted twin and the Rust oracle with one shared
+message. The reserved set is derived from the runtime text the
+converter emits, never hand-maintained. These programs used to die
+with SIGBUS/SIGSEGV on the self-hosted plane, print the runtime's
+line counter, vanish a definition into the entry-point rename, or
+stop at a clang fragment; the same names as a function local, a
+parameter, a nested def or a class name still compile and run like
+CPython.
+
 A call resolves the called name the way a read of it does
 (`silu/typed_call.py`, `silu/typed_codegen.py`, the self-hosted twin
 regenerated, and the Rust oracle `reference/rust/src/bin/silu-conv.rs`;

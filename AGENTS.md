@@ -945,6 +945,31 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   后端——第 9 轮的 C 后端与被调名解析各自全绿，合起来 `tests/test_wave9_ir2c.py` 红 4 例（模块级同名
   def/class/enum/main 被前端先拒）。并行的分支落地前，把各方相关的测试文件在三笔合一的树上跑一遍。
 
+- **模块层名字不得与发射文本里的符号同名（2026-12-11）**：保留名全集 =
+  `TypedCodegen` 在运行时创建完成后的 `module.globals`（`define`/`declare`
+  /全局一起，就是 .ll 渲染器打印的那张表）+ `__silu_user_main`、
+  `__silu_main_var`、`silu_fn_table`。新增运行时函数/全局不需要登记任何
+  表——它一进发射文本就自动进全集。检查点两处：`convert()` 里
+  `_refuse_reserved_function_names`（`function_defs` 的键，先于 main 改名，
+  跳过 `main`）、`_module_name_clashes` 顶部（模块绑定名，先于 rebind 查，
+  跳过 `main`）；神谕对应 `silu-conv.rs` 的 `reserved_symbols()`（扫
+  CONST_PREFIX/TAGGED_PREFIX 每个 `@"`）+ `module_name_clashes` 顶部同两
+  查。三个平面同文案，拼接式 `"'" + name + _RESERVED_NAME_TAIL`（孪生
+  没有 str.format）。
+- **clang 见名折叠的 C 数学名（2026-12-11）**：模块级 def 取
+  `_RESERVED_LIBM_1ARG`（25 个一元名）/`_RESERVED_LIBM_2ARG`（atan2/
+  fmod/remainder）且无注解证明其它表示（缺注解不算证明——种类可被
+  推断成 float）→ 同文案拒绝：clang 会把内部函数的调用整个换成真
+  libc 调用，函数体从不运行（.ll 在 -O0/-O1 下答案不同是这一族的
+  判别法）。名单是**经验钉**：clang 升级可能改变折叠集合——门禁
+  `tests/test_wave10_cnames.py` §2b 把名单钉到拒绝、§4 把已证安全的
+  原型（`floor->int`、`fma` 三参、`atan2(x: float)` 元数不符）钉到
+  照常编译，两边变了一边就会红。模块**变量**取名 libm 名不拒（普通
+  全局，无折叠）。
+- **新发射固定名的符号时**（新运行时函数、新固定名全局）：若它不进
+  `__init__` 的运行时创建段（快照点之后才发射、或条件发射），把名字加进
+  `_RESERVED_ENTRY_NAMES`（Python）与 `reserved_symbols()` 的尾表（神谕）
+  两处——`silu_fn_table` 是先例（funcref 表条件发射）。
 
 ## 已知坑
 
