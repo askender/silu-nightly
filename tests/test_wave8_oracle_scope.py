@@ -258,12 +258,11 @@ def _shape_gap(sid):
     alphabet, nothing to do with the name - the renamed control is
     refused in the same words. None when it compiles the shape."""
     _kind, binder, use = sid.split("__")
-    if binder == "typed" and use.startswith("d_"):
-        return "call arg type"  # a typed dict as a parameter
     if use in ("del", "d_del"):
         return "delete"  # `del` on a dynamic container
-    if use == "d_pop":
-        return "method base type"  # pop on a dynamic dict
+    if use == "d_pop" and binder != "typed":
+        return "method base type"  # pop on a dynamic dict (a typed
+        # dict's pop compiles since wave 11)
     return None
 
 
@@ -435,7 +434,7 @@ CALL_TYPED = (
 )
 CALL_SITE_IDS = [c[0] for c in CALL_SITES + list(CALL_TYPED)]
 # what the oracle cannot do here (the renamed control is refused alike)
-CALL_ORACLE_GAP = {"call_typed_dict_param": "call arg type"}
+CALL_ORACLE_GAP = {}  # a typed dict parameter compiles since wave 11
 # ... and where its bytes differ for a reason older than this work
 CALL_ORACLE_DIFFERS = ("call_typed_list_int_param",)
 
@@ -678,7 +677,6 @@ EXTRA_ORACLE_GAP = {
     "dict_len_in_get": "method base type",  # get on a dynamic dict
     "dict_pop_update": "method base type",
     "dict_del_and_aug": "delete",
-    "typed_dict_param_store": "call arg type",  # a typed dict as a parameter
     "tuple_unpack_over_a_module_list": "tuple_assign",
     "inst_param": "attribute base",  # a field read on a dynamic value
     "inst_local_bound_from_a_list": "attribute base",
