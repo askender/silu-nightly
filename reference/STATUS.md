@@ -4,7 +4,7 @@
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
 > **换客户端第一站 = §四 顶部（2026-12-11，夜间第 7–10 轮已收口）**：
-> 已全部推 `nightly main`（60 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> 已全部推 `nightly main`（63 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
 > `ll` 36/36×2、前缀快照 `const_prefix.ll` 567,684 B / `tagged_prefix.ll` 8,881 B、探针电池
 > 445×6=2,670 格零发现，32 `parity` / 7 `panicmsg` 基线。GitHub CI：`d39b995`、`9832a35`、
 > `5b633ce` 绿（最后一个在单 runner 上跑了 64 分钟）；其间与 `05fd45d` 的红见下面"CI 更正"；
@@ -1890,6 +1890,26 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **wasm 后端：被调名不是函数 → typed 平面的运行期 TypeError（2026-12-11，
+  wave11）**：`emit_expr` 的调用臂三条"名字绑到非函数的值"的路径（函数自己的
+  形参/局部量，含 `for i in range()` 头里的局部 range；模块绑成变量的内建/类名；
+  裸模块变量被调）都只发 `unreachable`——trap 有退出码、也有 CPython 的 stdout
+  前缀，所以 TRAP 探针一直绿着，答案却是 trap。现在按 typed 平面**运行期**的
+  约定：`TypeError: '<type>' object is not callable (line N)` 打到 stdout、退出 1。
+  类型词取槽的静态种类（记录实例走不透明 i64 槽 → `int`；未知种类/Json → `object`）；
+  实参先求值（`drop_args` 拆出 `drop_arg_values` / `drop_args_not_callable`），
+  顺带把两处可见顺序对齐：`input` 的 prompt 是调用的输出（被调名不是函数时不打），
+  记录构造器的 `$def` 检查移到字段实参之后。运行期件 `$panic_type`（EXTRA）+
+  条件 `exit` 导入：**61/61 示例+基准 WAT 逐字节不变**（没有既有程序用这族形状）。
+  在 typed 平面确实走运行期的形状上三平面逐字节相同
+  （`xs = [1]; print(xs())`，`test_wave9_names` 的 RUNTIME 钉）。
+  门禁：wasm_gates 全 8 步绿（L2 gate 25/25 trap → 22 trap + 4/4 notcall）；
+  `gates.sh --no-pytest` ALL GATES GREEN。**仍响亮**：内建实参数量/种类、
+  `range(1.5)`、方法元数/AttributeError 这类 TypeError 仍是裸 trap（文案不归本轮）；
+  ir2c 对 `def g(range)` 的 for 头仍答 0|1|2（NO-RAISE，既有）。
+
+  **门禁**：rc=0 ALL GATES GREEN（ruff、ir 37/37 ×2、ll 36/36 ×2、前缀快照 current（const 567,684 B）、电池 445×6=2,670 格 0 findings）；wasm 层全绿：L2 门禁 36/36 match + 22/22 trap + 4/4 notcall + 17/17 refuse + 8/8 parse-refuse + 16/16 loud + 13/13 match + 14/14 entry、run 4/36 三方一致 + 32 响亮、corpus 17/17、shim 252/252、wat2wasm 61/61、compile 31/31；其余程序的 WAT 61/61 逐字节不变。
+  **测试**：7 个受影响测试文件逐个进程全绿：test_wave9_names 365、test_call_arity 348、test_frontend_agreement 127、test_ir_invariants 190、test_repr_equivalence 15、test_asan_runtime 241、test_lint 1。
 - [x] **解箱副本（动态 → typed）无人追踪：两族静默错答案根治（2026-12-11，
   §四）**：typed 名字从动态值绑定（`ys: list[int] = v`、typed 结果函数
   返回它、`object` 字段/动态元素/callee 答案解箱）在编译平面上是**拷贝**

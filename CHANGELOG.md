@@ -5,6 +5,20 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### v1.25.1 (2026-12-11)
+**the wasm backend's TypeError for a called non-function**. A call of a
+name bound to an int, a str, a list, a dict, a parameter or a module
+variable ended in a bare trap (`unreachable`): the right exit code and
+CPython's output up to the call, but no word about what went wrong.
+It now prints what the typed planes print at run time -
+`TypeError: 'int' object is not callable (line 2)` - on stdout and
+exits 1, after its arguments evaluated (CPython evaluates them before
+the call raises; input()'s prompt is the call's output and no longer
+comes out first, and a rebound class name is tested after its
+constructor's arguments). The message is a data segment and an `exit`
+import only such a program carries: every other program keeps the WAT
+it had, and the wasm gates' three trap probes became a notcall group
+that pins the typed planes' words (`wasm/test_backend.mjs`).
+
 Converter: a dynamic container bound into a typed slot is an unboxed copy
 that the detached-alias check now follows (`silu/typed_codegen.py`; the
 self-hosted twin regenerated; no emission changes - 94 hand-written

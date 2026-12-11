@@ -1013,6 +1013,21 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   （在 callee 的 return 解箱）；动态结果 = 拷贝只在调用方的解箱处。新增
   "解箱进 typed 槽"的路径必须补记录，否则又是一族静默错答案。钉板
   `tests/test_wave10_unboxed_copy.py`。
+- **wasm 后端的运行期 TypeError 走 `$panic_type`（2026-12-11）**：调用一个不是
+  函数的值（形参/局部量/模块变量）时，按 typed 平面的运行期约定打
+  `TypeError: '<type>' object is not callable (line N)` 并退出 1。新 arm 用
+  `emit_not_callable`（语句）或 `bound_guarded`（表达式内 `$def` 测）——别再发裸
+  `unreachable`；实参的求值走 `drop_arg_values`/`drop_args_not_callable`，
+  而"实参数量/种类错"（`drop_args`）仍是 trap，两者的文案不同，别混。
+  运行期件在 EXTRA（`need_extra("panic")`）：`$panic_type` 函数 + 头部的
+  `exit` 导入（导入必须先于一切定义，头部是 `"(module\n"` + 可选导入 + `RT_HEAD`
+  拼的），所以只有带这族形状的程序 WAT 变。**消息的数据段在该调用点 intern，
+  绝不跨 `infer_kinds` 缓存指针**——它会把 ar 的 off/segs 回滚掉，缓存住就是悬空
+  指针。类型词只能来自静态种类：记录实例在不透明 i64 槽里，报 `int`。
+- **wasm 门禁里"运行期 TypeError"探针是独立一节（NOTCALL）**：CPython 的
+  TypeError 走 stderr，所以参照只能是 typed 平面的文案；断言 = 退出码 1 +
+  stdout 逐字节等于文案（含行号）+ CPython 自己的 stdout 是它的前缀
+  （实参输出保留）。`TRAP_PROBES` 的判据仍是"pre-trap stdout == CPython stdout"。
 
 ## 已知坑
 

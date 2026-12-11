@@ -7,7 +7,8 @@
 // reference interpreter instead, on its exit code as well as its
 // output (record classes; the implicit main() call, whose int answer
 // is the process exit code). Inline probe lists at the bottom: must-
-// trap, must-refuse, loud-trap, must-match and entry probes.
+// trap, must-answer-the-runtime-TypeError, must-refuse, loud-trap,
+// must-match and entry probes.
 // Prereqs: wasm/artifacts/{fe.wasm}, /tmp/wasm_backend_native (built
 // via `silu build selfhost/wasm_backend.si`), wat2wasm on PATH.
 
@@ -155,12 +156,6 @@ const TRAP_PROBES = [
   // a call written before the definition of its function: NameError -
   // the callee is looked up before an argument evaluates
   ["call_before_def_in_function", "def h():\n    return f(1)\n\nprint(h())\n\ndef f(x):\n    return x + 1\n"],
-  // the callee is looked up lexically: a parameter of the function the
-  // call is written in is never a function (a TypeError once it ran)
-  ["param_shadows_builtin", "def g(len):\n    return len([1, 2])\n\nprint(g(5))\n"],
-  ["param_shadows_function", "def f():\n    return 1\n\ndef g(f):\n    return f()\n\nprint(g(7))\n"],
-  // the module bound the builtin's name as a variable: no longer callable
-  ["module_binds_builtin", "print(len('ab'))\nlen = 5\nprint(len('cd'))\n"],
   // builtins and methods check their argument count and their receiver
   ["len_no_args", "print(len())\n"],
   ["len_two_args", "print(len([1], 2))\n"],
@@ -301,6 +296,48 @@ for (const [name, src] of trapList) {
   }
 }
 
+// A call of a value that is not a function: CPython raises TypeError and
+// prints nothing, and the typed planes answer a dynamic slot with
+// `TypeError: '<type>' object is not callable (line N)` on stdout and
+// exit 1. This backend follows that run-time convention (it used to end
+// in a bare trap). CPython's own words go to stderr, so the expected
+// text here is the typed planes' - and CPython's stdout (the arguments
+// that ran before the call) must be a prefix of it.
+const NOTCALL_PROBES = [
+  // a parameter of the function the call is written in is never a function
+  ["param_shadows_builtin", "def g(len):\n    return len([1, 2])\n\nprint(g(5))\n",
+   "TypeError: 'int' object is not callable (line 2)\n"],
+  ["param_shadows_function", "def f():\n    return 1\n\ndef g(f):\n    return f()\n\nprint(g(7))\n",
+   "TypeError: 'int' object is not callable (line 5)\n"],
+  // the module bound the builtin's name as a variable: the call written
+  // above the binding still reaches the builtin, the one below reaches
+  // the value
+  ["module_binds_builtin", "print(len('ab'))\nlen = 5\nprint(len('cd'))\n",
+   "2\nTypeError: 'int' object is not callable (line 3)\n"],
+  ["module_variable_under_a_plain_name", "f = 5\nprint(f())\n",
+   "TypeError: 'int' object is not callable (line 2)\n"],
+];
+
+let notcallPass = 0;
+const notcallList = argv.length ? [] : NOTCALL_PROBES;
+for (const [name, src, want] of notcallList) {
+  try {
+    const cp = spawnSync("python3", ["-c", src], { maxBuffer: 1 << 26, timeout: 5000 });
+    const cpOut = cp.stdout.toString();
+    if (cp.status === 0) throw new Error("CPython unexpectedly exited 0");
+    const r = await wasmRun(src);
+    const out = dec.decode(r.stdout);
+    if (r.exitCode !== 1) throw new Error("expected exit 1, wasm exited " + r.exitCode + " with " + JSON.stringify(out.slice(0, 60)));
+    if (out !== want) throw new Error(`stdout differs: wasm=${JSON.stringify(out.slice(0, 80))} want=${JSON.stringify(want.slice(0, 80))}`);
+    if (!want.startsWith(cpOut)) throw new Error(`the message does not follow CPython's own output: wasm=${JSON.stringify(out.slice(0, 60))} cpython=${JSON.stringify(cpOut.slice(0, 60))}`);
+    notcallPass++;
+    console.log(`NOTCALL ${name} (exit 1, ${JSON.stringify(out.slice(0, 60))})`);
+  } catch (e) {
+    failures.push("notcall:" + name);
+    console.log(`FAIL notcall:${name}: ${String(e.message).slice(0, 140)}`);
+  }
+}
+
 let refusePass = 0;
 const refuseList = argv.length ? [] : REFUSE_PROBES;
 for (const [name, src, want] of refuseList) {
@@ -424,7 +461,7 @@ for (const [name, src] of entryList) {
   }
 }
 
-console.log(`--- L2 gate: ${pass}/${files.length} match${trapList.length ? ` + ${trapPass}/${trapList.length} trap + ${refusePass}/${refuseList.length} refuse + ${parsePass}/${parseList.length} parse-refuse + ${loudPass}/${loudList.length} loud + ${matchPass}/${matchList.length} match + ${entryPass}/${entryList.length} entry` : ""} ---`);
+console.log(`--- L2 gate: ${pass}/${files.length} match${trapList.length ? ` + ${trapPass}/${trapList.length} trap + ${notcallPass}/${notcallList.length} notcall + ${refusePass}/${refuseList.length} refuse + ${parsePass}/${parseList.length} parse-refuse + ${loudPass}/${loudList.length} loud + ${matchPass}/${matchList.length} match + ${entryPass}/${entryList.length} entry` : ""} ---`);
 if (failures.length) {
   console.log("failures:", failures.join(", "));
   process.exit(1);

@@ -439,6 +439,10 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
     实参数量不对也是运行期报错（`g = inc; g()` → `TypeError: inc() takes
     exactly one argument (0 given)`，此前编译期拒绝 `call to unknown
     function 'g'`）。
+    wasm 后端对同一形状（被调名绑到非函数的值）给同一句运行期文案与退出码
+    （`TypeError: 'int' object is not callable (line N)`，此前是裸 `unreachable`）；
+    静态可知的槽两个 typed 平面仍是编译期拒绝——wasm 后端的模块绑定是运行期
+    事实（`$def.<name>`），所以它总在运行期回答。
   - 模块层的调用按**该语句之前**的绑定解析：`print(sum([1, 2]))` 写在
     模块的 `sum = 5` 之上时仍是内建。
   - 已知边界：函数体里按名字调用一个模块在**其后**才赋值的内建名

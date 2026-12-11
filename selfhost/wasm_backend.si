@@ -53,6 +53,12 @@
 #   (Every builtin used to win by its name alone.) A function's name is
 #   never a module variable here: a module assignment to it, before or
 #   after the def, is a compile-time refusal (6) - as on the typed planes.
+#   A call of a value that is not a function (a local, a parameter, a
+#   module variable - the arms above) answers what the typed planes
+#   answer at run time: `TypeError: '<type>' object is not callable
+#   (line N)` on stdout, then exit 1 ($panic_type; a program with no
+#   such call carries neither the message nor the `exit` import). It
+#   used to end in a bare trap.
 #   Builtins and methods check their argument count: len(), len(a, b),
 #   "a".upper(1), d.get(), xs.append(1, 2), a keyword argument to a user
 #   function, fewer arguments than parameters are TypeErrors - the
@@ -3199,9 +3205,9 @@ def emit_expr(g: Gen, node: JValue) -> str:
         # its name alone: def str(n) -> int answered the builtin's text,
         # and a parameter named len still measured lists.)
         if callee_is_local(g, name) == 1:
-            # a local is never callable here: TypeError, once the
-            # arguments ran
-            drop_args(g, args, kw)
+            # a local is never callable here: the typed planes' TypeError
+            # once the arguments ran (the type named by its own slot)
+            drop_args_not_callable(g, args, kw, name_kind(g, name))
             return "(unreachable)"
         fi: int = fn_lookup(name)
         # a function defined in the module goes by that name before any builtin does
@@ -3223,8 +3229,13 @@ def emit_expr(g: Gen, node: JValue) -> str:
                         return "(unreachable)"
                     pl: str = g.fresh()
                     g.emit("(local.set " + pl + " " + emit_expr(g, elem(args, 0)) + ")")
+                    # the prompt is the CALL's output (CPython raises the
+                    # TypeError before it when the module bound the name),
+                    # so the guard comes after the argument evaluated
+                    if mb == 1:
+                        bound_guard(g, name)
                     g.emit("(call $write (i32.const 1) (local.get " + pl + ") (call $str_blen (local.get " + pl + ")))")
-                if mb == 1:
+                if mb == 1 and len(args.arr) == 0:
                     bound_guard(g, name)
                 return "(call $read_line)"
             if name == "float":
@@ -3289,10 +3300,6 @@ def emit_expr(g: Gen, node: JValue) -> str:
                 return jres
             ci = class_lookup(name)
             if ci >= 0:
-                if mb == 1:
-                    # the module bound the name of the class as a
-                    # variable: it no longer names the class
-                    bound_guard(g, name)
                 # flat record constructor: alloc [tag][field slots]; args
                 # are stored per the class's field types (str fields take
                 # owned copies - the record owns its strings)
@@ -3323,11 +3330,18 @@ def emit_expr(g: Gen, node: JValue) -> str:
                     else:
                         g.emit("(i64.store " + slot + " " + emit_expr(g, elem(args, j)) + ")")
                     j += 1
+                if mb == 1:
+                    # the module bound the name of the class as a variable:
+                    # it no longer names the class. The arguments above ran
+                    # first, as CPython's do before its TypeError
+                    bound_guard(g, name)
                 return "(local.get " + lv + ")"
             if mb == 1:
                 # a module variable and nothing else: not defined before
-                # the module binds it, not callable after
-                drop_args(g, args, kw)
+                # the module binds it (NameError, loud), a value that is
+                # not a function after - the typed planes' TypeError
+                g.emit("(if (i64.eqz (global.get $def." + name + ")) (then unreachable))")
+                drop_args_not_callable(g, args, kw, name_kind(g, name))
             # unknown callee (a name nothing defines): loud
             return "(unreachable)"
         if call_is_late(node, fi) == 1:
@@ -4025,23 +4039,89 @@ def not_a_variable(g: Gen, nm: str) -> str:
     return "(unreachable)"
 
 
+def not_callable_type_name(k: str) -> str:
+    # CPython's name for the type of a value of this machine kind, the
+    # word the typed planes print at run time (their pyobj type table).
+    # A record instance flows through an opaque i64 slot (kind "i"), so
+    # the slot's static kind reads "int"; an unknown kind, and a Json
+    # block pointer, read "object"
+    if k == "f":
+        return "float"
+    if k == "b":
+        return "bool"
+    if k == "s":
+        return "str"
+    if k == "N":
+        return "NoneType"
+    if is_list(k) == 1:
+        return "list"
+    if is_dict(k) == 1:
+        return "dict"
+    if k == "i":
+        return "int"
+    return "object"
+
+
+def not_callable_text(kind: str) -> str:
+    # the typed planes' run-time TypeError for a call of a value of this
+    # kind, with the statement's line (the suffix they leave out when they
+    # have none)
+    ty: str = not_callable_type_name(kind)
+    msg: str = "TypeError: '" + ty + "' object is not callable"
+    if LINE[0] > 0:
+        msg = msg + " (line " + str(LINE[0]) + ")"
+    need_extra("panic")
+    return msg + "\n"
+
+
+def emit_not_callable(g: Gen, kind: str) -> int:
+    # A call of a value that is not a function: that message on stdout and
+    # exit 1. The caller's expression stays `(unreachable)` - a program
+    # that got here stops, and the message is the answer. The message is a
+    # data segment only such a program carries (and $panic_type with it)
+    msg: str = not_callable_text(kind)
+    ptr: int = g.ar.intern(msg)
+    g.emit("(call $panic_type (i64.const " + str(ptr) + ") (i64.const " + str(utf8_blen(msg)) + "))")
+    return 0
+
+
+def name_kind(g: Gen, name: str) -> str:
+    # the machine kind of the value the name holds where it is read: the
+    # function's own slot (a parameter or local) first, then the module
+    # variable - the order callee_is_local / module_binds resolve in
+    if ("$" + name) in g.names or ("$" + name) in g.pars:
+        return g.get_type("$" + name)
+    i: int = 0
+    while i < len(GNAMES):
+        if GNAMES[i] == name:
+            return GTYPES[i]
+        i += 1
+    return ""
+
+
 def bound_guard(g: Gen, name: str) -> int:
-    # as a statement, for after the arguments evaluated
-    g.emit("(if (i64.ne (global.get $def." + name + ") (i64.const 0)) (then unreachable))")
+    # as a statement, for after the arguments evaluated: the module bound
+    # the name as a variable, so the call reaches that value, not the
+    # builtin (or class) of the same name - CPython's TypeError, the
+    # type named by the variable's kind
+    g.emit("(if (i64.ne (global.get $def." + name + ") (i64.const 0))")
+    g.emit("  (then")
+    emit_not_callable(g, name_kind(g, name))
+    g.emit("  ))")
     return 0
 
 
 def bound_guarded(g: Gen, name: str, expr: str, ty: str) -> str:
     # the same test inside an expression of type ty: the expression
-    # evaluates first (the argument of a pure builtin), then the trap
-    return "(block (result " + ty + ") " + expr + " (if (i64.ne (global.get $def." + name + ") (i64.const 0)) (then unreachable)))"
+    # evaluates first (the argument of a pure builtin), then the TypeError
+    msg: str = not_callable_text(name_kind(g, name))
+    ptr: int = g.ar.intern(msg)
+    return "(block (result " + ty + ") " + expr + " (if (i64.ne (global.get $def." + name + ") (i64.const 0)) (then (call $panic_type (i64.const " + str(ptr) + ") (i64.const " + str(utf8_blen(msg)) + ")))))"
 
 
-def drop_args(g: Gen, args: JValue, kwargs: JValue) -> int:
-    # the arguments of a call that cannot happen - its callee is not
-    # callable, or their number or kind is wrong: each still evaluates
-    # once, in CPython's order (the positional arguments, then the
-    # keyword values), then the statement traps
+def drop_arg_values(g: Gen, args: JValue, kwargs: JValue) -> int:
+    # each argument evaluates once, in CPython's order (the positional
+    # arguments, then the keyword values)
     i: int = 0
     while i < len(args.arr):
         emit_drop(g, elem(args, i))
@@ -4050,7 +4130,22 @@ def drop_args(g: Gen, args: JValue, kwargs: JValue) -> int:
     while i < len(kwargs.arr):
         emit_drop(g, elem(elem(kwargs, i), 1))
         i += 1
+    return 0
+
+
+def drop_args(g: Gen, args: JValue, kwargs: JValue) -> int:
+    # the arguments of a call that cannot happen - its number or kind of
+    # arguments is wrong: each still runs, then the statement traps
+    drop_arg_values(g, args, kwargs)
     g.emit("(unreachable)")
+    return 0
+
+
+def drop_args_not_callable(g: Gen, args: JValue, kwargs: JValue, kind: str) -> int:
+    # ... and its callee is a value that is not a function: the arguments
+    # run, then CPython's TypeError
+    drop_arg_values(g, args, kwargs)
+    emit_not_callable(g, kind)
     return 0
 
 
@@ -4078,14 +4173,20 @@ def emit_range_for(g: Gen, stmt: JValue) -> int:
         g.emit("(unreachable)")
         return 0
     tgt: str = elem(elem(stmt, 1), 1).s
-    # the call itself, as for every call (callee_is_local): here range
-    # is not callable - a local of that name - or does not take these
-    # arguments (range takes ints: range(1.5), range("3") and
-    # range(None) are TypeErrors). Known before any argument lands in an
-    # int slot: each runs once, in order, for its effects, then the
-    # statement traps
+    # the call itself, as for every call (callee_is_local): a local named
+    # range is not callable (the typed planes' TypeError after the
+    # arguments ran), and range does not take these arguments (range
+    # takes ints: range(1.5), range("3") and range(None) are TypeErrors
+    # whose words this backend does not spell - a bare trap)
+    if callee_is_local(g, "range") == 1:
+        i = 0
+        while i < n:
+            emit_drop(g, elem(args, i))
+            i += 1
+        emit_not_callable(g, name_kind(g, "range"))
+        return 0
     i = 0
-    bad: int = callee_is_local(g, "range")
+    bad: int = 0
     while i < n:
         if is_number(g, elem(args, i)) == 0 or expr_type(g, elem(args, i)) == "f":
             bad = 1
@@ -6480,8 +6581,10 @@ def pred_id(mname: str) -> str:
     return "3"
 
 
-RT_HEAD = '''(module
-(import "silu_host" "write" (func $write (param i32 i64 i64)))
+# the module's imports and memory: the `(module` line is assembled apart
+# from them, so a program that needs the run-time TypeError (emit_not_
+# callable) can get the `exit` import (imports must precede everything)
+RT_HEAD = '''(import "silu_host" "write" (func $write (param i32 i64 i64)))
 (import "silu_host" "fmt_double" (func $fmt_double (param i64 i64 f64 i32 i32) (result i64)))
 (import "silu_host" "pow" (func $f64_pow (param f64 f64) (result f64)))
 (import "silu_host" "getchar" (func $getchar (result i32)))
@@ -7580,6 +7683,16 @@ RT_FUNCS = '''(func $alloc (param $n i64) (result i64)
 (i64.store8 (i64.const 90) (i64.const 10))
 (call $write (i32.const 1) (i64.const 90) (i64.const 1)))'''
 
+# emitted only for a program that calls a value which is not a function:
+# the typed planes' run-time TypeError - the message (with its source line)
+# on stdout, then exit 1. $write is always imported; the `exit` import is
+# added to the head for this piece alone
+RT_PANIC = '''(func $panic_type (param $p i64) (param $n i64)
+(call $write (i32.const 1) (local.get $p) (local.get $n))
+(call $exit (i32.const 1))
+unreachable)
+'''
+
 # emitted only for a program that calls a str predicate (need_extra)
 RT_PRED = '''
 ;; s.isdigit() / s.isalpha() / s.isspace(): the rule of the typed planes
@@ -7762,7 +7875,15 @@ def main() -> int:
     body.out = body.out + sub.out
     body.emit(")")
     # assemble: head + heap (past all data) + data segs + funcs + close
-    out: str = RT_HEAD
+    out: str = "(module\n"
+    # the run-time TypeError exits (1): its import goes before every
+    # definition, and only a program that needs $panic_type carries it
+    xj: int = 0
+    while xj < len(EXTRA):
+        if EXTRA[xj] == "panic":
+            out = out + "(import \"silu_host\" \"exit\" (func $exit (param i32)))\n"
+        xj += 1
+    out = out + RT_HEAD
     si: int = 0
     out = out + "(global $heap (mut i64) (i64.const " + str(ar.off) + "))\n"
     # immutable copy of the data-segment end: $str_extend's region
@@ -7825,6 +7946,8 @@ def main() -> int:
     while xi < len(EXTRA):
         if EXTRA[xi] == "pred":
             out = out + RT_PRED
+        if EXTRA[xi] == "panic":
+            out = out + RT_PANIC
         xi += 1
     out = out + body.out
     out = out + ")"
