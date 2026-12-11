@@ -817,13 +817,12 @@ fn kept_handled(node: &Val) {
     });
 }
 
-/// a bare call of a function of the program: what its summary says it
-/// changes in place (a module-level name it writes, an argument it
-/// changes) - a copy recorded under one of those names is suspect from
-/// here on. `x = g()` is no such statement: the value's own expressions
-/// are scanned by kept_scan_expr, and a function that only answers a
-/// container changes none (`return z` puts z in its summary as given
-/// out; a body that only reads leaves it alone - read_only_block)
+/// a call of a function of the program, wherever it stands: what its
+/// summary says it changes in place (a module-level name it writes, an
+/// argument it changes) - a copy recorded under one of those names is
+/// suspect from here on. A function that only answers a container
+/// changes none (`return z` puts z in its summary as given out; a body
+/// that only reads leaves it alone - read_only_block)
 fn kept_call_changes(callee: &str, args: &[Val]) {
     let rec = match alias_fn(callee) {
         Some((_, _, rec)) => rec,
@@ -835,9 +834,7 @@ fn kept_call_changes(callee: &str, args: &[Val]) {
             changed.push(arg.get(1).str_of());
         }
     }
-    for tag in &rec.fg {
-        if let ATag::G(n) = tag { changed.push(n.clone()); }
-    }
+    for n in &rec.mchg { changed.push(n.clone()); }
     if changed.is_empty() { return; }
     KEPT.with(|k| {
         for rec in k.borrow_mut().iter_mut() {
@@ -847,10 +844,56 @@ fn kept_call_changes(callee: &str, args: &[Val]) {
     });
 }
 
+/// an expression: the names it reads, and every call in it - `y = g()`,
+/// `return g()`, `if g():`, `f(g())` - scanned as the statement of a
+/// bare call is: the callee, then the arguments (read first, in any
+/// call), then what the callee may change in place. A call in an
+/// expression used to change nothing here, so a function that changes
+/// the source of a kept copy went unnoticed unless it was called bare
 fn kept_scan_expr(node: &Val) {
-    let mut names = Vec::new();
-    kept_names(node, &mut names);
-    for name in names { kept_read(&name); }
+    if let Val::List(v) = node {
+        if node.head() == "call" {
+            let args = node.get(2).items();
+            kept_scan_expr(&node.get(1));
+            for arg in &args { kept_scan_expr(arg); }
+            kept_scan_call(&node.get(1), &args);
+            return;
+        }
+        if node.head() == "name" {
+            if let Some(Val::Str(n)) = v.get(1) { kept_read(n); }
+        }
+        for c in v { kept_scan_expr(c); }
+    }
+}
+
+/// what a call may change in place: a mutating method of the name at
+/// the bottom of its receiver chain; a builtin method of a dynamic
+/// receiver, and any other callee that is not known to only read - what
+/// it reaches through its receiver and its arguments
+fn kept_scan_call(func: &Val, args: &[Val]) {
+    if func.head() == "attribute" {
+        let mname = func.get(2).str_of();
+        match kept_root(&func.get(1)) {
+            Some(root) => {
+                if KEPT_MUTATORS.contains(&mname.as_str()) {
+                    kept_mutate(&root);
+                } else if !alias_is_function(&mname) {
+                    // a builtin method of a dynamic receiver may
+                    // change what it reaches
+                    kept_handled(&func.get(1));
+                }
+            }
+            None => kept_handled(&func.get(1)),
+        }
+        for arg in args { kept_handled(arg); }
+    } else if func.head() == "name"
+        && !KEPT_READ_CALLEES.contains(&func.get(1).str_of().as_str()) {
+        // a function of the program, or a callee this oracle cannot
+        // look into: it may change what it reaches through its
+        // arguments
+        kept_call_changes(&func.get(1).str_of(), args);
+        for arg in args { kept_handled(arg); }
+    }
 }
 
 /// one statement's own expressions, in the program's order (the
@@ -887,35 +930,8 @@ fn kept_scan(st: &Val) {
         "return" | "raise" => {
             if kids.len() > 1 { kept_scan_expr(&st.get(1)); }
         }
-        "call" => {
-            let func = st.get(1);
-            let args = st.get(2).items();
-            // the arguments are read first, in any call
-            for arg in &args { kept_scan_expr(arg); }
-            if func.head() == "attribute" && kids.len() >= 3 {
-                let mname = func.get(2).str_of();
-                match kept_root(&func.get(1)) {
-                    Some(root) => {
-                        if KEPT_MUTATORS.contains(&mname.as_str()) {
-                            kept_mutate(&root);
-                        } else if !alias_is_function(&mname) {
-                            // a builtin method of a dynamic receiver may
-                            // change what it reaches
-                            kept_handled(&func.get(1));
-                        }
-                    }
-                    None => kept_handled(&func.get(1)),
-                }
-                for arg in &args { kept_handled(arg); }
-            } else if func.head() == "name"
-                && !KEPT_READ_CALLEES.contains(&func.get(1).str_of().as_str()) {
-                // a function of the program, or a callee this oracle cannot
-                // look into: it may change what it reaches through its
-                // arguments
-                kept_call_changes(&func.get(1).str_of(), &args);
-                for arg in &args { kept_handled(arg); }
-            }
-        }
+        // the statement of a call is the call expression
+        "call" => kept_scan_expr(&st),
         _ => { for c in kids.iter().skip(1) { kept_scan_expr(c); } }
     }
 }
@@ -2106,9 +2122,20 @@ fn answer_check(st: &Val) {
             if keeps_elements(value.head()) {
                 // the container the name keeps holds what its elements
                 // are: the copies calls answered in them (a literal's, a
-                // comprehension's element expression's)
+                // comprehension's element expression's) - and what a
+                // comprehension reads off its iterables: a copy a call
+                // answered in a literal iterable may be an element of the
+                // result, as an element of a literal is
                 let mut kept: Vec<(String, String)> = Vec::new();
                 literal_answer_sources(&value, &mut kept);
+                if matches!(value.head(), "list_comp" | "set_comp" | "dict_comp") {
+                    for gen in value.get(2).items() {
+                        let iterable = gen.items().get(1).cloned().unwrap_or(Val::Null);
+                        if keeps_elements(iterable.head()) {
+                            literal_answer_sources(&iterable, &mut kept);
+                        }
+                    }
+                }
                 for (_, src) in kept { kept_add_answer(&name, &src, true); }
             } else if matches!(value.head(), "if_expr" | "and" | "or") {
                 // the value is one of the operands: what a call answered
@@ -17380,7 +17407,12 @@ struct AliasRec {
     // this one calls. `escp` without `keptp` means the copy leaves the
     // function in its answer only (the Python planes' `kpt`)
     keptp: Vec<usize>,
-    fg: Vec<ATag>,    // other objects changed in place
+    fg: Vec<ATag>,    // other objects changed in place, or stored
+                      // somewhere (somebody may change them from there)
+    // ...the module-level names among them the function CHANGES IN
+    // PLACE, itself or through a function it calls: `fg` holds a name it
+    // only gives out or stores as well, which is no change
+    mchg: Vec<String>,
     fu: bool,         // ...one this walk cannot place
     unk: bool,        // a construct this walk cannot read is in the body
     ev: Vec<AEvent>,  // the body's events, for alias_close to replay
@@ -17751,18 +17783,14 @@ impl<'a> AliasCtx<'a> {
     }
     // the objects behind these provenances are changed in place
     fn mutate_tags(&mut self, tags: &[ATag]) {
-        if !tags.is_empty() { self.rec.ev.push(AEvent::M(tags.to_vec())); }
-        for tag in tags {
-            match tag {
-                ATag::P(i) => a_push(&mut self.rec.mutp, *i),
-                ATag::U => self.rec.fu = true,
-                _ => a_push(&mut self.rec.fg, tag.clone()),
-            }
-        }
+        self.change_tags(tags, true);
     }
     // ...are stored somewhere or handed to a callee that may keep them.
     // `kept`: by somebody other than the answer (`keep.append(v)`), as
-    // against a plain `return v`, whose copy comes back in the answer
+    // against a plain `return v`, whose copy comes back in the answer.
+    // An object reached some other way than through a parameter is the
+    // same hazard as a change of it (somebody may change it from where
+    // it is stored) - but no change THIS function makes
     fn stored_tags(&mut self, tags: &[ATag], kept: bool) {
         for tag in tags {
             match tag {
@@ -17770,7 +17798,21 @@ impl<'a> AliasCtx<'a> {
                     a_push(&mut self.rec.escp, *i);
                     if kept { a_push(&mut self.rec.keptp, *i); }
                 }
-                _ => self.mutate_tags(std::slice::from_ref(tag)),
+                _ => self.change_tags(std::slice::from_ref(tag), false),
+            }
+        }
+    }
+    fn change_tags(&mut self, tags: &[ATag], made_here: bool) {
+        if !tags.is_empty() { self.rec.ev.push(AEvent::M(tags.to_vec())); }
+        for tag in tags {
+            match tag {
+                ATag::P(i) => a_push(&mut self.rec.mutp, *i),
+                ATag::U => self.rec.fu = true,
+                ATag::G(n) => {
+                    a_push(&mut self.rec.fg, tag.clone());
+                    if made_here { a_push(&mut self.rec.mchg, n.clone()); }
+                }
+                _ => a_push(&mut self.rec.fg, tag.clone()),
             }
         }
     }
@@ -18509,15 +18551,15 @@ fn alias_replay(rec: &mut AliasRec, this: &str, fns: &mut Vec<AliasFn>) -> bool 
                 }
                 // the function's own summary as it stands at this point
                 // of the pass (a recursive call), else the callee's
-                let (ctg, chz, cmut, cesc, ckpt, cfg, cfu, cunk) = if callee == this {
+                let (ctg, chz, cmut, cesc, ckpt, cfg, cmchg, cfu, cunk) = if callee == this {
                     (rec.tg.clone(), rec.hz.clone(), rec.mutp.clone(),
                      rec.escp.clone(), rec.keptp.clone(), rec.fg.clone(),
-                     rec.fu, rec.unk)
+                     rec.mchg.clone(), rec.fu, rec.unk)
                 } else {
                     match fns.iter().find(|(k, _, _)| k == callee) {
                         Some((_, _, c)) => (c.tg.clone(), c.hz.clone(),
                             c.mutp.clone(), c.escp.clone(), c.keptp.clone(),
-                            c.fg.clone(), c.fu, c.unk),
+                            c.fg.clone(), c.mchg.clone(), c.fu, c.unk),
                         None => continue,
                     }
                 };
@@ -18557,8 +18599,11 @@ fn alias_replay(rec: &mut AliasRec, this: &str, fns: &mut Vec<AliasFn>) -> bool 
                                 // function reached some other way
                                 if matches!(tag, ATag::U) {
                                     if !rec.fu { rec.fu = true; changed = true; }
-                                } else if a_add(&mut rec.fg, tag.clone()) {
-                                    changed = true;
+                                } else {
+                                    if a_add(&mut rec.fg, tag.clone()) { changed = true; }
+                                    if let ATag::G(n) = tag {
+                                        if a_add(&mut rec.mchg, n.clone()) { changed = true; }
+                                    }
                                 }
                             }
                             _ => {}
@@ -18568,6 +18613,9 @@ fn alias_replay(rec: &mut AliasRec, this: &str, fns: &mut Vec<AliasFn>) -> bool 
                 // what the callee changes anywhere it runs
                 for tag in &cfg {
                     if a_add(&mut rec.fg, tag.clone()) { changed = true; }
+                }
+                for n in &cmchg {
+                    if a_add(&mut rec.mchg, n.clone()) { changed = true; }
                 }
                 if cfu && !rec.fu { rec.fu = true; changed = true; }
                 if cunk && !rec.unk { rec.unk = true; changed = true; }

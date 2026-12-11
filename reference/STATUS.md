@@ -1890,6 +1890,39 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **神谕：表达式里的调用也套用被调方摘要（`y = g(1)`、`print(g(1))`、`return g()`）
+  ——神谕自己的静默错答案（2026-12-12，工作树 `w11-unpack`；`silu-conv.rs`
+  +107/−59、`tests/test_wave11_answer_call.py` 224 → 234 项）**
+  **发现**：(d) 条里记的"`x = g()` 里 g 改模块容器不打标记（已记录未修）"实测是
+  静默错答案：函数里留着副本（`x = [get()]`）之后 `y = g(1)`，g 改模块容器 `a`，
+  神谕答 `3 5`（CPython `5 5`）。**根因**：`kept_scan` 对语句的表达式只走
+  `kept_scan_expr`（读名字），`kept_call_changes` 只在裸调用语句的臂里调用。
+  **修法**：`kept_scan_expr` 递归走表达式里的每个调用，到调用节点时按裸调用语句
+  的同一套处理（被调方 → 实参 → 调用可能改的东西，`kept_scan_call`）；`kept_scan`
+  的 `call` 臂就是 `kept_scan_expr(&st)`。**连带两处**：①摘要的 `fg` 把"给出去了/
+  存起来了"的模块名（`return a` 也进 `fg`）与"原地改了"的混在一起——每个调用都
+  套用摘要之后，这会把每个"留着答案再读它"的程序都拒掉（连 `x = [get()]` 自己
+  这一条都会把刚登记的记录标脏；3 个合法控制程序被拒）→ `AliasRec` 新增
+  `mchg`（函数原地改的模块名，自身或经 `alias_replay` 传播），`kept_call_changes`
+  只读它；②推导式从**字面量可迭代对象**读出的副本（`x = [v for v in [get()]]`）
+  此前完全没登记（两个作用域都静默）→ `answer_check` 对每个 gen 的可迭代对象也走
+  `literal_answer_sources`。**探针**（`/tmp/w12_survey/e/`，645 格 = 5 种 keeper ×
+  21 个调用位置 × 3 种读 × 2 个作用域，CPython 裁决）：神谕 150 格静默 → 拒绝、
+  75 格"碰巧对"（读陈旧副本的长度）→ 拒绝（与 Python 平面一致）、函数作用域的
+  4 个只读控制照常编译且 = CPython；pybuild/siluc1 该族 0 静默（640 拒 + 5 控制），
+  ir2c 369 MATCH / 276 拒、wasm 全部响亮 trap、解释器 645 全对。**门禁**：
+  `tools/gates.sh --no-pytest` 全绿；神谕侧 7 个测试文件逐文件全绿
+  （wave8_oracle_scope 1151、oracle_ir_validity 113、wave11_answer_call 234、
+  wave7_alias_call 356、wave8_alias_assign 536、wave11_pydict_unbox 54、
+  rust_return_types 35）。**教训**：(a) STATUS 里"已记录未修"的神谕条目要当作
+  静默错答案候选逐条实测——这条实测就是静默；(b) 给"调用点套用摘要"新增任何
+  位置一律读 `mchg`，不读 `fg` 的 G 标签；(c) 放宽/收紧前先把"合法程序"的控制
+  探针放进族里（这次是 3 个控制程序变红才抓到 `fg` 的混淆）。
+  **神谕在这一族仍有静默**（系统族 `/tmp/w12_survey/s/` 552 格里 58 格，见下一条
+  的 Python 平面根因）：经元素路径的原地变更（`x[0].append(7)`，`kept_mutate` 只看
+  根名）与二手 keeper（`y = get(); x = [y]` 之后改源读副本）——与 Python 平面的
+  E 类同一族（值的形状、经元素的路径），随后与 Python 平面一并处理。
+
 - [x] **留下答案副本的容器：先走值、再绑名（KEEPER 规则）——一族静默错答案
   （2026-12-12，夜间第 11 轮续，工作树 `w11-unpack`；`silu/typed_codegen.py`
   +248/−33、`silu-conv.rs` +89/−33、`tests/test_wave11_answer_call.py`
@@ -2008,7 +2041,7 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   parity/panicmsg 两节不动）。**仍拒（旧字母表缺口，响亮）**：a06 返回类型推断、
   a08/a13 `print(实例)`、a09 typed dict 字面量传 typed dict 形参（两 Python 平面也拒）、
   a12 对答案调方法、a15 `subscript_assign` 基座；`x = g()` 里 g 改模块容器不打标记
-  （`kept_call_changes` 只看裸调用语句与实参名，已记录未修）。**教训**：(a) "晚绑定"
+  （2026-12-12 实测为静默错答案并修好，见 §四上一条）。**教训**：(a) "晚绑定"
   不是"有没有调用"，而是"这次调用的被调方读不读这个名字"，且必须扫全集（早退是
   不健全）；(b) 按名字跟副本的表在函数边界恢复时，宁可保留模块记录——恢复成
   "进入时的非模块记录"会让第一个函数之后的函数都看不见模块副本，静默错答案；

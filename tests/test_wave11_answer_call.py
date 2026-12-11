@@ -663,3 +663,105 @@ def test_the_oracle_refuses_the_keeper_shapes(tmp_path, cid, src):
     rc, words = _oracle_words(src, tmp_path)
     assert rc == 3, (rc, words)
     assert words.strip() != ""
+
+
+# The oracle followed the copy a name keeps only while the function that
+# changes its source was called as a statement of its own (`g(n)`). In
+# an expression (`y = g(n)`, `print(g(n))`, an operand) the call changed
+# nothing in its eyes, and it answered the stale copy (`3 5` where
+# CPython answers `5 5`); nor did it see the copy a comprehension reads
+# off a literal iterable (`x = [v for v in [get()]]`).
+_CALLEE_CHANGE_HEAD = (
+    "a: list[int] = [3]\n\n"
+    "def get():\n    return a\n\n"
+    "def g(n):\n    a[0] = 5\n    return n\n\n"
+    "def h(n):\n    return g(n) + 0\n\n"
+)
+_CALLEE_CHANGE_SOURCES = [
+    ("bound_answer",
+     _CALLEE_CHANGE_HEAD + "def f(n):\n    x = [get()]\n    y = g(n)\n"
+     "    return x[0][0]\n\nprint(f(1), a[0])\n"),
+    ("operand",
+     _CALLEE_CHANGE_HEAD + "def f(n):\n    x = [get()]\n    y = g(n) + 1\n"
+     "    return x[0][0]\n\nprint(f(1), a[0])\n"),
+    ("print_argument",
+     _CALLEE_CHANGE_HEAD + "def f(n):\n    x = [get()]\n    print(g(n), x[0][0])\n"
+     "    return 0\n\nf(1)\n"),
+    ("through_a_helper",
+     _CALLEE_CHANGE_HEAD + "def f(n):\n    x = [get()]\n    y = h(n)\n"
+     "    return x[0][0]\n\nprint(f(1), a[0])\n"),
+    ("comprehension_iterable",
+     _CALLEE_CHANGE_HEAD + "def f(n):\n    x = [v for v in [get()]]\n    g(n)\n"
+     "    return x[0][0]\n\nprint(f(1), a[0])\n"),
+    ("module_comprehension_iterable",
+     _CALLEE_CHANGE_HEAD + "x = [v for v in [get()]]\ng(1)\n"
+     "print(a[0], x[0][0])\n"),
+]
+
+
+@pytest.mark.parametrize("cid,src", _CALLEE_CHANGE_SOURCES,
+                         ids=[c[0] for c in _CALLEE_CHANGE_SOURCES])
+def test_the_oracle_refuses_a_change_made_by_a_call_in_an_expression(
+        tmp_path, cid, src):
+    """A call anywhere in a statement's expressions changes what its
+    callee's summary says it changes - as the statement of a bare call
+    does; a copy a comprehension reads off its iterable is kept by the
+    result, as a literal keeps its elements."""
+    if _oracle() is None:
+        pytest.skip("silu-conv is not built")
+    rc, words = _oracle_words(src, tmp_path)
+    assert rc == 3, (cid, rc, words)
+    assert words.strip() != ""
+
+
+def _oracle_runs(src, tmp_path):
+    """(rc, stdout) of the oracle's module of `src`, through clang, then
+    run."""
+    import subprocess
+    path = tmp_path / "p.si"
+    path.write_text(src, encoding="utf-8")
+    r = subprocess.run([_oracle(), str(path)], capture_output=True,
+                       text=True, cwd=REPO, timeout=600)
+    assert r.returncode == 0, r.stderr[-400:]
+    ll = tmp_path / "p.ll"
+    ll.write_text(r.stdout, encoding="utf-8")
+    bin_ = tmp_path / "p"
+    c = subprocess.run(["clang", "-O1", str(ll), "-lm", "-o", str(bin_)],
+                       capture_output=True, text=True, timeout=300)
+    assert c.returncode == 0, c.stderr[-800:]
+    p = subprocess.run([str(bin_)], stdin=subprocess.DEVNULL,
+                       capture_output=True, timeout=60)
+    return p.returncode, p.stdout.decode("utf-8", "replace")
+
+
+# The precise side of the same rule: a callee that only ANSWERS a
+# container (`return a`, `return v`) changes nothing. Refusing its call
+# would refuse every program that keeps such an answer and reads it.
+_ORACLE_KEPT_CONTROLS = [
+    ("read_only",
+     _CALLEE_CHANGE_HEAD + "def f(n):\n    x = [get()]\n    return x[0][0]\n\n"
+     "print(f(1), a[0])\n"),
+    ("comprehension_read_only",
+     _CALLEE_CHANGE_HEAD + "def f(n):\n    x = [v for v in [get()]]\n"
+     "    return x[0][0]\n\nprint(f(1), a[0])\n"),
+    ("change_before_the_copy",
+     _CALLEE_CHANGE_HEAD + "def f(n):\n    g(n)\n    x = [get()]\n"
+     "    return x[0][0]\n\nprint(f(1), a[0])\n"),
+    ("a_callee_that_answers_a_scalar",
+     _CALLEE_CHANGE_HEAD + "def q(n):\n    return n\n\n"
+     "def f(n):\n    x = [get()]\n    y = q(n)\n    return x[0][0]\n\n"
+     "print(f(1), a[0])\n"),
+]
+
+
+@pytest.mark.parametrize("cid,src", _ORACLE_KEPT_CONTROLS,
+                         ids=[c[0] for c in _ORACLE_KEPT_CONTROLS])
+def test_the_oracle_still_compiles_a_keeper_that_is_only_read(tmp_path, cid, src):
+    """The copy is only read: the oracle's module runs and says what
+    CPython says."""
+    if _oracle() is None:
+        pytest.skip("silu-conv is not built")
+    want = _cpython(src)
+    assert want[0] == 0, (cid, want)
+    got = _oracle_runs(src, tmp_path)
+    assert got == want, (cid, got, want)

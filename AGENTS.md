@@ -1000,6 +1000,16 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   格式化 panic 的运行时函数不再需要挪创建点，但新前缀函数仍须
   `regen_rust_prefix.py` + cargo build，且文案常量打印在创建它的
   函数之后（前缀快照的边界不变量）。
+- **神谕：语句表达式里的每个调用都套用被调方摘要**（2026-12-12）：`kept_scan_expr`
+  递归到调用节点就按裸调用语句的同一套处理（`kept_scan_call`）——`y = g(n)`、
+  `print(g(n))`、`return g(n)` 与 `g(n)` 同义。此前只有裸调用语句才
+  `kept_call_changes`，函数里留着副本时被调方改了源没人知道（答 `3 5` 应 `5 5`）。
+  摘要的 `fg` 里混着"给出去了/存起来了"的模块名（`return a` 也进 `fg`）——
+  **凡是"调用点套用摘要"的新位置一律读 `mchg`（原地改的模块名），不读 `fg` 的
+  G 标签**，否则每个"留着答案再读它"的程序都被拒。推导式从字面量可迭代对象读出
+  的副本由结果留住（`answer_check` 对每个 gen 的 iterable 也走
+  `literal_answer_sources`）。STATUS 里"已记录未修"的神谕条目逐条实测：这条就是
+  静默错答案。
 - **留着答案副本的值先走值、再绑名**（2026-12-12，KEEPER 规则）：`x = [get()]`、
   `x = [a2 for _ in r]`、`x = [a2] if c else 0`、`x = c and [a2]`、`r, z = get(), 5`、
   `x = [f(get())]`——"值会留下它的元素"的绑定，扫描 pass 用两条 note 夹住：`U

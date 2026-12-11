@@ -5,6 +5,34 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### v1.25.1 (2026-12-11)
+Oracle: a call in an expression changes what its callee's summary says,
+as the statement of a bare call did. The kept-copy scan only read the
+names of a statement's expressions, so a function that changes the
+source of a kept copy went unnoticed unless it was called bare: in a
+function that keeps a copy (`x = [get()]`), `y = g(n)` - or
+`print(g(n))`, `g(n) + 1`, `h(n)` where `h` calls `g` - let the oracle
+answer the stale copy (`3 5` where CPython answers `5 5`;
+`reference/rust/src/bin/silu-conv.rs`, +107/−59; tests in
+`tests/test_wave11_answer_call.py`, 224 → 234 items). The walk of an
+expression now handles every call in it (`kept_scan_call`).
+
+Two things that came with it. The summary's `fg` list held a
+module-level name the callee merely gives out or stores (`return a`)
+besides one it changes; with every call applying its summary that
+refused every program that keeps such an answer and reads it, so the
+summary gained `mchg`: the module-level names the function changes in
+place, itself or through a function it calls. And a copy a
+comprehension reads off a literal iterable (`x = [v for v in [get()]]`)
+is kept by the result, as a literal keeps its elements - that shape was
+silent at both scopes.
+
+A 645-cell family (5 keepers × 21 positions of the call × 3 reads × 2
+scopes), CPython deciding, on the oracle: 150 silent → refused, 75
+"right by luck" (the stale copy's length) → refused, the 4 read-only
+controls of the function scope still compile and answer as CPython
+does; before, 150 cells were silent. The Python planes, the C backend
+and wasm had no silent cell in it.
+
 Converter: a value the program builds around the copy a call answered
 KEEPS that copy - a container literal's element (`x = [get()]`), a
 comprehension's (`x = [get() for _ in range(1)]`), an operand of an `if`
