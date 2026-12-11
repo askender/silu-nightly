@@ -1310,13 +1310,15 @@ def test_unbox_helpers_check_tag_before_loading_payload(fn_name):
 
 def test_pyobj_iter_keys_panics_on_non_iterable():
     """pyobj_iter_keys must panic with TypeError on non-iterable tags
-    instead of silently returning an empty list."""
+    instead of silently returning an empty list - naming the box's
+    type, CPython's own wording (wave 10)."""
     ll = _runtime_ll_python()
     body = _function_body(ll, "pyobj_iter_keys")
     assert body, "pyobj_iter_keys not found in runtime IR"
-    assert "silu_panic" in body, "pyobj_iter_keys must call silu_panic on unknown tags"
-    assert "TypeError: object is not iterable" in ll, (
-        "runtime IR missing 'TypeError: object is not iterable' message"
+    assert "pyobj_panic_fmt" in body, (
+        "pyobj_iter_keys must name the box's type on unknown tags")
+    assert "TypeError: '%s' object is not iterable" in ll, (
+        "runtime IR missing \"TypeError: '%s' object is not iterable\""
     )
 
 

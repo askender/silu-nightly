@@ -90,6 +90,7 @@ __all__ = [
     "_NONE_RESULT_METHODS",
     "_BUILTIN_ARITY",
     "_METHOD_ARITY",
+    "_BINOP_SYMBOLS",
     "ir_size",
     "ALWAYSINLINE_MAX_IR_NODES",
     "_arity_error",
@@ -585,6 +586,14 @@ _STR_REJECTED_METHODS = (
     "values", "update", "setdefault", "copy", "clear", "get", "pop",
     "index", "__getitem__", "__setitem__", "__delitem__",
 )
+
+# the internal pyobj_<name> of every numeric/bitwise/shift builder
+# (pyobj_runtime._create_numeric_binary_function) and the operator
+# symbol CPython prints in the mismatch TypeError
+_BINOP_SYMBOLS = {
+    "sub": "-", "mul": "*", "truediv": "/", "floordiv": "//", "mod": "%",
+    "bitor": "|", "bitand": "&", "bitxor": "^", "shl": "<<", "shr": ">>",
+}
 
 
 def _rawlist_elem_size(kind: str) -> int:

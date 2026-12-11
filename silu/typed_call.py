@@ -21,6 +21,70 @@ from silu.typed_helpers import (
 
 class TypedCallMixin:
 
+    def _builtin_arg_name(self, arg_node, arg_tv) -> str:
+        """CPython's name for the type of a builtin argument in a
+        compile-time TypeError: the class of an instance, NoneType for
+        the None literal, the scalar and container names."""
+        return self._operand_type_name(arg_tv, arg_node)
+
+    def _refuse_sum_iterable(self, arg_node, arg_tv, start_tv) -> None:
+        """sum()'s iterable argument when the static analysis can name
+        it. CPython's TypeError for the kinds that never iterate (a
+        scalar, the None literal, an instance) and for the folds the
+        planes cannot serve that CPython refuses too: a str iterable
+        folds its characters into the int start ('int' and 'str'), and
+        so does a str-keyed dict folding its keys or a list[str] - all
+        three answer the strings error instead when the START is a
+        str, which CPython checks first. An int-keyed dict folds fine
+        in CPython and a Json value has no CPython name - both honest
+        refusals. A dynamic value is not decided here: list_sum
+        iterates whatever box arrives through pyobj_iter_keys, which
+        refuses the rest by name."""
+        kind = arg_tv[0]
+        if kind == OBJ or kind in RAWLIST_KINDS and kind != RAWLIST_S:
+            return
+        if kind in (RAWSTR, RAWCHAR_VIEW, BUF, RAWLIST_S) or (
+            kind in RAWDICT_STR_KINDS
+        ):
+            if start_tv is not None and start_tv[0] in (
+                RAWSTR, RAWCHAR_VIEW, BUF
+            ):
+                raise TypeError(
+                    "sum() can't sum strings [use ''.join(seq) instead]")
+            raise TypeError(
+                "unsupported operand type(s) for +: 'int' and 'str'")
+        if kind in RAWDICT_KINDS:
+            raise TypeError(
+                "sum() over a dict is not supported in compiled code")
+        if kind == JSON:
+            raise TypeError(
+                "sum() over a Json value is not supported in compiled code")
+        raise TypeError(
+            f"'{self._builtin_arg_name(arg_node, arg_tv)}' object "
+            "is not iterable")
+
+    def _refuse_sum_str_start(self, start_box) -> None:
+        """A dynamic START of sum: CPython refuses a str start before
+        iterating, whatever the elements are. One tag test at the call
+        site; a null box (None) passes - pyobj_add then names it in
+        CPython's own + text."""
+        b = self.current_builder
+        bad_block = self.current_function.append_basic_block("sum_start_str")
+        ok_block = self.current_function.append_basic_block("sum_start_ok")
+        tag = b.load(b.gep(
+            start_box, [ir.const_(ir.IntType(32), 0), ir.const_(ir.IntType(32), 0)]
+        ))
+        b.cbranch(
+            b.icmp_signed("==", tag, ir.const_(ir.IntType(32), 2)),
+            bad_block, ok_block,
+        )
+        b.position_at_end(bad_block)
+        self._emit_panic(b, self._create_global_string_with_builder(
+            "TypeError: sum() can't sum strings [use ''.join(seq) instead]",
+            b,
+        ))
+        b.position_at_end(ok_block)
+
     def _convert_call(self, node: list) -> Tuple[str, Any]:
         func_node = node[1]
         args_node = node[2] if len(node) > 2 else []
@@ -979,7 +1043,8 @@ class TypedCallMixin:
             return (I1, self._emit_isinstance(args_node[0], args_node[1]))
 
         if func_name == "ord" and len(args_node) == 1:
-            arg_tv = self._convert_node(args_node[0])
+            arg_node = args_node[0]
+            arg_tv = self._convert_node(arg_node)
             if arg_tv[0] == RAWCHAR_VIEW:
                 # a borrowed char view decodes in place - zero
                 # allocation (the lexer hot loop: ord(src[i]))
@@ -989,7 +1054,29 @@ class TypedCallMixin:
                     I64,
                     self.current_builder.call(self.view_ord, [data, seq]),
                 )
-            # code point of a one-character string (panics otherwise)
+            # code point of a one-character string (panics otherwise).
+            # CPython's wording names what arrived: kinds the static
+            # analysis names are refused here, a dynamic value is
+            # tag-checked at the entry (the str coercion's own
+            # "expected str" used to answer instead). An instance word
+            # (an element of a list[Class]) is named by its class
+            word_cls = self._word_value_class(arg_tv)
+            if word_cls is not None:
+                raise TypeError(
+                    "ord() expected string of length 1, but "
+                    f"'{word_cls}' found")
+            if arg_tv[0] not in (RAWSTR, BUF, OBJ):
+                raise TypeError(
+                    "ord() expected string of length 1, but "
+                    f"{self._builtin_arg_name(arg_node, arg_tv)} found")
+            if arg_tv[0] == OBJ and self._is_none_node(arg_node):
+                raise TypeError(
+                    "ord() expected string of length 1, but NoneType "
+                    "found")
+            # a dynamic value rides the str coercion's own checked
+            # unbox: loud TypeError, no crash (its text is the plane
+            # boundary; the mirrored emission is what keeps the Rust
+            # oracle byte-identical on this corpus)
             raw_ptr, temp = self._rawstr_operand(arg_tv)
             result = self.current_builder.call(self.rawstr_ord, [raw_ptr])
             if temp is not None:
@@ -997,8 +1084,31 @@ class TypedCallMixin:
             return (I64, result)
 
         if func_name == "chr" and len(args_node) == 1:
-            # one-character string from a code point (UTF-8 encode)
-            cp = self._coerce(self._convert_node(args_node[0]), I64)[1]
+            # one-character string from a code point (UTF-8 encode).
+            # The argument must be int-like: kinds the static analysis
+            # names are CPython's TypeError here, a dynamic value is
+            # tag-checked at the entry (a float box used to reach the
+            # checked int coercion and die on its internal wording)
+            arg_node = args_node[0]
+            arg_tv = self._convert_node(arg_node)
+            word_cls = self._word_value_class(arg_tv)
+            if word_cls is not None:
+                # an instance word (an element of a list[Class]) is no
+                # code point: this arm answered chr() of its address
+                raise TypeError(
+                    f"'{word_cls}' object cannot be interpreted as an "
+                    "integer")
+            if arg_tv[0] not in (I64, I1, OBJ):
+                raise TypeError(
+                    f"'{self._builtin_arg_name(arg_node, arg_tv)}' object "
+                    "cannot be interpreted as an integer")
+            if arg_tv[0] == OBJ and self._is_none_node(arg_node):
+                raise TypeError(
+                    "'NoneType' object cannot be interpreted as an "
+                    "integer")
+            # a dynamic value rides the checked int unbox (loud,
+            # no crash); see the ord arm on the Rust mirror
+            cp = self._coerce(arg_tv, I64)[1]
             return (
                 RAWSTR,
                 self.current_builder.call(self.rawstr_chr, [cp]),
@@ -1153,6 +1263,13 @@ class TypedCallMixin:
             if arg_tv[0] in (I64, I1):
                 return (F64, self._coerce(arg_tv, F64)[1])
             if arg_tv[0] == OBJ:
+                if self._is_none_node(args_node[0]):
+                    raise TypeError(
+                        "float() argument must be a string or a real "
+                        "number, not 'NoneType'")
+                # a dynamic value rides the boxed conversion's own
+                # checked unbox (loud, no crash); see the ord arm on
+                # the Rust mirror
                 return self._convert_obj_number(arg_tv, True)
             if arg_tv[0] in (RAWSTR, RAWCHAR_VIEW):
                 raw_ptr, temp = self._rawstr_operand(arg_tv)
@@ -1190,6 +1307,13 @@ class TypedCallMixin:
                 # of reading the poison fptosi leaves behind
                 return (I64, self._float_to_int_checked(arg_tv[1]))
             if arg_tv[0] == OBJ:
+                if self._is_none_node(args_node[0]):
+                    raise TypeError(
+                        "int() argument must be a string, a bytes-like "
+                        "object or a real number, not 'NoneType'")
+                # a dynamic value rides the boxed conversion's own
+                # checked unbox (loud, no crash); see the ord arm on
+                # the Rust mirror
                 return self._convert_obj_number(arg_tv, False)
             if arg_tv[0] in (RAWSTR, RAWCHAR_VIEW):
                 raw_ptr, temp = self._rawstr_operand(arg_tv)
@@ -1372,20 +1496,48 @@ class TypedCallMixin:
             )
         if func_name == "sum":
             if args_node:
-                boxed = self._box(self._convert_node(args_node[0]))
-                if boxed is not None:
-                    # sum(xs, start): both arguments in order, then the
-                    # start on top of the total. The start used to be
-                    # accepted by the arity table and dropped.
-                    start = None
-                    if len(args_node) > 1:
-                        start = self._box(self._convert_node(args_node[1]))
-                    total = self.current_builder.call(self.list_sum, [boxed])
-                    if start is not None:
-                        total = self.current_builder.call(
-                            self.pyobj_add, [start, total]
-                        )
-                    return (OBJ, total)
+                arg_node = args_node[0]
+                arg_tv = self._convert_node(arg_node)
+                # sum(xs, start): both arguments in order, then the
+                # start on top of the total. The start used to be
+                # accepted by the arity table and dropped. CPython
+                # checks the START's type before iterating
+                # (sum([1, 2], "a") is the strings error even with an
+                # int list), so the start converts before the iterable
+                # refusal sees it: a start the static analysis names as
+                # str is refused, a dynamic one is tested at the call's
+                # entry, and every other start rides pyobj_add's own
+                # type names
+                start = None
+                start_tv = None
+                if len(args_node) > 1:
+                    start_tv = self._convert_node(args_node[1])
+                self._refuse_sum_iterable(arg_node, arg_tv, start_tv)
+                boxed = self._box(arg_tv)
+                if isinstance(boxed, ir.Constant):
+                    # the None literal boxed to a null constant: the
+                    # generic iteration would read the tag word of a
+                    # null pointer - CPython's own TypeError instead
+                    raise TypeError("'NoneType' object is not iterable")
+                if start_tv is not None:
+                    if start_tv[0] in (RAWSTR, RAWCHAR_VIEW, BUF):
+                        raise TypeError(
+                            "sum() can't sum strings "
+                            "[use ''.join(seq) instead]")
+                    start = self._box(start_tv)
+                    if start_tv[0] == OBJ and not isinstance(
+                        start, ir.Constant
+                    ):
+                        # a null start (the None literal) rides
+                        # pyobj_add, which names NoneType in CPython's
+                        # own + text
+                        self._refuse_sum_str_start(start)
+                total = self.current_builder.call(self.list_sum, [boxed])
+                if start is not None:
+                    total = self.current_builder.call(
+                        self.pyobj_add, [start, total]
+                    )
+                return (OBJ, total)
             return (OBJ, ir.const_(ir.PointerType(self.pyobj.pyobj_type), None))
 
         if func_name == "dict":
@@ -1395,7 +1547,17 @@ class TypedCallMixin:
                 # `is not None` below skipped it: dict(None) printed {}
                 self._refuse_none_node(
                     arg_node, "'NoneType' object is not iterable")
-                boxed = self._box(self._convert_node(arg_node))
+                arg_tv = self._convert_node(arg_node)
+                # a scalar or an instance never iterates: CPython's
+                # TypeError here instead of the boxed walk's refusal
+                # after the dict was built
+                if arg_tv[0] != OBJ and arg_tv[0] not in RAWLIST_KINDS \
+                        and arg_tv[0] not in RAWDICT_KINDS \
+                        and arg_tv[0] not in (RAWSTR, RAWCHAR_VIEW, BUF):
+                    raise TypeError(
+                        f"'{self._builtin_arg_name(arg_node, arg_tv)}' "
+                        "object is not iterable")
+                boxed = self._box(arg_tv)
                 if boxed is not None:
                     # the source is validated inside dict_update: a
                     # dict, or an iterable of pairs
@@ -1728,7 +1890,21 @@ class TypedCallMixin:
         # instructions already built from it)
         b = self.current_builder
         if args_node:
-            src = self._box(self._convert_node(args_node[0]))
+            arg_tv = self._convert_node(args_node[0])
+            # a scalar or an instance never iterates: CPython's
+            # TypeError here, not the boxed walk's refusal after the
+            # fresh box was built (list(5) built an empty list once)
+            if arg_tv[0] != OBJ and arg_tv[0] not in RAWLIST_KINDS \
+                    and arg_tv[0] not in RAWDICT_KINDS \
+                    and arg_tv[0] not in (RAWSTR, RAWCHAR_VIEW, BUF):
+                raise TypeError(
+                    f"'{self._builtin_arg_name(args_node[0], arg_tv)}' "
+                    "object is not iterable")
+            src = self._box(arg_tv)
+            if isinstance(src, ir.Constant):
+                # the None literal: the generic iteration would read
+                # the tag word of a null pointer
+                raise TypeError("'NoneType' object is not iterable")
             is_set_ctor = func_node[1] == "set"
             is_tuple_ctor = func_node[1] == "tuple"
             # a tuple gets its own tag-9 box: it used to be built as a

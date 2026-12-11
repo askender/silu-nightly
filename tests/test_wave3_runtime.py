@@ -134,32 +134,32 @@ MUST_PANIC = [
         "iter_keys_list_int",
         _DYN_PICK
         + "print(list(pick(42)))\n",
-        "TypeError: object is not iterable",
+        "TypeError: 'int' object is not iterable",
     ),
     (
         "iter_keys_tuple_int",
         _DYN_PICK
         + "print(tuple(pick(42)))\n",
-        "TypeError: object is not iterable",
+        "TypeError: 'int' object is not iterable",
     ),
     (
         "iter_keys_set_int",
         _DYN_PICK
         + "print(set(pick(42)))\n",
-        "TypeError: object is not iterable",
+        "TypeError: 'int' object is not iterable",
     ),
     (
         "iter_keys_for_int",
         _DYN_PICK
         + "for x in pick(42):\n"
         "    print(x)\n",
-        "TypeError: object is not iterable",
+        "TypeError: 'int' object is not iterable",
     ),
     (
         "iter_keys_listcomp_int",
         _DYN_PICK
         + "print([x for x in pick(42)])\n",
-        "TypeError: object is not iterable",
+        "TypeError: 'int' object is not iterable",
     ),
 ]
 

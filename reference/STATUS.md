@@ -4,7 +4,7 @@
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
 > **换客户端第一站 = §四 顶部（2026-12-11，夜间第 7、8、9 轮已收口、第 10 轮进行中）**：
-> 已全部推 `nightly main`（55 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> 已全部推 `nightly main`（56 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
 > `ll` 36/36×2、前缀快照 `const_prefix.ll` 565,157 B / `tagged_prefix.ll` 8,881 B、探针电池
 > 445×6=2,670 格零发现，32 `parity` / 7 `panicmsg` 基线。GitHub CI：`d39b995`、`9832a35`、
 > `5b633ce` 绿（最后一个在单 runner 上跑了 64 分钟）；其间与 `05fd45d` 的红见下面"CI 更正"；
@@ -1890,6 +1890,44 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **内建实参种类（2026-12-11，第 10 轮 `wave10-builtin-kinds`）**：
+  263 探针 × 7 平面的矩阵把"内建 × 实参种类"扫穿：两个 typed 平面
+  11 个 SIGSEGV（全是 `sum` 族——`list_sum` 把任何盒当 list 结构读）
+  加一批"文案与 CPython 不同"。根治三件套：①`list_sum` 经
+  `pyobj_iter_keys` 取元素（dict 折叠键、str 折叠字符、
+  `sum({1: 2})` = 1 与 CPython 一致），不可迭代的盒由 iter_keys 带
+  类型名拒绝；②静态可知的错种类在调用点编译期拒绝、文案 = CPython
+  （`sum([1, 2], "a")` 的 strings 文案、`ord(5)` 的
+  `expected string of length 1, but int found`；CPython 的优先级照抄：
+  可迭代种类 → start 类型 → 折叠），`None` 字面量实参编译期拒
+  （`sum(None)` / `list(None)` 不再是运行期空指针）；③动态值在
+  内建入口按标签检查（`pyobj_require_tag` 的调用点孪生
+  `_builtin_kind_gate`，`chr`/`ord`/`int`/`float`/sum 的 start），
+  panic 走 `pyobj_panic_fmt` 带类型名；连带动态算术二元（`+ - * // %`
+  位 移位）的 mismatch panic 补上两个操作数的类型名（CPython 逐字），
+  `pyobj_len_raw`/`rawstr_ord` 同轮。**前缀字节变了**
+  （const 565,157 → 567,684 B；`pyobj_type_name`/`pyobj_panic_fmt`
+  提前到 `_create_pyobj_operations` 开头、`_create_generic_iter_
+  runtime` 移到 `list_sum` 前），用户代码段逐字节不变（fib/string/
+  dict/scope_shadow 四文件 diff 分类核对）；唯一用户段新发射是
+  `ord("a")` 一类字面量实参的 6 条标签测试（自举源
+  `llvmlite.si` 的 `ord("0")` 同形，两平面一致）。**写进转换器的代码不能对字符串用
+  `%` 格式化**——自举子集里 str % str 是模运算（第一版
+  `_builtin_kind_gate` 的 `message % name` 在 siluc1 上变成对
+  pyobj_mod 的调用，转换器自己 panic 并把 panic 文本写进 stdout 的
+  .ll 通道）——None 字面量的编译期拒绝用 `.index("%s")` + 切片拼接
+  手工替换。**别把内建的实参
+  种类检查写成每个发射点一份**：编译期拒绝走
+  `_refuse_sum_iterable` / 各臂的一次 `raise TypeError`（文案 =
+  CPython 去掉类名前缀），运行期一律 `_builtin_kind_gate` +
+  `pyobj_panic_fmt`。**仍开着**：运行期才出现的 None（`sum(f())`
+  在 pyobj_add 段错误——用户裁决项）；ir2c 的 `len(动态 int)` 答 0、
+  `int([1,2])` 答 0；wasm 的 chr/json_tag 老边界；解释器实例运行期
+  名字是 `'SiluInstance'`；`int("ab")` 的 ValueError 缺字面量。
+  测试 `tests/test_wave10_builtin_kinds.py`（期望值现场取 CPython）。
+
+  **门禁**：rc=0 ALL GATES GREEN（ruff、ir 37/37 ×2、ll 36/36 ×2、前缀快照 current（const 567,684 B）、电池 445×6=2,670 格 0 findings）；**输出变化**：运行时前缀新增 pyobj_type_name / pyobj_panic_fmt / 内建种类门，所有程序的 .ll 在运行时前缀段变化（用户代码逐字节不变：85 个差异文件的全部 diff 段都在前缀内）。
+  **测试**：9 个受影响测试文件逐个进程全绿：test_wave10_builtin_kinds 185、test_wave3_runtime 36、test_ir_invariants 190、test_call_arity 348、test_semantics_vs_cpython 467、test_asan_runtime 241、test_repr_equivalence 15、test_dynamic_semantics 334、test_lint 1。
 - [x] **别名闭包的全量重放改为工作清单（2026-12-11，第 10 轮
   `wave10-compile-time`；全部输出逐字节不变）**：2744198 的别名分析每次
   close 都把"迄今走过的每个函数的事件表"重放到不动点，而转换是逐函数

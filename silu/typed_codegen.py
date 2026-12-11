@@ -5290,17 +5290,26 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         builder = ir.builder_(entry)
         (ord_s,) = f.args
         ord_struct = builder.bitcast(ord_s, ir.PointerType(self.rawstr_struct_type))
+        ord_cps = _rawstr_load_cp(builder, ord_struct)
         builder.cbranch(
-            builder.icmp_signed("==", _rawstr_load_cp(builder, ord_struct), one64),
+            builder.icmp_signed("==", ord_cps, one64),
             ord_ok,
             ord_panic,
         )
 
         builder.position_at_end(ord_panic)
-        ord_msg = self._create_global_string_with_builder(
-            "TypeError: ord() expected a character", builder
-        )
-        self._emit_panic(builder, ord_msg)
+        # CPython's own text names the length it saw
+        ord_buf = builder.call(self.malloc, [ir.const_(ir.IntType(64), 160)])
+        builder.call(self.snprintf, [
+            ord_buf,
+            ir.const_(ir.IntType(64), 160),
+            self._create_global_string_with_builder(
+                "TypeError: ord() expected a character, but string of "
+                "length %lld found", builder
+            ),
+            ord_cps,
+        ])
+        self._emit_panic(builder, ord_buf)
 
         builder.position_at_end(ord_ok)
         ord_data = _rawstr_load_data(builder, ord_struct)
@@ -16185,7 +16194,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         """isinstance(x, T) / isinstance(x, (T1, T2)) -> i1.
 
         Statically-known kinds answer at compile time; boxed values
-        compare the runtime tag against every accepted tag."""
+        compare the runtime tag against every accepted tag. A second
+        argument that is not a type name (or a tuple of them) is
+        CPython's TypeError, whatever the value's kind."""
         names = []
         if (
             isinstance(type_node, (list, tuple))
@@ -16207,9 +16218,15 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 ):
                     names.append(element[1])
                 else:
-                    raise NotImplementedError(
-                        "isinstance type tuple elements must be type names"
+                    raise TypeError(
+                        "isinstance() argument 2 must be a type, a tuple "
+                        "of types, or a union"
                     )
+        else:
+            raise TypeError(
+                "isinstance() argument 2 must be a type, a tuple of "
+                "types, or a union"
+            )
         tags: set = set()
         class_names = []
         for name in names:

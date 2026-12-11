@@ -5,6 +5,23 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+builtins: a builtin that cannot eat the kind it is handed refuses
+like CPython - never a segfault. `sum("ab")`, `sum(5)`,
+`sum({"a": 1})` segfaulted on both compiled planes; `list_sum` now
+folds whatever `pyobj_iter_keys` hands it (a dict folds its keys,
+a str its characters, `sum({1: 2})` is 1), and the generic
+iteration refuses the rest with the box's type named. A statically
+known wrong kind is a compile-time refusal in CPython's own words
+(`'int' object is not iterable`,
+`sum() can't sum strings [use ''.join(seq) instead]` for any str
+start, `ord() expected string of length 1, but int found`); a
+dynamic value is tag-checked at the builtin's entry, the call site
+emitting the test. The runtime panics that already fired now spell
+like CPython: the numeric operators name both operand types,
+`pyobj_len_raw` names the box, `rawstr_ord` names the length.
+Runtime prefix changed (const 565157 -> 567684 B); user code bytes
+are unchanged.
+
 converter: the alias closure replays only the summaries whose callees
 changed (a worklist over the static call edges) instead of every
 summary in every pass; the self-host front end converts in 1.5 s of

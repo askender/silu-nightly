@@ -977,6 +977,24 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   插入序决定（`_detach_call` 按 `crec["fg"]`/`crec["tg"]` 的序取第一个
   拒绝）——任何改变重放次序的优化都必须先证明跳过的重放无写入，再用
   全量字节对拍背书。
+- **内建实参种类一道门（2026-12-11）**：内建拿到错种类实参，
+  静态可知的在调用点 `raise TypeError`（文案 = CPython、无类名
+  前缀，`sum` 的优先级 = CPython：可迭代 → start → 折叠；
+  `sum`/`chr`/`ord`/`int`/`float`/`list`/`tuple`/`set`/`dict` 各臂
+  已有；新增内建臂时同形照抄），动态的经 `_builtin_kind_gate`
+  （标签掩码 + `pyobj_panic_fmt`，文案带 `%s` 类型名）在调用点
+  发射；不要在内建入口的运行时函数里各自加检查——可迭代的判定只
+  住在 `pyobj_iter_keys`，数值折叠的文案只住在 `pyobj_add` /
+  `_create_numeric_binary_function` 的公共 error block（
+  `_BINOP_SYMBOLS` 把内部名映射成运算符符号）。实例字
+  （list[C] 元素）作实参要用 `_word_value_class` 取类名。
+- **pyobj_type_name / pyobj_panic_fmt 已提前创建**
+  （`_create_panic_helpers`，`_create_pyobj_operations` 的第一条），
+  `_create_generic_iter_runtime` 在 `list_sum` 之前调用——这两个
+  次序是 sum/数值运算符的文案依赖；在它们之前新建需要类型名或
+  格式化 panic 的运行时函数不再需要挪创建点，但新前缀函数仍须
+  `regen_rust_prefix.py` + cargo build，且文案常量打印在创建它的
+  函数之后（前缀快照的边界不变量）。
 
 ## 已知坑
 

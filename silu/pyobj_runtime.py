@@ -20,6 +20,7 @@ from silu.silu_ir_to_llvm import (
     _py_mod_apply,
     _floor_div_apply,
 )
+from silu.typed_helpers import _BINOP_SYMBOLS
 
 
 class PyobjRuntimeMixin:
@@ -228,6 +229,11 @@ class PyobjRuntimeMixin:
 
     def _create_pyobj_operations(self):
         """Create PyObject operation functions."""
+        # the type name and the formatted panic come first: pyobj_add
+        # and the numeric builders name BOTH operand types in their
+        # type-mismatch panics (CPython's own wording), and they are
+        # created before the receiver gate that used to hold these two
+        self._create_panic_helpers()
 
         # PyObject* pyobj_add(PyObject* left, PyObject* right)
         add_ty = ir.FunctionType(
@@ -456,13 +462,19 @@ class PyobjRuntimeMixin:
         )
         builder.ret(concat_obj)
 
-        # type mismatch on +: Python raises TypeError; a silent null
-        # here used to surface far away as a null dereference
+        # type mismatch on +: Python raises TypeError with both operand
+        # type names; a silent null here used to surface far away as a
+        # null dereference
         builder.position_at_end(error_block)
-        add_err = self._create_global_string_with_builder(
-            "TypeError: unsupported operand types for +", builder
-        )
-        self._emit_panic(builder, add_err)
+        builder.call(self.pyobj_panic_fmt, [
+            left,
+            self._create_global_string_with_builder(
+                "TypeError: unsupported operand type(s) for +: '%s' and '%s'",
+                builder,
+            ),
+            builder.call(self.pyobj_type_name, [right]),
+        ])
+        builder.unreachable()
 
         # Arithmetic over int/bool/float operands with Python promotion rules
         self._create_str_repeat_runtime()
@@ -1170,12 +1182,16 @@ class PyobjRuntimeMixin:
             empty_blk,
         )
         b.position_at_end(empty_blk)
-        self._emit_panic(
-            b,
+        # CPython's own text, the box's type named (a scalar, an
+        # instance or a function box reached the generic iteration)
+        b.call(self.pyobj_panic_fmt, [
+            obj_arg,
             self._create_global_string_with_builder(
-                "TypeError: object is not iterable", b
+                "TypeError: '%s' object is not iterable", b
             ),
-        )
+            self._create_global_string_with_builder("", b),
+        ])
+        b.unreachable()
 
         b.position_at_end(str_blk)
         str_len, str_chars = self._pyobj_string_parts(
@@ -2945,8 +2961,15 @@ class PyobjRuntimeMixin:
         )
         builder.ret(builder.load(builder.gep(dict_struct_ptr, [zero32, zero32])))
         builder.position_at_end(bad_block)
-        self._emit_panic(builder, self._create_global_string_with_builder(
-            "TypeError: object of this type has no len()", builder))
+        # CPython's own text, the box's type named (a scalar, an
+        # instance or a function box under len())
+        builder.call(self.pyobj_panic_fmt, [
+            obj_arg,
+            self._create_global_string_with_builder(
+                "TypeError: object of type '%s' has no len()", builder),
+            self._create_global_string_with_builder("", builder),
+        ])
+        builder.unreachable()
 
     def _create_list_and_str_method_runtime(self):
         """Runtime for list methods and string methods/equality."""
@@ -3736,14 +3759,25 @@ class PyobjRuntimeMixin:
         builder.store(zero64, builder.gep(struct_ptr, [zero32, zero32]))
         builder.ret_void()
 
+        # the generic iter runtime comes up before its first builtin
+        # consumer: sum() below iterates ANY iterable box through
+        # pyobj_iter_keys, exactly like the list/tuple/set/dict
+        # constructors and the generic for loop already do
+        self._create_generic_iter_runtime()
+
         # PyObject* list_sum(PyObject* list)
         self.list_sum = ir.func_(
             self.module, ir.FunctionType(pyobj_ptr, [pyobj_ptr], False), 'list_sum'
         )
         builder = ir.builder_(self.list_sum.append_basic_block("entry"))
         (list_arg,) = self.list_sum.args
+        # the iterable's elements, CPython's fold order: a list/set/
+        # tuple box IS its own element list (one shared struct), a dict
+        # yields its live keys, a str its characters - everything else
+        # is refused by pyobj_iter_keys with the box's type name
+        keys = builder.call(self.pyobj_iter_keys, [list_arg])
         struct_ptr, length, items = self._list_parts(
-            builder, self.list_sum, list_arg, "sum"
+            builder, self.list_sum, keys, "sum"
         )
         acc_ptr = builder.alloca(pyobj_ptr, None, 'sum_acc')
         builder.store(builder.call(self.create_int, [zero64]), acc_ptr)
@@ -3988,7 +4022,6 @@ class PyobjRuntimeMixin:
             "ValueError: tuple.index(x): x not in tuple", b))
         b.position_at_end(ix_tret)
         b.ret(ix_tfound)
-        self._create_generic_iter_runtime()
 
     def _create_dict_projection_rt(self, name: str, mode: int):
         """PObj* name(PObj* d): walk live entries into a fresh list.
@@ -6998,14 +7031,19 @@ class PyobjRuntimeMixin:
             builder.ret(builder.call(self.create_int, [int_result]))
 
         builder.position_at_end(error_block)
-        # type mismatch on an arithmetic op: Python raises TypeError;
-        # a silent null here used to surface far away as a null
-        # dereference
-        nerr = self._create_global_string_with_builder(
-            "TypeError: unsupported operand types for " + func_name,
-            builder,
-        )
-        self._emit_panic(builder, nerr)
+        # type mismatch on an arithmetic/bitwise/shift op: Python raises
+        # TypeError naming the operator symbol and both operand types; a
+        # silent null here used to surface far away as a null dereference
+        builder.call(self.pyobj_panic_fmt, [
+            left,
+            self._create_global_string_with_builder(
+                "TypeError: unsupported operand type(s) for "
+                + _BINOP_SYMBOLS[func_name] + ": '%s' and '%s'",
+                builder,
+            ),
+            builder.call(self.pyobj_type_name, [right]),
+        ])
+        builder.unreachable()
         return func
 
     def _create_bool_result_function(self, func_name: str, pred: str) -> ir.Function:
@@ -7665,28 +7703,18 @@ class PyobjRuntimeMixin:
         builder.call(self.silu_panic, [msg_ptr])
         builder.unreachable()
 
-    def _create_receiver_gate(self):
-        """The receiver gate of the method map (typed_call._call_method).
-
-        The map dispatches builtin methods on a dynamic receiver BY NAME,
-        and the shims behind it read the box payload without one look at
-        the tag: `xs.startswith(1)` on a list and `d.lower()` on a dict
-        handed a non-str box to the str shims, which read it as a string
-        struct - SIGSEGV on both compiled planes. A receiver whose static
-        kind is wrong is refused by the converter (_call_method); one
-        that is dynamic is checked here instead, at run time: ONE
-        function, the first instruction of every type-assuming shim,
-        with the tags that shim can serve.
-
-        void pyobj_require_tag(PObj* obj, i64 mask, i8* mname)
-            mask = 1 << tag for every tag the shim serves; a null box
-            (None) or a tag outside the mask panics with CPython's own
-            message for the call:
-            AttributeError: '<type>' object has no attribute '<mname>'
+    def _create_panic_helpers(self):
+        """The two panic primitives the numeric operators and every
+        builtin argument gate share, created FIRST (pyobj_add names
+        both operand types in its mismatch panic):
 
         i8* pyobj_type_name(PObj* obj) - CPython's name for the type of a
         box. A null box is NoneType; instances carry no class name at
-        run time, so tag 6 reads "instance"."""
+        run time, so tag 6 reads "instance".
+
+        void pyobj_panic_fmt(PObj* obj, i8* fmt, i8* extra) - format
+        `fmt` with the box's type name and `extra` (two %s; a format
+        with one ignores the second), then panic."""
         i32 = ir.IntType(32)
         i64 = ir.IntType(64)
         pyobj_ptr = ir.PointerType(self.pyobj.pyobj_type)
@@ -7723,9 +7751,6 @@ class PyobjRuntimeMixin:
         b.position_at_end(other_blk)
         b.ret(self._create_global_string_with_builder("object", b))
 
-        # void pyobj_panic_fmt(PObj* obj, i8* fmt, i8* extra) - format
-        # `fmt` with the box's type name and `extra` (two %s; a format
-        # with one ignores the second), then panic
         self.pyobj_panic_fmt = ir.func_(
             self.module,
             ir.FunctionType(ir.VoidType(), [pyobj_ptr, i8p, i8p], False),
@@ -7738,6 +7763,31 @@ class PyobjRuntimeMixin:
         buf = b.call(self.malloc, [ir.const_(i64, 192)])
         b.call(self.snprintf, [buf, ir.const_(i64, 192), fmt, type_name, extra])
         self._emit_panic(b, buf)
+
+    def _create_receiver_gate(self):
+        """The receiver gate of the method map (typed_call._call_method).
+
+        The map dispatches builtin methods on a dynamic receiver BY NAME,
+        and the shims behind it read the box payload without one look at
+        the tag: `xs.startswith(1)` on a list and `d.lower()` on a dict
+        handed a non-str box to the str shims, which read it as a string
+        struct - SIGSEGV on both compiled planes. A receiver whose static
+        kind is wrong is refused by the converter (_call_method); one
+        that is dynamic is checked here instead, at run time: ONE
+        function, the first instruction of every type-assuming shim,
+        with the tags that shim can serve.
+
+        void pyobj_require_tag(PObj* obj, i64 mask, i8* mname)
+            mask = 1 << tag for every tag the shim serves; a null box
+            (None) or a tag outside the mask panics with CPython's own
+            message for the call:
+            AttributeError: '<type>' object has no attribute '<mname>'"""
+        i32 = ir.IntType(32)
+        i64 = ir.IntType(64)
+        pyobj_ptr = ir.PointerType(self.pyobj.pyobj_type)
+        i8p = ir.PointerType(ir.IntType(8))
+        zero32 = ir.const_(i32, 0)
+        null_obj = ir.const_(pyobj_ptr, None)
 
         self.pyobj_require_tag = ir.func_(
             self.module,

@@ -452,6 +452,54 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
     a call through a function's own variable is not lowered here`）；模块
     变量的拒绝文案与 typed 平面逐字相同。
 
+- **内建拿到吃不了的种类**（2026-12-11 起，两个 typed 平面；此前
+  `print(sum("ab"))` / `sum(5)` / `sum({"a": 1})` 在两个 typed 平面
+  段错误）：实参种类静态可知且一定错 → **编译期拒绝，文案 = CPython
+  的 TypeError**（去掉异常类名前缀，报在 `Error building`）：
+  `sum(5)` → `'int' object is not iterable`、`sum("ab")` →
+  `unsupported operand type(s) for +: 'int' and 'str'`（list[str] 与
+  str 键的 dict 同文案）、`sum([1, 2], "a")` →
+  `sum() can't sum strings [use ''.join(seq) instead]`（CPython 先查
+  start 的类型，任何 str start 都拒）、`chr("a")` →
+  `'str' object cannot be interpreted as an integer`、`ord(5)` →
+  `ord() expected string of length 1, but int found`、`list(5)` /
+  `tuple(5)` / `set(5)` / `dict(5)` → `'int' object is not iterable`
+  （此前 `list(5)` 会先建一只空盒再拒绝）。`None` 字面量同样编译期拒
+  （`sum(None)` → `'NoneType' object is not iterable`）。
+  - 值是**动态的**（`o: object = ...`、未注解形参）→ 判定住在共享
+    运行时里（两个 typed 平面与 Rust 神谕的前缀同一段字节，ll parity
+    不受影响）：`sum(o)` 经 `pyobj_iter_keys` 取元素——int/float/bool
+    盒 → `'int' object is not iterable`（带类型名），str 盒 → 迭代
+    字符后 `+: 'int' and 'str'`，dict 盒 → 迭代键后同一文案；
+    `list(o)` / `tuple(o)` / `set(o)` / `dict(o)` / 泛型 `for` 同走
+    `pyobj_iter_keys`（此前是 `object is not iterable` 无类型名）；
+    `len(o)` → `object of type '%s' has no len()`（此前
+    `object of this type has no len()`）；`sum(xs, start)` 的 start
+    是 str 盒 → `sum() can't sum strings [...]`（调用点一次标签
+    测试；Rust 神谕整体拒绝 sum，语料无 sum 调用，parity 不受影响）。
+  - `chr(o)` / `ord(o)` / `int(o)` / `float(o)` 的动态实参保持原有的
+    受检解箱（响亮 TypeError、绝不段错误），文案仍是平面自己的
+    `expected an int value` / `expected str`——这两个发射形状是 Rust
+    神谕逐字节镜像的，调用点换文案会破坏语料 parity；静态可知的
+    种类已在上面的编译期拒绝里拿到 CPython 文案。None 字面量实参
+    编译期拒绝（见上）。
+  - `sum` 现在按 CPython 的折叠语义吃一切可迭代盒：list/set/tuple 盒
+    （同一结构）直接折叠，dict 折叠**键**（`sum({1: 2})` 得 `1`），
+    str 折叠字符（对 int start 抛 CPython 的 `+` 文案）——此前只吃
+    list 盒。空表加 start：`sum([], 5)` 得 `5`。
+  - CPython 合法但编译平面不服务的形状**如实拒绝**（解释器照 CPython
+    跑）：`sum(d: dict[int, int])`（CPython 折叠 int 键）→
+    `sum() over a dict is not supported in compiled code`。
+  - 动态算术操作数（`+`、`-`、`*`、`//`、`%`、位与移位）的类型错
+    panic 现在带两个操作数的类型名，与 CPython 逐字一致（`1 - "a"` →
+    `unsupported operand type(s) for -: 'int' and 'str'`；此前
+    `unsupported operand types for -`）。两条已知残差：CPython 对
+    "list/str 拼接对象"有专属文案（`[1] + 1` → `can only concatenate
+    list (not "int") to list`），这里仍是通用 `+` 文案；实例盒在
+    运行期没有类名，报 `instance`。
+  - 运行期才出现的 None 仍是用户裁决项，未动：`sum(f())`（f 返回
+    None）在 `pyobj_add` 读空指针段错误，与本轮之前一致。
+
 ## 6. 语句与控制流
 
 | 构造 | CPython | Silu 解释器 | Silu 编译平面 |
