@@ -4,7 +4,7 @@
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
 > **换客户端第一站 = §四 顶部（2026-12-11，夜间第 7–10 轮已收口）**：
-> 已全部推 `nightly main`（66 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> 已全部推 `nightly main`（67 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
 > `ll` 36/36×2、前缀快照 `const_prefix.ll` 567,684 B / `tagged_prefix.ll` 8,881 B、探针电池
 > 445×6=2,670 格零发现，32 `parity` / 7 `panicmsg` 基线。GitHub CI：`d39b995`、`9832a35`、
 > `5b633ce` 绿（最后一个在单 runner 上跑了 64 分钟）；其间与 `05fd45d` 的红见下面"CI 更正"；
@@ -1890,6 +1890,46 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **"注解 typed 实参传给把形参交回来的动态函数"从调用点过拒改为交给答案追踪
+  （2026-12-11，夜间第 11 轮 `w11-alias-call`；`silu/typed_codegen.py` +75/−5、
+  `silu-conv.rs` +65/−27、`tests/test_wave7_alias_call.py` +46/−4、新
+  `tests/test_wave11_answer_call.py` 169 项）**
+  **根因**：第 7 轮的 copy-back 检查在调用点只问"callee 会不会把副本交出去"
+  （`esc`），交出去就一律拒绝——它没有"副本去了哪里"的信息。`def get(v):
+  return v` 这种把形参原样交回去的 callee 让每个注解 typed 实参都被拒
+  （`t: list[int] = [7]; get(t)` → 编译期拒绝，CPython 正常跑）；而第 9 轮的
+  答案追踪（`_detach_answer*`）从调用点就在跟随这份副本。**修法**：别名摘要新增
+  **`kpt`**（形参被别处留住：`keep.append(v)`、`o.items = v`、字面量元素、元组
+  目标的元素；直接或经 `_alias_replay` 传播；`return v` 只算 `esc`），
+  `_alias_sync` 在 `esc` 命中时问 `_alias_answer_only`：副本是调用点做的那一份
+  （typed → dynamic）+ 形参没被留住 + `_detach_answer` 点名这个实参 → 交给答案
+  检查；否则原句拒绝。被接受的调用**不再发 copy-back**（副本没被改过）。
+  `_alias_unpack` 把元组目标（`r, z = get(t), 5`）的元素按目标名为 holder
+  ——此前答案记录当场判死，`r[0] = 9; print(a2[0])` 静默答 3（既有第 9 轮漏洞，
+  本提交顺带修好：`a2: list[int]` + `def get(): return a2` + `r, z = get(), 5`，
+  主线答 `3 9 5`、CPython `9 9 5`，现在点名拒绝；只读元组目标照常编译且 = CPython）。
+  **矩阵**：325 格（5 实参 × 5 callee × 4 绑定 × 4 用法）修前/修后各跑一遍、
+  CPython 逐格裁决：41 格由拒转编译、54 格仍拒（换成答案检查的文案）、78 格保持
+  第 7 轮原句（留住形参/反方向）、22 格元素或键种类与容器不符的程序由编译期拒绝
+  改为**运行期响亮 TypeError**（Silu typed 答案；wave 7 对同一 callee 不带
+  `return` 时已钉同一文案）、**零"CPython 答对而平面答错值"**。神谕同形镜像
+  `keptp`，对新接受的调用 bail（"does not follow an answer out of a call"），
+  留住形参的保持原句；97 个仓内程序 .ll 逐字节不变（神谕只改判定与文案）。
+  **主会话复核**：`get(t)[0]`、只读答案、`def m(v): v[0] = 9; return v` 后只读
+  （副本写回源）都 = CPython；改答案读源、`keep.append` 族仍点名拒；复现了
+  主线的元组目标静默错答案（`3 9 5` vs `9 9 5`）。**仍是既有语言决定（用户裁决
+  项，未动）**：答案上的 `r += [9]` 是全平面重绑（答 `2 1`，CPython `2 2`，
+  `AUG_AFTER_ALIAS` 已钉）；`r, z = get()`（答案是装着副本的新容器）解包后改副本
+  读源仍静默（发现未修，记入 §四后续）。
+
+  **门禁**：`tools/gates.sh --no-pytest` 在组合树（(e)+(d)+(f)）上全绿：ruff、
+  ir 37/37×2、ll 36/36×2、前缀快照 current（const 568,694 B / tagged 8,881 B）、
+  电池 445×6=2,670 格 0 findings（parity 116 比较/84 一致/32 在基线、panicmsg 64/57/7）。
+  **测试**：主会话在组合树逐文件跑：wave11_answer_call 169、wave7_alias_call 356、
+  wave8_alias_assign 536、typed_codegen 105、multi_assign 69、wave11_pydict_unbox 54、
+  ir_invariants 190、lint 1；交付树另跑：semantics_vs_cpython 467、asan_runtime 241、
+  ir_invariants+scope_audit 193、rust_return_types+typed_codegen+alias_close_replays+
+  flatten+repr+lint 161、inst_elem+unboxed_copy 506+2 skipped。
 - [x] **神谕接受三类只读形状 + 晚绑定分析按"被调方读什么"（2026-12-11，夜间第 11 轮
   `w11-oracle-answers`；`silu/typed_codegen.py` +176/−26、`silu-conv.rs` +381/−59、
   `tests/test_wave8_alias_assign.py` 521 → 536 项）**

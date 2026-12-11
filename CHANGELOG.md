@@ -5,6 +5,42 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### v1.25.1 (2026-12-11)
+Converter: a typed container handed to a callee of the dynamic ABI that
+gives its parameter back in its ANSWER (`def get(v): return v`) is no
+longer refused at the call (`silu/typed_codegen.py`; the self-hosted
+twin regenerated; the oracle in `reference/rust/src/bin/silu-conv.rs`;
+tests in `tests/test_wave11_answer_call.py`, 169 items).
+
+The round-7 copy-back check could only ask whether the callee gives the
+copy out at all (`esc`); the ninth round's answer check follows that
+copy from the call site, so the call is now decided by what the program
+does with it: read-only answers compile (the copy is unchanged, and the
+call site emits no copy-back at all) and a program that changes one side
+and reads the other is refused naming the function and the name. The
+summary gained `kpt`: a parameter the callee (or a function it calls)
+KEEPS where it lives on past the call (`keep.append(v)`, `o.items = v`);
+`esc` without `kpt` is the copy that leaves in the answer only, which
+the answer check can follow. A callee that stores the copy and the other
+direction (a dynamic container handed to a typed parameter) keep the
+wave-7 refusal.
+
+A tuple target (`r, z = get(t), 5`) now hands the answer copy to the
+target like any other binding: it used to be stored with no holder, so
+the record died and `r[0] = 9; print(a2[0])` answered 3 where CPython
+answers 9 - a pre-existing silent wrong answer of the ninth round, now
+refused. The read-only tuple target answers as CPython does.
+
+A 325-cell matrix (5 arguments x 5 callees x 4 bindings x 4 uses) was
+run before and after with CPython deciding every cell: 41 refused cells
+compile, 54 are still refused in the answer check's words, 78 keep the
+wave-7 refusal, 22 are programs whose element or key kind does not match
+the container and panic loudly at run time (the typed answer wave 7
+already pins for the same callees without `return`), and no cell CPython
+answers right where a plane now answers wrong. The Rust oracle bails on
+the newly accepted calls - it does not follow an answer out of a call -
+and keeps the wave-7 words for the kept copies. No emission change: 97
+repository programs are byte-identical.
+
 Converter and oracle: the late-module-name analysis follows what each
 callee reads, and the oracle accepts the read-only answer shapes
 (`silu/typed_codegen.py`; the self-hosted twin regenerated; the oracle

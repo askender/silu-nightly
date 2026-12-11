@@ -273,10 +273,6 @@ ALL_SHAPES_SRC = (
 # ---------------------------------------------------------------------------
 # (id, source, a fragment of the converter's message)
 REFUSED = [
-    ("escape_return_typed_to_dynamic",
-     "def g(xs):\n    xs[0] = 7\n    return xs\n"
-     "a: list[int] = [1, 2]\nr = g(a)\nr[1] = 5\nprint(a, r)\n",
-     "the function gives that copy out of the call"),
     ("escape_return_dynamic_to_typed",
      "def g(xs: list[int]):\n    xs[0] = 7\n    return xs\n"
      "ys = [1, 2]\nr = g(ys)\nr[1] = 5\nprint(ys, r)\n",
@@ -466,6 +462,18 @@ REFUSED = [
      "def h(b, a: list[int]):\n    return b.m(a)\n"
      "b = K([1, 2])\nprint(h(b, [3, 4]))\n",
      "reads an instance field of kind 'rawlist_i64' after changing its copy"),
+]
+
+# A callee that gives its parameter's copy out in its ANSWER only is not
+# refused at the call any more (wave 11: the detached-alias check follows
+# the copy the call answered). The program that then sees the two apart
+# is still refused, by that check - in its own words.
+REFUSED_ANSWER = [
+    ("escape_return_typed_to_dynamic",
+     "def g(xs):\n    xs[0] = 7\n    return xs\n"
+     "a: list[int] = [1, 2]\nr = g(a)\nr[1] = 5\nprint(a, r)\n",
+     ["cannot compile the call of 'g'", "its answer is a detached COPY of 'a'",
+      "the program changes that copy in place and then reads 'a'"]),
 ]
 
 # min, max and any only read their argument (they are in the read table
@@ -716,6 +724,8 @@ def plain_results():
     sem._ensure_siluc1()
     jobs = {}
     for group, cases in (("ok", MATCH_CPYTHON), ("refused", REFUSED),
+                         ("refused_answer",
+                          [(c[0], c[1]) for c in REFUSED_ANSWER]),
                          ("record", RECORD_CASES),
                          ("builtin", NOT_COMPILED_BUILTINS),
                          ("asan", ASAN_CASES + [c[:2] for c in ASAN_PANIC])):
@@ -773,6 +783,23 @@ def test_a_detaching_copy_is_refused_at_compile_time(
     assert ("def %s(" % callee) in src or (
         "__" in callee and ("def %s(" % callee.split("__")[-1]) in src), (
         cid, message)
+
+
+@pytest.mark.parametrize("cid,src,fragments", REFUSED_ANSWER,
+                         ids=[c[0] for c in REFUSED_ANSWER])
+@pytest.mark.parametrize("plane", PLANES)
+def test_the_answer_copy_the_program_sees_apart_is_refused(
+        plain_results, cid, src, fragments, plane):
+    """The copy comes back in the answer (wave 11) and the program then
+    changes it and reads the source: the detached-alias check refuses the
+    call, naming the function and the argument it is a copy of."""
+    res = plain_results[("refused_answer", cid)]
+    assert res["cpy"][0] == 0, f"{cid}: expected a program CPython runs"
+    rc, message = res[plane]
+    assert rc is None, (
+        f"{cid} [{plane}]: the call was compiled and answered {message!r}")
+    for fragment in fragments:
+        assert fragment in message, f"{cid} [{plane}]: {message!r}"
 
 
 @pytest.mark.parametrize("name,src", NOT_COMPILED_BUILTINS,
@@ -1231,6 +1258,21 @@ def test_the_oracle_refuses_the_same_calls_in_the_same_words(
     python = re.sub(r"^Error building \S+: ", "", python)
     python = re.sub(r"^in function '[^']*': ", "", python)
     assert words == python, (words, python)
+
+
+@pytest.mark.parametrize("cid,src,fragments", REFUSED_ANSWER,
+                         ids=[c[0] for c in REFUSED_ANSWER])
+def test_the_oracle_says_it_does_not_follow_the_answer(
+        tmp_path, plain_results, cid, src, fragments):
+    """The Python planes decide the call with the answer check (wave 11);
+    the oracle does not follow an answer out of a call and says so, with
+    the argument, the parameter and the function named."""
+    if _oracle() is None:
+        pytest.skip("silu-conv is not built")
+    rc, words = _oracle_words(src, tmp_path)
+    assert rc == 3, (rc, words)
+    assert "a list of another representation" in words, words
+    assert "does not follow an answer out of a call" in words, words
 
 
 # (id, source) programs of the own-argument shapes in the words the

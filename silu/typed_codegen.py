@@ -10071,6 +10071,13 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             # gone - esc says that, and only esc is propagated by the
             # closure
             "kp": {},
+            # the parameters given out of the call and KEPT by somebody
+            # else - stored where it lives on past the call (`keep.
+            # append(v)`, `o.items = v`), directly or by a function this
+            # one calls: `esc` without `kpt` says the copy leaves the
+            # function in its answer only, which the detached-alias
+            # check follows from the call site (see _alias_answer_only)
+            "kpt": {},
         }
         self._alias_recs[fname] = rec
         # a summary that calls this one read the state "callee missing"
@@ -10242,6 +10249,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     index = passed[0]
                     k_mut = index in crec["mut"]
                     k_esc = index in crec["esc"]
+                    k_kpt = index in crec["kpt"]
                     for tag in passed[1]:
                         if tag[0] == "p":
                             if k_mut:
@@ -10251,6 +10259,12 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                                     changed = True
                             if k_esc and tag[1] not in rec["esc"]:
                                 rec["esc"][tag[1]] = True
+                                changed = True
+                            if k_kpt and tag[1] not in rec["kpt"]:
+                                # the callee keeps the copy somewhere it
+                                # lives on: so does this function, by
+                                # way of that call
+                                rec["kpt"][tag[1]] = True
                                 changed = True
                         elif k_mut:
                             # the callee changes an object this
@@ -10474,6 +10488,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     # here with holder None). Whether the keeper's names
                     # are module-level decides whether a call site can
                     # follow the copy by them
+                    rec["kpt"][tag[1]] = True
                     names = holder
                     if (
                         isinstance(holder, tuple)
@@ -12077,17 +12092,22 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         ):
             tags_per = []
             src_per = []
-            for elem in value[1]:
+            for pos, elem in enumerate(value[1]):
                 if self._alias_is_name(elem):
                     tags_per.append(self._alias_tags_of(elem[1], ctx))
                     src_per.append([elem[1], None, None, False])
                 else:
                     tags_per.append([("u", None)])
+                    # the element is the value the target at its position
+                    # is given: a copy a call answered is kept by that
+                    # target's names (the rule of `x = value`)
+                    holders: List[str] = []
+                    _bound_names(targets[pos], holders)
                     src_per.append([
                         None, self._detach_value_kind(elem, ctx),
                         self._detach_value_what(elem, ctx),
                         self._alias_is_fresh(elem, ctx),
-                        self._alias_stored_arg(elem, ctx, None),
+                        self._alias_stored_arg(elem, ctx, holders),
                     ])
         else:
             self._alias_expr(value, ctx)
@@ -16062,7 +16082,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
     def _alias_sync(self, plan: list, arg_kinds: list, arg_nodes: list) -> None:
         """After the call: the callee's copy goes back into the caller's
         object, in place. Refused first, in the converter's own words: a
-        callee that gives the copy out of the call, or that may reach the
+        callee that gives the copy out of the call somewhere this scope
+        cannot follow it, or that may reach the
         caller's object a second time - to change it again, or to read it
         once it has changed its copy - through another parameter, a
         module-level name, an instance field of the same kind, an object
@@ -16074,7 +16095,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         refusals the first in a fixed order is taken (a parameter by
         position, a module-level name by name, a field kind by kind):
         the planes close the call graph in different orders, and must
-        still name the same one."""
+        still name the same one.
+        A callee that gives the copy out in its ANSWER only is not
+        refused here: the detached-alias check follows that copy from the
+        call site (_alias_answer_only)."""
         callee = plan[0]
         index = plan[1]
         kind = plan[3]
@@ -16093,7 +16117,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             + " (a " + noun + " of another representation inside '"
             + callee + "', where its parameter '" + pname + "' is a copy): "
         )
-        if index in rec["esc"]:
+        if index in rec["esc"] and not self._alias_answer_only(
+            callee, index, kind, plan[6], rec
+        ):
             raise NotImplementedError(
                 head + "the function gives that copy out of the call - it "
                 "is returned or stored - and a copy that outlives the "
@@ -16181,6 +16207,12 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 "unknown type) after changing its copy, and that may "
                 + "be the same " + noun
             )
+        if index not in rec["mut"]:
+            # the callee changed nothing: the copy it gave back in its
+            # answer is what the caller's object already holds, and the
+            # detached-alias check follows the answer from here
+            # (_alias_answer_only decided that it may do so)
+            return
         b = self.current_builder
         source = plan[4]
         copy = plan[5]
@@ -16234,6 +16266,44 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             raise NotImplementedError(
                 head + "a " + kind + " argument has no copy-back yet"
             )
+
+    def _alias_answer_only(
+        self, callee: str, index: int, kind: Any, expected: Any,
+        rec: Dict[str, Any],
+    ) -> bool:
+        """Is the copy the callee was given given out of the call in its
+        ANSWER only? Then there is no other view of the caller's object to
+        merge, and the detached-alias check decides the call site: it
+        follows the copy the call answered (_detach_answer_at - of what
+        it is a copy, what the scope does with it) and refuses where the
+        program would see the copy and its source apart. True when
+
+        (a) the copy is the one the call site makes: a typed container
+            boxed for a dynamic parameter. The other direction's copy
+            comes to be in the callee and its answer is ANOTHER one
+            (the box of the typed parameter), which the answer check has
+            no record of;
+        (b) neither the callee nor a function it calls keeps the parameter
+            somewhere that lives on past the call (`keep.append(v)`,
+            `o.items = v`): a copy the answer check cannot follow there;
+            and
+        (c) the answer analysis names this argument among the sources of
+            the copy the function answers (_detach_answer: what its
+            return statements hand on) - without it there is no record at
+            the call site to follow, and nothing here checked the copy."""
+        if expected != OBJ or not (
+            kind in RAWLIST_KINDS or kind in RAWDICT_KINDS
+        ):
+            return False
+        if index in rec["kpt"]:
+            return False
+        got = self._detach_answer(callee)
+        if got is None:
+            return False
+        for term in got[0]:
+            if term[0] == "a" and len(term) > 1 and term[1] == index:
+                return True
+        return False
 
     def _box(self, tv: Tuple[str, Any]) -> Any:
         """TypedValue -> PyObject* (dynamic world boundary)."""

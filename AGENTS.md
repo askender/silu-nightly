@@ -1066,6 +1066,20 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   （`kept_call_changes`）。`for` 的答案循环只在循环体 `read_only_block` 时接受；
   下标基座是非名字表达式且求值为动态盒时走 `pyobj_subscript`（基座先、键后），
   raw 基座仍拒。
+- **"副本被交出去"要分两种：答案与留存（2026-12-11）**：别名摘要的 `esc` 只说
+  形参的对象离开了 callee；`kpt` 说的才是"被别处留住"（`_alias_stored_tags` 里
+  holder 非空——`keep.append(v)`、`o.items = v`、字面量元素、元组目标的元素），
+  并且**经 `_alias_replay` 传播**（callee 留住了它的形参 → caller 也留住了）。
+  `esc` 无 `kpt` = 副本只在答案里回到调用方，交给第 9 轮的答案追踪
+  （`_alias_answer_only` 的三条判据：调用点做的副本、形参没被留住、
+  `_detach_answer` 点名这个实参）；被接受的调用**不要**再发 copy-back
+  （`index not in rec["mut"]` 直接返回）。新增"把实参存进某处"的发射点要带上
+  holder，否则 `kpt` 漏记 = 静默错答案。
+- **元组目标的元素按目标名为 holder（2026-12-11）**：`r, z = get(t), 5` 的元素
+  不是"交给这个检查够不着的人"（`_alias_stored_arg(elem, ctx, None)`），而是
+  目标名的值——用 `_bound_names(targets[pos], holders)` 作 holder，否则答案记录
+  当场判死、目标名拿不到副本（静默错答案）。新增解包形式（`for a, b in ...`、
+  match 捕获）时同一条：目标能"留住"什么就登记什么。
 
 ## 已知坑
 

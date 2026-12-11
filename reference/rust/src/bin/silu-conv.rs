@@ -10873,7 +10873,7 @@ fn user_call(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
             .unwrap_or(false);
         if own_fresh { continue; }
         if alias_needs_back(&fname, *index, arg, &args, 0, &alias_fams,
-                            "obj", Some("dict")) {
+                            "obj", Some("dict"), false) {
             // the same sentence the Python plane reaches when the plan
             // needs a copy-back the dict kind does not have
             let pname = alias_fn(&fname)
@@ -17319,6 +17319,11 @@ enum AEvent {
 struct AliasRec {
     mutp: Vec<usize>, // parameters changed in place
     escp: Vec<usize>, // parameters given out of the call
+    // ...and KEPT by somebody else: stored where it lives on past the
+    // call (`keep.append(v)`, `o.items = v`), directly or by a function
+    // this one calls. `escp` without `keptp` means the copy leaves the
+    // function in its answer only (the Python planes' `kpt`)
+    keptp: Vec<usize>,
     fg: Vec<ATag>,    // other objects changed in place
     fu: bool,         // ...one this walk cannot place
     unk: bool,        // a construct this walk cannot read is in the body
@@ -17699,20 +17704,25 @@ impl<'a> AliasCtx<'a> {
             }
         }
     }
-    // ...are stored somewhere or handed to a callee that may keep them
-    fn stored_tags(&mut self, tags: &[ATag]) {
+    // ...are stored somewhere or handed to a callee that may keep them.
+    // `kept`: by somebody other than the answer (`keep.append(v)`), as
+    // against a plain `return v`, whose copy comes back in the answer
+    fn stored_tags(&mut self, tags: &[ATag], kept: bool) {
         for tag in tags {
             match tag {
-                ATag::P(i) => a_push(&mut self.rec.escp, *i),
+                ATag::P(i) => {
+                    a_push(&mut self.rec.escp, *i);
+                    if kept { a_push(&mut self.rec.keptp, *i); }
+                }
                 _ => self.mutate_tags(std::slice::from_ref(tag)),
             }
         }
     }
     // an expression whose VALUE is kept by someone else
-    fn stored_arg(&mut self, info: &AliasInfo, node: &Val) {
+    fn stored_arg(&mut self, info: &AliasInfo, node: &Val, kept: bool) {
         if a_name(node) {
             let t = self.tags_of(info, &a_text(a_at(node, 1)));
-            self.stored_tags(&t);
+            self.stored_tags(&t, kept);
             return;
         }
         self.expr(info, node);
@@ -17725,7 +17735,7 @@ impl<'a> AliasCtx<'a> {
         read_nodes(node, &mut reads, &[]);
         for n in reads {
             let t = self.tags_of(info, &n);
-            self.stored_tags(&t);
+            self.stored_tags(&t, true);
         }
     }
     // the provenance of an element of `base`
@@ -17895,9 +17905,9 @@ impl<'a> AliasCtx<'a> {
                 for cond in a_kids(a_at(gen, 2)) { s.expr(info, cond); }
             }
             if node.head() == "dict_comp" {
-                for p in a_kids(a_at(node, 1)) { s.stored_arg(info, p); }
+                for p in a_kids(a_at(node, 1)) { s.stored_arg(info, p, true); }
             } else {
-                s.stored_arg(info, a_at(node, 1));
+                s.stored_arg(info, a_at(node, 1), true);
             }
         });
     }
@@ -17920,7 +17930,7 @@ impl<'a> AliasCtx<'a> {
             let key = a_at(pair, 0).str_of();
             match params.iter().position(|p| *p == key) {
                 Some(p) => self.pass_arg(info, a_at(pair, 1), p, entries),
-                None => self.stored_arg(info, a_at(pair, 1)),
+                None => self.stored_arg(info, a_at(pair, 1), true),
             }
         }
     }
@@ -17941,9 +17951,9 @@ impl<'a> AliasCtx<'a> {
     // kept and changed, and so may anything else
     fn unknown_call(&mut self, info: &AliasInfo, args: &Val, kwargs: &Val) {
         self.rec.unk = true;
-        for a in a_kids(args) { self.stored_arg(info, a); }
+        for a in a_kids(args) { self.stored_arg(info, a, true); }
         for pair in a_kids(kwargs) {
-            if a_kids(pair).len() >= 2 { self.stored_arg(info, a_at(pair, 1)); }
+            if a_kids(pair).len() >= 2 { self.stored_arg(info, a_at(pair, 1), true); }
         }
     }
     // a record constructor: the arguments land in the fields of a fresh
@@ -18009,12 +18019,12 @@ impl<'a> AliasCtx<'a> {
         }
         let reads_args = a_has(ALIAS_READ_ARG_METHODS, &name) && !user_named;
         for a in a_kids(args) {
-            if reads_args { self.expr(info, a); } else { self.stored_arg(info, a); }
+            if reads_args { self.expr(info, a); } else { self.stored_arg(info, a, true); }
         }
         for pair in a_kids(kwargs) {
             if a_kids(pair).len() < 2 { continue; }
             if reads_args { self.expr(info, a_at(pair, 1)); }
-            else { self.stored_arg(info, a_at(pair, 1)); }
+            else { self.stored_arg(info, a_at(pair, 1), true); }
         }
     }
     // a call expression
@@ -18089,12 +18099,12 @@ impl<'a> AliasCtx<'a> {
                 for child in items.iter().skip(1) { self.expr(info, child); }
             }
             "list" | "tuple" | "set" => {
-                for el in a_kids(a_at(node, 1)) { self.stored_arg(info, el); }
+                for el in a_kids(a_at(node, 1)) { self.stored_arg(info, el, true); }
             }
             "dict" => {
                 for pair in a_kids(a_at(node, 1)) {
-                    self.stored_arg(info, a_at(pair, 0));
-                    self.stored_arg(info, a_at(pair, 1));
+                    self.stored_arg(info, a_at(pair, 0), true);
+                    self.stored_arg(info, a_at(pair, 1), true);
                 }
             }
             "list_comp" | "dict_comp" | "set_comp" => self.comp(info, node),
@@ -18159,7 +18169,7 @@ impl<'a> AliasCtx<'a> {
                     // obj.f = value rebinds the field (no container
                     // changes in place); the value is kept by the instance
                     self.expr(info, target);
-                    self.stored_arg(info, a_at(st, 2));
+                    self.stored_arg(info, a_at(st, 2), true);
                 } else {
                     self.expr(info, st);
                 }
@@ -18196,7 +18206,7 @@ impl<'a> AliasCtx<'a> {
             // CPython's order: the value, the container, the key
             "subscript_assign" => {
                 if n >= 4 {
-                    self.stored_arg(info, a_at(st, 3));
+                    self.stored_arg(info, a_at(st, 3), true);
                     self.mutate_target(info, a_at(st, 1));
                     self.expr(info, a_at(st, 2));
                 }
@@ -18244,7 +18254,11 @@ impl<'a> AliasCtx<'a> {
                 if n >= 3 { self.match_(info, st); }
             }
             "return" => {
-                if n > 1 && !a_null(a_at(st, 1)) { self.stored_arg(info, a_at(st, 1)); }
+                if n > 1 && !a_null(a_at(st, 1)) {
+                    // the answer: a copy that comes back to the caller,
+                    // not one somebody keeps
+                    self.stored_arg(info, a_at(st, 1), false);
+                }
             }
             "raise" => {
                 // the exception's arguments are printed, nothing keeps them
@@ -18439,14 +18453,15 @@ fn alias_replay(rec: &mut AliasRec, this: &str, fns: &mut Vec<AliasFn>) -> bool 
                 }
                 // the function's own summary as it stands at this point
                 // of the pass (a recursive call), else the callee's
-                let (ctg, chz, cmut, cesc, cfg, cfu, cunk) = if callee == this {
+                let (ctg, chz, cmut, cesc, ckpt, cfg, cfu, cunk) = if callee == this {
                     (rec.tg.clone(), rec.hz.clone(), rec.mutp.clone(),
-                     rec.escp.clone(), rec.fg.clone(), rec.fu, rec.unk)
+                     rec.escp.clone(), rec.keptp.clone(), rec.fg.clone(),
+                     rec.fu, rec.unk)
                 } else {
                     match fns.iter().find(|(k, _, _)| k == callee) {
                         Some((_, _, c)) => (c.tg.clone(), c.hz.clone(),
-                            c.mutp.clone(), c.escp.clone(), c.fg.clone(),
-                            c.fu, c.unk),
+                            c.mutp.clone(), c.escp.clone(), c.keptp.clone(),
+                            c.fg.clone(), c.fu, c.unk),
                         None => continue,
                     }
                 };
@@ -18470,6 +18485,7 @@ fn alias_replay(rec: &mut AliasRec, this: &str, fns: &mut Vec<AliasFn>) -> bool 
                 for (index, tags) in entries {
                     let km = cmut.contains(index);
                     let ke = cesc.contains(index);
+                    let kk = ckpt.contains(index);
                     for tag in tags {
                         match tag {
                             ATag::P(p) => {
@@ -18478,6 +18494,7 @@ fn alias_replay(rec: &mut AliasRec, this: &str, fns: &mut Vec<AliasFn>) -> bool 
                                     if a_add(&mut rec.mutp, *p) { changed = true; }
                                 }
                                 if ke && a_add(&mut rec.escp, *p) { changed = true; }
+                                if kk && a_add(&mut rec.keptp, *p) { changed = true; }
                             }
                             _ if km => {
                                 // the callee changes an object this
@@ -18770,6 +18787,16 @@ fn alias_pick_field<'a>(tags: impl Iterator<Item = &'a ATag>, own: bool,
     best
 }
 
+// Does the answer of `fname` name its parameter `index` among what the
+// copy it answers may be of? (The Python planes' `_detach_answer` terms;
+// here the oracle's own `answer_sources`.)
+fn alias_answer_names_param(fname: &str, index: usize) -> bool {
+    match answer_sources(fname) {
+        Some((srcs, _)) => srcs.iter().any(|s| *s == ASrc::Param(index)),
+        None => false,
+    }
+}
+
 // A container NAME crossed between the typed and the dynamic world at
 // this call: the callee received a copy of it. Answers whether the
 // function changes that copy (it has to go back into the caller's object
@@ -18789,7 +18816,7 @@ fn alias_pick_field<'a>(tags: impl Iterator<Item = &'a ATag>, own: bool,
 // the call graph in different orders, and must still name the same one.
 fn alias_needs_back(fname: &str, index: usize, arg: &str, args: &[Val],
     skip: usize, fams: &[Option<String>], fam: &str,
-    noun_override: Option<&str>) -> bool {
+    noun_override: Option<&str>, answer_only: bool) -> bool {
     let Some((_, params, rec)) = alias_fn(fname) else { return false; };
     if !rec.mutp.contains(&index) && !rec.escp.contains(&index) && !rec.fu
         && !rec.unk {
@@ -18812,6 +18839,17 @@ fn alias_needs_back(fname: &str, index: usize, arg: &str, args: &[Val],
     // the node of the argument at position `other`, if the call passes one
     let node = |other: usize| other.checked_sub(skip).and_then(|i| args.get(i));
     if rec.escp.contains(&index) {
+        // the copy may leave the callee in its answer, which nobody else
+        // keeps: the Python planes follow that copy from the call site
+        // (their `_alias_answer_only`, the detached-alias check) and
+        // compile the program where nothing sees the copy and its source
+        // apart. This oracle does not follow an answer out of a call.
+        if answer_only && !rec.keptp.contains(&index)
+            && alias_answer_names_param(fname, index) {
+            bail(&format!(
+                "cannot compile the call of '{}' with {} (a {} of another representation inside '{}', where its parameter '{}' is a copy): the function gives that copy out of the call in its answer only, and this oracle does not follow an answer out of a call - the Python planes follow it and refuse only where the program would see the copy and its source apart",
+                fname, arg_desc, noun, fname, pname));
+        }
         bail(&format!("{}the function gives that copy out of the call - it is returned or stored - and a copy that outlives the call would detach from the original", head));
     }
     if rec.unk {
@@ -19520,7 +19558,7 @@ fn alias_emit_backs(b: &mut FnB, fname: &str,
     backs: &[(usize, String, String, String, String)],
     fams: &[Option<String>], args: &[Val], skip: usize) {
     for (index, arg, ty, bx, raw) in backs {
-        if !alias_needs_back(fname, *index, arg, args, skip, fams, "obj", None) {
+        if !alias_needs_back(fname, *index, arg, args, skip, fams, "obj", None, false) {
             continue;
         }
         let cid = alias_elem_cid(ty);
@@ -19546,7 +19584,7 @@ fn alias_emit_t2d(b: &mut FnB, fname: &str,
     t2d: &[(usize, String, String, String, String)],
     fams: &[Option<String>], args: &[Val], skip: usize) {
     for (index, arg, fam, typed, boxed) in t2d {
-        if !alias_needs_back(fname, *index, arg, args, skip, fams, fam, None) {
+        if !alias_needs_back(fname, *index, arg, args, skip, fams, fam, None, true) {
             continue;
         }
         // (runtime function, trailing argument): a list[int]'s are the

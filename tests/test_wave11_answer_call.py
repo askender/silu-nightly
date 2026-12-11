@@ -1,0 +1,541 @@
+"""Wave 11: a typed container handed to a dynamic-ABI callee that gives
+its parameter out of the call in its ANSWER.
+
+On the compiled planes a typed container (`t: list[int]`) and a dynamic
+one are two representations of one object: at a call the argument is
+CONVERTED by copying (`_box`), and wave 7 wrote the callee's copy back
+into the caller's object after the call. A callee that gave that copy
+OUT of the call - `def get(v): return v` hands it back as its answer -
+was refused at the call site, whatever the caller did with the answer:
+
+    def get(v):
+        return v
+    t: list[int] = [7]
+    print(get(t)[0])        # refused: "the function gives that copy out
+                            # of the call", CPython prints 7
+
+Wave 9 follows the answer of a call that may be a detached copy
+(`_detach_answer` / `_detach_answer_at`): what the answer is a copy of,
+what the caller binds it to, changes it through, reads it after a change
+of its source, keeps or hands on. That tracking is more precise than the
+blanket refusal, and it now decides these calls:
+
+- a callee that gives the copy out in its ANSWER only (`esc` without
+  `kpt`: it does not store it where it lives on) and names the argument
+  among the sources of its answer (`_detach_answer`) leaves the decision
+  to the check. The copy is unchanged, so there is nothing to write back
+  and the call site emits no copy-back at all;
+- the program compiles when nothing can see the copy and its source
+  apart: the answer only read (printed, indexed, `len`, iterated, bound
+  and then only read, handed to a callee that only reads), the source
+  unchanged, the answer dropped;
+- it is refused, naming the function and the name, where the program
+  changes one and reads the other, keeps the answer where a change can
+  reach it, or leaves the answer in a place the check cannot follow.
+
+The other direction is unchanged (`def g(xs: list[int]): return xs` and a
+dynamic argument: the copy comes to be in the callee and its answer is
+another one - the box of a typed parameter), and so is a callee that
+STORES the copy (`keep.append(v)`, `o.items = v`): that copy lives on
+outside the call and this check follows only the answer.
+
+A binding through a tuple target (`r, z = get(t), 5`) hands the answer
+copy to the target name like any other binding: the answer record used
+to be dropped there (`_alias_unpack` handed the element to nobody), so
+`r[0] = 9; print(t[0])` answered 7 where CPython answers 9.
+
+Expectations come from real CPython; the record-class programs (CPython
+has no implicit record constructor) and the `x += [...]` shapes (every
+Silu plane re-binds the name - a language decision, the AUG_AFTER_ALIAS
+cases of tests/test_wave8_alias_assign.py) from the reference
+interpreter. The Rust oracle bails on the newly accepted calls with its
+own reason: it does not follow an answer out of a call.
+"""
+
+import os
+import re
+import sys
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(REPO, "tools"))
+
+from tests import test_semantics_vs_cpython as sem  # noqa: E402
+
+PLANES = ["python", "selfhosted"]
+WORKERS = min(4, (os.cpu_count() or 2) * 2)
+
+_GET = "def get(v):\n    return v\n"
+_SRC = "t: list[int] = [7]\n"
+_HEAD = _GET + _SRC
+
+# ---------------------------------------------------------------------------
+# 1. Values: byte for byte CPython's - the answer only read
+# ---------------------------------------------------------------------------
+MATCH_CPYTHON = [
+    # the answer dropped, printed, indexed, measured, iterated
+    ("discard", _HEAD + "get(t)\nprint(t)\n"),
+    ("print_answer", _HEAD + "r = get(t)\nprint(r)\n"),
+    ("index_and_len", _HEAD + "r = get(t)\nprint(r[0], len(r))\n"),
+    ("both_names", _HEAD + "r = get(t)\nprint(r, t)\n"),
+    ("loop_over_the_answer",
+     _HEAD + "r = get(t)\ns = 0\nfor x in r:\n    s += x\nprint(s, t)\n"),
+    ("answer_compared", _HEAD + "r = get(t)\nprint(r == t, r != [])\n"),
+    ("answer_element_in_arithmetic",
+     _HEAD + "r = get(t)\nprint(r[0] + t[0])\n"),
+    ("two_answers", _HEAD + "r = get(t)\nz = get(t)\nprint(r[0], z[0], t[0])\n"),
+    ("answer_of_an_answer", _HEAD + "r = get(get(t))\nprint(r[0], t[0])\n"),
+    ("answer_in_a_loop_condition",
+     _HEAD + "r = get(t)\ni = 0\nwhile i < len(r):\n    i += 1\nprint(i)\n"),
+    ("answer_in_a_function",
+     _HEAD + "def f():\n    z = get(t)\n    return z[0]\nprint(f(), t)\n"),
+    ("answer_read_on_one_path",
+     _HEAD + "n = 1\nif n > 0:\n    r = get(t)\n    print(r[0])\nprint(t[0])\n"),
+    ("answer_read_each_round",
+     _HEAD + "i = 0\ns = 0\nwhile i < 2:\n    r = get(t)\n    s += r[0]\n"
+     "    i += 1\nprint(s, t[0])\n"),
+    ("answer_rebound_away", _HEAD + "r = get(t)\nr = [9]\nprint(r[0], t[0])\n"),
+    ("answer_aliased_and_read",
+     _HEAD + "r = get(t)\nz = r\nprint(z[0], t[0])\n"),
+    ("answer_read_before_the_change",
+     _HEAD + "r = get(t)\nprint(t[0])\nr[0] = 9\n"),
+    # the answer changed, and only the answer read afterwards
+    ("answer_changed_read", _HEAD + "r = get(t)\nr[0] = 9\nprint(r[0])\n"),
+    ("answer_changed_printed", _HEAD + "r = get(t)\nr[0] = 9\nprint(r)\n"),
+    ("answer_appended", _HEAD + "r = get(t)\nr.append(9)\nprint(len(r))\n"),
+    ("answer_appended_after_a_change",
+     _HEAD + "r = get(t)\nr[0] = 9\nr.append(5)\nprint(len(r), r[0])\n"),
+    ("answer_cleared", _HEAD + "r = get(t)\nr.clear()\nprint(len(r))\n"),
+    # a typed name bound from the answer
+    ("typed_name", _HEAD + "s: list[int] = get(t)\nprint(s)\n"),
+    ("typed_name_both", _HEAD + "s: list[int] = get(t)\nprint(s, t)\n"),
+    ("typed_name_changed", _HEAD + "s: list[int] = get(t)\ns[0] = 9\nprint(s)\n"),
+    # the answer kept by somebody else, read and changed there
+    ("answer_kept", _HEAD + "keep = []\nkeep.append(get(t))\n"
+     "print(len(keep), t)\n"),
+    ("answer_kept_and_changed",
+     _HEAD + "keep = []\nkeep.append(get(t))\nkeep[0][0] = 9\n"
+     "print(keep[0][0])\n"),
+    # handed to a callee that only reads
+    ("read_only_callee",
+     _HEAD + "def show(v):\n    print(v)\nshow(get(t))\nprint(t)\n"),
+    # a callee that changes the copy and answers it: the copy goes back,
+    # and the answer is read (the change reaches the source)
+    ("changed_copy_answered_len",
+     "def g(xs):\n    xs.append(9)\n    return xs\n" + _SRC
+     + "r = g(t)\nprint(len(r), t)\n"),
+    ("changed_copy_answered_t",
+     "def g(xs):\n    xs.append(9)\n    return xs\n" + _SRC
+     + "r = g(t)\nprint(t)\n"),
+    ("changed_copy_answered_read",
+     "def g(xs):\n    xs.append(9)\n    return xs\n" + _SRC
+     + "print(len(g(t)))\n"),
+    # a helper answers it, a branch answers it, a typed local answers it
+    ("through_a_helper",
+     "def h(v):\n    return v\ndef g(xs):\n    return h(xs)\n" + _SRC
+     + "r = g(t)\nprint(r[0], t[0])\n"),
+    ("through_a_typed_local",
+     "def g(v):\n    w: list[int] = v\n    return w\n" + _SRC
+     + "r = g(t)\nprint(r[0], t[0])\n"),
+    ("through_a_branch",
+     "def g(xs):\n    if n > 0:\n        return xs\n    return [5]\n"
+     "n: int = 1\nt: list[int] = [7]\nr = g(t)\nprint(r[0], t[0])\n"),
+    # a tuple target binds the answer like any other binding
+    ("tuple_target",
+     _HEAD + "r, z = get(t), 5\nprint(r[0], z, t[0])\n"),
+    ("tuple_target_changed_read",
+     _HEAD + "r, z = get(t), 5\nr[0] = 9\nprint(r[0], z)\n"),
+    # the answer as a new container's element
+    ("new_container_keeps_it",
+     "def g(xs):\n    return [xs]\n" + _SRC
+     + "r = g(t)\nprint(r[0][0], t[0])\n"),
+    ("new_container_changed_read_it",
+     "def g(xs):\n    return [xs]\n" + _SRC
+     + "r = g(t)\nr[0][0] = 9\nprint(r[0][0])\n"),
+    # every family of the boundary converters
+    ("list_str",
+     "def get(v):\n    return v\nw: list[str] = [\"x\", \"y\"]\n"
+     "r = get(w)\nprint(r[0].upper(), len(r), w)\n"),
+    ("list_float",
+     "def get(v):\n    return v\nf: list[float] = [1.5, 2.5]\n"
+     "r = get(f)\nprint(r[0] + 1.0, len(r), f)\n"),
+    ("dict_str_int",
+     "def get(v):\n    return v\nd: dict[str, int] = {\"a\": 1}\n"
+     "r = get(d)\nprint(r[\"a\"] + 1, len(r), d)\n"),
+    ("dict_get_and_membership",
+     "def get(v):\n    return v\nd: dict[str, int] = {\"a\": 1}\n"
+     "r = get(d)\nprint(r.get(\"a\"), \"a\" in r, d)\n"),
+    # the argument is a typed parameter, a typed field
+    ("typed_parameter_argument",
+     _GET + "def f(a: list[int]):\n    r = get(a)\n    print(r[0], a[0])\n"
+     "f([7])\n"),
+    # the source is re-bound: the old object is nobody's
+    ("source_rebound", _HEAD + "r = get(t)\nt = [9]\nprint(r[0], t[0])\n"),
+]
+
+# ---------------------------------------------------------------------------
+# 2. Refused: the program would see the copy and its source apart
+# ---------------------------------------------------------------------------
+# (id, source, fragments of the message)
+REFUSED = [
+    ("answer_changed_read_source",
+     _HEAD + "r = get(t)\nr[0] = 9\nprint(t[0])\n",
+     ["cannot compile the call of 'get'", "a detached COPY of 't'",
+      "the program changes that copy in place and then reads 't'"]),
+    ("answer_changed_in_a_loop",
+     _HEAD + "i = 0\nwhile i < 2:\n    r = get(t)\n    r[0] = i\n    i += 1\n"
+     "print(t[0])\n",
+     ["cannot compile the call of 'get'", "changes that copy in place"]),
+    ("answer_changed_in_a_branch",
+     _HEAD + "n = 1\nif n > 0:\n    r = get(t)\n    r[0] = 5\nprint(t[0])\n",
+     ["cannot compile the call of 'get'", "changes that copy in place"]),
+    ("answer_changed_at_the_call_site",
+     _HEAD + "get(t)[0] = 9\nprint(t)\n",
+     ["cannot compile the call of 'get'", "changes that copy in place"]),
+    ("answer_deleted",
+     _HEAD + "r = get(t)\ndel r[0]\nprint(len(t))\n",
+     ["cannot compile the call of 'get'", "changes that copy in place"]),
+    ("answer_augmented",
+     _HEAD + "r = get(t)\nr[0] += 1\nprint(t[0])\n",
+     ["cannot compile the call of 'get'", "changes that copy in place"]),
+    ("answer_appended_source_read",
+     _HEAD + "r = get(t)\nr.append(9)\nprint(t)\n",
+     ["cannot compile the call of 'get'", "changes that copy in place"]),
+    ("source_changed_answer_read",
+     _HEAD + "r = get(t)\nt[0] = 9\nprint(r[0])\n",
+     ["cannot compile the call of 'get'", "changes 't' in place and then "
+      "reads that copy"]),
+    ("source_changed_answer_read_later",
+     _HEAD + "r = get(t)\nprint(r[0])\nt[0] = 9\nprint(r[0])\n",
+     ["cannot compile the call of 'get'", "changes 't' in place"]),
+    ("source_changed_answer_in_a_function",
+     _HEAD + "r = get(t)\ndef f():\n    return r[0]\nt[0] = 9\nprint(f())\n",
+     ["cannot compile the call of 'get'", "changes 't' in place"]),
+    ("source_appended_answer_read",
+     _HEAD + "r = get(t)\nt.append(5)\nprint(len(r))\n",
+     ["cannot compile the call of 'get'", "changes 't' in place"]),
+    ("source_changed_answer_len",
+     _HEAD + "r = get(t)\nt[0] = 9\nprint(len(r))\n",
+     ["cannot compile the call of 'get'", "changes 't' in place"]),
+    ("typed_name_changed_source_read",
+     _HEAD + "s: list[int] = get(t)\ns[0] = 9\nprint(t[0])\n",
+     ["cannot compile the call of 'get'", "detached COPY of 't'"]),
+    ("two_names_of_the_answer",
+     _HEAD + "r = get(t)\nz = r\nz[0] = 9\nprint(t[0])\n",
+     ["cannot compile the call of 'get'", "changes that copy in place"]),
+    ("two_answers_one_changed",
+     _HEAD + "r = get(t)\nz = get(t)\nr[0] = 9\nprint(z[0])\n",
+     ["cannot compile the call of 'get'", "changes"]),
+    ("helper_chain_changed",
+     "def h(v):\n    return v\ndef g(v):\n    return v\n" + _SRC
+     + "r = g(h(t))\nr[0] = 9\nprint(t[0])\n",
+     ["cannot compile the call of 'g'", "changes that copy in place"]),
+    # kept by a dynamic container of the program: changed there, read here
+    ("keeper_changed_source_read",
+     _HEAD + "keep = []\nkeep.append(get(t))\nkeep[0][0] = 9\nprint(t[0])\n",
+     ["cannot compile the call of 'get'", "kept by the dynamic name 'keep'",
+      "changes that copy in place"]),
+    ("source_changed_keeper_read",
+     _HEAD + "keep = []\nkeep.append(get(t))\nt[0] = 9\nprint(keep[0][0])\n",
+     ["cannot compile the call of 'get'", "kept by the dynamic name 'keep'",
+      "changes 't' in place and then reads that copy"]),
+    ("answer_in_a_dict_read",
+     _HEAD + "box = {}\nbox[\"k\"] = get(t)\n"
+     "print(box[\"k\"][0], t[0])\n",
+     ["cannot compile the call of 'get'", "kept by the dynamic name 'box'",
+      "the program changes that copy in place"]),
+    ("answer_in_a_dict_changed_source_read",
+     _HEAD + "box = {}\nbox[\"k\"] = get(t)\nbox[\"k\"][0] = 9\nprint(t[0])\n",
+     ["cannot compile the call of 'get'", "kept by the dynamic name 'box'"]),
+    ("tuple_target_changed_source_read",
+     _HEAD + "r, z = get(t), 5\nr[0] = 9\nprint(t[0])\n",
+     ["cannot compile the call of 'get'", "a detached COPY of 't'"]),
+    # the change of the copy is dropped: the source read afterwards
+    ("changed_copy_dropped",
+     "def g(xs):\n    xs.append(9)\n    return xs\n" + _SRC
+     + "r = g(t)\nr[0] = 3\nprint(t[0], r[0])\n",
+     ["cannot compile the call of 'g'", "changes that copy in place"]),
+    # the callee STORES the copy instead of only answering it: unchanged
+    # from wave 7 (the copy lives on outside the call)
+    ("stored_by_the_callee",
+     "def g(xs):\n    out.append(xs)\nout = []\n" + _SRC
+     + "g(t)\nprint(len(out), t)\n",
+     ["cannot compile the call of 'g'", "a list of another representation",
+      "the function gives that copy out of the call"]),
+    ("stored_and_answered",
+     "def g(xs):\n    out.append(xs)\n    return xs\nout = []\n" + _SRC
+     + "r = g(t)\nr[0] = 9\nprint(t[0], out[0][0])\n",
+     ["cannot compile the call of 'g'", "the function gives that copy out"]),
+    # ... and a function it calls keeps it: the summary carries that on
+    ("stored_by_a_helper_of_the_callee",
+     "def h(v):\n    out.append(v)\ndef g(xs):\n    h(xs)\n    return xs\n"
+     "out = []\n" + _SRC + "r = g(t)\nr[0] = 9\nprint(t[0], out[0][0])\n",
+     ["cannot compile the call of 'g'",
+      "the function gives that copy out of the call"]),
+    # the other direction: the copy comes to be in the callee, and its
+    # answer is another one (the box of the typed parameter)
+    ("dynamic_argument_to_a_typed_parameter",
+     "def g(xs: list[int]):\n    return xs\nys = [7]\nr = g(ys)\n"
+     "r[0] = 9\nprint(ys[0], r[0])\n",
+     ["cannot compile the call of 'g'", "the function gives that copy out"]),
+    ("dynamic_argument_typed_return",
+     "def g(xs: list[int]) -> list[int]:\n    return xs\nys = [7]\n"
+     "r = g(ys)\nr[0] = 9\nprint(ys[0], r[0])\n",
+     ["cannot compile the call of 'g'", "the function gives that copy out"]),
+]
+
+# ---------------------------------------------------------------------------
+# 3. Record classes (the interpreter is the reference) and the `+=` shapes
+#    every Silu plane re-binds (a language decision)
+# ---------------------------------------------------------------------------
+# (id, source, refused-in-these-words or None when it compiles)
+RECORD_CASES = [
+    ("method_answers_the_argument",
+     "class Box:\n    v: int\n\n    def get(self, xs):\n        return xs\n\n"
+     "b = Box(7)\nt: list[int] = [7]\nr = b.get(t)\nprint(r[0], t[0])\n",
+     None),
+    ("method_answers_then_the_source_read",
+     "class Box:\n    v: int\n\n    def get(self, xs):\n        return xs\n\n"
+     "b = Box(7)\nt: list[int] = [7]\nr = b.get(t)\nr[0] = 9\nprint(t[0])\n",
+     ["cannot compile the call of 'get'", "a detached COPY of 't'"]),
+    ("self_field_argument_changed",
+     "class Bag:\n    items: list[int]\n"
+     "    def run(self):\n        r = get(self.items)\n        r[0] = 9\n"
+     "        return self.items[0]\n"
+     "def get(v):\n    return v\nb = Bag([7])\nprint(b.run(), b.items[0])\n",
+     ["cannot compile the call of 'get'",
+      "a detached COPY of a typed container field of an instance"]),
+    ("self_field_argument_read",
+     "class Bag:\n    items: list[int]\n"
+     "    def run(self):\n        r = get(self.items)\n        return r[0]\n"
+     "def get(v):\n    return v\nb = Bag([7])\nprint(b.run(), b.items[0])\n",
+     None),
+    ("typed_field_argument_read",
+     "class Bag:\n    items: list[int]\n"
+     "def get(v):\n    return v\n"
+     "def f(b: Bag):\n    r = get(b.items)\n    print(r[0], b.items[0])\n"
+     "x = Bag([7])\nf(x)\n",
+     None),
+]
+
+# `x += [...]` re-binds the name on every Silu plane (a language decision)
+AUG_CASES = [
+    ("aug_on_the_answer",
+     _HEAD + "r = get(t)\nr += [9]\nprint(len(r), len(t))\n"),
+    ("aug_on_the_answer_read_r",
+     _HEAD + "r = get(t)\nr += [9]\nprint(len(r), r[0], r[1])\n"),
+]
+
+# ---------------------------------------------------------------------------
+# The emitted code: an answer-only callee needs no copy-back
+# ---------------------------------------------------------------------------
+STRUCT_SOURCES = [
+    ("answer_only",
+     _HEAD + "r = get(t)\nprint(r[0], t[0])\n"),
+    ("changed_and_answered",
+     "def g(xs) -> int:\n    xs.append(9)\n    return 0\n" + _SRC
+     + "g(t)\nprint(len(t))\n"),
+]
+
+_COPY_BACK = re.compile(r'call void @"[a-z_]*replace_from_')
+
+# the runtime prefix has copy-back calls of its own now (the wave-11 dict
+# unboxers call rawdict_replace_from_pydict_*), so the copy-back check
+# below looks at the program's own functions only
+_USER_MARK = '@"get"('
+
+
+def _user_part(text):
+    """the module from the program's own first function on"""
+    i = text.find(_USER_MARK)
+    assert i >= 0, "the program's function 'get' is not in the module"
+    return text[text.rfind("define", 0, i):]
+
+
+def _cpython(src):
+    return sem._cpython(src)
+
+
+def _oracle():
+    rust = os.path.join(REPO, "reference", "rust", "target", "debug",
+                        "silu-conv")
+    return rust if os.path.exists(rust) else None
+
+
+@pytest.fixture(scope="module")
+def results():
+    sem._ensure_siluc1()
+    jobs = {}
+    for group, cases in (("ok", [(c[0], c[1]) for c in MATCH_CPYTHON]),
+                         ("refused", [(c[0], c[1]) for c in REFUSED]),
+                         ("record", [(c[0], c[1]) for c in RECORD_CASES]),
+                         ("aug", [(c[0], c[1]) for c in AUG_CASES])):
+        for case in cases:
+            jobs[(group, case[0])] = case[1]
+
+    def run_one(item):
+        key, src = item
+        return key, {"cpy": _cpython(src),
+                     "interp": sem._interp(src),
+                     "python": sem._build_and_run(src),
+                     "selfhosted": sem._selfhosted_and_run(src)}
+
+    with ThreadPoolExecutor(max_workers=WORKERS) as ex:
+        return dict(ex.map(run_one, jobs.items()))
+
+
+@pytest.mark.parametrize("cid,src", MATCH_CPYTHON,
+                         ids=[c[0] for c in MATCH_CPYTHON])
+@pytest.mark.parametrize("plane", PLANES)
+def test_values_match_cpython(results, cid, src, plane):
+    res = results[("ok", cid)]
+    c_rc, c_out = res["cpy"]
+    assert c_rc == 0, f"{cid}: CPython failed"
+    assert res[plane] == (0, c_out), (
+        f"{cid} [{plane}]: {res[plane]!r} != CPython {(0, c_out)!r}")
+
+
+@pytest.mark.parametrize("cid,src,fragments", REFUSED,
+                         ids=[c[0] for c in REFUSED])
+@pytest.mark.parametrize("plane", PLANES)
+def test_the_copy_the_program_sees_apart_is_refused(
+        results, cid, src, fragments, plane):
+    res = results[("refused", cid)]
+    assert res["cpy"][0] == 0, f"{cid}: expected a program CPython runs"
+    rc, message = res[plane]
+    assert rc is None, (
+        f"{cid} [{plane}]: the program was compiled and answered {message!r}")
+    for fragment in fragments:
+        assert fragment in message, (
+            f"{cid} [{plane}]: {fragment!r} not in {message!r}")
+
+
+def test_both_planes_refuse_in_the_same_words(results):
+    for cid, _src, _fragments in REFUSED:
+        python = results[("refused", cid)]["python"][1]
+        twin = results[("refused", cid)]["selfhosted"][1]
+        python = re.sub(r"^Error building \S+: ", "", python)
+        python = re.sub(r"^in function '[^']*': ", "", python)
+        twin = re.sub(r"^[A-Za-z]+Error: ", "", twin)
+        assert twin == python, (cid, python, twin)
+
+
+@pytest.mark.parametrize("cid,src,refused", RECORD_CASES,
+                         ids=[c[0] for c in RECORD_CASES])
+@pytest.mark.parametrize("plane", PLANES)
+def test_record_class_shapes_against_the_interpreter(
+        results, cid, src, refused, plane):
+    res = results[("record", cid)]
+    i_rc, i_out = res["interp"]
+    assert i_rc == 0, f"{cid}: the reference interpreter failed"
+    if refused is not None:
+        rc, message = res[plane]
+        assert rc is None, (
+            f"{cid} [{plane}]: compiled, answered {message!r}")
+        for fragment in refused:
+            assert fragment in message, (
+                f"{cid} [{plane}]: {fragment!r} not in {message!r}")
+        return
+    assert res[plane] == (0, i_out), (
+        f"{cid} [{plane}]: {res[plane]!r} != interpreter {(0, i_out)!r}")
+
+
+@pytest.mark.parametrize("cid,src", AUG_CASES, ids=[c[0] for c in AUG_CASES])
+@pytest.mark.parametrize("plane", PLANES)
+def test_an_aug_after_the_answer_answers_as_the_interpreter(
+        results, cid, src, plane):
+    res = results[("aug", cid)]
+    i_rc, i_out = res["interp"]
+    assert i_rc == 0, f"{cid}: the reference interpreter failed"
+    assert res[plane] == (0, i_out), (
+        f"{cid} [{plane}]: {res[plane]!r} != interpreter {(0, i_out)!r}")
+
+
+@pytest.fixture(scope="module")
+def modules():
+    from tests import asan_programs as ap
+    ap.ensure_siluc1()
+    return {name: {plane: ap.plane_ll(plane, src.encode("utf-8"))
+                   for plane in ap.PLANE_NAMES}
+            for name, src in STRUCT_SOURCES}
+
+
+@pytest.mark.parametrize("plane", ("conv", "pyll"))
+def test_an_answer_only_callee_gets_no_copy_back(modules, plane):
+    lines = modules["answer_only"][plane]
+    user = _user_part(lines)
+    assert not _COPY_BACK.search(user), (
+        "the callee changed nothing: there is nothing to write back")
+    assert 'pylist' in user and '@"get"(' in user
+
+
+@pytest.mark.parametrize("plane", ("conv", "pyll"))
+def test_a_changing_callee_still_gets_its_copy_back(modules, plane):
+    lines = modules["changed_and_answered"][plane]
+    assert _COPY_BACK.search(lines), lines
+
+
+def test_both_planes_emit_the_same_bytes():
+    from tests import asan_programs as ap
+    for name, src in STRUCT_SOURCES:
+        conv = ap.plane_ll("conv", src.encode("utf-8"))
+        pyll = ap.plane_ll("pyll", src.encode("utf-8"))
+        assert conv.rstrip("\n") == pyll.rstrip("\n"), name
+
+
+# ---------------------------------------------------------------------------
+# The Rust oracle: it does not follow an answer out of a call - it bails
+# with its own reason where the Python planes decide, and its wave-7
+# words are unchanged for the copies somebody keeps
+# ---------------------------------------------------------------------------
+def _oracle_words(src, tmp_path):
+    import subprocess
+    path = tmp_path / "p.si"
+    path.write_text(src, encoding="utf-8")
+    r = subprocess.run([_oracle(), str(path)], capture_output=True,
+                       text=True, cwd=REPO, timeout=600)
+    assert r.stdout == "", r.stdout[:200]
+    return r.returncode, r.stderr.rstrip("\n").split("\n")[-1]
+
+
+ANSWER_ONLY_SOURCES = [
+    ("identity", _HEAD + "r = get(t)\nprint(r[0], t[0])\n"),
+    ("discarded", _HEAD + "get(t)\nprint(t)\n"),
+    ("through_a_helper",
+     "def h(v):\n    return v\ndef g(xs):\n    return h(xs)\n" + _SRC
+     + "r = g(t)\nprint(r[0])\n"),
+    ("dict", "def get(v):\n    return v\nd: dict[str, int] = {\"a\": 1}\n"
+     "r = get(d)\nprint(r[\"a\"], len(d))\n"),
+]
+
+
+@pytest.mark.parametrize("cid,src", ANSWER_ONLY_SOURCES,
+                         ids=[c[0] for c in ANSWER_ONLY_SOURCES])
+def test_the_oracle_bails_on_a_call_it_cannot_follow(tmp_path, cid, src):
+    """The Python planes follow the copy the call answered; this oracle
+    does not - it says so, instead of emitting bytes its check did not
+    make."""
+    if _oracle() is None:
+        pytest.skip("silu-conv is not built")
+    rc, words = _oracle_words(src, tmp_path)
+    assert rc == 3, (rc, words)
+    assert "does not follow an answer out of a call" in words, words
+
+
+@pytest.mark.parametrize("cid,src,fragments", [
+    c for c in REFUSED
+    if c[0].startswith("stored") or c[0].startswith("dynamic_argument")
+], ids=[c[0] for c in REFUSED
+        if c[0].startswith("stored") or c[0].startswith("dynamic_argument")])
+def test_the_oracle_keeps_its_wave_7_words_for_a_kept_copy(
+        tmp_path, cid, src, fragments):
+    """A callee that stores the copy, and the other direction, are refused
+    in the same words on every plane (wave 7)."""
+    if _oracle() is None:
+        pytest.skip("silu-conv is not built")
+    rc, words = _oracle_words(src, tmp_path)
+    assert rc == 3, (rc, words)
+    assert "the function gives that copy out of the call" in words, words
+    assert "does not follow an answer out of a call" not in words, words
