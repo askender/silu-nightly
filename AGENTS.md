@@ -1049,6 +1049,23 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   答案、递归答案一律不算）。新增"动态值 → typed 槽"的接受点先补这两问，否则就是一族
   静默错答案（本轮抓到 3 个形状：被调方改形参、返回名字的副本、局部 ann_assign 接名字）。
   接受面扩大后先跑一遍电池：parity 只有双方都接受才比较，老分歧会在此时第一次暴露。
+- **"晚绑定模块名"的分析是"每个函数读什么" + 调用图闭包（2026-12-11）**：
+  `_late_module_names` 不再问"有没有调用"，而是问"这次调用的被调方（沿
+  `_module_call_reads` 的闭包，含类的 `__init__`）读不读这个名字"，并走完整个
+  模块体取并集（早退会漏掉"更晚的调用处第一次未绑定读"——那是不健全，不是保守）。
+  新增"可以产生自由读"的语句/表达式种类要同时进 `_call_nodes`/`_callee_reads`/
+  `_func_call_reads` 与 Rust 的镜像；新增内建要同时进 `_BUILTIN_CALLEES` 与
+  nested_hoist 的 `_BUILTIN_NAMES`（`test_the_late_name_walk_names_the_builtins_it_knows`
+  守护）。被内建名遮蔽的模块/函数绑定按"值"处理（unknown → 全量计数）。
+- **神谕的 Kept 记录：模块记录必须跨函数可见（2026-12-11）**：`convert_func`
+  入口把表收成"模块记录"、出口恢复成"当前模块记录 + 进入时的其余记录"——恢复成
+  "进入时的非模块记录"会让第一个函数之后的函数都看不见模块副本（一整个函数族
+  因此静默错答案，且与函数书写顺序有关）。函数内读模块副本/源只在
+  `copy_changed`/`source_changed` 时拒；函数内改动只对 `root == holder || source`
+  拒；裸调用程序函数要在 `kept_scan` 里按摘要 `fg` 与被改实参名打标记
+  （`kept_call_changes`）。`for` 的答案循环只在循环体 `read_only_block` 时接受；
+  下标基座是非名字表达式且求值为动态盒时走 `pyobj_subscript`（基座先、键后），
+  raw 基座仍拒。
 
 ## 已知坑
 

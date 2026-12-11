@@ -5,6 +5,58 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### v1.25.1 (2026-12-11)
+Converter and oracle: the late-module-name analysis follows what each
+callee reads, and the oracle accepts the read-only answer shapes
+(`silu/typed_codegen.py`; the self-hosted twin regenerated; the oracle
+in `reference/rust/src/bin/silu-conv.rs`; tests in
+`tests/test_wave8_alias_assign.py`, 521 -> 536 items).
+
+`_late_module_names` asked only whether a module statement *calls* a
+function: the first such statement ended the scan and reported every
+name a function reads that no assignment had reached yet. So `b = f()`
+with an `f` that reads no `b` was "a module variable may be read before
+any statement that assigns it has run": `def h(): return b[0]` after it
+was refused by the oracle and lowered with a flag that could never fire
+by both converter planes. The early stop was unsound the other way too:
+a name first read unbound at a later call got no flag at all. Every
+module function and class now carries the free names it reads and the
+module functions it calls, closed over the call graph to a fixed point
+(a constructor runs `__init__`); a statement's calls count only for the
+names their callees read, a callee the walk cannot follow (a method, a
+function value, a builtin name the module rebinds, a name with no body
+here) still counts for all of them, and the whole body is scanned, so a
+later call's late read is caught too. Two wasm examples lose a flag that
+could never fire (`globals.si`, `late_globals.si`, both refused by the
+oracle before and after); every other program's `.ll` is byte-identical,
+and siluc1 and the Python plane still agree on all 95 programs swept.
+
+The oracle's kept-copy records follow the same idea. A function may read
+a module-level answer copy or what it is a copy of until one side was
+changed in place — the blanket "a function may use one of them" refusal
+is gone, and so is an order dependence that only ever showed the module
+records to the first function converted. An in-function change is
+refused for the related names only; the module's copies stay visible
+through every function; and a bare call of a program function marks the
+module names its summary changes and the arguments it changes. That
+turned two pre-existing silent wrong answers of the oracle into
+refusals: `def ch(): z["k"] = 9` and then reading the copy of `z` (it
+answered 1 where CPython answers 9, with the rest of the program right),
+and the same with a list's `z[0] = 9`. The read-only shapes both
+converter planes already accepted — a module answer copy read by a
+function, the copy's source read after it, a loop over an answer —
+now compile on the oracle too, byte-identical to both converter planes.
+
+A loop over a call's answer compiles when its body only reads
+(`for k in get(): print(k, get()[k])`), and a subscript whose base is an
+expression rather than a name is read through `pyobj_subscript`, base
+before key (`get()[0]`, `xs[1][0]`, `f()[k]`); `f()[5]` raises
+IndexError as CPython does. Three battery cells baselined as "subscript
+base" now answer CPython (the baseline drops exactly those three); the
+18 oracle probes of the ninth round compile 12 (7 before), the rest are
+older alphabet gaps, loud. Corpus 36/36 both planes; battery
+445 probes x 6 planes, 0 findings (parity 116 compared / 84 identical /
+32 baselined, panicmsg 64 / 57 / 7).
+
 Converter: an annotated dict takes a dynamic value - the last kind
 with no unboxer (`silu/typed_codegen.py`; the self-hosted twin
 regenerated; the Rust oracle in `reference/rust/src/bin/silu-conv.rs`;

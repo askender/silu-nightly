@@ -4,7 +4,7 @@
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
 > **换客户端第一站 = §四 顶部（2026-12-11，夜间第 7–10 轮已收口）**：
-> 已全部推 `nightly main`（64 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> 已全部推 `nightly main`（66 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
 > `ll` 36/36×2、前缀快照 `const_prefix.ll` 567,684 B / `tagged_prefix.ll` 8,881 B、探针电池
 > 445×6=2,670 格零发现，32 `parity` / 7 `panicmsg` 基线。GitHub CI：`d39b995`、`9832a35`、
 > `5b633ce` 绿（最后一个在单 runner 上跑了 64 分钟）；其间与 `05fd45d` 的红见下面"CI 更正"；
@@ -1890,6 +1890,52 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **神谕接受三类只读形状 + 晚绑定分析按"被调方读什么"（2026-12-11，夜间第 11 轮
+  `w11-oracle-answers`；`silu/typed_codegen.py` +176/−26、`silu-conv.rs` +381/−59、
+  `tests/test_wave8_alias_assign.py` 521 → 536 项）**
+  **根因两处**：①`_late_module_names`（Python、自举孪生、Rust 三份同形）在**第一条
+  调用模块函数的语句**就早退、且不问被调方读不读这个名字：`b = f()`（f 不读 b）被
+  判成"b 可能在赋值前被读"，Python 平面降级成永不触发的运行期标志、神谕拒
+  （`def h(): return b[0]` 因此编译不了）；另一方向不健全——早退之后才第一次被
+  未绑定读到的名字没有标志（CPython NameError，两个编译平面答 0，主线同错）。
+  现在每个模块函数（含类的 `__init__`）带"直接读的自由名 + 调用的模块函数"，沿
+  调用图闭包到不动点；语句的调用只对被调方（传递）读到的名字计数，跟不上的被调方
+  （方法、函数值、被模块/函数绑定的内建名、本模块没有体）按全量计数；扫描走完
+  整个模块体取并集。**两个 wasm 示例删掉永不触发的标志**（`globals.si` 的 xs、
+  `late_globals.si` 的 z——两者的读点都只在绑定之后被调用），其余 95 个程序
+  `.ll` 逐字节不变，siluc1 与 Python 平面 95/95 一致。②神谕的 Kept 记录：函数里
+  读模块级副本/源的"任意使用即拒"改为"某一边真被改过才拒"，函数内的改动只对相关
+  名字拒，`convert_func` 出口不再丢掉模块记录（旧代码只让第一个函数看见它们，
+  拒与不拒因此取决于函数书写顺序），并新增 `kept_call_changes`（裸调用程序函数时
+  按摘要 `fg` 与它改的实参名打 source/copy changed）。
+  **主会话复核**（独立探针）：`b = get()` 只读、`for k in get()`、`b = f()` 晚绑定、
+  `f()[1]`/`xs[1][0]`/`d["a"][1]`/`f()[idx()]` 全部 MATCH CPython、与 siluc1
+  且与神谕逐字节；8 格"模块副本被改/被读"矩阵里主线全拒、本提交只接受只读那格；
+  **复现了主线两个静默错答案**：函数书写顺序一变（`def dummy()` 在 `get` 之前），
+  主线神谕答 1 而 CPython 答 9（dict 版 v1、list 版 v3），本提交一律点名拒
+  （"changed in place before, and the two would not be one object"）。
+  `for` 臂按 `read_only_block` 接受只读循环体；下标基座是非名字表达式且求值为
+  动态盒时走 `pyobj_subscript`（基座先、键后），raw 基座仍响亮拒；`f()[5]` 运行期
+  IndexError 与 CPython 同。电池三条 "subscript base" 基线格转 MATCH（基线删 3 条，
+  parity/panicmsg 两节不动）。**仍拒（旧字母表缺口，响亮）**：a06 返回类型推断、
+  a08/a13 `print(实例)`、a09 typed dict 字面量传 typed dict 形参（两 Python 平面也拒）、
+  a12 对答案调方法、a15 `subscript_assign` 基座；`x = g()` 里 g 改模块容器不打标记
+  （`kept_call_changes` 只看裸调用语句与实参名，已记录未修）。**教训**：(a) "晚绑定"
+  不是"有没有调用"，而是"这次调用的被调方读不读这个名字"，且必须扫全集（早退是
+  不健全）；(b) 按名字跟副本的表在函数边界恢复时，宁可保留模块记录——恢复成
+  "进入时的非模块记录"会让第一个函数之后的函数都看不见模块副本，静默错答案；
+  (c) 复核"更早的静默错答案"要用会改变书写顺序的探针（v1/v3 就是加一个哑函数
+  才复现的）。
+
+  **门禁**：`tools/gates.sh --no-pytest` 在组合树上全绿：ruff、ir 37/37×2、
+  ll 36/36×2、前缀快照 current（const 568,694 B / tagged 8,881 B）、
+  电池 445×6=2,670 格 0 findings（parity 116 比较/84 一致/32 在基线、
+  panicmsg 64/57/7）、慢层 test_asan_compiler 38 passed。
+  **测试**：主会话在最终树逐文件跑：wave8_alias_assign 536、bind_edges 38、
+  multi_assign 69、typed_codegen 105、ir_invariants 190、rust_return_types 35、
+  wave11 54、lint 1；交付树另跑：semantics_vs_cpython 467、asan_runtime 241、
+  rust_oracle_ir_validity+lint 114、repr_equivalence+scope_audit+flatten 20、
+  wave7_alias_call 356。
 - [x] **动态值 → 带类型 dict 的解箱（2026-12-11，夜间第 11 轮 `wave11-rawdict`；
   `silu/typed_codegen.py` +53、`silu-conv.rs` +420/−23、`const_prefix.ll` 567,684 → 568,694 B、
   `tests/test_wave11_pydict_unbox.py` 新 54 项）**

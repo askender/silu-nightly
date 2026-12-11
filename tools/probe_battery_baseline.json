@@ -916,10 +916,6 @@
       "verdict": "REJECT",
       "why": "loud: NotImplementedError: method 'remove' is not supported on dynamic values"
     },
-    "list/nested/rust": {
-      "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: subscript base"
-    },
     "list/pop_del_clear/ir2c": {
       "verdict": "REJECT",
       "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: delete"
@@ -1363,10 +1359,6 @@
     "pin/match/tuple_constructor/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: unknown function: tuple"
-    },
-    "pin/match/tuple_repr_and_construction/rust": {
-      "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: subscript base"
     },
     "pin/match/tuple_rotate_strings/ir2c": {
       "verdict": "REJECT",
@@ -1995,10 +1987,6 @@
     "tuple/function_returns/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: tuple_assign"
-    },
-    "tuple/nested_containers/rust": {
-      "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: subscript base"
     },
     "tuple/packing_unpacking/ir2c": {
       "verdict": "REJECT",

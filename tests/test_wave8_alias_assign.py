@@ -237,6 +237,23 @@ MATCH_CPYTHON += [
      _L + _G + "def g(xs):\n    return len(xs)\nprint(g(get()), a2[0])\n"),
     ("ret_answer_forward_li", _L + _G + "def h():\n    return get()\nprint(h(), a2)\n"),
     ("ret_answer_loop_li", _L + _G + "for x in get():\n    print(x)\nprint(a2)\n"),
+    # a loop over the answer that only reads it (the oracle compiles it
+    # now: read_only_block), and the answer's element read at the call
+    ("ret_answer_loop_read_li",
+     _L + _G + "b = get()\nfor x in get():\n    print(x)\nprint(b[0], b[1])\n"),
+    ("ret_answer_loop_dsi",
+     'd2: dict[str, int] = {"k": 5, "m": 6}\ndef get():\n    return d2\n'
+     'for k in get():\n    print(k, get()[k])\nprint(d2["k"])\n'),
+    ("ret_answer_module_read_fn_dsi",
+     'd2: dict[str, int] = {"k": 5, "m": 6}\ndef get():\n    return d2\n'
+     'b = get()\ndef h():\n    return d2["k"]\n'
+     'print(b["k"], h(), len(b))\n'),
+    # a module-level name a function reads, bound by a call before any
+    # statement that reaches that function (the late-name analysis
+    # follows what each callee reads)
+    ("late_call_binds_module_name",
+     "def f():\n    return [5, 6]\nb = f()\ndef h():\n    return b[0]\n"
+     "print(h(), len(b))\n"),
     # bound to a typed name and read
     ("ret_answer_typed_read_li", _L + _G + "c: list[int] = get()\nprint(c, a2)\n"),
     ("ret_answer_changed_read_copy_li", _L + _G + "b = get()\nb.append(3)\nprint(b)\n"),
@@ -813,7 +830,12 @@ ORACLE_BYTE_IDS = (
     + ["realias_" + k for k in KINDS]
     + ["for_read_li", "for_read_dii", "fn_local_li"]
     # the answer of a function of the dynamic ABI, only read (wave 9)
-    + ["ret_answer_print_li", "ret_answer_print_dsi", "ret_answer_chain_li"])
+    + ["ret_answer_print_li", "ret_answer_print_dsi", "ret_answer_chain_li"]
+    # a loop over an answer that only reads it, the answer's element read
+    # at the call, the module's copy of an answer read by a function,
+    # and a module name a function reads that a call bound first
+    + ["ret_answer_elem_li", "ret_answer_loop_read_li", "ret_answer_loop_dsi",
+       "ret_answer_module_read_fn_dsi", "late_call_binds_module_name"])
 
 # (id, source, what the oracle says) of the refusals the oracle can
 # reach: the programs print elements. `None` where its own alphabet
@@ -1236,6 +1258,36 @@ def _oracle_words(src, tmp_path):
     assert r.stdout == "", r.stdout[:200]
     return r.returncode, r.stderr.rstrip("\n").split("\n")[-1].replace(
         "silu-conv: unsupported in R2 milestone: ", "", 1)
+
+
+def test_the_late_name_walk_names_the_builtins_it_knows():
+    """`_BUILTIN_CALLEES` is the nested-hoist builtin list: a builtin the
+    walk forgot would be taken for a value of unknown provenance, and
+    every module function calling it would count as reading the module's
+    late names (over-refusal, never a wrong byte)."""
+    from silu.nested_hoist import _BUILTIN_NAMES
+    from silu.typed_codegen import _BUILTIN_CALLEES
+    assert sorted(_BUILTIN_CALLEES) == sorted(_BUILTIN_NAMES)
+
+
+def test_the_rust_oracle_refuses_a_late_module_read_it_cannot_lower(tmp_path):
+    """A function that reads a module name the module binds only after
+    it is called: CPython raises NameError at the call. The Python planes
+    lower it as a run-time flag (compiled; rc 1 and the NameError); the
+    oracle has no flag, so it refuses by name - the boundary of the
+    refined late-name analysis (`_late_module_names` accepts the shapes
+    where the callee reads nothing the module has not bound)."""
+    if _oracle() is None:
+        pytest.skip("silu-conv is not built")
+    src = "def h():\n    return b[0]\nprint(h())\nb = [1, 2]\n"
+    rc, out = sem._build_and_run(src)
+    assert rc == 1 and "NameError" in out, (rc, out)
+    twin_rc, twin_out = sem._selfhosted_and_run(src)
+    assert twin_rc == 1 and "NameError" in twin_out, (twin_rc, twin_out)
+    orc_rc, words = _oracle_words(src, tmp_path)
+    assert orc_rc == 3, (orc_rc, words[:300])
+    assert "a module variable may be read before" in words, words
+    assert "(b)" in words, words
 
 
 @pytest.mark.parametrize("cid", ORACLE_BYTE_IDS)

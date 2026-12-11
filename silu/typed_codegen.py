@@ -765,26 +765,163 @@ def _params_of(params: Any) -> List[str]:
     return out
 
 
-def _reads_calling(node: Any, fns: Any) -> bool:
-    """does this tree call one of the functions in `fns`, or a method?
-    (a call to anything else - a builtin - reads no variable of the
-    module unless its arguments call again, and those are met too)"""
+# the builtins a call may name: their bodies read no name of the module
+# (the nested-hoist list; `fmt` is the f-string lowering's target)
+_BUILTIN_CALLEES = [
+    "len", "range", "str", "int", "float", "bool", "print", "fmt",
+    "min", "max", "abs", "input", "enumerate", "isinstance",
+    "read_stdin", "read_file", "ord", "chr", "repr", "tuple", "list",
+    "dict", "set", "type", "sorted", "zip", "map", "sum", "any", "all",
+    "getattr", "setattr", "hasattr", "bytes", "bytearray", "id",
+]
+
+
+def _call_nodes(node: Any, out: List[Any]) -> None:
+    """every call node of a tree (a nested def/class body is its own
+    scope: its calls are the calls of that body)"""
     if not isinstance(node, (list, tuple)) or not node:
-        return False
+        return
     if isinstance(node[0], str):
         if node[0] == "call":
-            callee = node[1]
-            if isinstance(callee, (list, tuple)) and callee[0] == "attribute":
-                return True
-            if isinstance(callee, (list, tuple)) and callee[0] == "name":
-                if callee[1] in fns:
-                    return True
+            out.append(node)
         if node[0] in ("func_def", "class_def", "enum_def"):
-            return False
+            return
     for child in node:
-        if _reads_calling(child, fns):
-            return True
-    return False
+        _call_nodes(child, out)
+
+
+def _callee_reads(call: Any, shadow: Any, fns: Any, classes: Any) -> Any:
+    """what a call node reads of the module: "" for a builtin (its body
+    reads no module name), the callee's own name for one of the module's
+    functions or a class (its constructor runs the class's __init__), and
+    None for a callee this walk cannot follow - a method, a name the
+    scope itself binds (a function value), a name with no body here -
+    which may read any of them"""
+    callee = call[1] if len(call) > 1 else None
+    if isinstance(callee, (list, tuple)) and callee:
+        if callee[0] == "name":
+            name = callee[1]
+            if name in shadow:
+                return None
+            if name in fns or name in classes:
+                return name
+            if name in _BUILTIN_CALLEES:
+                return ""
+    return None
+
+
+def _func_call_reads(fd: Any, fns: Any, classes: Any, bound: Any) -> Any:
+    """[reads, callees, unknown] for one function body: the free names
+    it reads itself, the calls this walk follows (its own name left
+    out), and whether one of its calls cannot be followed"""
+    locals_: List[str] = _params_of(fd[2])
+    _locals_of(fd[3], locals_)
+    # a builtin name the module (or this body) binds is a value, not the
+    # builtin: the call through it reads what the value holds
+    shadow: List[str] = list(locals_)
+    for name in bound:
+        if name not in shadow:
+            shadow.append(name)
+    nodes: List[Any] = []
+    _read_nodes(fd[3], nodes, [])
+    reads: List[str] = []
+    for read in nodes:
+        if read[1] not in locals_ and read[1] not in reads:
+            reads.append(read[1])
+    calls: List[Any] = []
+    _call_nodes(fd[3], calls)
+    callees: List[str] = []
+    unknown = False
+    for call in calls:
+        name = _callee_reads(call, shadow, fns, classes)
+        if name is None:
+            unknown = True
+        elif name != "" and name != fd[1] and name not in callees:
+            callees.append(name)
+    return [reads, callees, unknown]
+
+
+def _module_call_reads(body: Any, fns: Any, classes: Any,
+                       bound: Any) -> Dict[str, Any]:
+    """for every module-level function and class, the free names its
+    calls read - directly or through the functions it calls - and
+    whether one of its calls cannot be followed: name -> [reads,
+    callees, unknown]. A class reads what its __init__ reads (a
+    constructor call runs it). The calls are closed over the module's
+    own functions to a fixed point, so a function calling another (or
+    itself, or a cycle) reads what that one reads. A method call, a call
+    through a name the function itself binds (a function value) and a
+    name with no body here are unknown: anything may be read back"""
+    table: Dict[str, Any] = {}
+    for st in body:
+        if not isinstance(st, (list, tuple)) or not st:
+            continue
+        if st[0] == "func_def":
+            table[st[1]] = _func_call_reads(st, fns, classes, bound)
+            continue
+        if st[0] != "class_def":
+            continue
+        entry: Any = [[], [], False]
+        for member in st[3]:
+            if not isinstance(member, (list, tuple)) or not member:
+                continue
+            if member[0] != "func_def" or member[1] != "__init__":
+                continue
+            got = _func_call_reads(member, fns, classes, bound)
+            for read in got[0]:
+                if read not in entry[0]:
+                    entry[0].append(read)
+            for callee in got[1]:
+                if callee not in entry[1]:
+                    entry[1].append(callee)
+            if got[2]:
+                entry[2] = True
+        table[st[1]] = entry
+    for name in table:
+        entry = table[name]
+        for callee in entry[1]:
+            if callee not in table:
+                entry[2] = True
+    changed = True
+    while changed:
+        changed = False
+        for name in table:
+            entry = table[name]
+            for callee in entry[1]:
+                other = table.get(callee)
+                if other is None:
+                    continue
+                for read in other[0]:
+                    if read not in entry[0]:
+                        entry[0].append(read)
+                        changed = True
+                if other[2] and not entry[2]:
+                    entry[2] = True
+                    changed = True
+    return table
+
+
+def _statement_call_reads(st: Any, table: Any, shadow: Any, fns: Any,
+                          classes: Any) -> Any:
+    """the free names the calls of one statement read: [] for none, None
+    when a callee cannot be followed (see _callee_reads) - it may read
+    any of them"""
+    calls: List[Any] = []
+    _call_nodes(st, calls)
+    out: List[str] = []
+    for call in calls:
+        name = _callee_reads(call, shadow, fns, classes)
+        if name is None:
+            return None
+        if name == "":
+            continue
+        entry = table.get(name)
+        if entry is None or entry[2]:
+            return None
+        for read in entry[0]:
+            if read not in out:
+                out.append(read)
+    return out
 
 
 def _names_functions_read(body: Any, out: List[str]) -> None:
@@ -809,11 +946,17 @@ def _names_functions_read(body: Any, out: List[str]) -> None:
 
 def _late_module_names(body: Any, fns: Any, range_bound: bool) -> List[str]:
     """The module's own variables that a function reads although no
-    assignment is guaranteed to have reached them before the module's
-    first statement that calls a function: called from there, the
-    function reads them unbound (NameError). Functions and classes are
+    assignment is guaranteed to have reached them at some module
+    statement whose running calls that function: read there, the
+    function finds them unbound (NameError). Functions and classes are
     bound when the module starts and are not among them (`range_bound`
-    is _loop_runs')"""
+    is _loop_runs'). A call only counts when the callee reads one of
+    them (through the functions it calls): `b = f()` with an f that
+    reads no `b` binds `b` before anything reads it
+    (`_module_call_reads`); a callee this walk cannot follow still
+    counts for all of them. Every statement is scanned (a name read
+    unbound at a later call is as late as one read at the first), and
+    the names come back in the order the functions read them"""
     bound: List[str] = []
     for st in body:
         if (
@@ -831,8 +974,15 @@ def _late_module_names(body: Any, fns: Any, range_bound: bool) -> List[str]:
             late.append(name)
     if not late:
         return []
+    classes: List[str] = []
+    for st in body:
+        if isinstance(st, (list, tuple)) and st and st[0] == "class_def":
+            if st[1] not in classes:
+                classes.append(st[1])
+    table = _module_call_reads(body, fns, classes, bound)
     assigned: List[str] = []
     none: Any = ([], False, [], _literal_bound_names(body, []), range_bound)
+    out: List[str] = []
     for st in body:
         if (
             not isinstance(st, (list, tuple))
@@ -840,16 +990,16 @@ def _late_module_names(body: Any, fns: Any, range_bound: bool) -> List[str]:
             or st[0] in ("func_def", "class_def", "enum_def")
         ):
             continue
-        if _reads_calling(st, fns):
-            still_unbound = []
-            for name in late:
-                if name not in assigned:
-                    still_unbound.append(name)
-            return still_unbound
+        reads = _statement_call_reads(st, table, bound, fns, classes)
+        for name in late:
+            if name in assigned or name in out:
+                continue
+            if reads is None or name in reads:
+                out.append(name)
         reaches, assigned = _flow_stmt(st, assigned, none)
         if not reaches:
             break
-    return []
+    return out
 
 
 # ---------------------------------------------------------------- alias calls

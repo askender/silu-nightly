@@ -725,7 +725,6 @@ fn literal_kept_names(lit: &Val, out: &mut Vec<String>) {
 
 /// something is read through `name`
 fn kept_read(name: &str) {
-    let in_fn = IN_FN.with(|v| *v.borrow());
     let hit = KEPT.with(|k| {
         let mut out = String::new();
         for rec in k.borrow().iter() {
@@ -747,15 +746,6 @@ fn kept_read(name: &str) {
                     rec.holder, kept_noun(&rec.source), rec.source);
                 break;
             }
-            if rec.module && in_fn && (name == rec.holder || name == rec.source) {
-                out = format!(
-                    "cannot compile the use of '{}' in a function: the module-level \
-                     name '{}' holds a detached COPY of the typed {} '{}' - a \
-                     function may change one of them in place, and they would not \
-                     be one object. This oracle cannot follow the copy closer",
-                    name, rec.holder, kept_noun(&rec.source), rec.source);
-                break;
-            }
         }
         out
     });
@@ -770,7 +760,7 @@ fn kept_mutate(root: &str) {
     let hit = KEPT.with(|k| {
         let mut out = String::new();
         for rec in k.borrow_mut().iter_mut() {
-            if rec.module && in_fn {
+            if rec.module && in_fn && (root == rec.holder || root == rec.source) {
                 out = format!(
                     "cannot compile the change of '{}' in a function: the \
                      module-level name '{}' holds a detached COPY of the typed {} \
@@ -801,6 +791,36 @@ fn kept_handled(node: &Val) {
     KEPT.with(|k| {
         for rec in k.borrow_mut().iter_mut() {
             if names.contains(&rec.holder) { rec.copy_changed = true; }
+        }
+    });
+}
+
+/// a bare call of a function of the program: what its summary says it
+/// changes in place (a module-level name it writes, an argument it
+/// changes) - a copy recorded under one of those names is suspect from
+/// here on. `x = g()` is no such statement: the value's own expressions
+/// are scanned by kept_scan_expr, and a function that only answers a
+/// container changes none (`return z` puts z in its summary as given
+/// out; a body that only reads leaves it alone - read_only_block)
+fn kept_call_changes(callee: &str, args: &[Val]) {
+    let rec = match alias_fn(callee) {
+        Some((_, _, rec)) => rec,
+        None => return,
+    };
+    let mut changed: Vec<String> = Vec::new();
+    for (i, arg) in args.iter().enumerate() {
+        if arg.head() == "name" && !alias_reads_only(callee, i) {
+            changed.push(arg.get(1).str_of());
+        }
+    }
+    for tag in &rec.fg {
+        if let ATag::G(n) = tag { changed.push(n.clone()); }
+    }
+    if changed.is_empty() { return; }
+    KEPT.with(|k| {
+        for rec in k.borrow_mut().iter_mut() {
+            if changed.contains(&rec.source) { rec.source_changed = true; }
+            if changed.contains(&rec.holder) { rec.copy_changed = true; }
         }
     });
 }
@@ -870,6 +890,7 @@ fn kept_scan(st: &Val) {
                 // a function of the program, or a callee this oracle cannot
                 // look into: it may change what it reaches through its
                 // arguments
+                kept_call_changes(&func.get(1).str_of(), &args);
                 for arg in &args { kept_handled(arg); }
             }
         }
@@ -1825,6 +1846,102 @@ fn typed_answer_used(name: &str, what: &str) {
         what));
 }
 
+/// does the function change or keep anything? Then a copy handed to it
+/// is not what it reads
+fn function_body_reads_only(callee: &str, depth: usize) -> bool {
+    if depth > 6 { return false; }
+    let fd = ALIAS_DEFS.with(|d| d.borrow().iter()
+        .find(|(k, _, _)| k == callee).map(|(_, _, v)| v.clone()));
+    match fd {
+        Some(body) => read_only_block(&body.get(3).items(), depth + 1),
+        None => false,
+    }
+}
+
+/// does this expression only read? (no method of KEPT_MUTATORS, no
+/// method of the program, no call to a callee that may change or keep
+/// what it reaches)
+fn read_only_expr(node: &Val, depth: usize) -> bool {
+    let items = node.items();
+    if items.is_empty() { return true; }
+    if !matches!(items[0], Val::Str(_)) {
+        return items.iter().all(|c| read_only_expr(c, depth));
+    }
+    match node.head() {
+        "call" => {
+            let callee = node.get(1);
+            if callee.head() == "attribute" {
+                let mname = callee.get(2).str_of();
+                if KEPT_MUTATORS.contains(&mname.as_str()) { return false; }
+                if alias_user_method(&mname) { return false; }
+                if !read_only_expr(&callee.get(1), depth) { return false; }
+            } else if callee.head() == "name" {
+                let f = callee.get(1).str_of();
+                if !KEPT_READ_CALLEES.contains(&f.as_str())
+                    && !function_body_reads_only(&f, depth) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+            for arg in node.get(2).items() {
+                if !read_only_expr(&arg, depth) { return false; }
+            }
+            for pair in node.get(3).items() {
+                let p = pair.items();
+                if p.len() >= 2 && !read_only_expr(&p[1], depth) { return false; }
+            }
+            true
+        }
+        "func_def" | "class_def" | "enum_def" | "lambda" => false,
+        _ => items.iter().all(|c| read_only_expr(c, depth)),
+    }
+}
+
+/// does this block only read? (no statement changes a container in
+/// place: no subscript or attribute target, no `del`, no mutator
+/// method, no call that may change what it reaches) - a loop over the
+/// answer of a call only reads the copy then
+fn read_only_block(stmts: &[Val], depth: usize) -> bool {
+    if depth > 6 { return false; }
+    stmts.iter().all(|st| read_only_stmt(st, depth))
+}
+
+fn read_only_stmt(st: &Val, depth: usize) -> bool {
+    let head = st.head();
+    if head.is_empty() { return true; }
+    match head {
+        "line" | "pass" | "break" | "continue" => true,
+        "assign" | "ann_assign" => {
+            if !matches!(st.get(1), Val::Str(_)) { return false; }
+            read_only_expr(&st.get(2), depth)
+        }
+        "aug_assign" => match st.get(1) {
+            Val::Str(_) => true,
+            _ => false,
+        },
+        "call" => read_only_expr(st, depth),
+        "return" | "raise" => {
+            if st.items().len() < 2 { return true; }
+            read_only_expr(&st.get(1), depth)
+        }
+        "if" | "while" => {
+            read_only_expr(&st.get(1), depth)
+                && read_only_block(&st.get(2).items(), depth)
+                && read_only_block(&st.get(3).items(), depth)
+        }
+        "for" => {
+            read_only_expr(&st.get(2), depth)
+                && read_only_block(&st.get(3).items(), depth)
+                && read_only_block(&st.get(4).items(), depth)
+        }
+        "match" => st.get(2).items().iter().all(|case| {
+            read_only_block(&case.get(3).items(), depth)
+        }),
+        _ => false,
+    }
+}
+
 /// note the copy a call answered: the name `holder` keeps it (it IS
 /// the copy, or a new container keeping it). Followed by name inside
 /// the scope, as every copy this oracle follows
@@ -2113,6 +2230,12 @@ fn answer_check(st: &Val) {
     if head == "for" {
         let iterable = st.get(2);
         if call_copy_names(&iterable).is_some() {
+            // the loop reads the copy, one element at a time: a body
+            // that only reads the element reaches the copy nowhere
+            if read_only_block(&st.get(3).items(), 0)
+                && read_only_block(&st.get(4).items(), 0) {
+                return;
+            }
             bail(&format!(
                 "cannot compile the loop over the answer of {}: that answer is a \
                  detached COPY of a typed container, and what the loop's body does \
@@ -9922,12 +10045,14 @@ fn convert_func(fd: &Val) -> String {
 
     // copies the module's own code keeps are visible here (kept_read);
     // a function's own end with it
-    let saved_kept: Vec<Kept> = KEPT.with(|k| {
-        let mut k = k.borrow_mut();
-        let own = k.iter().filter(|r| !r.module).cloned().collect();
-        k.retain(|r| r.module);
-        own
-    });
+    // the module's own copies stay visible through every function (a
+    // function that reaches one of them is refused); the records a
+    // function makes are its own and end with it. The snapshot is the
+    // whole table: at module level every record is a module record, so
+    // restoring "the records that stand now, module ones only" keeps the
+    // marks this function made on them and drops its own
+    let saved_kept: Vec<Kept> = KEPT.with(|k| k.borrow().clone());
+    KEPT.with(|k| k.borrow_mut().retain(|r| r.module));
     FN_I.with(|f| *f.borrow_mut() = Vec::new());
     FN_F.with(|f| *f.borrow_mut() = Vec::new());
     FN_L.with(|f| *f.borrow_mut() = Vec::new());
@@ -10311,7 +10436,14 @@ fn convert_func(fd: &Val) -> String {
         if !hit.is_empty() { bail(&hit); }
     }
     KEPT.with(|k| {
-        *k.borrow_mut() = saved_kept;
+        let mut k = k.borrow_mut();
+        let mut out: Vec<Kept> = k.iter().filter(|r| r.module).cloned().collect();
+        for rec in saved_kept {
+            if !out.iter().any(|o| o.holder == rec.holder && o.source == rec.source) {
+                out.push(rec);
+            }
+        }
+        *k = out;
     });
     ANSWER_NAMES.with(|a| *a.borrow_mut() = saved_answer_names);
     TYPED_ALIAS.with(|t| *t.borrow_mut() = saved_typed_alias);
@@ -12137,7 +12269,25 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
             Typed::I64(r)
         }
         "subscript" => {
-            if e.get(1).head() != "name" { bail("subscript base"); }
+            if e.get(1).head() != "name" {
+                // a dynamic base of any expression - the answer of a
+                // call, a nested subscript: the box is read through
+                // pyobj_subscript, the receiver first and then the key
+                // (CPython's order). A base of a raw kind (a str, a
+                // typed list...) has its own lowering there
+                let bv = eval_expr(b, &e.get(1), slot_i, slot_f, fslots);
+                if !matches!(bv, Typed::Pyo(_)) { bail("subscript base"); }
+                let base = to_pyobj(b, bv);
+                let key_node = e.get(2);
+                let kv = eval_expr(b, &key_node, slot_i, slot_f, fslots);
+                refuse_instance_operand(&key_node, "dynamic subscript key");
+                let ci = to_pyobj(b, kv);
+                let c2 = b.nx();
+                b.line(format!(
+                    "  %\"{}\" = call {{i32, i8*}}* @\"pyobj_subscript\"({{i32, i8*}}* {}, {{i32, i8*}}* {})",
+                    c2, base, ci));
+                return Typed::Pyo(format!("%\"{}\"", c2));
+            }
             let n = e.get(1).get(1).str_of();
             let objref = if DCT_SLOTS.with(|t| t.borrow().iter().any(|f| f == &n)) {
                 // dict read: key type dispatch (int: rawdict_get;
@@ -15383,26 +15533,229 @@ fn maybe_unbound(body: &[Val], params: &[String]) -> Vec<String> {
     unbound
 }
 
-// does this tree call one of the functions in `fns`, or a method? (a
-// call to anything else - a builtin - reads no variable of the module
-// unless its arguments call again, and those are met too)
-fn reads_calling(node: &Val, fns: &[String]) -> bool {
+// the builtins a call may name: their bodies read no name of the module
+// (the Python plane's _BUILTIN_CALLEES, itself the nested-hoist list;
+// `fmt` is the f-string lowering's target)
+const BUILTIN_CALLEES: &[&str] = &[
+    "len", "range", "str", "int", "float", "bool", "print", "fmt",
+    "min", "max", "abs", "input", "enumerate", "isinstance",
+    "read_stdin", "read_file", "ord", "chr", "repr", "tuple", "list",
+    "dict", "set", "type", "sorted", "zip", "map", "sum", "any", "all",
+    "getattr", "setattr", "hasattr", "bytes", "bytearray", "id",
+];
+
+// every call node of a tree (a nested def/class body is its own scope)
+fn call_nodes(node: &Val, out: &mut Vec<Val>) {
     let items = node.items();
-    if items.is_empty() { return false; }
+    if items.is_empty() { return; }
     if let Val::Str(tag) = &items[0] {
-        match tag.as_str() {
-            "call" => {
-                let callee = &items[1];
-                if callee.head() == "attribute" { return true; }
-                if callee.head() == "name" && fns.contains(&callee.get(1).str_of()) {
-                    return true;
-                }
-            }
-            "func_def" | "class_def" | "enum_def" => return false,
-            _ => {}
+        if tag == "call" { out.push(node.clone()); }
+        if matches!(tag.as_str(), "func_def" | "class_def" | "enum_def") { return; }
+    }
+    for child in &items { call_nodes(child, out); }
+}
+
+// what a call node reads of the module: Some("") for a builtin, Some(the
+// callee's name) for one of the module's functions or a class (its
+// constructor runs the class's __init__), None for a callee this walk
+// cannot follow - a method, a name the scope itself binds (a function
+// value), a name with no body here - which may read any of them
+fn callee_reads(call: &Val, shadow: &[String], fns: &[String],
+                classes: &[String]) -> Option<String> {
+    let callee = call.get(1);
+    if callee.head() == "name" {
+        let name = callee.get(1).str_of();
+        if shadow.contains(&name) { return None; }
+        if fns.contains(&name) || classes.contains(&name) { return Some(name); }
+        if BUILTIN_CALLEES.contains(&name.as_str()) { return Some(String::new()); }
+    }
+    None
+}
+
+// [reads, callees, unknown] for one function body: the free names it
+// reads itself, the calls this walk follows (its own name left out), and
+// whether one of its calls cannot be followed
+fn func_call_reads(fd: &Val, fns: &[String], classes: &[String],
+                   bound: &[String]) -> (Vec<String>, Vec<String>, bool) {
+    let mut locals: Vec<String> =
+        fd.get(2).items().iter().map(|p| p.str_of()).collect();
+    locals_of(&fd.get(3), &mut locals);
+    let mut shadow = locals.clone();
+    for name in bound {
+        if !shadow.contains(name) { shadow.push(name.clone()); }
+    }
+    let mut nodes = Vec::new();
+    read_nodes(&fd.get(3), &mut nodes, &[]);
+    let mut reads: Vec<String> = Vec::new();
+    for read in nodes {
+        if !locals.contains(&read) && !reads.contains(&read) {
+            reads.push(read);
         }
     }
-    items.iter().any(|child| reads_calling(child, fns))
+    let mut calls = Vec::new();
+    call_nodes(&fd.get(3), &mut calls);
+    let mut callees: Vec<String> = Vec::new();
+    let mut unknown = false;
+    let own = fd.get(1).str_of();
+    for call in &calls {
+        match callee_reads(call, &shadow, fns, classes) {
+            None => unknown = true,
+            Some(name) => {
+                if !name.is_empty() && name != own && !callees.contains(&name) {
+                    callees.push(name);
+                }
+            }
+        }
+    }
+    (reads, callees, unknown)
+}
+
+// for every module-level function and class, the free names its calls
+// read - directly or through the functions it calls - and whether one of
+// its calls cannot be followed: (name, [reads, callees, unknown]). A
+// class reads what its __init__ reads (a constructor call runs it). The
+// calls are closed over the module's own functions to a fixed point, so
+// a function calling another (or itself, or a cycle) reads what that one
+// reads. A method call, a call through a name the function itself binds
+// (a function value) and a name with no body here are unknown: anything
+// may be read back
+fn module_call_reads(body: &[Val], fns: &[String], classes: &[String],
+                     bound: &[String]) -> Vec<(String, Vec<String>, Vec<String>, bool)> {
+    let mut table: Vec<(String, Vec<String>, Vec<String>, bool)> = Vec::new();
+    for st in body {
+        if st.head() == "func_def" {
+            let (reads, callees, unknown) = func_call_reads(st, fns, classes, bound);
+            table.push((st.get(1).str_of(), reads, callees, unknown));
+            continue;
+        }
+        if st.head() != "class_def" { continue; }
+        let mut entry: (String, Vec<String>, Vec<String>, bool) =
+            (st.get(1).str_of(), Vec::new(), Vec::new(), false);
+        for member in st.get(3).items() {
+            if member.head() != "func_def" || member.get(1).str_of() != "__init__" {
+                continue;
+            }
+            let (reads, callees, unknown) =
+                func_call_reads(&member, fns, classes, bound);
+            for read in reads {
+                if !entry.1.contains(&read) { entry.1.push(read); }
+            }
+            for callee in callees {
+                if !entry.2.contains(&callee) { entry.2.push(callee); }
+            }
+            if unknown { entry.3 = true; }
+        }
+        table.push(entry);
+    }
+    for i in 0..table.len() {
+        // a callee with no body here may read anything
+        for callee in table[i].2.clone() {
+            if !table.iter().any(|e| e.0 == callee) { table[i].3 = true; }
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in 0..table.len() {
+            for callee in table[i].2.clone() {
+                let mut got: Option<(Vec<String>, bool)> = None;
+                for e in table.iter() {
+                    if e.0 == callee { got = Some((e.1.clone(), e.3)); break; }
+                }
+                let (reads, unknown) = match got { Some(g) => g, None => continue };
+                for read in reads {
+                    if !table[i].1.contains(&read) {
+                        table[i].1.push(read);
+                        changed = true;
+                    }
+                }
+                if unknown && !table[i].3 {
+                    table[i].3 = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+    table
+}
+
+// the free names the calls of one statement read: [] for none, None when
+// a callee cannot be followed (see callee_reads) - it may read any of them
+fn statement_call_reads(st: &Val, table: &[(String, Vec<String>, Vec<String>, bool)],
+                        shadow: &[String], fns: &[String],
+                        classes: &[String]) -> Option<Vec<String>> {
+    let mut calls = Vec::new();
+    call_nodes(st, &mut calls);
+    let mut out: Vec<String> = Vec::new();
+    for call in &calls {
+        let name = match callee_reads(call, shadow, fns, classes) {
+            None => return None,
+            Some(n) => n,
+        };
+        if name.is_empty() { continue; }
+        let mut found: Option<&(String, Vec<String>, Vec<String>, bool)> = None;
+        for e in table {
+            if e.0 == name { found = Some(e); break; }
+        }
+        let entry = match found { Some(e) => e, None => return None };
+        if entry.3 { return None; }
+        for read in &entry.1 {
+            if !out.contains(read) { out.push(read.clone()); }
+        }
+    }
+    Some(out)
+}
+
+// The module's own variables that a function reads although no assignment
+// is guaranteed to have reached them at some module statement whose
+// running calls that function: read there, the function finds them
+// unbound (NameError). A call only counts when the callee reads one of
+// them (through the functions it calls): `b = f()` with an f that reads
+// no `b` binds `b` before anything reads it (module_call_reads); a callee
+// this walk cannot follow still counts for all of them. Every statement
+// is scanned (a name read unbound at a later call is as late as one read
+// at the first), and the names come back in the order the functions read
+// them - the Python plane's _late_module_names
+fn late_module_names(body: &[Val], fns: &[String]) -> Vec<String> {
+    let mut bound = Vec::new();
+    for st in body {
+        if matches!(st.head(), "func_def" | "class_def" | "enum_def") { continue; }
+        locals_of(st, &mut bound);
+    }
+    let mut read = Vec::new();
+    names_functions_read(body, &mut read);
+    let mut late: Vec<String> = Vec::new();
+    for name in read {
+        if bound.contains(&name) && !late.contains(&name) { late.push(name); }
+    }
+    if late.is_empty() { return late; }
+    let mut classes: Vec<String> = Vec::new();
+    for st in body {
+        if st.head() == "class_def" && !classes.contains(&st.get(1).str_of()) {
+            classes.push(st.get(1).str_of());
+        }
+    }
+    let table = module_call_reads(body, fns, &classes, &bound);
+    let literals = literal_bound_names(body, &[]);
+    let mut assigned: Vec<String> = Vec::new();
+    let mut out: Vec<String> = Vec::new();
+    for st in body {
+        if matches!(st.head(), "func_def" | "class_def" | "enum_def") { continue; }
+        let reads = statement_call_reads(st, &table, &bound, fns, &classes);
+        for name in &late {
+            if assigned.contains(name) || out.contains(name) { continue; }
+            let hit = match &reads {
+                None => true,
+                Some(names) => names.contains(name),
+            };
+            if hit { out.push(name.clone()); }
+        }
+        let mut unbound = Vec::new();
+        let (reaches, after) = flow_stmt(st, &assigned, &[], &literals, &mut unbound);
+        assigned = after;
+        if !reaches { break; }
+    }
+    out
 }
 
 // the module-level names the module's functions read as free names
@@ -15423,37 +15776,6 @@ fn names_functions_read(body: &[Val], out: &mut Vec<String>) {
             if !locals.contains(&n) && !out.contains(&n) { out.push(n); }
         }
     }
-}
-
-// The module's own variables that a function reads although no
-// assignment is guaranteed to have reached them before the module's
-// first statement that calls a function: called from there, the
-// function reads them unbound (NameError)
-fn late_module_names(body: &[Val], fns: &[String]) -> Vec<String> {
-    let mut bound = Vec::new();
-    for st in body {
-        if matches!(st.head(), "func_def" | "class_def" | "enum_def") { continue; }
-        locals_of(st, &mut bound);
-    }
-    let mut read = Vec::new();
-    names_functions_read(body, &mut read);
-    let mut late: Vec<String> = read.into_iter()
-        .filter(|n| bound.contains(n)).collect();
-    if late.is_empty() { return late; }
-    let literals = literal_bound_names(body, &[]);
-    let mut assigned: Vec<String> = Vec::new();
-    for st in body {
-        if matches!(st.head(), "func_def" | "class_def" | "enum_def") { continue; }
-        if reads_calling(st, fns) {
-            late.retain(|n| !assigned.contains(n));
-            return late;
-        }
-        let mut unbound = Vec::new();
-        let (reaches, after) = flow_stmt(st, &assigned, &[], &literals, &mut unbound);
-        assigned = after;
-        if !reaches { break; }
-    }
-    Vec::new()
 }
 
 fn definitely_returns(stmts: &[Val]) -> bool {
