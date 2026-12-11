@@ -5,6 +5,53 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### v1.25.1 (2026-12-11)
+Converter: an annotated dict takes a dynamic value - the last kind
+with no unboxer (`silu/typed_codegen.py`; the self-hosted twin
+regenerated; the Rust oracle in `reference/rust/src/bin/silu-conv.rs`;
+tests in `tests/test_wave11_pydict_unbox.py`, 54 items).
+
+`_unbox` - the one place every "dynamic value into a typed slot" goes
+through - had checked unboxers for int, float, bool, str, instances and
+the list family, and none for dicts: `def g() -> dict[str, int]: return
+get({"k": 7})` was refused at compile time with `cannot unbox into
+rawdict_si`, and so was every other path handing an annotated dict a
+dynamic value (an `ann_assign`, a typed parameter, a field). The dict
+now arrives as a fresh rawdict of the annotated kind, walked by the
+alias calls' copy-back converter (`rawdict_replace_from_pydict_int` /
+`_str`), so the unbox and a dynamic callee's copy poured back into a
+typed dict read a box with one entry scan, one set of tag checks and
+one set of panic words (`expected a dict`, `expected an int dict key`,
+`expected an int value`, `expected str`, `expected a float value`).
+`dict[str, Json]` has neither a boundary converter nor an unboxer and
+stays that compile-time refusal. Values are CPython's byte for byte; an
+element of another kind is a run-time TypeError (CPython checks no
+annotations), and an annotated dict holds its kind: `dict[str, float]`
+fed an int answers `2.0` (as `x: float = 2` does), `dict[str, int]` fed
+True answers 1. Both reads are pinned.
+
+The copy is a copy: the detached-copy analysis (wave 10) records the
+unbox, so a program that changes it and then reads the source is
+refused by name, never answered with a stale value.
+
+The oracle gains the `dict:*` kind through answers, parameters,
+arguments and the function-local `d: dict[...] = <dynamic>` bind (which
+used to read the box as a str and panic at run time). It has no
+detached-copy tracker, so it says so by name where the copy could be
+seen apart from the original: a box that may be a name's container
+(a name, a field, an element, an answer that is not built out of fresh
+values) and a callee that may change the copy in place are loud
+refusals, never bytes. Two pre-existing emission disagreements, first
+compared once a dict parameter let the battery reach them, are fixed
+with it: a list literal for a `list[int]` parameter boxes and unboxes
+the way the Python plane does, and a list loop's target alloca goes
+before the iterator's index.
+
+Bytes: the runtime prefix grows by five functions, 567,684 -> 568,694 B,
+a pure insertion; no corpus program used the shape, which did not
+compile before. Cutting that 40-line block out of the branch's output
+leaves the main tree's `.ll` byte for byte, all 36 corpus files. Battery
+445 probes x 6 planes, 0 findings.
+
 **the wasm backend's TypeError for a called non-function**. A call of a
 name bound to an int, a str, a list, a dict, a parameter or a module
 variable ended in a bare trap (`unreachable`): the right exit code and

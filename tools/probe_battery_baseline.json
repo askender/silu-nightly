@@ -744,22 +744,6 @@
       "verdict": "REJECT",
       "why": "loud: NotImplementedError: call to unknown function 'max'"
     },
-    "func/typed_container_params/pybuild": {
-      "verdict": "REJECT",
-      "why": "loud: Error building <tmp>/p.si: cannot unbox into rawdict_si"
-    },
-    "func/typed_container_params/rust": {
-      "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: call arg type"
-    },
-    "func/typed_container_params/siluc": {
-      "verdict": "REJECT",
-      "why": "loud: siluc: siluc1 failed on the input: ValueError: cannot unbox into rawdict_si"
-    },
-    "func/typed_container_params/siluc1": {
-      "verdict": "REJECT",
-      "why": "loud: ValueError: cannot unbox into rawdict_si"
-    },
     "int/arithmetic/interpret": {
       "verdict": "PANIC",
       "why": "documented boundary: divmod() is not part of Silu (docs/python_differences.md §1, NameError at run time)"

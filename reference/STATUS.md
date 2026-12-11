@@ -4,7 +4,7 @@
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
 > **换客户端第一站 = §四 顶部（2026-12-11，夜间第 7–10 轮已收口）**：
-> 已全部推 `nightly main`（63 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> 已全部推 `nightly main`（64 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
 > `ll` 36/36×2、前缀快照 `const_prefix.ll` 567,684 B / `tagged_prefix.ll` 8,881 B、探针电池
 > 445×6=2,670 格零发现，32 `parity` / 7 `panicmsg` 基线。GitHub CI：`d39b995`、`9832a35`、
 > `5b633ce` 绿（最后一个在单 runner 上跑了 64 分钟）；其间与 `05fd45d` 的红见下面"CI 更正"；
@@ -1890,6 +1890,61 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **动态值 → 带类型 dict 的解箱（2026-12-11，夜间第 11 轮 `wave11-rawdict`；
+  `silu/typed_codegen.py` +53、`silu-conv.rs` +420/−23、`const_prefix.ll` 567,684 → 568,694 B、
+  `tests/test_wave11_pydict_unbox.py` 新 54 项）**
+  **根因**：`_unbox` 是"动态值 → 带类型槽"的唯一岔口，int/float/bool/str/实例与 list 家族
+  （`pylist_to_rawlist`/`_str`/`_f64`）各有受检解箱器，dict 家族一个都没有——于是
+  `def g() -> dict[str, int]: return get({"k": 7})` 以及所有把动态值交给注解 dict 的路径
+  （带注解的返回、`ann_assign`、带类型形参、字段）都在编译期 `cannot unbox into
+  rawdict_si`；神谕更早（此前根本没有 `dict[...]` 返回/形参类型）。**修法**：新增
+  `pydict_to_rawdict_{ii,if,si,sf,ss}`（`__init__` 里 `_create_alias_sync_runtime` 之后、
+  `pyobj_pow` 之前；内部复用别名调用的 `rawdict_replace_from_pydict_int|_str`——同一
+  entry 扫描、同一 tag 检查、同一文案：`expected a dict` / `expected an int dict key` /
+  `expected an int value` / `expected str` / `expected a float value`）；`_unbox` 按种类派发，
+  `dict[str, Json]` 没有边界转换器，保持编译期拒绝。**数是 CPython 的**；错种类是运行期
+  TypeError（CPython 不检查注解）；有损读两例已钉：`dict[str, int]` 里 True 读出 1、
+  `dict[str, float]` 里整数读出 `2.0`（注解在 typed 平面就是转换，`x: float = 2` 同）。
+  **副本可见性**：wave-10 的脱钩副本追踪自动覆盖 dict——改副本后读源，编译期点名拒绝
+  （`e = g(); e["k"] = 9; print(src["k"], e["k"])`）；只读形状照常编译。
+  **神谕镜像**：`dict:*` 种类（返回、两处形参注解表、调用点实参与返回值解箱、`e = g()`
+  的 dict 槽登记、函数局部 `d: dict[str,int] = <动态值>`——此前发 `pystr_to_rawstr`，把盒子
+  当 str 读，合法程序运行期假错）。**主会话复核抓到的坑**：神谕新接受"动态值 → dict"的
+  **三种**复制点后，`h(get(z))`（被调方原地改形参）、`return get(src)`（源是模块级名字、
+  调用方改答案后读源）、`d: dict[str,int] = get(z)`（改副本后读 z）它都答出了错字节
+  （`9|1`、`1 9`、`9 9` 应为 `9|9`、`9 9`、`9 9`）**且程序其余部分全对**——静默错答案。
+  修：①调用点用既有的 `alias_needs_back`（加 noun 覆盖参数，dict 用 `Some("dict")`）
+  判"被调方会不会改这份副本"，会则按 Python 平面同一句拒绝
+  （`… a rawdict_si parameter has no copy-back yet`）；②返回值与函数局部 `ann_assign`
+  用新的 `dyn_unbox_is_fresh`（`dyn_answers`/`dyn_value`：字面量/推导式链 → Fresh；
+  函数答案只来自它自己的形参与"新鲜"实参 → 沿调用链映射；名字/字段/方法/未知 → Unknown）
+  ——只有盒子是"没人别处持有"的新鲜值才接受，否则响亮 bail。神谕因此比 Python 平面保守：
+  只读但源是名字的 `d: dict[...] = get(z)` 也拒（Python 接受），已文档化。三个形状钉进
+  `test_wave11_pydict_unbox.py` 的 `ORACLE_BAILS`。
+  **顺带修的既有发射分歧**（神谕补上 dict 形参后，电池探针 `func/typed_container_params`
+  第一次被 parity 比到才暴露）：`total([1,2,3])` 的 list 字面量实参在 Python 平面先
+  `create_list` + 逐元素装箱 + `pylist_to_rawlist`（神谕原来直接 `rawlist_new` +
+  `rawlist_push`，`list:float` 改为响亮 bail）；函数里 `for x in xs` 的 for 目标 alloca
+  在 Python 平面先于 `riter_idx`（神谕注册顺序改过来，只动序言顺序，IR 语句不变）。
+  **数字**：9 个形状 python == siluc1 == silu-conv 逐字节（5 种 dict 种 + 带类型形参 +
+  函数局部 ann_assign + bool 键/值）；12 个探针 × 4 平面（7 成功形状 = CPython 逐字节，
+  5 错配形状运行期 TypeError rc=1）；前缀纯新增 40 行（`git diff --numstat` = `40 0`），
+  36 个语料 .ll 切掉该块后与主线逐字节相同；电池 445×6 = 2,670 格 0 发现（
+  `func/typed_container_params` 四个平面 MATCH，基线删 4 条 STALE）。
+  **仍响亮（既有字母表缺口，非本次）**：神谕 `print(<typed dict>)`（整只 dict 打印）、
+  模块级 `d: dict[str,int] = <动态值>`（"dict init" bail）、带类型 dict 字段赋值、
+  `-> list[int]: return [1, 2]`。**教训**：(a) 新接受一条"跨表示复制"的路径，必须回答
+  "这次复制能不能被程序看见"——两个转换器平面要一起问，神谕没有追踪器就必须拒；(b) 探针
+  电池的 parity 只有双方都接受才比较，接受面扩大后才会第一次比到老分歧；(c) 复核代理交付
+  要自己写"被调方原地改"与"源是名字"的探针——代理的 12 个探针全是只读/对比形状。
+
+  **门禁**：`tools/gates.sh --no-pytest` 全绿：ruff、ir 37/37×2、ll 36/36×2、前缀快照
+  current（const 568,694 B / tagged 8,881 B）、电池 445×6=2,670 格 0 findings（parity
+  113/81/32、panicmsg 64/57/7 全在基线）、GitHub CI 结论行 PASS。
+  **测试**：每个文件一个进程：wave11 54、rust_return_types 35、
+  wave10_unboxed_copy 57+2 skipped、dict_ops 36、asan_reachers 61+2 xfailed、
+  runtime_reachability 8、ir_invariants 190、repr_equivalence 15、
+  wave8_alias_assign 521、semantics_vs_cpython 467、asan_runtime 241、lint 1。
 - [x] **wasm 后端：被调名不是函数 → typed 平面的运行期 TypeError（2026-12-11，
   wave11）**：`emit_expr` 的调用臂三条"名字绑到非函数的值"的路径（函数自己的
   形参/局部量，含 `for i in range()` 头里的局部 range；模块绑成变量的内建/类名；

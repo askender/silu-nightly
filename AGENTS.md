@@ -1028,6 +1028,22 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   TypeError 走 stderr，所以参照只能是 typed 平面的文案；断言 = 退出码 1 +
   stdout 逐字节等于文案（含行号）+ CPython 自己的 stdout 是它的前缀
   （实参输出保留）。`TRAP_PROBES` 的判据仍是"pre-trap stdout == CPython stdout"。
+- **解箱器的家族对称（2026-12-11）**：`_unbox` 的每个种类家族要有受检解箱器，否则
+  "注解槽接动态值"的**所有**路径（带注解的返回、`ann_assign`、带类型形参、字段）都在
+  这一个岔口撞 `cannot unbox into <kind>`。新增一种容器种类照
+  `_create_pydict_unbox_runtime` 的形状：一个三行运行时函数 = `rawdict_new()` +
+  该家族已有的 copy-back 转换器 + `ret`，用**同一份** entry 扫描与 tag 检查，文案自然
+  一致；没有边界转换器的种类（`dict[str, Json]`）宁可留在拒绝里。新函数进前缀 = 所有
+  .ll 变（只在前缀内）+ `regen_rust_prefix.py` + `tests/test_asan_reachers.py` 补一个
+  可达程序，否则 `test_runtime_reachability` 红。
+- **神谕没有脱钩副本追踪器，跨表示复制只在"新鲜"时接受（2026-12-11）**：动态 ABI 的
+  值变成 typed 容器/标量时两个平面各复制一次；Python 平面用 `_detach_*` 跟踪副本，
+  神谕没有。于是神谕的跨表示接受点必须自带两道问：①`alias_needs_back`（被调方会不会
+  原地改这份副本——会就是"没有 copy-back"的响亮拒绝；dict 传 `Some("dict")` 让文案说
+  dict）；②`dyn_unbox_is_fresh`（盒子是不是没人别处持有的新值——名字、字段、元素、方法
+  答案、递归答案一律不算）。新增"动态值 → typed 槽"的接受点先补这两问，否则就是一族
+  静默错答案（本轮抓到 3 个形状：被调方改形参、返回名字的副本、局部 ann_assign 接名字）。
+  接受面扩大后先跑一遍电池：parity 只有双方都接受才比较，老分歧会在此时第一次暴露。
 
 ## 已知坑
 

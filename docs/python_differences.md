@@ -153,6 +153,21 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
     实参是函数里自己造、没交给别人的容器时（`return f([7])`、
     `return f(t)`（`t = [7]`）、`return f([x for x in a])`、`return f(a[:])`）
     没有别人持有源，照常编译。
+  - **动态值 → 带类型的 dict**（2026-12-11 起）：`dict[str, int]`、
+    `dict[int, int]`、`dict[int, float]`、`dict[str, float]`、
+    `dict[str, str]` 从动态值接进带类型的槽时，按盒子里的条目逐个解箱
+    成一份**新的** rawdict（与 `list[int]` 从动态值接进来同样是副本）：
+    带注解的返回（`def g() -> dict[str, int]: return get({"k": 7})`）、
+    `ann_assign`、带类型的形参、字段走同一条路。键或值的种类不符、或
+    盒子根本不是 dict 时是运行期 TypeError（`expected an int value` /
+    `expected str` / `expected an int dict key` / `expected a dict`，
+    与动态被调方把副本倒回来的文案同一份）；CPython 不检查注解，
+    `dict[str, int]` 里放一个 `True` 读出来是 `1`（同 `list[int]`），
+    `dict[str, float]` 里放一个整数读出来是 `2.0`（注解在 typed 平面就是
+    转换——`x: float = 2` 打印 `2.0` 同样）。
+    `dict[str, Json]` 没有边界转换器，仍是编译期的
+    `cannot unbox into rawdict_sj`。此前这些形状一律编译期拒绝
+    （`cannot unbox into rawdict_si`）。
   - **C 后端 ir2c**（2026-12-10 起）：带类型的标量列表（int / float /
     bool / str 元素）作为动态值交出时是**同一个列表的视图**——
     `d: object = xs; d.append(3)` 让 `xs` 也变，函数的答案、字面量元素、

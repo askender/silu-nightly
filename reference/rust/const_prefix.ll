@@ -13977,6 +13977,46 @@ rds_bad_val:
   unreachable
 }
 
+define i8* @"pydict_to_rawdict_ii"({i32, i8*}* %".1")
+{
+entry:
+  %".3" = call i8* @"rawdict_new"()
+  call void @"rawdict_replace_from_pydict_int"(i8* %".3", {i32, i8*}* %".1", i64 0)
+  ret i8* %".3"
+}
+
+define i8* @"pydict_to_rawdict_if"({i32, i8*}* %".1")
+{
+entry:
+  %".3" = call i8* @"rawdict_new"()
+  call void @"rawdict_replace_from_pydict_int"(i8* %".3", {i32, i8*}* %".1", i64 1)
+  ret i8* %".3"
+}
+
+define i8* @"pydict_to_rawdict_si"({i32, i8*}* %".1")
+{
+entry:
+  %".3" = call i8* @"rawdict_new"()
+  call void @"rawdict_replace_from_pydict_str"(i8* %".3", {i32, i8*}* %".1", i64 0)
+  ret i8* %".3"
+}
+
+define i8* @"pydict_to_rawdict_sf"({i32, i8*}* %".1")
+{
+entry:
+  %".3" = call i8* @"rawdict_new"()
+  call void @"rawdict_replace_from_pydict_str"(i8* %".3", {i32, i8*}* %".1", i64 1)
+  ret i8* %".3"
+}
+
+define i8* @"pydict_to_rawdict_ss"({i32, i8*}* %".1")
+{
+entry:
+  %".3" = call i8* @"rawdict_new"()
+  call void @"rawdict_replace_from_pydict_str"(i8* %".3", {i32, i8*}* %".1", i64 2)
+  ret i8* %".3"
+}
+
 define void @"pyobj_pow_check"({i32, i8*}* %".1", {i32, i8*}* %".2")
 {
 entry:

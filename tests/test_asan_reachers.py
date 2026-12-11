@@ -192,6 +192,23 @@ REACHERS = [
     # pyobj_exit_code at run time. The int box 3328 (fib(7) * 256) keeps
     # the exit code 0 these runs require; the other boxes (None, a bool,
     # a float, a str, the containers, an instance, a function) and the
+    # wave 11: the pyobj -> rawdict unboxers, one per kind. A typed
+    # dict bound from a dynamic value was a compile-time refusal before
+    # them ("cannot unbox into rawdict_si")
+    ("typed_dict_unbox",
+     "def get(v):\n    return v\n\n"
+     "def si() -> dict[str, int]:\n    return get({\"k\": 7})\n\n"
+     "def dii() -> dict[int, int]:\n    return get({1: 2})\n\n"
+     "def dif() -> dict[int, float]:\n    return get({1: 2.5})\n\n"
+     "def dsf() -> dict[str, float]:\n    return get({\"p\": 3.5})\n\n"
+     "def dss() -> dict[str, str]:\n    return get({\"a\": \"bc\"})\n\n"
+     "a = si()\nb = dii()\nc = dif()\nd = dsf()\ne = dss()\n"
+     "print(a[\"k\"], b[1], c[1])\n"
+     "print(d[\"p\"], e[\"a\"], len(e[\"a\"]))\n",
+     b"",
+     ("pydict_to_rawdict_ii", "pydict_to_rawdict_if",
+      "pydict_to_rawdict_si", "pydict_to_rawdict_sf",
+      "pydict_to_rawdict_ss")),
     # non-zero codes run under the sanitizer in test_wave8_entry_exit_code
     ("entry_exit_code",
      "def fib(n):\n    if n < 2:\n        return n\n"

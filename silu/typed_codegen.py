@@ -1271,6 +1271,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         # the alias-call copy-backs: after the raw-list runtime they
         # build on, before pyobj_pow (the end of the Rust const prefix)
         self._create_alias_sync_runtime()
+        # the dict unboxers build on the copy-back converters made
+        # there; both before pyobj_pow (the end of the Rust const
+        # prefix)
+        self._create_pydict_unbox_runtime()
 
         # void pyobj_pow_check(PyObject* base, PyObject* exp) - the first
         # instruction of pyobj_pow: both operands of ** must be int,
@@ -2765,6 +2769,48 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self._alias_panic(b, "TypeError: expected a dict")
         b.position_at_end(bad_val_block)
         self._alias_panic(b, "TypeError: expected an int value")
+
+    def _create_pydict_unbox_runtime(self):
+        """i8* pydict_to_rawdict_{ii,if,si,sf,ss}(PyObject* box) - the
+        typed dict `_unbox` takes from a dynamic value: a fresh rawdict
+        filled by the alias call's copy-back converter
+        (rawdict_replace_from_pydict_int/_str), so the unbox walks the
+        box exactly the way a dynamic callee's copy is poured back -
+        the same entry scan, the same per-element tag checks and the
+        same panic wording. The list family has pylist_to_rawlist /
+        _str / _f64; a dict had no unboxer at all, and every annotated
+        dict bound from a dynamic value was refused at compile time
+        with 'cannot unbox into rawdict_si' (an annotated dict return
+        of a dynamic answer, an ann_assign from one, a typed parameter
+        fed one). dict[str, Json] has neither a boundary converter nor
+        an unboxer and stays that refusal."""
+        i64 = ir.IntType(64)
+        i8p = ir.PointerType(ir.IntType(8))
+        pyobj_ptr = ir.PointerType(self.pyobj.pyobj_type)
+        self.pydict_to_rawdict: Dict[str, Any] = {}
+        for kind, tag, mode in (
+            (RAWDICT_II, "ii", 0),
+            (RAWDICT_IF, "if", 1),
+            (RAWDICT_SI, "si", 0),
+            (RAWDICT_SF, "sf", 1),
+            (RAWDICT_SS, "ss", 2),
+        ):
+            replace = self.rawdict_replace_from_pydict_int
+            if tag == "si" or tag == "sf" or tag == "ss":
+                replace = self.rawdict_replace_from_pydict_str
+            func = ir.func_(
+                self.module,
+                ir.FunctionType(i8p, [pyobj_ptr], False),
+                f'pydict_to_rawdict_{tag}',
+            )
+            builder = ir.builder_(func.append_basic_block("entry"))
+            (box_arg,) = func.args
+            raw = builder.call(self.rawdict_new, [])
+            builder.call(
+                replace, [raw, box_arg, ir.const_(i64, mode)]
+            )
+            builder.ret(raw)
+            self.pydict_to_rawdict[kind] = func
 
     def _alias_panic(self, b, text):
         """a runtime check of the alias-call copy-backs failed"""
@@ -16263,6 +16309,13 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             )
         if kind == RAWLIST_I:
             return self.current_builder.call(self.pylist_to_rawlist, [obj])
+        if kind in self.pydict_to_rawdict:
+            # a fresh typed dict filled from the box (the alias call's
+            # copy-back converter walks it; dict[str, Json] has none
+            # and falls through to the refusal below)
+            return self.current_builder.call(
+                self.pydict_to_rawdict[kind], [obj]
+            )
         if kind == I64:
             return self.current_builder.call(self.unbox_int, [obj])
         if kind == F64:

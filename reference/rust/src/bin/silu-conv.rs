@@ -151,7 +151,8 @@ fn rty_to_ll(rty: &str) -> &'static str {
         "bool" => "i1",
         "int" => "i64",
         t if t.starts_with("inst:") || t == "str" || t == "json"
-            || t == "buf" || t.starts_with("list:") => "i8*",
+            || t == "buf" || t.starts_with("list:")
+            || t.starts_with("dict:") => "i8*",
         other => bail(&format!("unknown LLVM return type '{}'", other)),
     }
 }
@@ -161,13 +162,64 @@ fn emit_default_ret(b: &mut FnB, rty: &str) {
         "float" => b.line(format!("  ret double {}", double_bits(0.0))),
         "bool" => b.line("  ret i1 false".into()),
         t if t.starts_with("inst:") || t == "str" || t == "json"
-            || t == "buf" || t.starts_with("list:") =>
+            || t == "buf" || t.starts_with("list:")
+            || t.starts_with("dict:") =>
             b.line("  ret i8* null".into()),
         "none" | "pyobj" => b.line("  ret {i32, i8*}* null".into()),
         "int" => b.line("  ret i64 0".into()),
         other => bail(&format!("default ret for type '{}'", other)),
     }
 }
+
+// a dict[...] annotation as the internal kind text "dict:si" (key letter
+// then value letter: i int, f float, s str). None for the kinds with no
+// boundary converter (dict[str, Json]) - callers refuse them by name.
+fn dict_rty(tp: &Val) -> Option<String> {
+    if tp.head() != "subscript" || tp.get(1).head() != "name"
+        || tp.get(1).get(1).str_of() != "dict" {
+        return None;
+    }
+    // dict[str, int]: the two arguments ride in one tuple node
+    let args = tp.get(2);
+    let parts: Vec<Val> = if args.head() == "tuple" {
+        args.get(1).items()
+    } else {
+        vec![args]
+    };
+    if parts.len() != 2 { return None; }
+    let k = match parts[0].get(1).str_of().as_str() {
+        "int" => "i", "str" => "s", _ => return None };
+    let v = match parts[1].get(1).str_of().as_str() {
+        "int" => "i", "float" => "f", "str" => "s", _ => return None };
+    Some(format!("dict:{}{}", k, v))
+}
+
+// the typed dict a dynamic value is unboxed into (the Python plane's
+// _unbox -> pydict_to_rawdict_*; one runtime function per kind)
+fn dict_unbox_fn(rty: &str) -> Option<&'static str> {
+    match rty {
+        "dict:ii" => Some("pydict_to_rawdict_ii"),
+        "dict:if" => Some("pydict_to_rawdict_if"),
+        "dict:si" => Some("pydict_to_rawdict_si"),
+        "dict:sf" => Some("pydict_to_rawdict_sf"),
+        "dict:ss" => Some("pydict_to_rawdict_ss"),
+        _ => None,
+    }
+}
+
+// the key and value types of a "dict:si" kind
+fn dict_rty_parts(rty: &str) -> (String, String) {
+    let letters = rty.strip_prefix("dict:").unwrap_or("");
+    let one = |c: Option<char>| match c {
+        Some('i') => "int".to_string(),
+        Some('f') => "float".to_string(),
+        Some('s') => "str".to_string(),
+        _ => "Json".to_string(),
+    };
+    let mut it = letters.chars();
+    (one(it.next()), one(it.next()))
+}
+
 
 fn explicit_ret_anno(ret_anno: &Val) -> Option<String> {
     if matches!(ret_anno, Val::Null) { return None; }
@@ -216,6 +268,16 @@ fn resolve_fn_rty(name: &str, body: &[Val], params: &[Val],
         && ret_anno.get(1).get(1).str_of() == "list" {
         let el = ret_anno.get(2).get(1).str_of();
         format!("list:{}", if el == "Json" { "json".into() } else { el })
+    } else if ret_anno.head() == "subscript"
+        && ret_anno.get(1).get(1).str_of() == "dict" {
+        // -> dict[str, int] and the other kinds with a boundary
+        // converter: the answer is a rawdict pointer (the Python twin's
+        // RAWDICT kinds)
+        match dict_rty(ret_anno) {
+            Some(r) => r,
+            None => bail(&format!(
+                "ret type {} in {}", annotation_text(ret_anno), name)),
+        }
     } else {
         let t = ret_anno.get(1).str_of();
         if t == "strbuf" { "buf".to_string() }
@@ -4578,8 +4640,35 @@ fn conv_ann_assign(b: &mut FnB, st: &Val) {
         let dv = eval_mod(b, &init, &fs);
         let r = match dv {
             Typed::Inst(r) | Typed::Str(r) => r,
-            Typed::PStr(_) | Typed::Pyo(_) => to_raw(b, dv),
-            _ => bail("dict reference bind rhs"),
+            Typed::Pyo(obj) => {
+                // a dynamic value: unboxed into the annotated kind (the
+                // Python plane's _unbox -> pydict_to_rawdict_*; the raw
+                // str converter this used to take read the box as a
+                // string, so a legal program panicked at run time)
+                if !dyn_unbox_is_fresh(&init) {
+                    bail("dict reference bind: the dynamic value may be the \
+                          container of a name, and this oracle has no analysis \
+                          that follows the copy the unbox makes of it");
+                }
+                let sig = format!(
+                    "dict:{}{}",
+                    match dct_key_ty(&name).as_str() {
+                        "int" => "i", _ => "s" },
+                    match dct_val_ty(&name).as_str() {
+                        "int" => "i", "float" => "f", "str" => "s",
+                        _ => bail("dict reference bind: dict[str, Json]") });
+                let conv = match dict_unbox_fn(&sig) {
+                    Some(c) => c,
+                    None => bail("dict reference bind kind"),
+                };
+                let u = b.nx();
+                b.line(format!(
+                    "  %\"{}\" = call i8* @\"{}\"({{i32, i8*}}* {})", u, conv, obj));
+                format!("%\"{}\"", u)
+            }
+            Typed::PStr(_) => bail("dict reference bind from a str value"),
+            Typed::I64(_) | Typed::F64(_) | Typed::Bool(_) =>
+                bail("dict reference bind rhs"),
         };
         b.silent();
         b.line(format!("  store i8* {}, i8** %\"{}\"", r, name));
@@ -5624,6 +5713,46 @@ fn conv_assign(b: &mut FnB, st: &Val) {
                 set_py_kind(&name, k);
             }
             Typed::Inst(r) => {
+                // `e = g()` where g answers a typed dict: the name IS
+                // that rawdict (the typed ABI answers the container
+                // itself; the Python planes bind the pointer and give
+                // the name the callee's key/value kinds)
+                let dict_sig = if rhs.head() == "call"
+                    && rhs.get(1).head() == "name" {
+                    let cn = rhs.get(1).get(1).str_of();
+                    FN_SIGS.with(|s| s.borrow().iter()
+                        .find(|(k, _, _)| *k == cn)
+                        .map(|(_, _, rr)| rr.clone()))
+                        .filter(|rr| rr.starts_with("dict:"))
+                } else { None };
+                if let Some(sig) = dict_sig {
+                    let (dk, dv) = dict_rty_parts(&sig);
+                    if IN_FN.with(|v| *v.borrow()) {
+                        FN_ALLOCAS.with(|f| f.borrow_mut()
+                            .push((name.clone(), "list".into())));
+                        FN_D.with(|f| f.borrow_mut().push(name.clone()));
+                        DCT_SLOTS.with(|t| t.borrow_mut().push(name.clone()));
+                        DCT_KEYS.with(|m| m.borrow_mut()
+                            .push((name.clone(), dk)));
+                        DCT_VALS.with(|m| m.borrow_mut()
+                            .push((name.clone(), dv)));
+                        b.silent();
+                        b.line(format!(
+                            "  store i8* {}, i8** %\"{}\"", r, name));
+                    } else {
+                        tail_push(format!(
+                            "@\"{}\" = global i8* null", name));
+                        DCT_SLOTS.with(|t| t.borrow_mut().push(name.clone()));
+                        DCT_KEYS.with(|m| m.borrow_mut()
+                            .push((name.clone(), dk)));
+                        DCT_VALS.with(|m| m.borrow_mut()
+                            .push((name.clone(), dv)));
+                        b.silent();
+                        b.line(format!(
+                            "  store i8* {}, i8** @\"{}\"", r, name));
+                    }
+                    return;
+                }
                 if r == "null" {
                     if IN_FN.with(|v| *v.borrow()) {
                         FN_ALLOCAS.with(|f| f.borrow_mut()
@@ -7542,6 +7671,11 @@ fn conv_block(b: &mut FnB, stmts: &[Val], loops: &mut Vec<String>) -> bool {
                 }
                 let elem = lst_elem_ty(&iname);
                 let local_target = IN_FN.with(|v| *v.borrow());
+                // the iterator's index is registered BEFORE the target:
+                // the prologue prints allocas in reverse registration
+                // order, and the Python plane puts the target first
+                // (probe func/typed_container_params)
+                let idxn = entry_alloca(b, "riter_idx", "int");
                 if local_target {
                     if elem == "str" && !is_local_s(&target) {
                         guard_for_target(&target, "str", "for target");
@@ -7564,7 +7698,6 @@ fn conv_block(b: &mut FnB, stmts: &[Val], loops: &mut Vec<String>) -> bool {
 
                 let l = b.nx();
                 b.line(format!("  %\"{}\" = load i8*, i8** {}", l, lst_slot(&iname)));
-                let idxn = entry_alloca(b, "riter_idx", "int");
                 b.silent();
                 b.line(format!("  store i64 0, i64* %\"{}\"", idxn));
                 let rc_lbl = b.uniq_label("riter_cond");
@@ -7766,8 +7899,35 @@ fn conv_block(b: &mut FnB, stmts: &[Val], loops: &mut Vec<String>) -> bool {
                     // as is, which clang rejects
                     let int_rty = !matches!(rty.as_str(),
                         "none" | "pyobj" | "float" | "bool" | "str" | "json" | "buf")
-                        && !rty.starts_with("list:") && !rty.starts_with("inst:");
-                    if int_rty {
+                        && !rty.starts_with("list:") && !rty.starts_with("inst:")
+                        && !rty.starts_with("dict:");
+                    if rty.starts_with("dict:") {
+                        // a dynamic value returned from a dict-annotated
+                        // function is unboxed into that kind (the Python
+                        // plane's _coerce -> _unbox -> a fresh rawdict).
+                        // The copy is invisible only when the box is a
+                        // container nobody else holds - the Python plane
+                        // follows it otherwise (_detach_copy_is_seen);
+                        // this oracle stops here.
+                        if !dyn_unbox_is_fresh(a_at(&st, 1)) {
+                            bail(&format!(
+                                "returning a boxed value from a {} function: the box \
+                                 may be the container of a name, and this oracle has no \
+                                 analysis that follows the copy the unbox makes of it",
+                                rty));
+                        }
+                        let conv = match dict_unbox_fn(&rty) {
+                            Some(c) => c,
+                            None => bail(&format!(
+                                "returning a boxed value from a {} function", rty)),
+                        };
+                        let u = b.nx();
+                        b.line(format!(
+                            "  %\"{}\" = call i8* @\"{}\"({{i32, i8*}}* {})",
+                            u, conv, r));
+                        b.silent();
+                        b.line(format!("  ret i8* %\"{}\"", u));
+                    } else if int_rty {
                         let u = b.nx();
                         b.line(format!(
                             "  %\"{}\" = call i64 @\"unbox_int\"({{i32, i8*}}* {})",
@@ -7880,7 +8040,8 @@ fn conv_block(b: &mut FnB, stmts: &[Val], loops: &mut Vec<String>) -> bool {
                     b.silent();
                     b.line(format!("  ret i1 {}", r));
                 } else if rty.starts_with("inst:") || rty == "str"
-                    || rty == "buf" || rty.starts_with("list:") {
+                    || rty == "buf" || rty.starts_with("list:")
+                    || rty.starts_with("dict:") {
                     match v {
                         Typed::Inst(r) | Typed::Str(r) => {
                             b.silent();
@@ -9704,6 +9865,12 @@ fn convert_func(fd: &Val) -> String {
         } else if a.head() == "subscript"
             && a.get(1).get(1).str_of() == "list" {
             atys.push(format!("list:{}", a.get(2).get(1).str_of()));
+        } else if a.head() == "subscript"
+            && a.get(1).get(1).str_of() == "dict" {
+            match dict_rty(a) {
+                Some(t) => atys.push(t),
+                None => bail(&format!("param type in {}: {:?}", name, a)),
+            }
         } else { bail(&format!("param type in {}: {:?}", name, a)); }
     }
     // missing return annotation -> infer from return statements
@@ -9851,6 +10018,7 @@ fn convert_func(fd: &Val) -> String {
         "float" => "double",
         "bool" => "i1",
         t if t.starts_with("list:") || t.starts_with("inst:")
+            || t.starts_with("dict:")
             || t == "str" || t == "json" || t == "buf" => "i8*",
         "pyobj" => "{i32, i8*}*",
         _ => "i64",
@@ -9929,6 +10097,17 @@ fn convert_func(fd: &Val) -> String {
             container_pairs.push_str(&format!(
                 "  %\"{}\" = alloca i8*\n  store i8* %\".{}\", i8** %\"{}\"\n",
                 p.str_of(), i + 1, p.str_of()));
+        } else if t.starts_with("dict:") {
+            // a typed dict parameter: one i8* pair, registered with its
+            // key/value kinds (subscript, len and print read them)
+            let (dk, dv) = dict_rty_parts(t);
+            FN_D.with(|f| f.borrow_mut().push(p.str_of()));
+            DCT_SLOTS.with(|m| m.borrow_mut().push(p.str_of()));
+            DCT_KEYS.with(|m| m.borrow_mut().push((p.str_of(), dk)));
+            DCT_VALS.with(|m| m.borrow_mut().push((p.str_of(), dv)));
+            container_pairs.push_str(&format!(
+                "  %\"{}\" = alloca i8*\n  store i8* %\".{}\", i8** %\"{}\"\n",
+                p.str_of(), i + 1, p.str_of()));
         } else if t == "str" {
             // unowned str params: direct alloca+store, no null-init
             // (parse_array/object/value); the null pair is split-form only
@@ -9992,7 +10171,8 @@ fn convert_func(fd: &Val) -> String {
         // str pairs consume one splice slot (direct store); scalars one
         if t == "str" { b.silent(); continue; }
         b.silent();
-        if t.starts_with("list:") || t.starts_with("inst:") || t == "pyobj" {
+        if t.starts_with("list:") || t.starts_with("inst:")
+            || t.starts_with("dict:") || t == "pyobj" {
             continue;
         }
         let ll = arg_ll(t);
@@ -10025,6 +10205,18 @@ fn convert_func(fd: &Val) -> String {
             } else if t.starts_with("list:") {
                 FN_L.with(|f| f.borrow_mut().push(
                     (p.str_of(), t.split(':').nth(1).unwrap_or("int").to_string())));
+                container_pairs.push_str(&format!(
+                    "  %\"{}\" = alloca i8*\n", p.str_of()));
+                deferred.insert(0, format!(
+                    "  store i8* %\".{}\", i8** %\"{}\"",
+                    i + 1, p.str_of()));
+                b.silent();
+            } else if t.starts_with("dict:") {
+                let (dk, dv) = dict_rty_parts(t);
+                FN_D.with(|f| f.borrow_mut().push(p.str_of()));
+                DCT_SLOTS.with(|m| m.borrow_mut().push(p.str_of()));
+                DCT_KEYS.with(|m| m.borrow_mut().push((p.str_of(), dk)));
+                DCT_VALS.with(|m| m.borrow_mut().push((p.str_of(), dv)));
                 container_pairs.push_str(&format!(
                     "  %\"{}\" = alloca i8*\n", p.str_of()));
                 deferred.insert(0, format!(
@@ -10303,14 +10495,17 @@ fn user_call(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
     let mut alias_backs: Vec<(usize, String, String, String, String)> = Vec::new();
     // typed lists boxed into a dynamic parameter's copy
     let mut alias_t2d: Vec<(usize, String, String, String, String)> = Vec::new();
+    // dynamic values unboxed into a typed dict parameter's copy
+    let mut dict_unbox_args: Vec<(usize, String, String)> = Vec::new();
     for (i, a) in args.iter().enumerate() {
         let ty = atys.get(i).map(|s| s.as_str()).unwrap_or("int");
         if std::env::var("SB_DBG").is_ok() {
             eprintln!("ARG ty={} head={:?}", ty, a.head());
         }
         if ty.starts_with("list:") {
-            // container arg: name -> load slot; literal -> inline
-            // rawlist_new + element pushes (jsonparse [0] evidence)
+            // container arg: a name loads its slot (a dynamic one is
+            // unboxed), a str literal builds a pylist, any other literal
+            // boxes and unboxes (the Python plane's shape)
             if a.head() == "name" {
                 let nm = a.get(1).str_of();
                 let (part, unboxed) = list_arg(b, &nm, ty);
@@ -10381,22 +10576,36 @@ fn user_call(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                     parts.push(format!("i8* %\"{}\"", rl));
                     continue;
                 }
+                // any other typed list parameter: the Python plane
+                // has no unboxer for the kind but int (list[float]
+                // stays a compile-time refusal there), and for int it
+                // boxes the literal into a pylist and unboxes the box
+                // (create_list + per-element box + pylist_to_rawlist) -
+                // a rawlist_new built here was a different shape nobody
+                // compared until a dict-parameter probe let the oracle
+                // reach this arm
+                if ty != "list:int" {
+                    bail(&format!("list literal arg for a '{}' parameter", ty));
+                }
                 let c = b.nx();
                 b.line(format!(
-                    "  %\"{}\" = call i8* @\"rawlist_new\"(i64 8)", c));
+                    "  %\"{}\" = call {{i32, i8*}}* @\"create_list\"()", c));
                 if let Val::List(vs) = &elems {
                     for el in vs.iter() {
                         let ev = eval_expr(b, el, slot_i, slot_f, fslots);
-                        let Typed::I64(r) = ev else {
-                            bail("list lit elem") };
-                        let pu = b.nx();
+                        let obj = to_pyobj(b, ev);
+                        let ap = b.nx();
                         b.line(format!(
-                            "  %\"{}\" = call i64 @\"rawlist_push\"(i8* %\"{}\", i64 {})",
-                            pu, c, r));
+                            "  %\"{}\" = call {{i32, i8*}}* @\"list_append\"({{i32, i8*}}* %\"{}\", {{i32, i8*}}* {})",
+                            ap, c, obj));
                     }
                 }
+                let rl = b.nx();
+                b.line(format!(
+                    "  %\"{}\" = call i8* @\"pylist_to_rawlist\"({{i32, i8*}}* %\"{}\")",
+                    rl, c));
                 alias_fams.push(None);
-                parts.push(format!("i8* %\"{}\"", c));
+                parts.push(format!("i8* %\"{}\"", rl));
                 continue;
             }
             bail("call list arg");
@@ -10470,6 +10679,34 @@ fn user_call(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                 let r = to_f64(b, v);
                 parts.push(format!("double {}", r));
             }
+            (Typed::Pyo(r), t) if t.starts_with("dict:") => {
+                // a dynamic value for a typed dict parameter: unboxed at
+                // the call site (the Python plane's _coerce -> _unbox).
+                // The unbox is a COPY; whether the callee may change it
+                // is the copy-back question below, once every argument's
+                // family is known.
+                let an = if a.head() == "name" {
+                    a.get(1).str_of()
+                } else { String::new() };
+                dict_unbox_args.push((i, an, t.to_string()));
+                let conv = match dict_unbox_fn(t) {
+                    Some(c) => c,
+                    None => bail(&format!(
+                        "call arg type: a dynamic value for a '{}' parameter", t)),
+                };
+                let u = b.nx();
+                b.line(format!(
+                    "  %\"{}\" = call i8* @\"{}\"({{i32, i8*}}* {})", u, conv, r));
+                parts.push(format!("i8* %\"{}\"", u));
+            }
+            (v, t) if t.starts_with("dict:") => {
+                let r = match v {
+                    Typed::Inst(r) | Typed::Str(r) => r,
+                    _ => bail(&format!(
+                        "call arg type: a value for a '{}' parameter", t)),
+                };
+                parts.push(format!("i8* {}", r));
+            }
             (v, t) if t == "str" || t == "buf"
                 || t.starts_with("inst:")
                 || t.starts_with("list:") => {
@@ -10490,6 +10727,37 @@ fn user_call(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
             }
             _ => { eprintln!("ucall fail f={} ty={}", fname, ty);
                 bail("call arg type") },
+        }
+    }
+    // a dynamic value unboxed into a typed dict parameter is a COPY. The
+    // callee may change it in place, and then the caller's box (the very
+    // object of a name, of a module-level container, what another
+    // parameter holds) would answer stale values: the Python plane pours
+    // the copy back, and a dict has no copy-back there. Its refusal
+    // conditions are the alias walk's; this oracle asks the same ones.
+    for (index, arg, kind) in &dict_unbox_args {
+        let own_fresh = args.get(*index)
+            .map(|n| n.head() != "name" && alias_arg_is_fresh(n))
+            .unwrap_or(false);
+        if own_fresh { continue; }
+        if alias_needs_back(&fname, *index, arg, &args, 0, &alias_fams,
+                            "obj", Some("dict")) {
+            // the same sentence the Python plane reaches when the plan
+            // needs a copy-back the dict kind does not have
+            let pname = alias_fn(&fname)
+                .map(|(_, ps, _)| ps.get(*index).cloned()
+                    .unwrap_or_else(|| format!("{}", index + 1)))
+                .unwrap_or_default();
+            let arg_desc = if arg.is_empty() {
+                format!("argument {}", index + 1)
+            } else {
+                format!("the argument '{}'", arg)
+            };
+            bail(&format!(
+                "cannot compile the call of '{}' with {} (a dict of another \
+                 representation inside '{}', where its parameter '{}' is a copy): a {} \
+                 parameter has no copy-back yet",
+                fname, arg_desc, fname, pname, dict_family_name(kind)));
         }
     }
     let c = b.nx();
@@ -10524,7 +10792,7 @@ fn user_call(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
     if rty == "float" { return Typed::F64(format!("%\"{}\"", c)); }
     if rty == "bool" { return Typed::Bool(format!("%\"{}\"", c)); }
     if rty == "str" || rty == "json" || rty.starts_with("inst:")
-        || rty.starts_with("list:") {
+        || rty.starts_with("list:") || rty.starts_with("dict:") {
         return Typed::Inst(format!("%\"{}\"", c));
     }
     if rty == "none" || rty == "pyobj" {
@@ -18198,13 +18466,15 @@ fn alias_pick_field<'a>(tags: impl Iterator<Item = &'a ATag>, own: bool,
 // a module-level name by name, a field kind by kind): the planes close
 // the call graph in different orders, and must still name the same one.
 fn alias_needs_back(fname: &str, index: usize, arg: &str, args: &[Val],
-    skip: usize, fams: &[Option<String>], fam: &str) -> bool {
+    skip: usize, fams: &[Option<String>], fam: &str,
+    noun_override: Option<&str>) -> bool {
     let Some((_, params, rec)) = alias_fn(fname) else { return false; };
     if !rec.mutp.contains(&index) && !rec.escp.contains(&index) && !rec.fu
         && !rec.unk {
         return false;
     }
-    let noun = if fam.starts_with("rawdict_") { "dict" } else { "list" };
+    let noun = noun_override.unwrap_or(
+        if fam.starts_with("rawdict_") { "dict" } else { "list" });
     let pname = params.get(index).cloned()
         .unwrap_or_else(|| format!("{}", index + 1));
     let arg_desc = if arg.is_empty() {
@@ -18755,6 +19025,127 @@ fn alias_def(name: &str) -> Option<Val> {
         .map(|(_, _, v)| v.clone()))
 }
 
+// ---- the dynamic value an unbox copies -------------------------------------
+// A dynamic value bound into a typed dict is COPIED (pydict_to_rawdict_*:
+// a fresh rawdict walked out of the box). The copy answers the same as the
+// original only while it is read; once either is changed in place the two
+// are two views of what was one object. It cannot be seen apart from the
+// original when nobody else holds the box's dict: a container the
+// expression builds itself, or the answer of a function that builds its
+// answer out of such values. A NAME is never that (the box may be the very
+// object the name holds), nor a field, an element, or a construct this
+// walk does not read. The Python planes follow the copy with the
+// detached-copy analysis; this oracle has no such tracker, so where the
+// box may be somebody else's object it says so and stops - a loud bail,
+// never bytes a copy could make wrong.
+#[derive(Clone, PartialEq)]
+enum DynSrc { Fresh, Param(usize), Unknown }
+
+fn dyn_combine(a: DynSrc, b: DynSrc) -> DynSrc {
+    match (a, b) {
+        (DynSrc::Fresh, x) | (x, DynSrc::Fresh) => x,
+        (DynSrc::Param(i), DynSrc::Param(j)) =>
+            if i == j { DynSrc::Param(i) } else { DynSrc::Unknown },
+        _ => DynSrc::Unknown,
+    }
+}
+
+// where the answers of `fname` may come from, over every return of its
+// body: a value it built (Fresh), one of its own parameters (Param), or
+// something this walk does not read (Unknown: a global name, a field, a
+// local, a cycle through the answer of a function being read)
+fn dyn_answers(fname: &str, depth: usize, seen: &mut Vec<String>) -> DynSrc {
+    if depth > 6 || seen.iter().any(|s| s == fname) { return DynSrc::Unknown; }
+    let fd = match alias_def(fname) { Some(fd) => fd, None => return DynSrc::Unknown };
+    let params: Vec<String> = a_kids(a_at(&fd, 2)).iter()
+        .map(|p| p.str_of()).collect();
+    let mut lists: Vec<Vec<Val>> = Vec::new();
+    answer_lists(a_kids(a_at(&fd, 3)), &mut lists);
+    let returns: Vec<Val> = lists.iter().flatten()
+        .filter(|st| st.head() == "return").map(|st| st.get(1)).collect();
+    if returns.is_empty() { return DynSrc::Unknown; }
+    seen.push(fname.to_string());
+    let mut out: Option<DynSrc> = None;
+    for v in &returns {
+        let k = dyn_value(v, &params, depth + 1, seen);
+        out = Some(match out { None => k, Some(o) => dyn_combine(o, k) });
+    }
+    seen.pop();
+    out.unwrap_or(DynSrc::Unknown)
+}
+
+// where the value of one expression of a function whose parameters are
+// `params` may come from
+fn dyn_value(value: &Val, params: &[String], depth: usize,
+             seen: &mut Vec<String>) -> DynSrc {
+    if depth > 8 { return DynSrc::Unknown; }
+    let head = value.head();
+    if matches!(head, "const" | "const_b" | "list" | "tuple" | "set" | "dict"
+        | "list_comp" | "dict_comp" | "set_comp" | "fmt") {
+        return DynSrc::Fresh;
+    }
+    if head == "subscript" && a_kids(value).len() >= 3
+        && a_at(value, 2).head() == "slice" {
+        // a[:] answers a container the slice builds
+        return DynSrc::Fresh;
+    }
+    if head == "name" {
+        let n = a_text(a_at(value, 1));
+        return match params.iter().position(|p| *p == n) {
+            Some(i) => DynSrc::Param(i),
+            None => DynSrc::Unknown,   // a local, a global, or another scope
+        };
+    }
+    if head == "if_expr" && a_kids(value).len() >= 4 {
+        let a = dyn_value(a_at(value, 2), params, depth, seen);
+        let b = dyn_value(a_at(value, 3), params, depth, seen);
+        return dyn_combine(a, b);
+    }
+    if head == "and" || head == "or" {
+        // the value is one of the operands
+        let mut out = DynSrc::Fresh;
+        for br in a_kids(value).into_iter().skip(1) {
+            out = dyn_combine(out, dyn_value(br, params, depth, seen));
+        }
+        return out;
+    }
+    if head == "call" {
+        let func = a_at(value, 1);
+        // a method's answer is not read here (its receiver, a field, the
+        // function of a class the module may hold: anything)
+        if !a_name(&func) { return DynSrc::Unknown; }
+        let f = a_text(a_at(&func, 1));
+        if !alias_is_function(&f) || alias_class(&f).is_some() {
+            return DynSrc::Unknown;
+        }
+        return match dyn_answers(&f, depth + 1, seen) {
+            DynSrc::Fresh => DynSrc::Fresh,
+            DynSrc::Param(i) => match a_kids(a_at(value, 2)).get(i) {
+                Some(arg) => dyn_value(arg, params, depth + 1, seen),
+                None => DynSrc::Unknown,
+            },
+            DynSrc::Unknown => DynSrc::Unknown,
+        };
+    }
+    DynSrc::Unknown
+}
+
+// is the dynamic value of an unbox a container nobody else holds?
+fn dyn_unbox_is_fresh(expr: &Val) -> bool {
+    let fname = CUR_FN.with(|f| f.borrow().clone());
+    let params: Vec<String> = if fname.is_empty() { Vec::new() } else {
+        alias_def(&fname).map(|fd| a_kids(a_at(&fd, 2)).iter()
+            .map(|p| p.str_of()).collect()).unwrap_or_default()
+    };
+    let mut seen: Vec<String> = Vec::new();
+    matches!(dyn_value(expr, &params, 0, &mut seen), DynSrc::Fresh)
+}
+
+// the internal kind "dict:si" as the runtime function's family name
+fn dict_family_name(kind: &str) -> String {
+    format!("rawdict_{}", kind.strip_prefix("dict:").unwrap_or(kind))
+}
+
 // own[name] in the scope being converted ("" is the module's own code):
 // `name` is bound only to objects an expression of its own built and
 // never gave one to anybody else. Memoized per scope.
@@ -18807,7 +19198,7 @@ fn alias_emit_backs(b: &mut FnB, fname: &str,
     backs: &[(usize, String, String, String, String)],
     fams: &[Option<String>], args: &[Val], skip: usize) {
     for (index, arg, ty, bx, raw) in backs {
-        if !alias_needs_back(fname, *index, arg, args, skip, fams, "obj") {
+        if !alias_needs_back(fname, *index, arg, args, skip, fams, "obj", None) {
             continue;
         }
         let cid = alias_elem_cid(ty);
@@ -18833,7 +19224,7 @@ fn alias_emit_t2d(b: &mut FnB, fname: &str,
     t2d: &[(usize, String, String, String, String)],
     fams: &[Option<String>], args: &[Val], skip: usize) {
     for (index, arg, fam, typed, boxed) in t2d {
-        if !alias_needs_back(fname, *index, arg, args, skip, fams, fam) {
+        if !alias_needs_back(fname, *index, arg, args, skip, fams, fam, None) {
             continue;
         }
         // (runtime function, trailing argument): a list[int]'s are the
@@ -19123,6 +19514,12 @@ fn main() {
                     && a.get(1).get(1).str_of() == "list" {
                     let el = a.get(2).get(1).str_of();
                     format!("list:{}", if el == "Json" { "json".into() } else { el })
+                } else if a.head() == "subscript"
+                    && a.get(1).get(1).str_of() == "dict" {
+                    match dict_rty(a) {
+                        Some(t) => t,
+                        None => bail(&format!("param type: {:?}", a)),
+                    }
                 } else {
                     let t = a.get(1).str_of();
                     if t == "Json" { "json".into() }
