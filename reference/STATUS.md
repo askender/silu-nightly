@@ -1890,6 +1890,54 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **留下答案副本的容器：先走值、再绑名（KEEPER 规则）——一族静默错答案
+  （2026-12-12，夜间第 11 轮续，工作树 `w11-unpack`；`silu/typed_codegen.py`
+  +248/−33、`silu-conv.rs` +89/−33、`tests/test_wave11_answer_call.py`
+  169 → 224 项）**
+  **发现**：(d)+(f)（e81ed58，未推送）把 `def get(v): return v, 5` 下的
+  `r, z = get(t)` 从调用点拒绝改成接受之后，`t: list[int] = [7]`、
+  `r[0] = 9; print(t[0], r[0], z)` **静默答 `7 9 5`**（CPython `9 9 5`）。
+  主线在这一格是调用点拒绝，但同一族在主线上早就静默：无参的
+  `def get(): return a2, 5` 下同一个解包答 `3 9 5`（应 `9 9 5`）；
+  `x = [get()]`、`x = [a2 for _ in range(2)]`（推导式留 typed 容器）、
+  `x = [a2 if c else 0, 1]`、`x = c and [a2]`、`x = [[get()] for _ in
+  range(1)]`、`r, z = get() if c else (None, 0)`——改一边读另一边，答 `5 3`
+  应 `5 5`（o10 是 `x = {get() for _ in range(1)}`：CPython 抛
+  `TypeError: unhashable type: 'list'`，主线的文案不同）。
+  **根因**：答案记录在"对它做点什么的语句"上登记，而所有**留着元素**的值都是
+  先绑名（`_alias_bind` 的 `b` note）、后走值（`_alias_literal`）——副本记录
+  造出来时绑定已经结束、找不到 holder，当场判"散"（loose）而死；元组解包
+  （(f) 刚改的）按目标名当了 holder，holder 却是元组的元素，不是目标。
+  **修法（Python 平面）**：`_alias_bind` 对字面量/推导式/条件表达式三类"会
+  留下"的值（`_alias_is_literal`/`_alias_is_comp`/`_alias_is_branch`）先发
+  `U [holders, unpacked]`，再带着 holder 走值（`_alias_literal`/
+  `_alias_comp`/`_alias_stored_arg`：容器字面量的元素、推导式的元素表达式、
+  条件表达式的操作数、嵌套调用的实参都按"被 holder 留下"登记），`f` note
+  之后发 `u`；`_detach_answer_keepers` 让目标名接管这一趟走出来的每条答案
+  记录（已被 `K`/`s` 持有的重新进 `suspect`，散的收养）；
+  `_detach_answer_places(callee)` 给元组字面量返回值里每个可能留副本的元素
+  下标（`return v, 5` → `[0]`），解包按位置收养。**神谕同形**：
+  `kept_elements`/`keeps_elements`（字面量元素、推导式元素、条件操作数）进
+  `literal_kept_names`（Kept 注册）与新的 `element_answer_sources`（答案
+  来源）；跟不出的元素表达式按名拒绝。
+  **探针**（h、o、p、q 四族 84 个，CPython 裁决）：pybuild/siluc1 主线 → 修后
+  = 26 格静默错答案 → 拒绝、1 格 RAISE-DIFF → 拒绝、17 MATCH → MATCH、
+  37 拒绝 → 拒绝、3 格 MATCH → 拒绝（条件表达式：不折叠条件，另一支会跑的
+  程序也拒，与 `if` 块一致）、**零新接受**；神谕对主线 = 4 MATCH → MATCH、
+  77 拒绝 → 拒绝、2 拒绝 → MATCH（h20、s8：只读的 keeper，来自 (d)）、
+  1 RAISE → RAISE（i15 既有）；e81ed58 上神谕自己的 5 格静默（o1、o2、o5、
+  o8、s6）现在按 Kept 文案拒绝。**仓内程序**：三棵树（主线 / e81ed58 / 修后）
+  扫 96 个程序——无新拒绝，修后 .ll 与 e81ed58 逐字节相同（只有
+  `wasm/examples/globals.si`、`late_globals.si` 两个与主线不同 = (d) 的已知
+  变化）。**门禁**：`tools/gates.sh --no-pytest` 全绿（ruff、ir 37/37×2、
+  ll 36/36×2、前缀快照 current、电池 445×6=2,670 格 0 findings、parity
+  116/84/32、panicmsg 64/57/7）；受影响 pytest 15 个文件逐文件全绿。
+  **教训**：(a) 放宽一个调用点等于给下游每一族"副本去了哪里"的形状开闸
+  ——落地前把 keeper 探针族整体重跑一遍，不要只跑被放宽的那一格；
+  (b) "记录在用它的语句上登记"遇到"容器留下元素"的值必然晚一步——凡是值
+  会留住别的表达式的结果，先走值再绑名；(c) 解包的收养要按位置问
+  `_detach_answer_places`，元组元素不是 holder。
+
 - [x] **"注解 typed 实参传给把形参交回来的动态函数"从调用点过拒改为交给答案追踪
   （2026-12-11，夜间第 11 轮 `w11-alias-call`；`silu/typed_codegen.py` +75/−5、
   `silu-conv.rs` +65/−27、`tests/test_wave7_alias_call.py` +46/−4、新
@@ -1920,7 +1968,7 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   主线的元组目标静默错答案（`3 9 5` vs `9 9 5`）。**仍是既有语言决定（用户裁决
   项，未动）**：答案上的 `r += [9]` 是全平面重绑（答 `2 1`，CPython `2 2`，
   `AUG_AFTER_ALIAS` 已钉）；`r, z = get()`（答案是装着副本的新容器）解包后改副本
-  读源仍静默（发现未修，记入 §四后续）。
+  读源曾静默（2026-12-12 修好，见本节上一条）。
 
   **门禁**：`tools/gates.sh --no-pytest` 在组合树（(e)+(d)+(f)）上全绿：ruff、
   ir 37/37×2、ll 36/36×2、前缀快照 current（const 568,694 B / tagged 8,881 B）、

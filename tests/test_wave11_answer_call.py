@@ -44,6 +44,21 @@ copy to the target name like any other binding: the answer record used
 to be dropped there (`_alias_unpack` handed the element to nobody), so
 `r[0] = 9; print(t[0])` answered 7 where CPython answers 9.
 
+The same drop - in other shapes, all silent on main before - is closed by
+one rule, the KEEPER rule: a value that keeps what its calls answer is
+walked first, then the names that keep it are bound, then they take over
+every copy the walk made (`U` / `u` notes, `_detach_answer_keepers`):
+
+- a container the caller binds - a literal, a comprehension
+  (`x = [get(t) for _ in range(2)]`), the operands of an `if` expression
+  (`x = [get(t) if n else 0, 1]`): its elements' copies were entered only
+  when an element WAS a call, and a literal was walked after its target
+  was re-bound (the read of the stale old value in `x = [show(x), 1]` was
+  not seen);
+- a value unpacked into names (`r, z = get(t)` answering `return v, 5`):
+  the target at the place of the answer that keeps the copy holds it
+  (`_detach_answer_places`), every target when the place cannot be said.
+
 Expectations come from real CPython; the record-class programs (CPython
 has no implicit record constructor) and the `x += [...]` shapes (every
 Silu plane re-binds the name - a language decision, the AUG_AFTER_ALIAS
@@ -173,6 +188,35 @@ MATCH_CPYTHON = [
      "f([7])\n"),
     # the source is re-bound: the old object is nobody's
     ("source_rebound", _HEAD + "r = get(t)\nt = [9]\nprint(r[0], t[0])\n"),
+    # a container the CALLER builds keeps the answer: unpacked (`r, z =
+    # get()` answering `return v, 5` - the target at the place of the
+    # answer that keeps it), a list literal unpacked, a comprehension
+    ("unpack_answer_read",
+     "def get(v):\n    return v, 5\n" + _SRC
+     + "r, z = get(t)\nprint(r[0], z, t[0])\n"),
+    ("unpack_module_answer_read",
+     "a2: list[int] = [3]\n\ndef get():\n    return a2, 5\n\n"
+     "r, z = get()\nprint(r[0], z, a2[0])\n"),
+    ("unpack_scalar_sibling_after_the_change",
+     "def get(v):\n    return v, 5\n" + _SRC
+     + "r, z = get(t)\nt[0] = 9\nprint(z)\n"),
+    ("unpack_copy_changed_scalar_read",
+     "def get(v):\n    return v, 5\n" + _SRC
+     + "r, z = get(t)\nr[0] = 9\nprint(z)\n"),
+    ("unpack_list_literal_read",
+     _HEAD + "r, z = [get(t), 5]\nprint(r[0], z, t[0])\n"),
+    ("comprehension_keeps_the_answer_read",
+     _HEAD + "x = [get(t) for _ in range(2)]\nprint(x[0][0], x[1][0], t[0])\n"),
+    # the literal's element reads its own target: before any change
+    ("literal_reads_its_target",
+     "def show(v):\n    print(v[0])\n    return v\n" + _SRC
+     + "x = show(t)\nx = [show(x), 1]\nprint(x[0][0], t[0])\n"),
+    ("conditional_operand_read",
+     _HEAD + "n = 1\nx = [t] if n else []\nprint(x[0][0], t[0])\n"),
+    # dynamic to dynamic: one object, nothing to follow
+    ("unpack_dynamic_answer_changed",
+     "def get(v):\n    return v, 5\nys = [1, 2]\nr, z = get(ys)\n"
+     "r.append(3)\nprint(ys[0], len(ys), z)\n"),
 ]
 
 # ---------------------------------------------------------------------------
@@ -284,6 +328,69 @@ REFUSED = [
      "def g(xs: list[int]) -> list[int]:\n    return xs\nys = [7]\n"
      "r = g(ys)\nr[0] = 9\nprint(ys[0], r[0])\n",
      ["cannot compile the call of 'g'", "the function gives that copy out"]),
+    # what the CALLER builds keeps the answer, and the program sees the
+    # copy and its source apart (the `keeper_` shapes: the Rust oracle
+    # refuses each of them too - test_the_oracle_refuses_the_keeper_shapes)
+    ("keeper_unpack_answer_changed_source_read",
+     "def get(v):\n    return v, 5\n" + _SRC
+     + "r, z = get(t)\nr[0] = 9\nprint(t[0], r[0], z)\n",
+     ["cannot compile the call of 'get'", "a detached COPY of 't'",
+      "kept by the dynamic name 'r'",
+      "the program changes that copy in place and then reads 't'"]),
+    ("keeper_unpack_source_changed_answer_read",
+     "def get(v):\n    return v, 5\n" + _SRC
+     + "r, z = get(t)\nt[0] = 9\nprint(t[0], r[0], z)\n",
+     ["cannot compile the call of 'get'", "kept by the dynamic name 'r'",
+      "the program changes 't' in place and then reads that copy"]),
+    ("keeper_unpack_module_source_changed_read",
+     "a2: list[int] = [3]\n\ndef get():\n    return a2, 5\n\n"
+     "r, z = get()\nr[0] = 9\nprint(a2[0], r[0], z)\n",
+     ["cannot compile the call of 'get'", "a detached COPY of 'a2'",
+      "kept by the dynamic name 'r'",
+      "the program changes that copy in place and then reads 'a2'"]),
+    ("keeper_unpack_list_literal_changed_source_read",
+     _HEAD + "r, z = [get(t), 5]\nr[0] = 9\nprint(t[0], r[0], z)\n",
+     ["cannot compile the call of 'get'", "kept by the dynamic name 'r'",
+      "changes that copy in place and then reads 't'"]),
+    ("keeper_unpack_conditional_all_targets",
+     "def get(v):\n    return v, 5\n" + _SRC
+     + "n = 1\nr, z = get(t) if n else (None, 0)\nt[0] = 9\nprint(r[0], z)\n",
+     ["cannot compile the call of 'get'", "kept by the dynamic name 'r'",
+      "the program changes 't' in place and then reads that copy"]),
+    ("keeper_comprehension_changed_source_read",
+     _HEAD + "x = [get(t) for _ in range(2)]\nx[0][0] = 9\nprint(t[0])\n",
+     ["cannot compile the call of 'get'", "kept by the dynamic name 'x'",
+      "changes that copy in place"]),
+    ("keeper_comprehension_source_changed_answer_read",
+     _HEAD + "x = [get(t) for _ in range(2)]\nt[0] = 9\nprint(x[0][0])\n",
+     ["cannot compile the call of 'get'", "kept by the dynamic name 'x'",
+      "changes 't' in place and then reads that copy"]),
+    ("keeper_comprehension_conditional_element",
+     _HEAD + "n = 1\nx = [get(t) if n else 0 for _ in range(1)]\n"
+     "t[0] = 9\nprint(x[0][0])\n",
+     ["cannot compile the call of 'get'", "kept by the dynamic name 'x'",
+      "changes 't' in place and then reads that copy"]),
+    ("keeper_literal_conditional_element",
+     _HEAD + "n = 1\nx = [get(t) if n else 0, 1]\nt[0] = 9\nprint(x[0][0])\n",
+     ["cannot compile the call of 'get'", "kept by the dynamic name 'x'",
+      "changes 't' in place and then reads that copy"]),
+    # the literal's element reads its own target after the source changed:
+    # the read used to come after the re-binding, and the stale copy was
+    # not seen (`3` where CPython prints 5)
+    ("keeper_literal_reads_its_stale_target",
+     "def show(v):\n    print(v[0])\n    return v\n" + _SRC
+     + "x = show(t)\nt[0] = 5\nx = [show(x), 1]\nprint(x[0][0])\n",
+     ["cannot compile the call of 'show'", "a detached COPY of 't'",
+      "bound to the name 'x'", "the program changes 't' in place"]),
+    # an `if` expression's operands are its value: kept by the name bound
+    ("keeper_conditional_value_changed_copy_read",
+     _HEAD + "n = 1\nx = [t] if n else []\nx[0][0] = 9\nprint(t[0], x[0][0])\n",
+     ["cannot compile the keeping of 't'", "through the dynamic name 'x'",
+      "the program changes that copy in place and then reads 't'"]),
+    ("keeper_typed_name_in_a_comprehension",
+     _HEAD + "x = [t for _ in range(2)]\nt[0] = 5\nprint(t[0], x[0][0])\n",
+     ["cannot compile the keeping of 't'", "through the dynamic name 'x'",
+      "the program changes 't' in place and then reads that copy"]),
 ]
 
 # ---------------------------------------------------------------------------
@@ -539,3 +646,20 @@ def test_the_oracle_keeps_its_wave_7_words_for_a_kept_copy(
     assert rc == 3, (rc, words)
     assert "the function gives that copy out of the call" in words, words
     assert "does not follow an answer out of a call" not in words, words
+
+
+KEEPER_CASES = [(c[0], c[1]) for c in REFUSED if c[0].startswith("keeper_")]
+
+
+@pytest.mark.parametrize("cid,src", KEEPER_CASES, ids=[c[0] for c in KEEPER_CASES])
+def test_the_oracle_refuses_the_keeper_shapes(tmp_path, cid, src):
+    """What the caller builds keeps a copy: an unpacking (`r, z = get()`
+    answering `return v, 5`), a comprehension, an operand of an `if`
+    expression. This oracle follows a copy by name, and it used to answer
+    several of these shapes (`5 3 3` where CPython answers `5 5 5`); it
+    refuses each of them now - in its own words, never wrong bytes."""
+    if _oracle() is None:
+        pytest.skip("silu-conv is not built")
+    rc, words = _oracle_words(src, tmp_path)
+    assert rc == 3, (rc, words)
+    assert words.strip() != ""

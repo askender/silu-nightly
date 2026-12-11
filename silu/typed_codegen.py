@@ -10506,9 +10506,14 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 self._alias_mutate_tags([tag], ctx, name, True, False)
 
     def _alias_stored_arg(self, node: Any, ctx: list, holder: Any) -> Any:
-        """an expression whose VALUE is kept by someone else (`holder`:
-        see _alias_stored_tags). Answers the id of the copy the
-        expression is when a call answered it (_alias_expr), else None"""
+        """an expression whose VALUE is kept by someone else (`holder`: see
+        _alias_stored_tags). Answers the id of the copy the expression is
+        when a call answered it (_alias_expr), else None. A name is kept
+        as what it refers to, a literal's elements and a comprehension's
+        element expression are kept by `holder` too, and a call's answer
+        by the `K` note. The value of any other expression may be one of
+        its operands' (`if`, `and`, `or`) or is built by the calls in it:
+        those are kept by `holder` as values of their own"""
         if self._alias_is_name(node):
             self._alias_stored_tags(
                 self._alias_tags_of(node[1], ctx), ctx, node[1], holder
@@ -10518,6 +10523,40 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             self._alias_literal(node, ctx, holder)
             return None
         if self._alias_field_kept(node, ctx, holder):
+            return None
+        kept_by: List[str] = []
+        if isinstance(holder, tuple) and len(holder) >= 2 and holder[0] == "field":
+            kept_by = list(holder[1]) if isinstance(holder[1], (list, tuple)) else []
+        elif isinstance(holder, (list, tuple)):
+            kept_by = list(holder)
+        head: Any = None
+        if isinstance(node, (list, tuple)) and len(node) > 0 and isinstance(node[0], str):
+            head = node[0]
+        if len(kept_by) > 0 and self._alias_is_comp(node):
+            # the result keeps what its element expression's calls answer
+            self._alias_comp(node, ctx, holder)
+            return None
+        if len(kept_by) > 0 and head in ("if_expr", "and", "or"):
+            # the value is one of the operands: each is kept by the same
+            # names as a value of its own (the condition of an `if`
+            # expression is only read)
+            self._alias_keepers(ctx, kept_by, False, None)
+            for pos, operand in enumerate(node[1:]):
+                if head == "if_expr" and pos == 0:
+                    self._detach_note(
+                        ctx, "R", None, None, [self._alias_expr(operand, ctx)]
+                    )
+                else:
+                    self._alias_stored_arg(operand, ctx, holder)
+            self._alias_keepers(ctx, None, False, None)
+            return None
+        if len(kept_by) > 0 and head != "call":
+            # any other expression the names keep (an operator's
+            # operands): what the calls inside it answer is kept by them
+            # as well - loose from the walk, made theirs by the `u` note
+            self._alias_keepers(ctx, kept_by, False, None)
+            self._alias_expr(node, ctx)
+            self._alias_keepers(ctx, None, False, None)
             return None
         ans = self._alias_expr(node, ctx)
         # a call's answer that is a detached copy: kept by `holder`
@@ -10554,6 +10593,20 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         if not (isinstance(node, (list, tuple)) and len(node) >= 2):
             return False
         return node[0] in ("list", "tuple", "set", "dict")
+
+    def _alias_is_comp(self, node: Any) -> bool:
+        """a comprehension: a new container that keeps what its element
+        expression answers"""
+        if not (isinstance(node, (list, tuple)) and len(node) >= 2):
+            return False
+        return node[0] in ("list_comp", "set_comp", "dict_comp")
+
+    def _alias_is_branch(self, node: Any) -> bool:
+        """an `if` expression, `and`, `or`: the value is one of the
+        operands"""
+        if not (isinstance(node, (list, tuple)) and len(node) >= 2):
+            return False
+        return node[0] in ("if_expr", "and", "or")
 
     def _alias_literal(self, node: Any, ctx: list, holder: Any) -> None:
         """a container literal: every element is kept by it"""
@@ -11186,9 +11239,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
 
     def _alias_bind(self, target: Any, value: Any, ctx: list) -> None:
         """`target = value`: the value's reads first, then the target
-        refers to what the value refers to. A container literal is kept
-        by the target (its elements' copies are followed there), and the
-        target's value may come out of the names inside the value (the
+        refers to what the value refers to. What the value KEEPS is kept
+        by the target - a container it builds (a literal, a
+        comprehension) keeps its elements' copies, the operands of an
+        `if` expression, `and`, `or` are its value -, and the target's
+        value may come out of the names inside the value (the
         detached-alias check follows what they hold through it)"""
         if self._alias_is_name(value):
             tags = self._alias_tags_of(value[1], ctx)
@@ -11199,11 +11254,25 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         fresh = self._alias_is_fresh(value, ctx)
         ans: Any = None
         literal = self._alias_is_literal(value)
-        if literal:
+        comp = self._alias_is_comp(value)
+        branchy = self._alias_is_branch(value)
+        keeps = literal or comp or branchy
+        if keeps:
+            # the value keeps what its parts' calls answer, and the names
+            # just bound reach those copies. Its parts are walked BEFORE
+            # the binding (their reads come first); what they keep is
+            # entered as the names' again after it
             holders = []
             _bound_names(target, holders)
+            self._alias_keepers(ctx, holders, False, None)
+            if literal:
+                self._alias_literal(value, ctx, holders)
+            elif comp:
+                self._alias_comp(value, ctx, holders)
+            else:
+                self._alias_stored_arg(value, ctx, holders)
         ctor: Any = None
-        if not literal:
+        if not keeps:
             ctor = self._alias_ctor_of(value)
             ans = self._alias_expr(value, ctx)
         self._alias_set_tags(
@@ -11231,11 +11300,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         )
         # after the value's walk: what the names inside it hold is known
         self._detach_note(ctx, "f", None, self._alias_flows(value, ctx), target)
-        if literal:
-            # after the binding: the elements are kept by the names just
-            # bound (a copy of a typed container among them is followed
-            # through them)
-            self._alias_literal(value, ctx, holders)
+        if keeps:
+            # after the binding's own notes (which clear what the names
+            # held before): the container they keep is theirs
+            self._alias_keepers(ctx, None, False, None)
         if ctor is not None:
             # the same for what the new instance keeps in its fields
             holders = []
@@ -11431,9 +11499,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             return False
         return kind in (OBJ, RAWSTR, BUF, I64, F64, I1) or _is_inst(kind)
 
-    def _alias_comp(self, node: Any, ctx: list) -> None:
+    def _alias_comp(self, node: Any, ctx: list, holder: Any) -> None:
         """a comprehension: its targets are its own (they shadow), its
-        elements and its conditions live inside it"""
+        elements and its conditions live inside it. `holder`: the names of
+        the dynamic container its result is bound to (they keep what the
+        element expression's calls answer)"""
         outer = ctx[0]
         inner: Dict[str, Any] = {}
         for name in outer:
@@ -11448,10 +11518,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             for cond in gen[2]:
                 self._alias_expr(cond, ctx)
         if node[0] == "dict_comp":
-            self._alias_stored_arg(node[1][0], ctx, None)
-            self._alias_stored_arg(node[1][1], ctx, None)
+            self._alias_stored_arg(node[1][0], ctx, holder)
+            self._alias_stored_arg(node[1][1], ctx, holder)
         else:
-            self._alias_stored_arg(node[1], ctx, None)
+            self._alias_stored_arg(node[1], ctx, holder)
         self._detach_note(ctx, "]", None, None, None)
         ctx[3][0] -= 1
         ctx[0] = outer
@@ -11826,7 +11896,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             self._alias_literal(node, ctx, None)
             return
         if tag in ("list_comp", "dict_comp", "set_comp"):
-            self._alias_comp(node, ctx)
+            self._alias_comp(node, ctx, None)
             return
         if tag in (
             "lambda", "func_def", "yield", "yield_from", "starred",
@@ -12080,14 +12150,20 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         return self._detach_is_container(self._alias_module_kind(name))
 
     def _alias_unpack(self, targets: Any, value: Any, ctx: list) -> None:
-        """a, b = value: a tuple literal hands each target what its
-        element refers to; anything else unpacks into unknown elements"""
+        """a, b = value: a tuple or list literal of as many elements hands
+        each target what its element refers to; anything else unpacks into
+        unknown elements. A copy a call in the value answers that the
+        answer KEEPS (`r, z = get()` answering `return v, 5`) is unpacked
+        into the targets with it: the walk of the value runs inside an
+        `U`/`u` pair (_alias_keepers)"""
         tags_per: Any = None
         src_per: Any = None
+        unpacked: Any = None
         if (
             isinstance(value, (list, tuple))
             and len(value) >= 2
-            and value[0] == "tuple"
+            and value[0] in ("tuple", "list")
+            and isinstance(value[1], (list, tuple))
             and len(value[1]) == len(targets)
         ):
             tags_per = []
@@ -12110,7 +12186,14 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                         self._alias_stored_arg(elem, ctx, holders),
                     ])
         else:
-            self._alias_expr(value, ctx)
+            # unpacked into the names: a copy one of its calls answers
+            # and the answer keeps is theirs at the `u` note
+            # (_detach_answer_keepers) - after the targets' own notes
+            holders = []
+            for one in targets:
+                _bound_names(one, holders)
+            self._alias_keepers(ctx, holders, True, None)
+            unpacked = self._alias_expr(value, ctx)
         index = 0
         while index < len(targets):
             if tags_per is None or src_per is None:
@@ -12125,6 +12208,23 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     self._alias_flows(value[1][index], ctx), targets[index]
                 )
             index += 1
+        if tags_per is None:
+            self._alias_keepers(ctx, None, False, unpacked)
+
+    def _alias_keepers(
+        self, ctx: list, holders: Any, unpacked: bool, ans: Any
+    ) -> None:
+        """an `U` note (holders given): the value of the statement is
+        walked from here, and what its calls answer is kept by the names
+        `holders` - a container they are bound to keeps it (`x = [get()]`,
+        `x = [get() for ...]`), or it is unpacked into them (`r, z = get()`
+        answering `return v, 5`: `unpacked`). The `u` note (holders None,
+        `ans` the value when it is a call) comes after the names' own
+        notes (_detach_answer_keepers)"""
+        if holders is None:
+            self._detach_note(ctx, "u", None, None, ans)
+        else:
+            self._detach_note(ctx, "U", None, None, [holders, unpacked])
 
     def _alias_for(self, st: Any, ctx: list) -> None:
         """for target in iterable: the target names are the elements
@@ -13827,6 +13927,40 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             return None
         return [terms, kept, ([copies, ckept] if len(copies) > 0 else None)]
 
+    def _detach_answer_places(self, fname: str) -> Any:
+        """the places of the answer of the function `fname` (of the
+        dynamic ABI) that keep what the answer is a copy of: the indexes
+        of the elements of its tuple-literal return statements that may
+        hold one (`return v, 5`: [0]). None when a return statement of it
+        answers a copy in anything but a tuple literal - which place of
+        that keeps the copy cannot be said; [] when the places of its
+        tuple literals keep none. Read where a call is unpacked
+        (_detach_answer_keepers)"""
+        lists: List[Any] = []
+        self._detach_answer_lists(self.function_defs[fname][3], lists)
+        returns: List[Any] = []
+        for one in lists:
+            self._alias_note_returns(one, returns)
+        env = self._detach_answer_env(fname)
+        out: Any = []
+        for value in returns:
+            if len(self._detach_value_terms(value, env, [], False)[0]) == 0:
+                continue
+            if not (
+                isinstance(value, (list, tuple))
+                and len(value) >= 2
+                and value[0] == "tuple"
+                and isinstance(value[1], (list, tuple))
+            ):
+                return None
+            for index, elem in enumerate(value[1]):
+                if index in out:
+                    continue
+                got = self._detach_value_terms(elem, env, [], False)
+                if len(got[0]) > 0 or got[1]:
+                    out.append(index)
+        return out
+
     def _detach_answer_copy(self, fname: str) -> Any:
         """what the answer of a call of the function `fname` may be a
         detached COPY of. A function of the dynamic ABI boxes its answer:
@@ -14710,6 +14844,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             # return over a dynamic value): the refusal says so, not
             # "give it a typed return annotation" (it has one)
             rec["typedabi"] = callee
+        if rec is not None and rec["kept"] and not typed_ret:
+            # the answer keeps the copy (`return v, 5`): where a call is
+            # unpacked (`r, z = get()`), the targets at these places of
+            # the answer hold it
+            rec["places"] = self._detach_answer_places(callee)
 
     def _detach_kept_by(self, rec: Dict[str, Any], name: Any) -> bool:
         """is the copy's source an element of the dynamic container
@@ -14884,24 +15023,91 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             holder = holder[1]
         for rec in self._detach_ans_records(st, note[3][0]):
             if isinstance(holder, (list, tuple)) and len(holder) > 0:
-                if rec["holder"] is None:
-                    rec["holder"] = []
-                for name in holder:
-                    if name not in rec["holder"]:
-                        rec["holder"].append(name)
-                    mine = st["suspect"].setdefault(name, [])
-                    if rec not in mine:
-                        mine.append(rec)
-                self._detach_escape(st, rec)
-                self._detach_unloose(st, rec)
+                self._detach_answer_hold(st, rec, holder)
             elif len(rec["names"]) > 0 or rec["holder"] is not None:
                 # a copy a name keeps is handed on as well
                 self._detach_escape(st, rec)
+            elif (
+                len(st["keepers"]) > 0 and st["keepers"][-1][2] and rec["kept"]
+            ):
+                # kept where this walk cannot follow, inside the value of
+                # an unpacking (`U`...`u`): the answer keeps the copy, so
+                # it comes to the targets - the `u` note says so
+                pass
             else:
                 # out of this check's reach, as a typed container handed
                 # to a callee it cannot look into
                 rec["dead"] = True
                 self._detach_unloose(st, rec)
+
+    def _detach_answer_hold(self, st: Dict[str, Any], rec: Dict[str, Any], names: Any) -> None:
+        """the copy is kept by the dynamic names `names` - it is an
+        element of a container they hold: reached through them, and out
+        of this check's reach (other code may change it)"""
+        if rec["holder"] is None:
+            rec["holder"] = []
+        for name in names:
+            if name not in rec["holder"]:
+                rec["holder"].append(name)
+            mine = st["suspect"].setdefault(name, [])
+            if rec not in mine:
+                mine.append(rec)
+        self._detach_escape(st, rec)
+        self._detach_unloose(st, rec)
+
+    def _detach_answer_keepers(self, st: Dict[str, Any], note: list) -> None:
+        """an `u` note: what its `U` note began is over - a value was
+        walked, and (in a binding) the names that keep it were bound
+        since, their own notes clearing what they held before. What the
+        calls inside the value answered is the names' from here:
+
+        - a value the names KEEP (a container they are bound to - a
+          literal, a comprehension - or an element of one: `x = [get()]`):
+          a copy still loose was answered inside an expression this walk
+          had no note for (`K` takes the value of a call): it is kept by
+          the names, as the value of a call is; one kept by them since
+          the walk is entered again - the names reach it from here;
+        - a value UNPACKED into them (`r, z = get()` answering `return
+          v, 5`): a copy the answer KEEPS is theirs - the names at the
+          places of a call's answer that keep one
+          (_detach_answer_places), every name for any other value. A
+          copy no place of the answer keeps stays nobody's: gone with
+          the statement"""
+        mark = st["keepers"][-1][0]
+        holders = st["keepers"][-1][1]
+        unpacked = st["keepers"][-1][2]
+        st["keepers"].pop()
+        direct = self._detach_ans_records(st, note[3])
+        for rec in list(st["copies"]):
+            if rec["id"] <= mark or rec["dead"]:
+                continue
+            held = False
+            for name in rec["holder"] if rec["holder"] is not None else []:
+                if name in holders:
+                    held = True
+            if held:
+                for name in rec["holder"]:
+                    if name not in holders:
+                        continue
+                    mine = st["suspect"].setdefault(name, [])
+                    if rec not in mine:
+                        mine.append(rec)
+                continue
+            if rec not in st["loose"]:
+                continue
+            if not unpacked:
+                self._detach_answer_hold(st, rec, holders)
+                continue
+            if not rec["kept"]:
+                continue
+            names = holders
+            if rec in direct and rec.get("places") is not None:
+                names = []
+                for index in rec["places"]:
+                    if holders[index] not in names:
+                        names.append(holders[index])
+            if len(names) > 0:
+                self._detach_adopt(st, rec, names, True)
 
     def _detach_answer_mutate(self, st: Dict[str, Any], note: list) -> None:
         """a copy a call answered that nobody keeps is changed in place
@@ -15033,6 +15239,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             # literal). "dyn_open": the name's object escaped the scope
             # (stored in a keeper, handed to a callee that may keep it)
             "dyn": {}, "dyn_open": {}, "ansc": {},
+            # the values being walked after an `U` note (`u` not yet),
+            # innermost last: [the last record's number before it, the
+            # names that keep what its calls answer, whether it is
+            # unpacked into them]
+            "keepers": [],
         }
         if fname is not None:
             st["params"] = _params_of(self.function_defs[fname][2])
@@ -15084,6 +15295,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     rec["pin"] = note[3][1]
             elif kind == ";":
                 self._detach_answer_retire(st, note[4])
+            elif kind == "U":
+                st["keepers"].append([st["n"], note[3][0], note[3][1]])
+            elif kind == "u":
+                self._detach_answer_keepers(st, note)
             elif kind == "A":
                 got = self._detach_method_terms(note[3][0])
                 if got is not None:

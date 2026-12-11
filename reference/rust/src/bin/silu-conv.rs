@@ -702,22 +702,44 @@ fn kept_root(node: &Val) -> Option<String> {
     }
 }
 
+/// the element expressions whose value a container KEEPS: a literal's
+/// elements (a dict literal's values), a comprehension's element
+/// expression (a dict comprehension's key and value); of an `if`
+/// expression, `and`, `or` - the operands the value may be
+fn kept_elements(node: &Val) -> Vec<Val> {
+    let mut elems: Vec<Val> = Vec::new();
+    match node.head() {
+        "dict" => {
+            for pair in node.get(1).items() {
+                if pair.items().len() >= 2 { elems.push(pair.items()[1].clone()); }
+            }
+        }
+        "dict_comp" => {
+            elems.push(node.get(1).get(0));
+            elems.push(node.get(1).get(1));
+        }
+        "list_comp" | "set_comp" => elems.push(node.get(1)),
+        "and" | "or" => elems = node.items().iter().skip(1).cloned().collect(),
+        "if_expr" => elems = node.items().iter().skip(2).cloned().collect(),
+        _ => elems = node.get(1).items(),
+    }
+    elems
+}
+
+/// does a container expression KEEP its elements (so what they are - a
+/// typed container a name holds - is kept by whoever holds the container)
+fn keeps_elements(head: &str) -> bool {
+    matches!(head, "list" | "tuple" | "set" | "dict" | "list_comp" | "set_comp" | "dict_comp")
+}
+
 /// the typed container NAMES a container literal keeps (those of the
 /// literals nested in it included)
 fn literal_kept_names(lit: &Val, out: &mut Vec<String>) {
-    let mut elems: Vec<Val> = Vec::new();
-    if lit.head() == "dict" {
-        for pair in lit.get(1).items() {
-            if pair.items().len() >= 2 { elems.push(pair.items()[1].clone()); }
-        }
-    } else {
-        elems = lit.get(1).items();
-    }
-    for el in elems {
+    for el in kept_elements(lit) {
         if el.head() == "name" && container_kind(&el).is_some() {
             let name = el.get(1).str_of();
             if !out.contains(&name) { out.push(name); }
-        } else if matches!(el.head(), "list" | "tuple" | "set" | "dict") {
+        } else if keeps_elements(el.head()) {
             literal_kept_names(&el, out);
         }
     }
@@ -1035,6 +1057,15 @@ fn detach_keep_check(st: &Val) {
                         literal_kept_names(&iterable, &mut kept);
                     }
                 }
+                // ... and the typed containers its element expression
+                // names: the result keeps them, as a literal keeps its
+                // elements
+                literal_kept_names(&value, &mut kept);
+            } else if matches!(value.head(), "if_expr" | "and" | "or") {
+                // the value is one of the operands: a typed container one
+                // of them names is kept by the name, as a literal's
+                // element is
+                literal_kept_names(&value, &mut kept);
             }
             for source in kept { kept_add(&name, &source, false); }
             return;
@@ -2001,31 +2032,45 @@ fn answer_unnamed(what: &str, value: &Val, where_: &str) -> ! {
         what, answer_text(value), where_))
 }
 
-/// the typed container NAMES a container literal keeps, and the copies
-/// a call answered in it ((holder-or-"", source))
+/// the typed container NAMES a container keeps, and the copies a call
+/// answered in its elements ((holder-or-"", source))
 fn literal_answer_sources(lit: &Val, out: &mut Vec<(String, String)>) {
-    let mut elems: Vec<Val> = Vec::new();
-    if lit.head() == "dict" {
-        for pair in lit.get(1).items() {
-            if pair.items().len() >= 2 { elems.push(pair.get(1)); }
+    for el in kept_elements(lit) {
+        element_answer_sources(&el, out);
+    }
+}
+
+/// what the VALUE of one element expression a container keeps may be: a
+/// typed container a name holds, the copy a call answered, what a
+/// container nested in it keeps, one of the operands of an `if`
+/// expression / `and` / `or` - or, in any other expression, a call this
+/// oracle cannot follow the answer of out of: refused there
+fn element_answer_sources(el: &Val, out: &mut Vec<(String, String)>) {
+    let push = |out: &mut Vec<(String, String)>, s: String| {
+        if !out.iter().any(|(h, s2)| h.is_empty() && *s2 == s) {
+            out.push((String::new(), s));
+        }
+    };
+    if el.head() == "name" && container_kind(el).is_some() {
+        let name = el.get(1).str_of();
+        push(out, name);
+    } else if let Some((more, _)) = call_copy_names(el) {
+        for s in more { push(out, s); }
+    } else if keeps_elements(el.head()) {
+        literal_answer_sources(el, out);
+    } else if matches!(el.head(), "if_expr" | "and" | "or") {
+        for operand in el.items().iter().skip(1) {
+            element_answer_sources(operand, out);
         }
     } else {
-        elems = lit.get(1).items();
-    }
-    for el in &elems {
-        if el.head() == "name" && container_kind(el).is_some() {
-            let name = el.get(1).str_of();
-            if !out.iter().any(|(h, s)| h.is_empty() && *s == name) {
-                out.push((String::new(), name));
-            }
-        } else if let Some((more, _)) = call_copy_names(el) {
-            for s in more {
-                if !out.iter().any(|(h, s2)| h.is_empty() && *s2 == s) {
-                    out.push((String::new(), s));
-                }
-            }
-        } else if matches!(el.head(), "list" | "tuple" | "set" | "dict") {
-            literal_answer_sources(el, out);
+        let got = copy_answer_in(el, 0);
+        if !got.is_empty() {
+            bail(&format!(
+                "cannot compile the binding of a container: its element expression holds \
+                 the answer of {} - a detached COPY of a typed container, kept where this \
+                 oracle does not follow the copy. Bind the answer to a name first, or \
+                 give the function a typed return annotation (a function answering a \
+                 typed container shares the container)", got));
         }
     }
 }
@@ -2058,9 +2103,20 @@ fn answer_check(st: &Val) {
                 ANSWER_NAMES.with(|a| a.borrow_mut().push(name.clone()));
                 return;
             }
-            if matches!(value.head(), "list" | "tuple" | "set" | "dict") {
+            if keeps_elements(value.head()) {
+                // the container the name keeps holds what its elements
+                // are: the copies calls answered in them (a literal's, a
+                // comprehension's element expression's)
                 let mut kept: Vec<(String, String)> = Vec::new();
                 literal_answer_sources(&value, &mut kept);
+                for (_, src) in kept { kept_add_answer(&name, &src, true); }
+            } else if matches!(value.head(), "if_expr" | "and" | "or") {
+                // the value is one of the operands: what a call answered
+                // in one is kept by the name, as the value of a call is
+                let mut kept: Vec<(String, String)> = Vec::new();
+                for operand in value.items().iter().skip(1) {
+                    element_answer_sources(operand, &mut kept);
+                }
                 for (_, src) in kept { kept_add_answer(&name, &src, true); }
             }
             return;

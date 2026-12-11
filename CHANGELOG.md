@@ -5,6 +5,46 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### v1.25.1 (2026-12-11)
+Converter: a value the program builds around the copy a call answered
+KEEPS that copy - a container literal's element (`x = [get()]`), a
+comprehension's (`x = [get() for _ in range(1)]`), an operand of an `if`
+expression / `and` / `or` (`x = c and [a2]`), a tuple target
+(`r, z = get()`), the argument of a nested call. Such a binding is now
+walked in the program's order - the value first, then the names that
+keep it (`silu/typed_codegen.py`, +248/−33; the self-hosted twin
+regenerated; the oracle in `reference/rust/src/bin/silu-conv.rs`,
++89/−33; tests in `tests/test_wave11_answer_call.py`, 169 → 224 items).
+
+The answer check registers the copy a call answered at the statement
+that does something with it, and every binding of a value that keeps
+elements bound the name FIRST and walked the value after: the copy's
+record was made when the binding was over, found no holder and died as
+"loose". So `a2: list[int] = [3]` + `def get(): return a2` followed by
+`x = [get()]; a2[0] = 5; print(a2[0], x[0][0])` answered `5 3` where
+CPython answers `5 5` - on main, as does the tuple target
+(`r, z = get()` with `return a2, 5`, then `r[0] = 9;
+print(a2[0], r[0], z)`: `3 9 5` against CPython's `9 9 5`). With the
+not yet pushed (d)+(f) commits - which accept `def get(v): return v, 5`
+called as `r, z = get(t)` - that shape answered `7 9 5` as well, where
+main still refuses at the call.
+
+The rule now (the keeper rule): the value is walked first, its reads in
+the program's order; then the names that keep it are bound; then the
+names take over every answer copy the walk made (a record another
+statement already holds is suspect again from here, a loose one is
+adopted). An unpack hands each copy to the target its element names.
+A condition is not folded: `x = [a2] if c else 0` is refused as soon as
+the program changes one side and reads the other, as an `if` block is.
+
+84 probes of the family, CPython deciding, on the Python planes against
+main: 26 silent wrong answers and 1 wrong error → refused, 17 match →
+match, 37 refused → refused, 3 match → refused (the conditional shapes),
+no new acceptance. The oracle against main: 4 match → match, 77 refused
+→ refused, 2 refused → match (read-only keepers; the (d) commits), 1
+raise → raise. The oracle bails in its Kept words on a copy it cannot
+follow out of an element expression. The repo's programs: 96 compiled
+on three trees, no new refusal, `.ll` bytes identical.
+
 Converter: a typed container handed to a callee of the dynamic ABI that
 gives its parameter back in its ANSWER (`def get(v): return v`) is no
 longer refused at the call (`silu/typed_codegen.py`; the self-hosted

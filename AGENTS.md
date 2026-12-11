@@ -1000,6 +1000,21 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   格式化 panic 的运行时函数不再需要挪创建点，但新前缀函数仍须
   `regen_rust_prefix.py` + cargo build，且文案常量打印在创建它的
   函数之后（前缀快照的边界不变量）。
+- **留着答案副本的值先走值、再绑名**（2026-12-12，KEEPER 规则）：`x = [get()]`、
+  `x = [a2 for _ in r]`、`x = [a2] if c else 0`、`x = c and [a2]`、`r, z = get(), 5`、
+  `x = [f(get())]`——"值会留下它的元素"的绑定，扫描 pass 用两条 note 夹住：`U
+  [holders, unpacked]` → 按程序顺序走值（读点照常记）→ 目标名绑定（`b`/`r` 弹
+  `suspect`）→ `u` 让目标名接管这一趟走出来的每条答案记录（已被 `K`/`s` 持有
+  的重新进 `suspect`，散的收养；解包按 `_detach_answer_places` 的位置收养）。
+  此前先绑名后走值：副本记录造出来时没有 holder，当场判"散"而死，
+  `x = [get()]; a2[0] = 5; print(x[0][0])` 静默答 3。**新增"值会留下元素"的
+  形状**（新的容器字面量、新的推导式、新的条件/短路表达式）同时进 Python 平面
+  的 `_alias_is_comp`/`_alias_is_branch`/`_alias_comp`/`_alias_stored_arg` 与
+  神谕的 `kept_elements`/`keeps_elements`（Kept 注册 `literal_kept_names` 与
+  答案来源 `element_answer_sources` 两处都读它）。**不折叠条件**：条件表达式
+  的一支会留下副本，就按"会留下"算（与 `if` 块一致）。**放宽一个调用点/接受
+  面之后，把 keeper 探针族整体重跑一遍**（`/tmp/w12_survey/h|o|p|q`，84 个）：
+  (d)+(f) 放宽时这一族才第一次静默，被放宽的那一格自己是对的。
 - **解箱副本（动态 → typed）也由同一个追踪器跟随**（2026-12-12）：任何
   "动态值解箱进 typed 槽"的发射点（`ys: list[int] = <动态值>`、typed 结果
   函数返回它、`object` 字段/动态元素/callee 答案）在编译平面上都是
