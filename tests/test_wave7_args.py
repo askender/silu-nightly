@@ -229,15 +229,11 @@ NONE_INDEX = [
 
 # (id, source, error class)
 DICT_BAD_SOURCE = [
-    ("int_lit", "print(dict(5))\n", "TypeError: "),
-    ("float_lit", "print(dict(1.5))\n", "TypeError: "),
-    ("bool_lit", "print(dict(True))\n", "TypeError: "),
-    ("int_var", "x = 5\nprint(dict(x))\n", "TypeError: "),
-    ("param", "def f(x):\n    return dict(x)\nprint(f(5))\n", "TypeError: "),
+    # (a statically known wrong kind - a literal, a name of a known
+    # scalar kind, a parameter always given one, the answer of a
+    # function whose body says int, a function value - is a
+    # compile-time refusal now: see REFUSED and REFUSED_OWN_NAME)
     ("elem", "xs = [5]\nprint(dict(xs[0]))\n", "TypeError: "),
-    ("int_obj",
-     "def g() -> object:\n    return 5\nprint(dict(g()))\n", "TypeError: "),
-    ("fn_arg", "def f():\n    return 0\nprint(dict(f))\n", "TypeError: "),
     ("list_of_ints", "print(dict([1]))\n", "TypeError: "),
     ("list_two_ints", "print(dict([1, 2]))\n", "TypeError: "),
     ("list_int_after_pair", "print(dict([('a', 1), 2]))\n", "TypeError: "),
@@ -245,9 +241,6 @@ DICT_BAD_SOURCE = [
     ("str_three_chars", 'print(dict("abc"))\n', "ValueError: "),
     ("pair_len1", "print(dict([(1,)]))\n", "ValueError: "),
     ("pair_len3", "print(dict([(1, 2, 3)]))\n", "ValueError: "),
-    ("after_stdout", "print('a')\nprint(dict(5))\n", "TypeError: "),
-    ("effect_order",
-     "def a():\n    print('arg')\n    return 5\nprint(dict(a()))\n", "TypeError: "),
     # a dynamic None meets the same rule (dict(None), the literal, is
     # refused at compile time - see REFUSED)
     ("none_var", "n = None\nprint(dict(n))\n", "TypeError: "),
@@ -584,6 +577,22 @@ MATCH_CPYTHON = [
 # 3. Compile-time refusals, the same words on both planes
 # ---------------------------------------------------------------------------
 REFUSED = [
+    # dict() of a statically known non-iterable: the builtin kind gate
+    # refuses it at the call site in CPython's words (the art of the
+    # run-time error is the same; only its moment moves)
+    ("dict_int_lit", "print(dict(5))\n", "'int' object is not iterable"),
+    ("dict_float_lit", "print(dict(1.5))\n", "'float' object is not iterable"),
+    ("dict_bool_lit", "print(dict(True))\n", "'bool' object is not iterable"),
+    ("dict_int_var", "x = 5\nprint(dict(x))\n", "'int' object is not iterable"),
+    ("dict_param", "def f(x):\n    return dict(x)\nprint(f(5))\n",
+     "'int' object is not iterable"),
+    ("dict_int_obj", "def g() -> object:\n    return 5\nprint(dict(g()))\n",
+     "'int' object is not iterable"),
+    ("dict_after_stdout", "print('a')\nprint(dict(5))\n",
+     "'int' object is not iterable"),
+    ("dict_effect_order",
+     "def a():\n    print('arg')\n    return 5\nprint(dict(a()))\n",
+     "'int' object is not iterable"),
     ("typed_needle_list_lit", 'd: dict[str, int] = {"a": 1}\nprint([1] in d)\n',
      "unhashable type: 'list'"),
     ("typed_needle_dict_lit", "d: dict[int, int] = {1: 1}\nprint({} in d)\n",
@@ -719,7 +728,6 @@ ASAN_CASES = [
     ("asan_dyn_pop_none_default", 'd = {"a": 1}\nn = None\nprint(d.pop(n, -1))\n'),
     ("asan_pop_no_index", "xs = [1, 2, 3]\nprint(xs.pop(), xs)\n"),
     # dict_update's validation
-    ("asan_dict_int", "print(dict(5))\n"),
     ("asan_dict_list", "print(dict([1]))\n"),
     ("asan_dict_str_one_char", 'print(dict("a"))\n'),
     ("asan_dict_pass",
@@ -877,6 +885,7 @@ def plain_results():
         jobs[(group, cid)] = src
     for group, cases in (("ok", MATCH_CPYTHON),
                          ("only", LOUD_ONLY), ("refuse", REFUSED),
+                         ("refuse_own", REFUSED_OWN_NAME),
                          ("strkey", NONE_LITERAL_STR_KEY),
                          ("shape", [("all_shapes", ALL_SHAPES_SRC)])):
         for case in cases:
@@ -899,6 +908,34 @@ def plain_results():
 def test_cpython_raises_and_both_planes_say_the_same(plain_results, group, cid,
                                                      src, exc):
     _assert_cpythons_error(plain_results[(group, cid)], cid, exc)
+
+
+REFUSED_OWN_NAME = [
+    # a function value passed where an iterable goes: the typed planes
+    # know the argument's slot kind (object) and name it, CPython names
+    # the value ("function"); both say "... object is not iterable"
+    ("dict_fn_arg", "def f():\n    return 0\nprint(dict(f))\n",
+     "'object' object is not iterable", "object is not iterable"),
+]
+
+
+@pytest.mark.parametrize("cid,src,text,cpython_tail", REFUSED_OWN_NAME,
+                         ids=[c[0] for c in REFUSED_OWN_NAME])
+def test_a_compile_time_refusal_naming_the_slot_kind(plain_results, cid, src,
+                                                     text, cpython_tail):
+    res = plain_results[("refuse_own", cid)]
+    c_rc, _c_out, c_err = res["cpy"]
+    assert c_rc != 0 and c_err.endswith(cpython_tail), (
+        f"{cid}: CPython's error is {c_err!r}, not ...{cpython_tail!r}")
+    msgs = {}
+    for plane in PLANES:
+        rc, out = res[plane]
+        assert rc is None, (
+            f"{cid} [{plane}]: expected a compile-time refusal, got "
+            f"rc={rc} out={out!r}")
+        msgs[plane] = _norm_refusal(out)
+        assert msgs[plane] == text, (
+            f"{cid} [{plane}]: refusal {msgs[plane]!r} != {text!r}")
 
 
 @pytest.mark.parametrize("cid,src", MATCH_CPYTHON,
