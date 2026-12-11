@@ -890,8 +890,9 @@ def _late_module_names(body: Any, fns: Any, range_bound: bool) -> List[str]:
 # dynamic container) - or none, which is a fresh literal or a scalar and
 # can be nobody else's object.
 # What a function does to a parameter through its own callees is closed
-# over the call graph to a fixed point (_alias_close replays every
-# function's events in order until nothing changes), so recursion and
+# over the call graph to a fixed point (_alias_close replays the events
+# of every function whose callees' summaries changed since its last
+# replay, in walk order, until nothing changes), so recursion and
 # mutual recursion need no special case.
 #
 # The second-time rules are relaxed for an OWN argument - an object
@@ -1197,6 +1198,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         # module-level names once the module body is converted (a
         # function's own scope shadows them for the names it rebinds)
         self._alias_recs: Dict[str, Dict[str, Any]] = {}
+        # callee -> the functions with a call to it (a static call edge,
+        # recorded when the caller's body is walked): when a summary
+        # changes, only these read the change - see _alias_close
+        self._alias_callers: Dict[str, Dict[str, bool]] = {}
         # function -> the parameters its answer may come out of (None:
         # any of them), see _alias_answer_names
         self._alias_answers: Dict[str, Any] = {}
@@ -9839,8 +9844,18 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             # the function CHANGES an object of unknown provenance (it
             # keeps one too, like `fu` says: that alone changes nothing)
             "chg": False,
+            # the closure has not replayed this summary yet (or one of
+            # the callee summaries it read has changed since it did):
+            # _alias_close must replay it - see _alias_close
+            "due": True,
         }
         self._alias_recs[fname] = rec
+        # a summary that calls this one read the state "callee missing"
+        # so far; the summary now exists - they replay again
+        callers = self._alias_callers.get(fname)
+        if callers is not None:
+            for caller in callers:
+                self._alias_recs[caller]["due"] = True
         self._alias_dirty = True
         func_def = self.function_defs.get(fname)
         if func_def is None or len(func_def) < 4:
@@ -9889,20 +9904,41 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         return rec
 
     def _alias_close(self) -> None:
-        """Propagate effects along the recorded call sites and replay
-        every function's events in order until nothing changes. A callee
-        met here for the first time is walked at once (_alias_rec does
-        not recurse, so a call cycle cannot loop). Optimistic, like every
+        """Propagate effects along the recorded call sites and replay the
+        functions' events in order until nothing changes. A callee met
+        here for the first time is walked at once (_alias_rec does not
+        recurse, so a call cycle cannot loop). Optimistic, like every
         dataflow closure: the sets only grow, and they stop at the least
         solution - a group of functions that only read what they hand
-        around stays read-only."""
+        around stays read-only.
+        Only the summaries that can change are replayed: a summary whose
+        every callee summary is what it read at its last replay would
+        add nothing (every write is a grows-only set add), and replaying
+        it would only be work. `due` marks what must replay: a summary
+        never replayed yet, one whose callee changed since (marked here,
+        walking the static call edges of _alias_callers), and one whose
+        callee summary just came into existence (marked by _alias_rec -
+        a caller of it read the state "callee missing" until now). The
+        replay order inside a pass is the order the functions were
+        walked in, as before; a replay due in a pass happens in that
+        pass exactly when the every-summary replay would have run it, so
+        the summaries, and the order the tags land in them, are the ones
+        the full replay produces."""
         changed = True
         while changed:
             changed = False
             self._alias_dirty = False
             for fname in list(self._alias_recs.keys()):
-                if self._alias_replay(self._alias_recs[fname]):
+                rec = self._alias_recs[fname]
+                if not rec["due"]:
+                    continue
+                rec["due"] = False
+                if self._alias_replay(rec):
                     changed = True
+                    callers = self._alias_callers.get(fname)
+                    if callers is not None:
+                        for caller in callers:
+                            self._alias_recs[caller]["due"] = True
         self._alias_dirty = False
 
     def _alias_touch(self, rec: Dict[str, Any], tag: Any, live: dict) -> bool:
@@ -10664,6 +10700,16 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self._detach_ans_n += 1
         ans = self._detach_ans_n
         ctx[1]["ev"].append(["c", callee, entries])
+        who = ctx[2]["fname"]
+        if who is not None:
+            # the static call edge, for the closure's worklist (it may
+            # be a call to the function itself: its own change is its
+            # own next input)
+            callers = self._alias_callers.get(callee)
+            if callers is None:
+                callers = {}
+                self._alias_callers[callee] = callers
+            callers[who] = True
         self._detach_note(ctx, "c", None, None, [callee, entries, ans])
         return ans
 

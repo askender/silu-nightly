@@ -970,6 +970,13 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   `__init__` 的运行时创建段（快照点之后才发射、或条件发射），把名字加进
   `_RESERVED_ENTRY_NAMES`（Python）与 `reserved_symbols()` 的尾表（神谕）
   两处——`silu_fn_table` 是先例（funcref 表条件发射）。
+- **改 `_alias_close` 的重放策略时**：`_alias_replay` 的写入全是"只增集合"，
+  `due` 工作清单跳过的只是"输入没变的重放"；`_alias_callers` 的静态调用边
+  在 `_alias_site` 登记（含自递归——函数自己的变化是它自己的下一轮输入），
+  新摘要诞生时 `_alias_rec` 把它的调用方标回 due。拒绝文案由摘要集合的
+  插入序决定（`_detach_call` 按 `crec["fg"]`/`crec["tg"]` 的序取第一个
+  拒绝）——任何改变重放次序的优化都必须先证明跳过的重放无写入，再用
+  全量字节对拍背书。
 
 ## 已知坑
 

@@ -5,6 +5,16 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### Unreleased (1.25.1)
+converter: the alias closure replays only the summaries whose callees
+changed (a worklist over the static call edges) instead of every
+summary in every pass; the self-host front end converts in 1.5 s of
+CPU where the every-summary replay needed 2.4 s, a 10,000-line call
+chain in 13.9 s where it needed 30.0 s, and a 25,000-line chain now
+compiles where the old closure ballooned past 12 GB of resident
+memory and died without output. The .ll is byte for byte what the
+old closure produced (corpus, examples, benchmarks, self-host all
+re-diffed clean).
+
 Fixed: a module-level name that is one of the generated code's own
 symbols (`printf`, `malloc`, `pow`, `rawstr_append`, `__silu_line`,
 `silu_true`, ... or the private entry names `__silu_user_main`,

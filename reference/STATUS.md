@@ -4,7 +4,7 @@
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
 > **换客户端第一站 = §四 顶部（2026-12-11，夜间第 7、8、9 轮已收口、第 10 轮进行中）**：
-> 已全部推 `nightly main`（54 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
+> 已全部推 `nightly main`（55 笔连续提交 `4af99fe..HEAD`；`ir` 37/37×2、
 > `ll` 36/36×2、前缀快照 `const_prefix.ll` 565,157 B / `tagged_prefix.ll` 8,881 B、探针电池
 > 445×6=2,670 格零发现，32 `parity` / 7 `panicmsg` 基线。GitHub CI：`d39b995`、`9832a35`、
 > `5b633ce` 绿（最后一个在单 runner 上跑了 64 分钟）；其间与 `05fd45d` 的红见下面"CI 更正"；
@@ -1890,6 +1890,37 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **别名闭包的全量重放改为工作清单（2026-12-11，第 10 轮
+  `wave10-compile-time`；全部输出逐字节不变）**：2744198 的别名分析每次
+  close 都把"迄今走过的每个函数的事件表"重放到不动点，而转换是逐函数
+  进行的——每次有函数被走过就再来一轮全局 close，深调用链上是函数数的
+  平方。自举转换器编 `selfhost/silu_fe.si` 的 CPU 时间因此翻倍
+  （fe86f42 1.08 s → 3a6f906 2.41 s user，四取最小；cProfile：
+  `_alias_close` 占 1.29 s / 3.32 s）。现在每份摘要带 `due` 标记
+  （新走出的 / 被调方摘要变过 / 被调方摘要刚诞生），静态调用边在
+  `_alias_site` 记进 `_alias_callers`（含自递归边），close 只重放输入
+  变过的摘要、顺序仍是每轮的行走序——重放的写入都是"只增集合"，输入
+  没变的摘要重放必无变化，跳过即不可见；摘要里 tag 落位的次序（拒绝
+  文案的取舍）与全量重放一致。重放次数 12,959 → 339（silu_fe.si），
+  F 个函数的链上 90/324/3,320 → 34/70/238（F=12/24/80，线性）；
+  10,000 行的链 30.0 s → 13.9 s user，25,000 行的链原来膨胀到
+  12.6 GB 常驻内存后无输出异常退出（time 报 terminated abnormally，
+  曲线脚本当时把 stdout 丢到 /dev/null，失败不可见），现在 rc=0
+  90.1 s 编完（22 MB .ll）。silu_fe.si 的峰值内存 1.94 → 1.18 GB。
+  语料 37 文件 siluc1/rust 两平面、95 程序 sweep、Python 平面全部
+  逐字节不变；harness 四平面全绿（ir 37/37 x2、ll 36/36 x2）。结构钉
+  `tests/test_alias_close_replays.py`（计数随链长线性、与无调用的
+  语句数无关；改前代码上红）。**教训**：(a) "每次 close 全量重放到
+  不动点"在增量使用的场合（逐函数转换中每走一个函数就 close 一次）
+  是平方——单调数据流用工作清单，跳过"输入没变的重放"不改变不动点
+  也不改变重放序列的次序；(b) 拒绝文案由"摘要集合的插入序"里第一个
+  拒绝的 tag 决定——任何改变重放次序的优化必须先证明"跳过的重放是
+  无写入的"，再用全量字节对拍背书；(c) 大输入上计时必须留下 rc 和
+  输出字节数——旧算法在 25k 行上"76~151 s"其实是死前耗时，脚本把
+  stdout 丢进 /dev/null 就看不见了。
+
+  **门禁**：rc=0 ALL GATES GREEN（ruff、ir 37/37 ×2、ll 36/36 ×2、前缀快照 current（const 565,157 B）、电池 445×6=2,670 格 0 findings）；95 个仓内程序 .ll 与集成树逐字节 0 差异；主会话在 rebase 后的树上复测 selfhost/silu_fe.si 的转换 CPU：2.70 s → 1.58 s（best of 3 用户态）。
+  **测试**：8 个受影响测试文件逐个进程全绿：test_alias_close_replays 3、test_wave8_alias_assign 521、test_rust_return_types 33、test_ir_invariants 190、test_repr_equivalence 15、test_asan_runtime 241、test_lint 1、test_flatten_codegen 2。
 - [x] **模块层的名字与生成代码自己的符号同名 → 响亮拒绝（2026-12-11，第 10 轮
   wave10-cnames）**：模块变量/模块级 def 取了运行时定义或声明的符号名
   （libc `printf/malloc/free/exit/pow/getchar/snprintf/strlen`、运行时
