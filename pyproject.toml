@@ -2,7 +2,10 @@
 requires = ["setuptools>=45", "wheel"]
 [project]
 name = "pysilu"
-version = "1.19.0"
+# One source: silu/__init__.py spells __version__; the release commit
+# re-pins it together with setup.py and the docs (see the Pinned
+# version in reference/README.md). A literal here had drifted to 1.19.0.
+dynamic = ["version"]
 description = "A self-hosted compiled language with Python syntax"
 readme = "README.md"
 authors = [{ name = "askender", email = "askender43@gmail.com" }]
@@ -27,6 +30,9 @@ Repository = "https://github.com/askender/silu-lang"
 
 [project.scripts]
 silu = "silu.cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "silu.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["."]

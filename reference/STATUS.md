@@ -4149,9 +4149,16 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   node / wat2wasm / `~/wasi-sdk` 时明确 SKIP（`--wasm` 下算 FAIL）。
   门禁会把 `wasm/build.py web` 改写的 `wasm/web/BUILD_INFO.txt` 还原，
   不弄脏工作树。aa3a9e2 上八步全绿。
-- [ ] **六个并行子代理（calls / batteryparity / asanx / frontends2 /
+- [x] **六个并行子代理（calls / batteryparity / asanx / frontends2 /
   dynsem / ir2c；2026-12-05 14:40 被 5 小时用量上限中断，21:55 起在
-  6ca462c 的工作树上续跑，均未提交、未出报告）**。工作树都在
+  6ca462c 的工作树上续跑，均未提交、未出报告）**。**已全部落地
+  （2026-12-12 核对，本节从此只作历史协调记录）**：六个子代理的工作
+  分别由后续条目收口——calls（12-06 方法/内建实参数量单一入口；本节
+  "追加项"的两个 SIGSEGV 现为响亮 `AttributeError`：`xs.startswith(1)` /
+  `d.lower()` 探针）、batteryparity（电池即语料）、asanx（ASan 门禁
+  扩充）、frontends2（三前端一致）、dynsem（动态层语义六项）、ir2c
+  （12-07 重写）。`*_wip2.patch` 仍在 `/Users/askender/aix1/silu-wt/`，
+  内容已被提交覆盖，不再需要合入。工作树都在
   `/Users/askender/aix1/silu-wt/`，续跑前的未提交改动另存为
   `<name>_wip2.patch` 与 `<name>_wip2.status`。合入时注意：
   `silu_fe.si` / `main.rs` 的 hoist 段、lambda 解析，`silu-conv.rs`
@@ -4218,7 +4225,7 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   `_exported_funcs`、`owned_copies`）。改为 builder 接收者白名单
   （`BUILDER_RECV` + `*builder`），新测试
   `tests/test_flatten_codegen.py`（旧输出上红：恰好那四处）。
-- [ ] **ir2c 新线索（2026-12-05 探针时发现，与作用域无关）**：
+- [x] **ir2c 新线索（2026-12-05 探针时发现，与作用域无关）**：
   ①函数局部首次赋值取 list[str] 元素得空串——
   `words = ["a", "bb"]; def f() -> int: w = words[1]; return len(w)`
   CPython 2，ir2c 0（无同名全局时同样错；pybuild/siluc1/rust 正确）；
@@ -4232,6 +4239,10 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   `rawlist_str_copy_into`，后端若展开赋值时没有先置空，就把垃圾
   指针当目标。修 ir2c / wasm 时从这条臂查起。
   wasm 的作用域本身正确（x10/u3/x2/x4/ud/a01/a11/a13 都过）。
+  **已关闭（2026-12-12 核对）**：两个形状的三平面探针——typed 平面
+  `2`/`2`，ir2c 编出的程序 `2`/`2`，wasm 后端
+  `node wasm/test_backend.mjs` 两个 PASS（CPython 均 `2`）。修复来自
+  2026-12-05 作用域轮（局部 str 的 null-store）与 2026-12-07 ir2c 重写。
 - [x] **增强赋值求值顺序对齐 CPython（2026-12-05）**：CPython 是
   "目标（对象、下标、当前值）→ 右值 → 存储"；编译平面先转换右值：
   `xs[idx[0]] += f()` 得 `[10, 25]`（CPython `[15, 20]`）、`xs[5] += f()`

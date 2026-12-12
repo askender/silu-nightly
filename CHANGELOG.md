@@ -5,6 +5,18 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### v1.26.0 (2026-12-12)
+Build metadata: the package version has one source. `silu/__init__.py`
+spells `__version__`; `pyproject.toml` reads it through
+`[tool.setuptools.dynamic]` and `setup.py` reads the same literal. The
+`[project]` table had kept `version = "1.19.0"` four minor releases
+behind the tag, and `pip install -e .` built a `pysilu-1.19.0` wheel
+while the tag, `setup.py` and the docs said 1.26.0; the wheel now
+builds `pysilu-1.26.0`. `tests/test_packaging_version.py` fails if a
+second literal appears or the docs' pinned version drifts. The two
+stale STATUS §四 entries (the six parallel sub-agents' coordination
+record and the 2026-12-05 ir2c clues) are closed with probe evidence:
+the ir2c clues answer `2`/`2` on the typed, ir2c and wasm planes now,
+and the sub-agents' work was landed by the 12-06/12-07 entries.
 ir2c: a function's answer is boxed as a VIEW only when every answer may
 be a container somebody else reaches; a function that answers a
 container it builds itself answers a COPY. The decision (`fn_reasons`)
