@@ -1000,6 +1000,20 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   格式化 panic 的运行时函数不再需要挪创建点，但新前缀函数仍须
   `regen_rust_prefix.py` + cargo build，且文案常量打印在创建它的
   函数之后（前缀快照的边界不变量）。
+- **答案副本经"程序自己造的值"跟随；keeper 自身结构/存储 ≠ 经元素的路径**
+  （2026-12-12）：`x = get() + [1]`、`x = get() * 2`、`x = y[0]`、`x = [y][0]`、
+  `x = y[0:]`、`x = y`、`x = [v for v in y]`、`r, z = get() if c else (None, 0)`
+  ——凡是"用部件造出新容器/取其中一件"的值都可能留住副本，扫描 pass 按程序
+  顺序走它的部件（`_alias_derives`/`_alias_derived_parts`）；**拼接/重复的
+  调用操作数被消费**（`R` 记 `_alias_consumed`，记录退休：运算符拷的是元素，
+  不是那个容器）。元组目标按 `_alias_answer_places` 的**位置**收养，嵌套
+  容器字面量自带 `U` 括号。keeper 分三层：名字自身的结构/存储变更
+  （`x.append`、`x[0] = v`、`del x[1]`、`d.update`、别名 `y = x`）只增删
+  元素、**不**标脏副本；**经元素路径**的变更（接收者/目标基座不是名字：
+  `x[0].append(7)`、`x[0][0] = 9`）才标；源自身变化在读副本前拒。`H` note
+  带"名字自己持有的元素"，`L` 是别名链接。新增"会留下元素"的形状时，
+  Python 平面（`_alias_derives`/`_alias_elem_sources`）与神谕
+  （`kept_elements`/`keeps_elements`）**两侧同改**——只改一侧就是单边静默。
 - **神谕：语句表达式里的每个调用都套用被调方摘要**（2026-12-12）：`kept_scan_expr`
   递归到调用节点就按裸调用语句的同一套处理（`kept_scan_call`）——`y = g(n)`、
   `print(g(n))`、`return g(n)` 与 `g(n)` 同义。此前只有裸调用语句才

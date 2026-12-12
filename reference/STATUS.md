@@ -1890,6 +1890,73 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **答案副本经"程序自己造的值"跟随；keeper 自身的结构/存储 ≠ 经元素的路径
+  （2026-12-12 夜间第 11 轮续，工作树 `w11-unpack`；`silu/typed_codegen.py`
+  689 行级改动、`tests/test_wave11_answer_call.py` 234 → 418 项）**
+  **发现**：答案检查只按"持有答案的那一个名字"跟随副本——容器字面量/推导式
+  留住的副本认字面量，调用点绑的名字认名字。程序在这之外造出的值全是盲区：
+  拼接 `x = [get()] + []`、重复 `x = [get()] * 2`、取元素 `x = y[0]` /
+  `x = [y][0]`、切片 `x = y[0:]`、别名 `x = y`、经 keeper 的推导式
+  `x = [v for v in y]`、派生值上的元组目标
+  `r, z = get() if c else (None, 0)`——一边原地改、另一边被读，编译平面答
+  陈旧对象。本轮为这些形状新写的族（tt/t2/t3/t4/el/em/en + q/h/o/p，468 个，
+  CPython 裁决）在主线上有 **185 格陈旧答案**（DIFF），
+  典型 `x = [get()]; x[0].append(7); print(len(a))` 答 1（CPython 2）。
+  **根因**：`_detach_bind` 只看"值是不是字面量/推导式/条件表达式/调用"，
+  派生值（拼接/重复/取元素/切片/别名/建造调用）走的是"普通表达式"路——
+  副本记录造出来即失去名字；元组目标的收养只认 `get()` 的答案本身，
+  不认"答案是派生值"的形状；keeper 的变更一律按"副本变了"算（结构变化
+  与经元素路径的变更不分）。
+  **修法**：①`_alias_derives`/`_alias_derived_parts`——值会从部件造出新
+  容器（拼接/重复/元素/切片/建造调用 copy/keys/values/items、条件表达式、
+  内建 `list/tuple/set/dict/sorted/zip`）时按程序顺序走部件：拼接/重复的
+  调用操作数**被消费**（`R` 记 `_alias_consumed`，记录退休——运算符拷的是
+  它的元素，不是它），其余部件照常走值；②元组目标按**位置**收养：
+  `_alias_answer_places` 给出被调方元组答案里可能留副本的下标
+  （`_alias_operand_places`/`_alias_places_union`/`_alias_has_call`），
+  `_alias_unpack` 按 `_alias_flat_targets` 摊平后逐位接管，嵌套容器字面量
+  自带 `U` 括号（先走值、再绑目标名、`u` 收养）；③keeper 带**它自己持有的
+  元素**（`U` 的第 6 参 `places`、`H` note、`holds` 字段）：名字自身的
+  结构/存储变更（`x.append`、`x[0] = v`、`del x[1]`、`d.update`、别名
+  `y = x` 经 `L` 链接）只是增删元素、不是副本变了；**经元素路径**的变更
+  （`x[0].append(7)`、`x[0][0] = 9`，接收者/目标基座不是名字）才是。
+  `_detach_change` 的 `structural`/`store` 标记对"持有者就是留下副本的名字"
+  跳过"元素拷贝"一侧的标脏；④`attribute` 从 `_alias_derives` 撤出（typed
+  字段读进 typed 名字是容器本身，动态名字里的字段归字段规则——
+  `entry: list[str] = self.assigned` 否则会被误拒，`selfhost/ir2c.si` 是
+  第一个撞上的）；⑤keeper 记录带 `holds`/`consumed`（A+B 的 H note 只在记录
+  有 `holds` 时才生效——否则循环/解包目标被当成"只保留副本的容器"，经它
+  的存储不标脏，wave8 的 6 类 `for_change_*` 与 `store_iter_li` 共 18 格
+  回归为静默）；⑥**匿名容器表达式的元素/切片**把容器的元素当自己的：
+  `b = [a][0]` 持有副本（经 b 的存储改副本）、`b = [a][1:]` 是只保留元素的
+  新容器——`b = [a][0]; b[0] = 9; print(a[0])` 主线（与本轮第一遍）答
+  `1 2` 应 `9 2`，现拒。
+  **探针**（CPython 裁决，Python 平面）：s（552）主线 79 格接受 → 拒绝、
+  2 个只读控制新接受（`s14_dictstore_readonly`）、0 静默；g（300）132 格
+  接受 → 拒绝、0 静默；e（645）0 静默；l/h/o/p/q/p2/k（799）0 静默、9 格
+  keeper 自身变更的误拒解除（`x = [get()]; x.append(7)` 等）、q1 修好；
+  tt（280）160 个 REJECT 格全拒、92 个只读格全对、28 格保守拒绝、0 静默；
+  el/em/en（137）0 静默。六平面复核新族：pybuild/siluc1 0 DIFF，ir2c 53 格
+  接受、其余拒绝，wasm 未支持的形状全部响亮。**仓内程序**：三棵树
+  （主线 / e（A+B+D）/ 本轮）扫 96 个程序——无新拒绝；本轮 .ll 与 e 树
+  逐字节相同（只有 `wasm/examples/globals.si`、`late_globals.si` 两个
+  与主线不同 = (d) 的已知变化）；`selfhost/ir2c.si`（主线接受、e 树误拒）
+  恢复接受。**门禁**：`tools/gates.sh --no-pytest` 全绿；受影响 pytest
+  15 个文件逐文件全绿（`test_wave11_answer_call.py` 418 项含 38 个神谕钉）。
+  **教训**：(a) "值会留下元素"的每一类都要在**两侧**登记——Python 平面的
+  `_alias_derives` 与神谕的 `kept_elements`；漏一侧就是一族单边静默；
+  (b) 运算符（拼接/重复）的操作数是**被读**不是被留——它的副本记录必须
+  在运算符处退休，否则"消费后改名"会留下假记录；(c) 元组目标的收养必须
+  按位置问被调方（`_alias_answer_places`），"解包的目标名"不是 holder；
+  (d) "keeper 变了"要分三层：名字自身增删（安全）、经元素的路径（副本
+  变了）、源自身变化（读副本前必须拒）——混为一谈要么静默要么过拒；
+  (e) **落 commit 前跑全量受影响 pytest 抓到了我这轮自己的 20 格回归**
+  （波 8 的 `for_change_*`/`store_iter_li`/`escape_store_li`）：H note 的
+  "持有元素"语义要与记录的 `holds` 字段成对，"值会留下元素"的新路径
+  （匿名字面量的元素/切片）要同时把 holder 传进字面量的走法——探针族
+  （本轮 tt/el/em/en 等）只覆盖了答案副本的形状，typed 名字进字面量的形状
+  只有波 7/8 的钉板有。
+
 - [x] **神谕：表达式里的调用也套用被调方摘要（`y = g(1)`、`print(g(1))`、`return g()`）
   ——神谕自己的静默错答案（2026-12-12，工作树 `w11-unpack`；`silu-conv.rs`
   +107/−59、`tests/test_wave11_answer_call.py` 224 → 234 项）**

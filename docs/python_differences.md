@@ -157,6 +157,16 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
     形参**存**起来（`keep.append(v)`）或反方向（动态容器传 `list[int]`
     形参）不变：调用点拒绝。在答案上 `x += [...]` 是重绑（全平面一致的
     语言决定，见下面 `ir2c` 一条）。
+  - 答案的副本经程序自己造的值跟随（2026-12-12 起）：拼接
+    `x = [get()] + []`、重复 `x = [get()] * 2`、取元素 `x = y[0]` /
+    `x = [y][0]`、切片 `x = y[0:]`、别名 `x = y`、经 keeper 的推导式
+    `x = [v for v in y]`、派生值上的元组目标
+    `r, z = get() if c else (None, 0)`——一边改、另一边读就编译期点名拒绝
+    （`x = [get()]; x[0].append(7); print(len(a))` 拒绝，主线曾答 1 应 2）。
+    keeper 自身的结构/存储变更不算改副本：`x = [get()]; x.append(7)`、
+    `del x[1]`、`x[0] = v`、`d.update(...)`、`y = x; y.append(7)` 照常编译
+    （CPython 相同答案）；经元素路径的变更
+    （`x[0].append(7)`、`x[0][0] = 9`、`y = x; y[0][0] = 9`）则拒绝。
   - 答案的副本被程序自己造的容器留下时（`x = [get()]`、
     `x = [get() for _ in r]`、`x = [get()] if n else []`、`x = n and
     [get()]`、`r, z = get(), 5`、`x = [len(get())]`）规则相同

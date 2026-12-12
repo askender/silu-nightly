@@ -5,6 +5,68 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### v1.25.1 (2026-12-11)
+Converter: a copy a call answered is followed through the values the
+program builds around it, and the change of a KEEPER is told apart from
+a change of what it keeps.
+
+The answer check followed the copy only by the name that held the
+answer, or by the container literal that kept it. Every other value
+built around it was outside the check - a concatenation
+(`x = [get()] + []`), a repetition (`x = [get()] * 2`), an element
+(`x = y[0]`, `x = [y][0]`), a slice (`x = y[0:]`), an alias (`x = y`),
+a comprehension over a keeper (`x = [v for v in y]`), a tuple target
+over a derived value (`r, z = get() if c else (None, 0)`) - and the
+compiled program answered the stale object where CPython's two names
+are one: on the probe families the round wrote for these shapes
+(tt/el/em/en, 417 probes, CPython deciding) 185 cells answered the
+stale value on main, e.g. `x = [get()];
+x[0].append(7); print(len(a))` answers 1 where CPython answers 2 - and
+all of them are refused or matching now (`silu/typed_codegen.py`;
+tests in `tests/test_wave11_answer_call.py`, 234 -> 418 items).
+
+The tracker walks the value of a binding in the program's order
+(`_alias_derives` / `_alias_derived_parts`): a call's answer, a
+concatenation's or repetition's operands (a call operand is CONSUMED -
+its record retires, the operator copies its elements), an element, a
+slice, the new container a builder makes (`list(xs)`, `sorted(xs)`,
+`copy/keys/values/items`), a conditional value. A tuple target is
+decided by its PLACES: `_alias_answer_places` says which elements of a
+tuple the callee may keep a copy in, `_alias_unpack` adopts the record
+of each place, and a nested container literal brackets its own walk. A
+keeper now carries the elements the name itself holds (`H`): a
+structural change of the keeper (`x.append(7)`, `x[0] = v`, `del x[1]`,
+`d.update(...)`, an alias `y = x`) replaces or adds elements and is not
+a change of the copy; a change THROUGH an element path
+(`x[0].append(7)`, `x[0][0] = 9`) is. Stores and deletes beside a
+keeper no longer refuse the read of the other side, and nine shapes
+refused for a keeper's own mutation compile and answer as CPython does
+(`x = [get()]; x.append(7); print(a2[0], x[0][0])`).
+
+Two shapes the first pass of the rule left silent, caught by the wave-8
+detached-alias pins before the commit: a loop or unpack target over a
+literal that keeps a typed container or a copy is given the ELEMENT
+itself, and the record now carries `holds` - without it a STORE through
+the target (`for b in [a]: b[0] = 9`) read as replacing an element of a
+container that merely keeps the copy, and the read of the source went
+unrefused; and an element or a slice of an anonymous container
+expression keeps what the container's elements are (`b = [a][0]` - a
+store through `b` changes the copy; a slice keeps them beside its own
+elements) - `b = [a][0]; b[0] = 9; print(a[0])` answered `1 2` on main
+(and in the round's first pass) where CPython answers `9 2`, and is
+refused now. The wave-8 pin whose refusal moved to the keeping
+(`escape_store_li`) says so in the keeping's words.
+
+The families of the round, CPython deciding, on the Python planes
+against main: s (552) - 79 accepted before now refused, 2 read-only
+controls newly accepted, no silent cell; g (300) - 132 accepted before
+now refused, none silent; e (645), l/h/o/p/q/p2/k (799) - none silent,
+nine false refusals lifted; tt (280) - its 160 refusing cells refused
+and its 92 read-only cells matching, 28 conservative refusals; el/em/en
+(137) - none silent. The repo's programs: 96 compiled on three trees,
+no new refusal, the .ll bytes identical to the base tree (the two
+wasm/examples files the (d) commits changed stay the only difference
+from main).
+
 Oracle: a call in an expression changes what its callee's summary says,
 as the statement of a bare call did. The kept-copy scan only read the
 names of a statement's expressions, so a function that changes the

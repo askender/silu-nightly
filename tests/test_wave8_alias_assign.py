@@ -376,7 +376,9 @@ REFUSED += [
      ["to the name 'b'", "detached COPY"]),
     ("escape_store_li",
      _L + "b = a\nxs = [b]\nb = 5\nxs[0][0] = 9\nprint(a[0])\n",
-     ["to the name 'b'", "detached COPY"]),
+     # the keeping of the escaped typed alias is what the walk refuses
+     # first: the same program, the same words on both planes
+     ["keeping of 'a'", "through the dynamic name 'xs'", "detached COPY"]),
     ("fn_two_kinds_li",
      _L + "def f(xs: list[int]) -> int:\n    r = xs\n    r[0] = 3\n    r = 5\n"
           "    return xs[0]\nprint(f(a), a[1])\n",
