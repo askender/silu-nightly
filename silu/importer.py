@@ -48,6 +48,18 @@ a.n` answered the module's `n` for every argument.) A file that binds
 the name again at MODULE level (`import a` and later `a = 1`) is
 refused: the module-level `a` is then one name standing for two
 things over time, which the inlined program cannot express.
+
+The name `a` is the module only in the files that import it. The
+rewrite is per file, with the names that file's own import statements
+bind: `import a` binds `a`, `import a as f` binds `f` alone, and
+`from a import x` binds nothing but `x`. A module one file imports is
+not a name in another file - `d.X` there is an attribute of an unbound
+name, a NameError as in Python - and a file's statements are rewritten
+against that file's imports alone, never against an alias of a file
+that imported it. (The rewrite used to run once over the inlined
+program, with every alias of every file.) An import nested in a
+function body hoists, so its name counts for the whole file it is
+written in.
 """
 
 import ast
@@ -107,8 +119,11 @@ def _reject_alias_reuse(name, own: set, node) -> None:
 
 def _resolve_import_node(node, base_dir: str, seen: set, stack: tuple,
                          aliases: dict, bound: dict, own: set,
-                         front_end: bool):
-    """Resolve one Import/ImportFrom node against .si modules.
+                         front_end: bool, visible: set):
+    """Resolve one Import/ImportFrom node against .si modules. `visible`
+    collects the names the importing file's own statements may write
+    `name.X` for (what an `import` statement binds; a from-import binds
+    no module name).
 
     Returns (spliced, replacement): spliced holds the top-level nodes
     to inline for resolved modules; replacement is the node to keep at
@@ -177,6 +192,8 @@ def _resolve_import_node(node, base_dir: str, seen: set, stack: tuple,
         # a second import under a new name still needs foo.X rewriting
         if alias != module_name:
             aliases.setdefault(alias, set()).update(aliases[module_name])
+        if isinstance(node, ast.Import):
+            visible.add(alias)
     if not remaining:
         return spliced, None
     if isinstance(node, ast.Import):
@@ -216,7 +233,7 @@ class _PassSubstitutor(ast.NodeTransformer):
 
 def _hoist_nested_imports(tree: ast.Module, base_dir: str, seen: set,
                           stack: tuple, aliases: dict, bound: dict,
-                          own: set, front_end: bool) -> None:
+                          own: set, front_end: bool, visible: set) -> None:
     """Hoist .si imports found inside function/class bodies: splice the
     module at module level before the enclosing top-level statement;
     substitute the in-body import with pass. Foreign imports keep their
@@ -229,7 +246,8 @@ def _hoist_nested_imports(tree: ast.Module, base_dir: str, seen: set,
             if not isinstance(sub, (ast.Import, ast.ImportFrom)):
                 continue
             spliced, replacement = _resolve_import_node(
-                sub, base_dir, seen, stack, aliases, bound, own, front_end
+                sub, base_dir, seen, stack, aliases, bound, own, front_end,
+                visible,
             )
             if spliced:
                 inserts.setdefault(i, []).extend(spliced)
@@ -253,15 +271,21 @@ def _hoist_nested_imports(tree: ast.Module, base_dir: str, seen: set,
 def _expand(tree: ast.Module, base_dir: str, seen: set, stack: tuple,
             aliases: dict, bound: dict, front_end: bool) -> None:
     """Splice imported .si files into tree.body in place; record
-    alias -> exported-names in aliases."""
+    alias -> exported-names in aliases; rewrite this file's own
+    statements with the names its own imports bind."""
     # this file's own module-level names, taken before anything is
     # spliced into it: the alias-reuse check is about this file alone
     own = _file_scope_names(tree)
+    # and its own statements, by identity: what gets spliced in is
+    # another file's, already rewritten against that file's imports
+    own_nodes = {id(node) for node in tree.body}
+    visible = set()
     new_body = []
     for node in tree.body:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             spliced, replacement = _resolve_import_node(
-                node, base_dir, seen, stack, aliases, bound, own, front_end
+                node, base_dir, seen, stack, aliases, bound, own, front_end,
+                visible,
             )
             new_body.extend(spliced)
             if replacement is not None:
@@ -270,7 +294,12 @@ def _expand(tree: ast.Module, base_dir: str, seen: set, stack: tuple,
             new_body.append(node)
     tree.body = new_body
     _hoist_nested_imports(tree, base_dir, seen, stack, aliases, bound, own,
-                          front_end)
+                          front_end, visible)
+    if visible:
+        rewriter = _AliasRewriter({name: aliases[name] for name in visible})
+        for index, node in enumerate(tree.body):
+            if id(node) in own_nodes:
+                tree.body[index] = rewriter.visit(node)
 
 
 def _pattern_names(pattern, names: set) -> None:
@@ -941,8 +970,6 @@ def expand_imports_tree(source: str, base_dir: str,
     bound: dict = {}
     _claim_names(bound, _file_scope_names(tree), "<main>")
     _expand(tree, base_dir, set(), (), aliases, bound, front_end)
-    if aliases:
-        tree = _AliasRewriter(aliases).visit(tree)
     # unconditionally: partially-resolved import nodes get REBUILT
     # ast.alias children with no locations, and compile() requires
     # lineno on them even when no alias rewriting happened

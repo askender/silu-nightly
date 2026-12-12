@@ -37,7 +37,11 @@ introduced the test):
   `5 5` where CPython prints `100 5`);
 - `import os, a`: the self-hosted and Rust front ends dropped the
   statement's line marker and, inside a function, kept the resolved
-  name in the node - the IR differed from the python front end's.
+  name in the node - the IR differed from the python front end's;
+- an imported module's name was a name of the whole program: with
+  `import d` inside a.si, the main file's `print(d.v)` read the module
+  (printed 1 where CPython raises NameError: name 'd' is not defined;
+  the same for an `import d as n` of another file).
 """
 
 import os
@@ -462,19 +466,15 @@ def _single_file(source, kind, planes):
     return cells
 
 
-def _against_cpython(tmp_path, files, planes, twins=None):
-    """{plane: Cell} of a multi-file program against CPython running the
-    twin .py tree (`twins` replaces the twin of a file whose Silu form
-    CPython cannot run: a record class has no constructor there)."""
-    twins = twins or {}
+def _cpython_cells(tmp_path, files, planes, twins):
+    """(the CPython run of the twin .py tree, {plane: Cell} of the
+    planes' answers to it)."""
     for name, text in files.items():
         _write(tmp_path, name, text)
         _write(tmp_path, name[:-3] + ".py", twins.get(name, text))
     reference = subprocess.run(
         [PY, str(tmp_path / "main.py")], capture_output=True, text=True,
         timeout=60)
-    assert reference.returncode == 0, (
-        "the CPython twin does not run:\n" + reference.stderr[-400:])
     probe_battery = _battery()
     cells = {
         plane: probe_battery.PLANES[plane](
@@ -482,8 +482,28 @@ def _against_cpython(tmp_path, files, planes, twins=None):
             reference.returncode, reference.stdout)
         for plane in planes
     }
-    return {plane: cell._replace(detail=cell.detail.replace(str(tmp_path), "<tmp>"))
-            for plane, cell in cells.items()}
+    return reference, {
+        plane: cell._replace(detail=cell.detail.replace(str(tmp_path), "<tmp>"))
+        for plane, cell in cells.items()}
+
+
+def _against_cpython(tmp_path, files, planes, twins=None):
+    """{plane: Cell} of a multi-file program against CPython running the
+    twin .py tree (`twins` replaces the twin of a file whose Silu form
+    CPython cannot run: a record class has no constructor there)."""
+    reference, cells = _cpython_cells(tmp_path, files, planes, twins or {})
+    assert reference.returncode == 0, (
+        "the CPython twin does not run:\n" + reference.stderr[-400:])
+    return cells
+
+
+def _against_cpython_raising(tmp_path, files, planes):
+    """{plane: Cell} of a multi-file program whose CPython twin raises
+    after the output it printed first."""
+    reference, cells = _cpython_cells(tmp_path, files, planes, {})
+    assert reference.returncode != 0, (
+        "the CPython twin runs the program:\n" + reference.stdout[-200:])
+    return cells
 
 
 F = "def f(x: int) -> int:\n    print(\"f\", x)\n    return x\n\n\n"
@@ -799,6 +819,79 @@ def test_a_from_import_and_a_variable_of_the_modules_name(tmp_path):
     for plane, cell in cells.items():
         assert "import alias reused: the name 'leafx'" in cell.detail, (
             f"{plane}: {cell.detail}")
+
+
+# ---------- an import's name is a name of its own file ----------
+
+D_SI = "print(\"d\")\nv = 1\n"
+M_SI = "v = 3\n\n\ndef f() -> int:\n    return 4\n"
+
+
+@pytest.mark.parametrize("files", [
+    # CPython: d / 1 - a.si imports d for itself
+    {"main.si": "import a\n\nprint(a.x)\n",
+     "a.si": "import d\n\nx = d.v\n", "d.si": D_SI},
+    # CPython: a sees 7 / 1 - a.si has a variable of the module's name
+    {"main.si": "import a\nimport d\n\nprint(d.v)\n",
+     "a.si": "d = 7\nprint(\"a sees\", d)\n", "d.si": "v = 1\n"},
+    # CPython: d / 1 1 - the main file imports d under two names
+    {"main.si": "import d\nimport d as n\n\nprint(d.v, n.v)\n",
+     "d.si": D_SI},
+], ids=["own_import", "variable_of_its_name", "two_names"])
+def test_an_imports_name_is_a_name_of_its_own_file(tmp_path, files):
+    _assert_agree(tmp_path, files)
+    _assert_verdict(_against_cpython(tmp_path, files, MULTI_FILE), "match")
+
+
+def test_a_nested_import_of_another_file(tmp_path):
+    """CPython: d / 1 1. The import sits in a function of a.si; the
+    main file imports the module under its own name."""
+    files = {
+        "main.si": "import a\nimport d\n\nprint(a.g(), d.v)\n",
+        "a.si": "def g() -> int:\n    import d\n    return d.v\n",
+        "d.si": D_SI}
+    _assert_agree(tmp_path, files)
+    cells = _against_cpython(
+        tmp_path, files, tuple(p for p in MULTI_FILE if p != "rust"))
+    _assert_verdict(cells, "match")
+    # the Rust oracle converter refuses a `pass` inside a function (the
+    # node the nested import becomes) - by name
+    rust = _against_cpython(tmp_path, files, ("rust",))["rust"]
+    assert rust.verdict in ("MATCH", "REJECT"), f"rust: {rust}"
+
+
+@pytest.mark.parametrize("files", [
+    # CPython: d / a 1, then NameError: name 'd' is not defined - the
+    # import sits in a.si
+    {"main.si": "import a\n\nprint(d.v)\n",
+     "a.si": "import d\nprint(\"a\", d.v)\n", "d.si": D_SI},
+    # CPython: d / a 1, then NameError: name 'n' is not defined - so
+    # does the alias
+    {"main.si": "import a\n\nprint(n.v)\n",
+     "a.si": "import d as n\nprint(\"a\", n.v)\n", "d.si": D_SI},
+    # CPython: NameError: name 'm' is not defined - `from m import v`
+    # binds v, not m
+    {"main.si": "from m import v\n\nprint(m.f())\n", "m.si": M_SI},
+    # CPython: NameError: name 'm' is not defined - `import m as n`
+    # binds n, not m
+    {"main.si": "import m as n\n\nprint(m.v)\n", "m.si": M_SI},
+], ids=["other_files_import", "other_files_alias", "from_import",
+        "alias_only"])
+def test_an_imports_name_is_invisible_in_the_other_files(tmp_path, files):
+    """The alias table was the whole program's: `import d` in a.si made
+    `d` an alias for the main file too, and `print(d.v)` there printed
+    the module's 1 where CPython raises NameError - the same for an
+    `import d as n` of another file. The typed planes and the
+    interpreter name the name; the Rust oracle converter and the C
+    backend refuse the attribute read on their own terms."""
+    _assert_agree(tmp_path, files)
+    cells = _against_cpython_raising(tmp_path, files, MULTI_FILE)
+    for plane, cell in cells.items():
+        assert cell.verdict in _battery().ACCEPTED["reject"], (
+            f"{plane}: {cell.verdict} {cell.detail}")
+        if plane in ("pybuild", "siluc", "interpret"):
+            assert "is not defined" in cell.detail + (cell.msg or ""), (
+                f"{plane}: {cell.verdict} {cell.detail}")
 
 
 def test_alias_scoping_unit():

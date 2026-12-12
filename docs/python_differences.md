@@ -594,8 +594,15 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
 在自举与 Rust 前端被拒绝。空文件：三个前端一致拒绝（2026-12-07 起；
 自举与 Rust 前端曾得到空模块）。
 
-**导入的内联模型**（三个前端一致，2026-12-07 起）：`a.X` 只在 `a` 没有被
-函数绑定（形参、局部量、循环/推导式/lambda 目标）的地方改写成 `X`——
+**导入的内联模型**（三个前端一致，2026-12-07 起；模块名只属于导入它的
+文件——2026-12-13 起）：`a.X` 只在 `a` 是模块的地方改写成 `X`——`a` 没有
+被函数绑定（形参、局部量、循环/推导式/lambda 目标），并且 `a` 是**本
+文件**的 import 语句绑定的名字（`import a` 绑定 `a`，`import a as f`
+只绑定 `f`，`from a import x` 不绑定模块名）。别的文件导入的模块在这里
+不是名字：那里的 `d.X` 是对未绑定名字的属性读，与 Python 一样
+NameError（编译平面编译期拒绝，解释器运行期抛出；此前别名表是整个
+程序的，a.si 里的 `import d` 让主文件的 `print(d.v)` 读到了模块）。
+函数体内的 import 提升到模块级，所以它的名字算作整个文件的。
 `import leafx` 之后的 `def h(leafx: Q)` 里 `leafx.SCALE` 读的是自己的
 参数（此前三个平面都读成模块的全局）。两个文件绑定同一个模块级名字
 （`import collision: the name 'X' is bound at module level in both ...`）、

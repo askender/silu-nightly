@@ -2291,12 +2291,17 @@ fn compile(src: &str) -> String {
     fe_claim_names(&mut bound, &fe_scope_names(&body_list(&module.get(1))), "<main>");
     let module = fe_expand_imports(module, &mut Vec::new(), &mut Vec::new(),
                                    &mut alias_names, &mut alias_exports, &mut bound);
-    let module = fe_rewrite_aliases(&module, &alias_names, &alias_exports);
+    // every file rewrote its own statements inside fe_expand_imports
     let module = hoist_module(&module);
     json_dumps(&module)
 }
 
 // ---------- cross-file import expansion + nested-import hoisting ----------
+// `m.X` rewrites to the plain name `X` per FILE, with the module names
+// that file's own import statements bind (import m binds m, import m as
+// f binds f alone, a from-import binds no module name). The rewrite used
+// to run once over the inlined program with every alias of every file,
+// so a module one file imported was a name in every other file too.
 
 type Exports = Vec<Rc<RefCell<Vec<String>>>>;
 
@@ -2392,6 +2397,11 @@ fn fe_expand_imports(modv: Val, seen: &mut Vec<String>, stack: &mut Vec<String>,
     // spliced into it: the alias-reuse check is about this file alone
     let own = fe_scope_names(&stmts);
     let mut out: Vec<Val> = Vec::new();
+    // out[i] is this file's own statement iff is_own[i]: the others are
+    // spliced in, already rewritten against the file they came from
+    let mut is_own: Vec<bool> = Vec::new();
+    // the module names this file's own statements may write `name.X` for
+    let mut visible: Vec<String> = Vec::new();
     for st in &stmts {
         if st.is_node() && st.head() == "import" {
             let pairs = body_list(&st.get(1));
@@ -2413,6 +2423,7 @@ fn fe_expand_imports(modv: Val, seen: &mut Vec<String>, stack: &mut Vec<String>,
                                 // import stays (`import os, a` keeps `import os`)
                                 imp_line = last.get(1);
                                 out = fe_drop_tail(&out);
+                                is_own.pop();
                             }
                         }
                     }
@@ -2434,6 +2445,7 @@ fn fe_expand_imports(modv: Val, seen: &mut Vec<String>, stack: &mut Vec<String>,
                         fe_claim_names(bound, &sub_own, &path);
                         for sst in body_list(&sub_mod.get(1)) {
                             out.push(sst);
+                            is_own.push(false);
                         }
                         let sub_exports = fe_collect_exports(&body_list(&sub_mod.get(1)));
                         let ai = fe_alias_index(alias_names, &nm);
@@ -2449,8 +2461,14 @@ fn fe_expand_imports(modv: Val, seen: &mut Vec<String>, stack: &mut Vec<String>,
                         }
                     }
                     let asn = pr.get(1);
-                    if !matches!(asn, Val::Null) && asn.as_str() != nm {
+                    let bound_name = if !matches!(asn, Val::Null) && asn.as_str() != nm {
                         fe_register_alias(&asn.as_str(), &nm, alias_names, alias_exports);
+                        asn.as_str().to_string()
+                    } else {
+                        nm.clone()
+                    };
+                    if !hg_in_list(&visible, &bound_name) {
+                        visible.push(bound_name);
                     }
                 } else {
                     kept.push(pr.clone());
@@ -2459,8 +2477,10 @@ fn fe_expand_imports(modv: Val, seen: &mut Vec<String>, stack: &mut Vec<String>,
             if !kept.is_empty() {
                 if dropped {
                     out.push(ns2("line", imp_line));
+                    is_own.push(true);
                 }
                 out.push(ns2("import", Val::List(kept)));
+                is_own.push(true);
             }
         } else if st.is_node() && st.head() == "from_import" {
             let fmod = st.get(1);
@@ -2471,6 +2491,7 @@ fn fe_expand_imports(modv: Val, seen: &mut Vec<String>, stack: &mut Vec<String>,
                 || fmod_str.contains('.');
             if keep {
                 out.push(st.clone());
+                is_own.push(true);
                 continue;
             }
             let fpath = format!("{}.si", fmod_str);
@@ -2480,6 +2501,7 @@ fn fe_expand_imports(modv: Val, seen: &mut Vec<String>, stack: &mut Vec<String>,
                     let last = out.last().unwrap().clone();
                     if last.is_node() && last.head() == "line" {
                         out = fe_drop_tail(&out);
+                        is_own.pop();
                     }
                 }
                 if stack.iter().any(|s| s == &fpath) {
@@ -2497,6 +2519,7 @@ fn fe_expand_imports(modv: Val, seen: &mut Vec<String>, stack: &mut Vec<String>,
                     fe_claim_names(bound, &fmod_own, &fpath);
                     for fst in body_list(&fmod_ir.get(1)) {
                         out.push(fst);
+                        is_own.push(false);
                     }
                     let fexports = fe_collect_exports(&body_list(&fmod_ir.get(1)));
                     let fai = fe_alias_index(alias_names, &fmod_str);
@@ -2513,13 +2536,35 @@ fn fe_expand_imports(modv: Val, seen: &mut Vec<String>, stack: &mut Vec<String>,
                 }
             } else {
                 out.push(st.clone());
+                is_own.push(true);
             }
         } else {
             out.push(st.clone());
+            is_own.push(true);
         }
     }
-    let mod2 = ns2("module", Val::List(out));
-    fe_hoist_nested(mod2, seen, stack, alias_names, alias_exports, bound, &own)
+    let (mod2, own_flags) = fe_hoist_nested(ns2("module", Val::List(out)), seen, stack,
+                                            alias_names, alias_exports, bound, &own,
+                                            &mut visible, &is_own);
+    if visible.is_empty() {
+        return mod2;
+    }
+    // this file's own statements, against this file's own imports
+    let mut vis_names: Vec<String> = Vec::new();
+    let mut vis_exports: Exports = Vec::new();
+    for vn in &visible {
+        vis_names.push(vn.clone());
+        vis_exports.push(alias_exports[fe_alias_index(alias_names, vn) as usize].clone());
+    }
+    let mut body2: Vec<Val> = Vec::new();
+    for (b, st2) in body_list(&mod2.get(1)).iter().enumerate() {
+        if own_flags[b] {
+            body2.push(fe_rewrite_aliases(st2, &vis_names, &vis_exports));
+        } else {
+            body2.push(st2.clone());
+        }
+    }
+    ns2("module", Val::List(body2))
 }
 
 fn fe_load_splice(path: &str, nm: &str, seen: &mut Vec<String>, stack: &mut [String],
@@ -2746,9 +2791,12 @@ fn fe_subst_pass_stmt(st: &Val, consumed: &[Val], partials: &[(Val, Val)]) -> Va
     st.clone()
 }
 
+// [module, own-flags]: own-flags[i] says whether the module's statement
+// i is the expanding file's own (fe_expand_imports)
 fn fe_hoist_nested(modv: Val, seen: &mut Vec<String>, stack: &mut [String],
                    alias_names: &mut Vec<String>, alias_exports: &mut Exports,
-                   bound: &mut Bound, own: &[String]) -> Val {
+                   bound: &mut Bound, own: &[String], visible: &mut Vec<String>,
+                   is_own: &[bool]) -> (Val, Vec<bool>) {
     let stmts = body_list(&modv.get(1));
     let mut inserts: Vec<Vec<Val>> = Vec::new();
     let mut consumed: Vec<Val> = Vec::new();
@@ -2794,6 +2842,14 @@ fn fe_hoist_nested(modv: Val, seen: &mut Vec<String>, stack: &mut [String],
                         let more2 = fe_load_splice(&path, &nm, seen, stack,
                                                    alias_names, alias_exports, bound);
                         for s2 in more2 { spliced.push(s2); }
+                        let bound_name = if !matches!(asn2, Val::Null) && asn2.as_str() != nm {
+                            asn2.as_str().to_string()
+                        } else {
+                            nm.clone()
+                        };
+                        if !hg_in_list(&visible, &bound_name) {
+                            visible.push(bound_name);
+                        }
                         // after the splice: fe_load_splice is what registers
                         // the module's own name the alias refers to
                         if !matches!(asn2, Val::Null) && asn2.as_str() != nm {
@@ -2821,27 +2877,31 @@ fn fe_hoist_nested(modv: Val, seen: &mut Vec<String>, stack: &mut [String],
         inserts.push(spliced);
     }
     let mut out: Vec<Val> = Vec::new();
+    let mut out_own: Vec<bool> = Vec::new();
     for (i, st) in stmts.iter().enumerate() {
         let sp = inserts[i].clone();
         if !sp.is_empty() && !out.is_empty() {
             let last = out.last().unwrap().clone();
             if last.is_node() && last.head() == "line" {
                 let marker = out.pop().unwrap();
-                for s3 in sp { out.push(s3); }
+                let marker_own = out_own.pop().unwrap();
+                for s3 in sp { out.push(s3); out_own.push(false); }
                 out.push(marker);
+                out_own.push(marker_own);
             } else {
-                for s3 in sp { out.push(s3); }
+                for s3 in sp { out.push(s3); out_own.push(false); }
             }
         } else {
-            for s3 in sp { out.push(s3); }
+            for s3 in sp { out.push(s3); out_own.push(false); }
         }
         if any_consumed || !partials.is_empty() {
             out.push(fe_subst_pass_stmt(st, &consumed, &partials));
         } else {
             out.push(st.clone());
         }
+        out_own.push(is_own[i]);
     }
-    ns2("module", Val::List(out))
+    (ns2("module", Val::List(out)), out_own)
 }
 
 /// the name an `import` pair binds: its alias, else the module's own
