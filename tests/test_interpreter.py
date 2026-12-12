@@ -997,7 +997,7 @@ a, b = 42
 """
         interpreter = SiluInterpreter()
         tree = ast.parse(code)
-        with pytest.raises(TypeError, match="cannot unpack non-sequence int"):
+        with pytest.raises(TypeError, match="cannot unpack non-iterable int object"):
             interpreter.visit(tree)
 
     def test_nested_function_with_tuple_unpacking(self):

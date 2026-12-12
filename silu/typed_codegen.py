@@ -20183,30 +20183,39 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
 
     def _walk_assign_kinds(self, stmt_list: list, annotations: Dict[str, str], candidates: Dict[str, Optional[str]], func_ret: Dict[str, str]) -> bool:
         """the assignment walk of one scope (see _infer_assign_kinds);
-        `mixed` collects the names a tuple / chained assignment binds to
-        something that is not a typed container"""
-        mixed: Dict[str, bool] = {}
+        `mixed` collects, per name, the kind a tuple / chained
+        assignment binds it to when that is not a typed container"""
+        mixed: Dict[str, Optional[str]] = {}
         result = self._walk_assign_kinds_in(stmt_list, annotations, candidates, func_ret, mixed)
-        for name in mixed:
-            if self._detach_is_container(candidates.get(name)):
-                # a typed container by one assignment, something else by
-                # another: no one raw kind
+        for name, element in mixed.items():
+            current = candidates.get(name)
+            if self._detach_is_container(current) or (
+                current is not None and current != element
+            ):
+                # no one raw kind: a typed container by one assignment
+                # and something else by another, or two scalars (`p =
+                # 0.5; p, q = 3, 4` kept the float slot and answered 7.0
+                # where CPython says 7; an int or str slot refused the
+                # value the unpack really held)
                 candidates[name] = None
         return result
 
     def _add_tuple_candidate(
         self, name: str, kind: Optional[str], annotations: Dict[str, str],
-        candidates: Dict[str, Optional[str]], mixed: Dict[str, bool],
+        candidates: Dict[str, Optional[str]], mixed: Dict[str, Optional[str]],
     ) -> None:
         """a, b = x, y and b = c = expr: a typed container element makes
         its target a name of that kind (it shares the container); any
-        other element leaves the name as this walk always left it"""
+        other element counts for a name this scope assigns elsewhere too
+        (_walk_assign_kinds) - one the unpack binds alone stays dynamic"""
         if self._detach_is_container(kind):
             self._add_kind_candidate(name, kind, annotations, candidates)
-        else:
-            mixed[name] = True
+        elif name not in mixed:
+            mixed[name] = kind
+        elif mixed[name] != kind:
+            mixed[name] = None  # two unpacks, two kinds
 
-    def _walk_assign_kinds_in(self, stmt_list: list, annotations: Dict[str, str], candidates: Dict[str, Optional[str]], func_ret: Dict[str, str], mixed: Dict[str, bool]) -> bool:
+    def _walk_assign_kinds_in(self, stmt_list: list, annotations: Dict[str, str], candidates: Dict[str, Optional[str]], func_ret: Dict[str, str], mixed: Dict[str, Optional[str]]) -> bool:
         def is_range_call(iter_node: Any) -> bool:
             return (
                 isinstance(iter_node, list)
@@ -24123,8 +24132,22 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                                 coerced[1], self.variables[target]
                             )
                 else:
-                    # general iterable: box and subscript per target
-                    boxed = self._box(self._convert_node(value_node))
+                    # general iterable: the element list of the generic
+                    # iteration (list items, dict keys, str characters),
+                    # then one subscript per target. pyobj_unpack_keys
+                    # also refuses what cannot be unpacked, in CPython's
+                    # words - this arm read pyobj_len itself (null for a
+                    # scalar: a null dereference) and subscripted with
+                    # ints (a dict answered KeyError where CPython yields
+                    # its keys; "hé" counted 3 bytes for 2 characters)
+                    self._refuse_none_node(
+                        value_node,
+                        "TypeError: cannot unpack non-iterable NoneType object",
+                    )
+                    boxed = self.current_builder.call(
+                        self.pyobj_unpack_keys,
+                        [self._box(self._convert_node(value_node))],
+                    )
                     # CPython raises ValueError when the lengths differ;
                     # surplus values used to be dropped silently
                     actual = self.current_builder.call(

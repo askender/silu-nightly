@@ -3540,6 +3540,35 @@ churned:
   ret i64 2
 }
 
+define {i32, i8*}* @"pyobj_unpack_keys"({i32, i8*}* %".1")
+{
+entry:
+  %".3" = icmp ne {i32, i8*}* %".1", null
+  br i1 %".3", label %"uk_have", label %"uk_bad"
+uk_have:
+  %".5" = getelementptr {i32, i8*}, {i32, i8*}* %".1", i32 0, i32 0
+  %".6" = load i32, i32* %".5"
+  %".7" = icmp eq i32 %".6", 2
+  %".8" = icmp eq i32 %".6", 4
+  %".9" = or i1 %".7", %".8"
+  %".10" = icmp eq i32 %".6", 5
+  %".11" = or i1 %".9", %".10"
+  %".12" = icmp eq i32 %".6", 8
+  %".13" = or i1 %".11", %".12"
+  %".14" = icmp eq i32 %".6", 9
+  %".15" = or i1 %".13", %".14"
+  br i1 %".15", label %"uk_ok", label %"uk_bad"
+uk_ok:
+  %".17" = call {i32, i8*}* @"pyobj_iter_keys"({i32, i8*}* %".1")
+  ret {i32, i8*}* %".17"
+uk_bad:
+  %".19" = getelementptr [48 x i8], [48 x i8]* @"str.TypeError_3a_20cannot_20unpack_20non_2diterable_20_25s_20object", i32 0, i32 0
+  %".20" = getelementptr [1 x i8], [1 x i8]* @"str.", i32 0, i32 0
+  call void @"pyobj_panic_fmt"({i32, i8*}* %".1", i8* %".19", i8* %".20")
+  unreachable
+}
+
+@"str.TypeError_3a_20cannot_20unpack_20non_2diterable_20_25s_20object" = constant [48 x i8] c"TypeError: cannot unpack non-iterable %s object\00"
 define {i32, i8*}* @"list_sum"({i32, i8*}* %".1")
 {
 entry:

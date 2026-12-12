@@ -571,8 +571,9 @@ class IRInterpreter:
                 # Handle other iterables
                 values = list(evaluated_value)
         except TypeError:
+            # CPython's own words and class, as the AST interpreter
             raise TypeError(
-                f"cannot unpack non-sequence {type(evaluated_value).__name__}"
+                f"cannot unpack non-iterable {type(evaluated_value).__name__} object"
             )
 
         # Check that the number of targets matches the number of values

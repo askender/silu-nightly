@@ -964,7 +964,7 @@ class TestTupleUnpackingIR:
     def test_tuple_unpacking_non_sequence(self):
         """Test error when trying to unpack a non-sequence."""
         ir = ("module", (("tuple_assign", ("a", "b"), ("const", 42)),))
-        with pytest.raises(TypeError, match="cannot unpack non-sequence int"):
+        with pytest.raises(TypeError, match="cannot unpack non-iterable int object"):
             self.interpreter.execute_program(ir)
 
     def test_fibonacci_with_tuple_unpacking(self):

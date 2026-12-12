@@ -812,7 +812,10 @@ class SiluInterpreter(BaseASTProcessor):
                 # Handle other iterables
                 values = list(value)
         except TypeError:
-            raise TypeError(f"cannot unpack non-sequence {type(value).__name__}")
+            # CPython's own words and class (`cannot unpack non-iterable
+            # int object`; "non-sequence int" was this interpreter's)
+            raise TypeError(
+                f"cannot unpack non-iterable {type(value).__name__} object")
 
         # Check that the number of targets matches the number of values
         if len(targets) != len(values):

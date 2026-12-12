@@ -155,6 +155,31 @@ MATCH_CPYTHON = [
      'u, v = ["w", "z"]\nu += "!"\nprint(x, y, m, n, u, v)\n'),
     ("tuple_unpack_from_call",
      "def f() -> list:\n    return [1, 'x']\na, b = f()\nprint(a, b)\n"),
+    # --- a, b = <iterable> unpacks what `for` iterates: a dict by its
+    # keys, a str by code points. The arm subscripted with ints instead
+    # (KeyError for the key 0; "hé" counted 3 bytes for 2 characters)
+    ("tuple_unpack_dict_keys",
+     'd = {"x": 1, "y": 2}\na, b = d\nprint(a, b)\ny, x = {"x": 1, "y": 2}\n'
+     'print(x, y)\n'),
+    ("tuple_unpack_dict_from_typed_dict",
+     'd: dict[str, int] = {"x": 1, "y": 2}\na, b = d\nprint(a + b)\n'),
+    ("tuple_unpack_dict_from_call",
+     'def f():\n    return {10: "a", 20: "b"}\na, b = f()\nprint(a + b)\n'),
+    ("tuple_unpack_str_code_points",
+     's = "héllo wörld"\na, b, c = s[:3]\nprint(a, b, c)\n'),
+    # --- a name the unpack rebinds takes its element like any other
+    # assignment: two kinds make it dynamic. The kind walk let a float,
+    # int or str slot stand (7.0 for 7; a TypeError on a valid program)
+    ("tuple_unpack_rebinds_float_name",
+     "p = 0.5\np, q = 3, 4\nprint(p + q)\n"),
+    ("tuple_unpack_rebinds_in_function",
+     "def f(xs):\n    p = 0.5\n    p, q = xs\n    return p + q\nprint(f([3, 4]))\n"),
+    ("tuple_unpack_int_name_takes_float",
+     "p = 1\nq = 1\np, q = [3.5, 4]\nprint(p + q)\n"),
+    ("tuple_unpack_str_name_takes_int",
+     'p = "s"\nq = "t"\np, q = [3, 4]\nprint(p + q)\n'),
+    ("chained_assign_rebinds_float_name",
+     "p = 0.5\nq = 0\np = q = 3\nprint(p + q)\n"),
     # --- count / index: the boxed method map is keyed by NAME only
     ("str_count",
      's = "ababab"\nprint(s.count("a"), s.count("z"), s.count("ab"), s.count(""), '
@@ -744,6 +769,17 @@ MUST_PANIC = [
      "before\n", "ValueError"),
     ("tuple_unpack_arity_runtime",
      "a, b = [1, 2, 3]\n", "", "ValueError"),
+    # --- a, b = <nothing iterable>: the arm read pyobj_len, which
+    # answers null for a scalar (a null dereference). CPython's own text
+    ("tuple_unpack_non_iterable_int", "a, b = 5\nprint(a, b)\n",
+     "", "TypeError: cannot unpack non-iterable int object"),
+    ("tuple_unpack_non_iterable_float", "x = 2.5\nprint('before')\na, b = x\n",
+     "before\n", "TypeError: cannot unpack non-iterable float object"),
+    ("tuple_unpack_non_iterable_call", "def f():\n    return 7\na, b = f()\n",
+     "", "TypeError: cannot unpack non-iterable int object"),
+    ("tuple_unpack_none_at_run_time",
+     "def f(c):\n    if c:\n        return None\n    return [1, 2]\na, b = f(1)\n",
+     "", "TypeError: cannot unpack non-iterable NoneType object"),
     # --- mutating a dict or set under its own loop is a RuntimeError in
     # CPython. The compiled planes walked a stale snapshot (dynamic) or
     # freed arrays (typed). The check sits at the loop head, before the
@@ -846,6 +882,8 @@ MUST_REJECT = [
      "def dec(f):\n    return f\n@dec\ndef g() -> int:\n    return 1\nprint(g())\n",
      "only @export is supported"),
     ("tuple_unpack_arity", "a, b = 1, 2, 3\n", "3 values into 2 targets"),
+    ("tuple_unpack_none_literal", "a, b = None\nprint(a, b)\n",
+     "TypeError: cannot unpack non-iterable NoneType object"),
     ("container_method_on_str_append", "s = 'ab'\nprint(s.append('c'))\n",
      "is not supported on str"),
     ("container_method_on_str_get", "s = 'ab'\nprint(s.get('a'))\n",

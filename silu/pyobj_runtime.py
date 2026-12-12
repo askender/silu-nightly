@@ -1308,6 +1308,64 @@ class PyobjRuntimeMixin:
         b.position_at_end(same_shape)
         b.ret(ir.const_(i64, 0))
 
+    def _create_unpack_runtime(self):
+        """PyObject* pyobj_unpack_keys(PyObject* obj) - the values a
+        tuple assignment unpacks (`a, b = xs`): the element list of the
+        generic iteration (pyobj_iter_keys: list items, live dict keys,
+        str characters), behind a gate of its own because CPython words
+        the two failures differently - `for x in 5` says "'int' object is
+        not iterable", `a, b = 5` says:
+
+            TypeError: cannot unpack non-iterable int object
+
+        The assignment read pyobj_len and subscripted with ints instead:
+        a scalar answered null (a null dereference), a dict answered
+        KeyError for the key 0 where CPython yields its keys, and "hé"
+        counted 3 bytes for 2 characters.
+
+        The gate covers the iteration's own tags (str, list, dict, set,
+        tuple - pyobj_iter_keys dispatches on the same five) and a null
+        box, which names NoneType. It is this entry's alone: the
+        iteration entry still reads a null box unchecked (the None entry
+        checks are an open decision)."""
+        pyobj_ptr = ir.PointerType(self.pyobj.pyobj_type)
+        i32 = ir.IntType(32)
+        zero32 = ir.const_(i32, 0)
+        null_obj = ir.const_(pyobj_ptr, None)
+
+        self.pyobj_unpack_keys = ir.func_(
+            self.module,
+            ir.FunctionType(pyobj_ptr, [pyobj_ptr], False),
+            "pyobj_unpack_keys",
+        )
+        fn = self.pyobj_unpack_keys
+        entry = fn.append_basic_block("entry")
+        have_blk = fn.append_basic_block("uk_have")
+        ok_blk = fn.append_basic_block("uk_ok")
+        bad_blk = fn.append_basic_block("uk_bad")
+        b = ir.builder_(entry)
+        obj_arg = fn.args[0]
+        b.cbranch(b.icmp_signed("!=", obj_arg, null_obj), have_blk, bad_blk)
+        b.position_at_end(have_blk)
+        tag = b.load(b.gep(obj_arg, [zero32, zero32]))
+        iterable = b.icmp_signed("==", tag, ir.const_(i32, 2))
+        for tag_no in (4, 5, 8, 9):
+            iterable = b.or_(
+                iterable, b.icmp_signed("==", tag, ir.const_(i32, tag_no))
+            )
+        b.cbranch(iterable, ok_blk, bad_blk)
+        b.position_at_end(ok_blk)
+        b.ret(b.call(self.pyobj_iter_keys, [obj_arg]))
+        b.position_at_end(bad_blk)
+        b.call(self.pyobj_panic_fmt, [
+            obj_arg,
+            self._create_global_string_with_builder(
+                "TypeError: cannot unpack non-iterable %s object", b
+            ),
+            self._create_global_string_with_builder("", b),
+        ])
+        b.unreachable()
+
     def _emit_dict_shape_getter(self, name: str, field_index: int, miss):
         """i64 name(PyObject* d): one field of a boxed dict's shape
         (0 live count, 1 slots in use, 4 entries array as its address
@@ -3764,6 +3822,8 @@ class PyobjRuntimeMixin:
         # pyobj_iter_keys, exactly like the list/tuple/set/dict
         # constructors and the generic for loop already do
         self._create_generic_iter_runtime()
+        # a tuple assignment unpacks through the same element list
+        self._create_unpack_runtime()
 
         # PyObject* list_sum(PyObject* list)
         self.list_sum = ir.func_(

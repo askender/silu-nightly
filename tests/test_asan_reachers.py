@@ -215,6 +215,15 @@ REACHERS = [
      "    return fib(n - 1) + fib(n - 2)\n\n"
      "def main():\n    print(fib(7))\n    return fib(7) * 256\n",
      b"", ("pyobj_exit_code",)),
+    # a, b = <iterable>: the dict keys and the str characters are the
+    # element list pyobj_unpack_keys materializes (the arm used to
+    # dereference pyobj_len's null answer for a scalar)
+    ("tuple_unpack_iterables",
+     'd = {"x": 1, "y": 2}\na, b = d\nprint(a, b)\n'
+     's = "héllo"\nc, e = s[:2]\nprint(c, e)\n'
+     "f, g = [1, 2]\nh, i = (3, 4)\nprint(f + g, h + i)\n",
+     b"",
+     ("pyobj_unpack_keys",)),
 ]
 
 # The one program that SHOULD reach pyobj_fn_self - a bound method
