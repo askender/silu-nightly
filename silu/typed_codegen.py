@@ -14095,7 +14095,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 # it rewrites nothing it is of
                 continue
             if rec in st["live"]:
-                self._detach_live_change(st, fname, rec, rec["who"])
+                self._detach_live_change(
+                    st, fname, rec, name if name is not None else rec["who"]
+                )
             self._detach_change_copy(st, rec)
         # a change through a dynamic name, or of something this walk
         # cannot place, may reach a copy this scope has lost
@@ -16055,9 +16057,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             kept2 = "the typed name '" + one + "'"
         what = rec["what"]
         if rec.get("answer") is not None:
+            changed = name if name is not None else rec["who"]
             raise NotImplementedError(
                 "cannot compile the function '" + fname + "': it "
-                "changes '" + rec["who"] + "' in place while " + kept2
+                "changes '" + changed + "' in place while " + kept2
                 + " holds a detached COPY of the " + noun + " " + what
                 + " (the answer of the function '" + rec["answer"]
                 + "', of the dynamic ABI) - a change made to the copy "

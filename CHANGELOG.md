@@ -107,7 +107,10 @@ store through `b` changes the copy; a slice keeps them beside its own
 elements) - `b = [a][0]; b[0] = 9; print(a[0])` answered `1 2` on main
 (and in the round's first pass) where CPython answers `9 2`, and is
 refused now. The wave-8 pin whose refusal moved to the keeping
-(`escape_store_li`) says so in the keeping's words.
+(`escape_store_li`) says so in the keeping's words. The answer branch
+of the live-change refusal names the name the function changes
+(`def f(n): y = x; y.append(7)` used to answer "it changes 'x' in
+place"); the call passes that name on (`silu/typed_codegen.py`).
 The families of the round, CPython deciding, on the Python planes
 against main: s (552) - 79 accepted before now refused, 2 read-only
 controls newly accepted, no silent cell; g (300) - 132 accepted before
