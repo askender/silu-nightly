@@ -1890,6 +1890,38 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **ir2c：函数答案的 view/copy 之判——读参数不等于答案是人家的
+  （2026-12-12 夜间第 11 轮续，工作树 `w11-unpack`；`selfhost/ir2c.si`
+  +201/−5；`tests/test_ir2c_semantics.py` +7 个程序）**
+  **发现**：`find_unfresh_functions()` 用 `tree_reads_reachable(fn.body)`
+  扫**整个函数体**——函数只要读过列表参数，它的**答案**就被判成"可能是
+  别人持有的容器"，调用点按 VIEW 装箱；可答案若是函数自己造的容器
+  （`ys: list[int] = []; ys.append(xs[0]); return ys`），VIEW 让动态名字
+  与那份 list[int] 合一，动态侧再放别的元素种类就炸：
+  `b = first(a); b.append("x")` 在旧后端答
+  `TypeError: an int is required, got str`（CPython 正常打印）。六个形状
+  （列表参数、字面量返回、dict 参数、模块容器、while 建造、条件返回）旧
+  后端全部错。
+  **修法**：`fn_reasons` 只看**返回语句**答的是什么——`held_value` 判
+  "这个表达式的值可能是别人的吗"（name 在 held 里 / attribute / 非切片
+  下标 / 调用的答案），`held_bind` 把循环/解包/match 捕获的目标并进 held，
+  `held_stmts` 对块内每个绑定做流不敏感的不动点（参数与模块容器的对象、
+  字段、元素、别人调用答案）；`is_unfresh` 遇到任何一个"fresh"答案即答
+  False（调用点的答案按 COPY 装箱——COPY 才能换元素种类）；且
+  `find_unfresh_functions()` 从模块开头挪到 `summarize_params()` **之后**
+  （形参种类先定）。**探针**：六个程序在旧 ir2c 上全是上面那条错误
+  `TypeError`，新 ir2c 与 CPython 逐字节相同；`test_ir2c_semantics.py`、
+  `test_m5_benchmarks`、`test_wave9_ir2c`、`test_asan_ir2c` 与探针电池
+  全绿。**混合答案保持 VIEW**：函数既有自己造的容器答案、又有别人可能
+  持有的容器答案时（`return xs` 与 `return [0]` 两条路径），view 与 copy
+  都不全对——view 保住 shared 支的身份（`b = f(a, 1); b.append(3)` 改的是
+  `a`），fresh 支再放别的元素种类是**响亮 TypeError**（copy 会在 shared
+  支上静默不改原 list，更糟）；自举前端 `fe_flush_text` 正是这个形状。
+  `test_ir2c_a_mixed_answer_keeps_the_callers_list` 钉住两支
+  （shared 支 = CPython，foreign 种类 = 响亮）。**教训**：分析"答案是谁的"必须从**返回**出发，读体只说明读过什么
+  ——把"读过参数"当"答案是人家的"会让每个加工函数都交 view；view 不能
+  换元素种类，静默错字节/假 TypeError 都从这里来。
+
 - [x] **神谕 D2/D3：副本经派生值跟随、keeper 自身变更与经元素路径之分、常量下标
   （2026-12-12 夜间第 11 轮续，工作树 `w11-unpack`；`silu-conv.rs`
   +244/−13、2,137 个探针逐格对拍）**
@@ -1969,8 +2001,7 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   回归为静默）；⑥**匿名容器表达式的元素/切片**把容器的元素当自己的：
   `b = [a][0]` 持有副本（经 b 的存储改副本）、`b = [a][1:]` 是只保留元素的
   新容器——`b = [a][0]; b[0] = 9; print(a[0])` 主线（与本轮第一遍）答
-  `1 2` 应 `9 2`，现拒。
-  **探针**（CPython 裁决，Python 平面）：s（552）主线 79 格接受 → 拒绝、
+  `1 2` 应 `9 2`，现拒。  **探针**（CPython 裁决，Python 平面）：s（552）主线 79 格接受 → 拒绝、
   2 个只读控制新接受（`s14_dictstore_readonly`）、0 静默；g（300）132 格
   接受 → 拒绝、0 静默；e（645）0 静默；l/h/o/p/q/p2/k（799）0 静默、9 格
   keeper 自身变更的误拒解除（`x = [get()]; x.append(7)` 等）、q1 修好；

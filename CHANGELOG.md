@@ -5,6 +5,32 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### v1.25.1 (2026-12-11)
+ir2c: a function's answer is boxed as a VIEW only when every answer may
+be a container somebody else reaches; a function that answers a
+container it builds itself answers a COPY. The decision (`fn_reasons`)
+read the whole body: a function that merely READ a list parameter and
+answered a list of its own was one whose answer was boxed as a view -
+and the view of a `list[int]` then could take no other element kind. A
+caller appending a str to the answer (`def first(xs: list[int]) ->
+list[int]: ys: list[int] = []; ys.append(xs[0]); return ys`, then
+`b = first(a); b.append("x")`) answered `TypeError: an int is required,
+got str` where CPython runs and prints the list. The analysis now reads
+the RETURN statements: what each answers, through the names bound to a
+parameter's object, a module container, a field, an element or another
+call's answer (a flow-insensitive fixed point, `held_value` /
+`held_bind` / `held_stmts`); an answer the function builds itself makes
+the call's answer a copy. `find_unfresh_functions()` moved after
+`summarize_params()` - the parameter kinds decide (`selfhost/ir2c.si`,
++201/−5; seven programs in `tests/test_ir2c_semantics.py`: the old
+backend answers a wrong `TypeError` on each, the new one CPython's
+output). A function whose answers MIX a container it builds itself with
+one the caller may reach another way keeps the VIEW: the shared branch
+keeps the caller's identity (`b = f(a, 1); b.append(3)` changes `a`),
+and the fresh branch then takes no other element kind - appending a str
+is a loud `TypeError`, never a silent wrong answer (a copy would leave
+the shared list unchanged, which is silent). The self-hosted front end
+(`fe_flush_text`) answers exactly so.
+
 Oracle: the kept-copy scan follows the copy a call answered through the
 values the program builds around it, and tells the keeper's own
 structural change from a change through its elements. `x = [get()] + []`,
@@ -82,7 +108,6 @@ elements) - `b = [a][0]; b[0] = 9; print(a[0])` answered `1 2` on main
 (and in the round's first pass) where CPython answers `9 2`, and is
 refused now. The wave-8 pin whose refusal moved to the keeping
 (`escape_store_li`) says so in the keeping's words.
-
 The families of the round, CPython deciding, on the Python planes
 against main: s (552) - 79 accepted before now refused, 2 read-only
 controls newly accepted, no silent cell; g (300) - 132 accepted before

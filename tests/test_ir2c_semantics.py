@@ -1212,6 +1212,88 @@ PROGRAMS = [
     print(a, p)
 """),
                  id="dyn_list_into_typed_param_two_lists"),
+    # a function that READS a list (or dict) parameter and answers a
+    # container it builds ITSELF: the answer is nobody else's - boxed, it
+    # is a COPY, and the dynamic name may take another element kind. (It
+    # used to be boxed as a view of the fresh container because the body
+    # read a list parameter, and the view of a list[int] could not take a
+    # str: `TypeError: an int is required, got str` where CPython runs.)
+    pytest.param(textwrap.dedent("""\
+    def first(xs: list[int]) -> list[int]:
+        ys: list[int] = []
+        ys.append(xs[0])
+        return ys
+
+    a: list[int] = [1, 2]
+    b = first(a)
+    b.append(3)
+    b.append("x")
+    print(len(a), len(b), b[0], b[2])
+"""),
+                 id="fresh_list_from_a_list_param"),
+    pytest.param(textwrap.dedent("""\
+    def pair(xs: list[int]) -> list[int]:
+        return [xs[0], xs[1]]
+
+    a: list[int] = [1, 2]
+    b = pair(a)
+    b.append("z")
+    print(len(a), len(b), b[2])
+"""),
+                 id="fresh_literal_from_a_list_param"),
+    pytest.param(textwrap.dedent("""\
+    def keys_of(d: dict[str, int]) -> list[str]:
+        out: list[str] = []
+        for k in d:
+            out.append(k)
+        return out
+
+    d: dict[str, int] = {"a": 1}
+    ks = keys_of(d)
+    ks.append(7)
+    print(len(d), len(ks), ks[1])
+"""),
+                 id="fresh_str_list_from_a_dict_param"),
+    pytest.param(textwrap.dedent("""\
+    a: list[int] = [1, 2]
+
+    def of_a() -> list[int]:
+        out: list[int] = []
+        out.append(a[0])
+        return out
+
+    r = of_a()
+    r.append("q")
+    print(len(a), len(r), r[1])
+"""),
+                 id="fresh_list_from_a_module_list"),
+    pytest.param(textwrap.dedent("""\
+    def clone(xs: list[int]) -> list[int]:
+        out: list[int] = []
+        i = 0
+        while i < len(xs):
+            out.append(xs[i])
+            i += 1
+        return out
+
+    a: list[int] = [1, 2]
+    b = clone(a)
+    b[1] = "w"
+    print(a[1], b[1], len(b))
+"""),
+                 id="fresh_list_built_in_a_while"),
+    pytest.param(textwrap.dedent("""\
+    def pick(xs: list[int], n: int) -> list[int]:
+        if n > 0:
+            return [xs[0]]
+        return [xs[1]]
+
+    a: list[int] = [1, 2]
+    b = pick(a, 1)
+    b.append("p")
+    print(len(a), len(b), b[1])
+"""),
+                 id="fresh_list_of_conditional_returns"),
 ]
 
 
@@ -1509,6 +1591,38 @@ def test_ir2c_refuses_a_callee_that_cannot_be_one_list(ir2c_bin, program,
     assert rc != 0, "ir2c compiled a program whose callee cannot be one list with its caller:\n" + text[-400:]
     assert "ir2c: cannot pass a dynamic list to 'g' for its parameter 'ys'" in text, text[-400:]
     assert words in text, text[-400:]
+
+
+def test_ir2c_a_mixed_answer_keeps_the_callers_list(ir2c_bin, tmp_path):
+    """A function whose answers mix a container it builds itself with one
+    the caller may reach another way has no single right box: the view is
+    the box that keeps the shared branch's identity (`b = f(a, 1);
+    b.append(3)` changes a). The fresh branch then takes no other element
+    kind - appending a str is a loud TypeError, never a silent wrong
+    answer (a copy of the shared branch would leave `a` unchanged)."""
+    head = textwrap.dedent("""\
+    def f(xs: list[int], n: int) -> list[int]:
+        if n > 0:
+            return xs
+        return [0]
+
+    a: list[int] = [1, 2]
+    b = f(a, 1)
+""")
+    py, si = tmp_path / "p.py", tmp_path / "p.si"
+    shared = head + "b.append(3)\nprint(len(a), len(b))\n"
+    py.write_text(shared)
+    si.write_text(shared)
+    ref = subprocess.run([sys.executable, str(py)], capture_output=True,
+                         text=True, timeout=60)
+    assert ref.returncode == 0, ref.stderr
+    _assert_same(_through_ir2c(ir2c_bin, si, tmp_path), ref)
+    foreign = head + 'b.append("x")\nprint(len(a), len(b))\n'
+    py.write_text(foreign)
+    si.write_text(foreign)
+    rc, out, err = _through_ir2c(ir2c_bin, si, tmp_path)
+    assert rc != 0, out
+    assert "an int is required, got str" in (out + err), (out, err)
 
 
 def test_ir2c_refuses_one_list_for_two_list_parameters_at_run_time(ir2c_bin,

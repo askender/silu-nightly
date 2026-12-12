@@ -747,10 +747,173 @@ def module_name_kind(name: str) -> str:
     return ""
 
 
+# the builtins, and the methods, whose answer is a container they build
+# themselves (a copy, a sort's result, the parts of a str, a dict's key
+# list): nobody else holds it. The answer of any other call may be a
+# value somebody reaches another way (an element a dict gives back, a
+# method of a class of the program)
+FRESH_CALLEES: list[str] = ["list", "sorted", "tuple", "set", "dict", "range", "zip", "enumerate", "reversed", "input"]
+FRESH_METHODS: list[str] = ["keys", "values", "items", "split", "rsplit", "copy", "sorted"]
+# the expressions whose value nobody else holds: a value the expression
+# builds itself
+FRESH_TAGS: list[str] = ["const", "const_b", "list", "tuple", "set", "dict", "list_comp", "set_comp", "dict_comp", "fmt", "funcref", "+", "-", "*", "/", "//", "%", "**", "<<", ">>", "&", "|", "^", "~", "<", "<=", ">", ">=", "==", "!=", "compare", "chained_compare", "in", "not in", "is", "is not", "not", "slice"]
+
+
+def held_value(e: JValue, held: list[str], out: list[str]) -> int:
+    # whether the VALUE of the expression e may be one somebody else
+    # reaches - a name of held (a parameter of a pointer kind, a module
+    # variable, a local bound to such a value), a field, an element, the
+    # answer of a call that builds none of its own - and why (out). A
+    # value the expression builds itself is nobody's: boxed, it may be a
+    # copy (a copy takes other element kinds once a dynamic name holds
+    # it; a view does not)
+    if e.kind != JKind.ARR or len(e.arr) == 0 or e.arr[0].kind != JKind.STR:
+        return 0
+    t: str = tag(e)
+    if t == "name":
+        if names_has(held, e.arr[1].s):
+            out.append("name:" + e.arr[1].s)
+            return 1
+        out.append("fresh")
+        return 0
+    if t == "attribute":
+        if tag(e.arr[1]) == "name" and find_enum(e.arr[1].s) is not None:
+            return 0
+        out.append("attr")
+        return 1
+    if t == "subscript":
+        if tag(e.arr[2]) == "slice":
+            # a slice of a list is a new list
+            out.append("fresh")
+            return 0
+        out.append("sub")
+        return 1
+    if t == "call":
+        callee: JValue = e.arr[1]
+        ct: str = tag(callee)
+        if ct == "name":
+            nm: str = callee.arr[1].s
+            if find_class(nm) is not None:
+                return 0
+            if names_has(FRESH_CALLEES, nm):
+                out.append("fresh")
+                return 0
+            if find_func(nm) is not None:
+                # what it answers is its own summary
+                out.append("call:" + nm)
+            else:
+                out.append("builtin:" + nm)
+            return 1
+        if ct == "attribute" and names_has(FRESH_METHODS, callee.arr[2].s):
+            out.append("fresh")
+            return 0
+        out.append("method")
+        return 1
+    if t == "if_expr" or t == "and" or t == "or":
+        # the value is one of the operands (not the condition)
+        i: int = 2 if t == "if_expr" else 1
+        got: int = 0
+        while i < len(e.arr):
+            got += held_value(e.arr[i], held, out)
+            i += 1
+        if got > 0:
+            return 1
+        return 0
+    if names_has(FRESH_TAGS, t):
+        if t != "const" and t != "const_b":
+            # a container the expression builds (a literal, a
+            # comprehension, an operator's result): never None, a number
+            out.append("fresh")
+        return 0
+    out.append("form")
+    return 1
+
+
+def held_bind(target: JValue, held: list[str]) -> int:
+    # the target of a loop or of an unpacking is bound to an element of
+    # what it iterates or unpacks: that may be an object somebody reaches
+    if target.kind == JKind.STR:
+        if not names_has(held, target.s):
+            held.append(target.s)
+        return 0
+    if target.kind != JKind.ARR:
+        return 0
+    if tag(target) == "name":
+        if not names_has(held, target.arr[1].s):
+            held.append(target.arr[1].s)
+        return 0
+    if tag(target) == "tuple_assign" or tag(target) == "tuple_unpack":
+        k: int = 0
+        while k < len(target.arr[1].arr):
+            held_bind(target.arr[1].arr[k], held)
+            k += 1
+        return 0
+    # a list of names (the target of a tuple assignment)
+    k2: int = 0
+    while k2 < len(target.arr):
+        held_bind(target.arr[k2], held)
+        k2 += 1
+    return 0
+
+
+def held_stmts(stmts: JValue, held: list[str], out: list[str]) -> int:
+    # one block: what its names come to hold, and why what it answers may
+    # be somebody's (flow-insensitive: every binding of the block counts)
+    if stmts is None or stmts.kind != JKind.ARR:
+        return 0
+    i: int = 0
+    while i < len(stmts.arr):
+        st: JValue = elem(stmts, i)
+        if st.kind != JKind.ARR or len(st.arr) == 0 or st.arr[0].kind != JKind.STR:
+            i += 1
+            continue
+        t: str = tag(st)
+        if t == "assign" or t == "ann_assign":
+            if st.arr[1].kind == JKind.STR and len(st.arr) > 2 and st.arr[2].kind == JKind.ARR:
+                why: list[str] = []
+                if held_value(st.arr[2], held, why) == 1:
+                    if not names_has(held, st.arr[1].s):
+                        held.append(st.arr[1].s)
+        elif t == "tuple_assign" or t == "tuple_unpack":
+            held_bind(st.arr[1], held)
+        elif t == "for":
+            held_bind(st.arr[1], held)
+            held_stmts(st.arr[3], held, out)
+            if len(st.arr) > 4:
+                held_stmts(st.arr[4], held, out)
+        elif t == "if":
+            held_stmts(st.arr[2], held, out)
+            if len(st.arr) > 3:
+                held_stmts(st.arr[3], held, out)
+        elif t == "while":
+            held_stmts(st.arr[2], held, out)
+        elif t == "match":
+            k: int = 0
+            while k < len(st.arr[2].arr):
+                arm: JValue = elem(st.arr[2], k)
+                if arm.arr[1].kind == JKind.ARR and tag(arm.arr[1]) == "match_as" and len(arm.arr[1].arr) >= 3 and arm.arr[1].arr[2].kind == JKind.STR:
+                    if not names_has(held, arm.arr[1].arr[2].s):
+                        held.append(arm.arr[1].arr[2].s)
+                held_stmts(arm.arr[3], held, out)
+                k += 1
+        elif t == "return":
+            if len(st.arr) > 1 and st.arr[1].kind == JKind.ARR:
+                held_value(st.arr[1], held, out)
+        i += 1
+    return 0
+
+
 def fn_reasons(fn: FnInfo) -> str:
-    # why the result of fn may be a container the caller reaches another
-    # way - its reasons joined by ";" ("" for a function that reads
-    # nothing reachable and calls no function of the program)
+    # why the RESULT of fn may be a container the caller reaches another
+    # way: what its return statements answer, by the names that may hold
+    # such a container - its parameters of a pointer kind, the module
+    # variables that are (or may be) containers, and the locals bound to
+    # what they hold, to a field, an element or such a call's answer - to
+    # a fixed point. Joined by ";", "" for a function every answer of
+    # which is a value it builds itself. (It used to be read from the
+    # whole body: a function that only READ a list parameter and answered
+    # a list of its own was one whose answer was boxed as a view of -
+    # and then could take no other element kind)
     bad: list[str] = []
     locs: list[str] = []
     pi: int = 0
@@ -772,8 +935,18 @@ def fn_reasons(fn: FnInfo) -> str:
             if mk == "" or is_list_ty(mk) or is_dict_ty(mk) or find_class(mk) is not None:
                 bad.append(reads[i])
         i += 1
+    held: list[str] = cn_copy(bad)
+    before: int = len(held)
     out: list[str] = []
-    tree_reads_reachable(fn.body, bad, out)
+    rounds: int = 0
+    while rounds < 64:
+        out.clear()
+        held_stmts(fn.body, held, out)
+        if len(held) == before:
+            # the round added no name: the next one would read the same
+            return ";".join(out)
+        before = len(held)
+        rounds += 1
     return ";".join(out)
 
 
@@ -784,6 +957,26 @@ def fn_unfresh_by(reasons: str, fname: str) -> bool:
     if reasons == "":
         return False
     parts: list[str] = reasons.split(";")
+    has_fresh: int = 0
+    has_held: int = 0
+    k: int = 0
+    while k < len(parts):
+        if parts[k] == "fresh":
+            has_fresh = 1
+        else:
+            has_held = 1
+        k += 1
+    if has_fresh == 1 and has_held == 1:
+        # the answers MIX a container the function builds itself with one
+        # the caller may reach another way: no single box is right for
+        # both. The view keeps the shared branch's identity (a copy there
+        # would be a silent wrong answer); the fresh branch then takes no
+        # other element kind - a loud TypeError, never wrong bytes
+        return True
+    if has_fresh == 1:
+        # every answer is a container the function builds itself: a copy
+        # takes other element kinds once a dynamic name holds it
+        return False
     k: int = 0
     while k < len(parts):
         if parts[k].startswith("call:"):
@@ -7620,7 +7813,6 @@ def main() -> int:
     # which functions answer a container the caller may reach another way:
     # their result is boxed as a view of it, never as a copy
     collect_assigned_names(elem(root, 1), MODULE_ASSIGNED)
-    find_unfresh_functions()
     gen: Gen = Gen("", 0, [], [], [], [], [], [], "none", "", [], 0, 0, "", [], [], [], False, [], [], "", False, [], False, False, False, [], False, [])
     top: JValue = elem(root, 1)
     # The module body is generated FIRST, into its own Gen: the variable
@@ -7641,6 +7833,10 @@ def main() -> int:
     # object of a typed container parameter (a call that passes a dynamic
     # list for one decides by it)
     summarize_params()
+    # ... and which functions answer a container the caller may reach
+    # another way: decided by the parameter types, so also after the
+    # discovery rounds
+    find_unfresh_functions()
     # and which functions stay in the typed world while they run. The
     # module body's own conversion comes next and decides its calls by
     # it, so the functions are read here with the module variables as the

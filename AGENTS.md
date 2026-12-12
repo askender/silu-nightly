@@ -1000,6 +1000,17 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   格式化 panic 的运行时函数不再需要挪创建点，但新前缀函数仍须
   `regen_rust_prefix.py` + cargo build，且文案常量打印在创建它的
   函数之后（前缀快照的边界不变量）。
+- **ir2c 的 view/copy 之判从"返回"出发**（2026-12-12）：`fn_reasons`
+  扫**返回语句**（`held_value`/`held_bind`/`held_stmts` 的不动点：参数对象、
+  模块容器、字段、元素、别人答案），任何"fresh"答案（函数自己造的容器）
+  就让调用点的答案按 COPY 装箱——VIEW 与 typed 容器合一，动态侧换元素
+  种类就炸。**别按"函数体读过什么"判**：读参数只说明读过，加工函数
+  （`ys: list[int] = []; ys.append(xs[0]); return ys`）交 view 是错的。
+  `find_unfresh_functions()` 在 `summarize_params()` 之后（形参种类先定）。
+  **答案混合**（既有自己造的容器、又有别人可能的容器，`return xs` 与
+  `return [0]`）保持 VIEW：shared 支的身份保住（copy 会静默不改原 list），
+  fresh 支换元素种类是响亮 TypeError（自举前端 `fe_flush_text` 就是这形状，
+  不能拒）。
 - **神谕也跟随派生值：`kept_follow`/`kept_held_sources`/`kept_mutate(through)`**
   （2026-12-12）：`x = y`、`x = y[0]`、`x = [y][0]`、`x = [y][0:]`、
   `x = [get()] + []`、`x = [get()] * 2`、`x = [v for v in y]`——被读名字的
