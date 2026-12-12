@@ -5,11 +5,17 @@
 // control flow).
 //
 // Pipeline: silu_fe emits the IR JSON on stdin -> this tool compiles it
-// to a byte stream (loud bail outside the int-only subset, matching
-// selfhost/ir_interp.si's whitelist) -> executes -> prints the program
-// output. The byte stream layout is fixed, so the Silu twin
-// (selfhost/ir_vm.si) can produce byte-identical streams for the same
-// IR - the two planes are cross-checked by tools/irvm/bytecode_diff.sh.
+// to a byte stream -> executes -> prints the program output. Outside
+// the int subset it bails loudly (`irvm bail: ...`, exit 3, no output):
+// a constant that is not an int, a node it has no opcode for, a call
+// with the wrong number of arguments, a program with a main() (Silu
+// would call it; this tool runs the module statements only -
+// selfhost/ir_interp.si's whitelist), and at run time a name nothing
+// bound, a division by zero, a negative exponent, a result past i64, a
+// function that ends without a return or an empty value stack.
+// The byte stream layout is fixed, so the Silu twin (selfhost/ir_vm.si)
+// can produce byte-identical streams for the same IR - the two planes
+// are cross-checked by tools/irvm/bytecode_diff.sh and tests/test_irvm.py.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -22,9 +28,9 @@ const OP_STORE_LOCAL: u8 = 0x03; // W: frame slot
 const OP_ADD: u8 = 0x04; // pop b, pop a -> push a+b
 const OP_SUB: u8 = 0x05;
 const OP_MUL: u8 = 0x06;
-const OP_FLOORDIV: u8 = 0x07; // div-zero traps loudly
+const OP_FLOORDIV: u8 = 0x07; // div-zero fails loudly
 const OP_MOD: u8 = 0x08;
-const OP_POW: u8 = 0x09; // exp by squaring; negative exp -> 0
+const OP_POW: u8 = 0x09; // exp by squaring; a negative exponent fails
 const OP_CMP_EQ: u8 = 0x0a; // push 1/0
 const OP_CMP_NE: u8 = 0x0b;
 const OP_CMP_LT: u8 = 0x0c;
@@ -39,13 +45,14 @@ const OP_PRINT: u8 = 0x14; // K: argc - pop argc, space-join + newline
 const OP_POP: u8 = 0x15; // discard
 const OP_LOAD_INT0: u8 = 0x16; // push 0
 const OP_LOAD_INT1: u8 = 0x17; // push 1
+const OP_DUP: u8 = 0x18; // duplicate the top of the stack
 
 // ---------------- IR JSON reader --------------------------------------
 #[derive(Clone, Debug)]
 enum J {
     Arr(Vec<J>),
     Str(String),
-    Num(f64),
+    Int(i64), // exact: an int const past 2**53 must not round
     Bool(bool),
     Null,
 }
@@ -61,13 +68,6 @@ impl J {
         match self {
             J::Str(s) => s,
             _ => "",
-        }
-    }
-    fn n(&self) -> i64 {
-        match self {
-            J::Num(f) => *f as i64,
-            J::Bool(b) => *b as i64,
-            _ => 0,
         }
     }
 }
@@ -182,10 +182,14 @@ impl<'a> JsonReader<'a> {
         }
         let text = std::str::from_utf8(&self.src[start..self.pos]).unwrap();
         if isf {
-            Ok(J::Num(text.parse::<f64>().unwrap_or(0.0)))
-        } else {
-            Ok(J::Num(text.parse::<i64>().unwrap_or(0) as f64))
+            return Err(format!(
+                "a float constant ({}) - this plane runs the int subset",
+                text
+            ));
         }
+        text.parse::<i64>()
+            .map(J::Int)
+            .map_err(|_| format!("an integer constant out of range ({})", text))
     }
 }
 
@@ -249,14 +253,18 @@ impl CodeBuilder {
     }
 }
 
+// CPython's words (the two division opcodes share it)
+const ZERO_DIVISION: &str = "ZeroDivisionError: integer division or modulo by zero";
+
 // ---------------- program model --------------------------------------
 #[derive(Clone)]
 struct FuncMeta {
     name: String,
-    params: usize,
+    params: Vec<String>, // the parameter names, in order
     nslots: usize,
     start: usize,
     len: usize,
+    slot_names: Vec<String>, // frame slot -> the name it holds
 }
 
 struct Program {
@@ -265,6 +273,63 @@ struct Program {
     code: Vec<u8>,
     module_slots: usize,
     module_len: usize,
+    module_names: Vec<String>,
+}
+
+// CPython's words for a call with the wrong number of arguments
+fn arity_text(name: &str, params: &[String], got: usize) -> String {
+    let want = params.len();
+    if got > want {
+        let noun = if want == 1 { "argument" } else { "arguments" };
+        return format!(
+            "{name}() takes {want} positional {noun} but {got} were given"
+        );
+    }
+    let plural = if want - got == 1 { "" } else { "s" };
+    let mut listed = String::new();
+    for (i, param) in params[got..].iter().enumerate() {
+        if i > 0 {
+            listed.push_str(if i + 1 == params.len() - got {
+                " and "
+            } else {
+                ", "
+            });
+        }
+        listed.push_str(&format!("'{param}'"));
+    }
+    format!(
+        "{name}() missing {} required positional argument{plural}: {listed}",
+        want - got
+    )
+}
+
+// the names of a body's slots, by slot number (a load of a slot nothing
+// stored names the variable)
+fn slot_names(locals: &HashMap<String, usize>) -> Vec<String> {
+    let mut names = vec![String::new(); locals.len()];
+    for (name, slot) in locals {
+        names[*slot] = name.clone();
+    }
+    names
+}
+
+// Python's `//` and `%`: the quotient rounds toward negative infinity
+// and the remainder takes the divisor's sign (Rust's cut toward zero:
+// -7 / 3 was -2 and -7 % 3 was -1, where CPython says -3 and 2)
+fn floor_div(a: i64, b: i64) -> Option<i64> {
+    let quotient = a.checked_div(b)?;
+    if a % b != 0 && (a < 0) != (b < 0) {
+        return Some(quotient - 1);
+    }
+    Some(quotient)
+}
+
+fn floor_mod(a: i64, b: i64) -> Option<i64> {
+    let remainder = a.checked_rem(b)?;
+    if remainder != 0 && (remainder < 0) != (b < 0) {
+        return Some(remainder + b);
+    }
+    Some(remainder)
 }
 
 // ---------------- IR -> bytecode compiler ----------------------------
@@ -345,10 +410,15 @@ impl Compiler {
                         self.func_idx.insert(name, self.funcs.len());
                         self.funcs.push(FuncMeta {
                             name: items[1].s().to_string(),
-                            params: items[2].arr().len(),
+                            params: items[2]
+                                .arr()
+                                .iter()
+                                .map(|p| p.s().to_string())
+                                .collect(),
                             nslots: 0,
                             start: 0,
                             len: 0,
+                            slot_names: Vec::new(),
                         });
                     }
                     self.collect_funcs(&items[3]);
@@ -370,7 +440,17 @@ impl Compiler {
         let t = items.first().map(|j| j.s()).unwrap_or("");
         match t {
             "const" => {
-                let v = items[1].n();
+                let v = match &items[1] {
+                    J::Int(v) => *v,
+                    J::Bool(b) => *b as i64,
+                    other => {
+                        self.bail(format!(
+                            "a constant outside the int subset: {:?}",
+                            other
+                        ));
+                        return Err(());
+                    }
+                };
                 match v {
                     0 => self.code.op(OP_LOAD_INT0),
                     1 => self.code.op(OP_LOAD_INT1),
@@ -423,35 +503,37 @@ impl Compiler {
                 Ok(())
             }
             "and" | "or" => {
-                // flat operand lists, short-circuit chains; result 0/1
-                // (matching ir_interp's documented and/or semantics)
+                // flat operand lists. The chain answers the operand
+                // CPython's does: the first false one of an `and`, the
+                // first true one of an `or`, else the last. The operand
+                // stays on the stack under its test - OP_DUP hands
+                // OP_JUMP_IF_FALSE (which pops) the copy - and one that
+                // lets the chain go on is popped. (The operand used to
+                // be popped by the test and again after it: the pop
+                // below the operand took the neighbour off the stack -
+                // `print(1, 0 or 2)` bailed "stack underflow at print" -
+                // and a statement of its own answered 0/1, not the
+                // operand: `x = 1 and 2` gave 1.)
                 let end = self.label();
                 let n = items.len();
-                for (i, operand) in items.iter().enumerate().skip(1) {
-                    self.emit_expr(operand)?;
-                    if i < n - 1 {
-                        let skip = self.label();
-                        if t == "and" {
-                            self.code.jump(OP_JUMP_IF_FALSE, end);
-                            self.code.op(OP_POP);
-                        } else {
-                            self.code.jump(OP_JUMP_IF_FALSE, skip);
-                            self.code.op(OP_POP);
-                            self.code.op(OP_LOAD_INT1);
-                            self.code.jump(OP_JUMP, end);
-                            self.code.label(skip);
-                            self.code.op(OP_POP);
-                        }
-                    } else {
-                        let zero = self.label();
-                        self.code.jump(OP_JUMP_IF_FALSE, zero);
-                        self.code.op(OP_LOAD_INT1);
-                        self.code.jump(OP_JUMP, end);
-                        self.code.label(zero);
-                        self.code.op(OP_POP);
-                        self.code.op(OP_LOAD_INT0);
-                    }
+                if n < 2 {
+                    self.bail(format!("'{}' without operands", t));
+                    return Err(());
                 }
+                for operand in &items[1..n - 1] {
+                    self.emit_expr(operand)?;
+                    let next = self.label();
+                    self.code.op(OP_DUP);
+                    if t == "and" {
+                        self.code.jump(OP_JUMP_IF_FALSE, end);
+                    } else {
+                        self.code.jump(OP_JUMP_IF_FALSE, next);
+                        self.code.jump(OP_JUMP, end);
+                        self.code.label(next);
+                    }
+                    self.code.op(OP_POP);
+                }
+                self.emit_expr(&items[n - 1])?;
                 self.code.label(end);
                 Ok(())
             }
@@ -459,7 +541,9 @@ impl Compiler {
                 self.emit_expr(&items[1])?;
                 let zero = self.label();
                 let end = self.label();
+                self.code.op(OP_DUP);
                 self.code.jump(OP_JUMP_IF_FALSE, zero);
+                self.code.op(OP_POP);
                 self.code.op(OP_LOAD_INT0);
                 self.code.jump(OP_JUMP, end);
                 self.code.label(zero);
@@ -504,6 +588,13 @@ impl Compiler {
                 let args = &items[2];
                 if args.arr().len() > 255 {
                     self.bail("call with more than 255 args".into());
+                    return Err(());
+                }
+                // the count is known here: too many arguments used to be
+                // dropped, too few read as 0
+                let params = &self.funcs[idx].params;
+                if args.arr().len() != params.len() {
+                    self.bail(arity_text(&name, params, args.arr().len()));
                     return Err(());
                 }
                 for a in args.arr() {
@@ -574,7 +665,13 @@ impl Compiler {
             }
             "call" => {
                 self.emit_expr(stmt)?;
-                self.code.op(OP_POP);
+                // a user function's answer is dropped; print leaves
+                // nothing (OP_PRINT takes its args). The pop used to
+                // follow a print too and took one value off an empty
+                // stack - swallowed by the silent pop
+                if !is_print_call(items) {
+                    self.code.op(OP_POP);
+                }
                 Ok(())
             }
             "func_def" => Ok(()), // compiled separately in pass B
@@ -661,12 +758,20 @@ impl Compiler {
     }
 }
 
+// [call, [name, print], args]: print is the builtin, not a user
+// function of that name
+fn is_print_call(items: &[J]) -> bool {
+    let callee = items[1].arr();
+    callee.len() == 2 && callee[0].s() == "name" && callee[1].s() == "print"
+}
+
 // ---------------- VM --------------------------------------------------
 struct Frame {
     pc: usize,
     end: usize,
     base: usize,  // value-stack depth at entry
     sbase: usize, // this frame's base in the shared slot area
+    func: usize,  // index into prog.funcs; usize::MAX for the module
 }
 
 struct Vm<'p> {
@@ -677,19 +782,33 @@ struct Vm<'p> {
     // per-frame Vec - fib(28) went from 630k allocations to amortized
     // appends, ~6x on the recursive benchmark
     slotarea: Vec<i64>,
+    // per slot: did a store put it there? A load of a slot nothing
+    // stored is a name nothing bound (it used to read the zero the
+    // area was filled with)
+    slotbound: Vec<bool>,
     frames: Vec<Frame>,
     out: String,
+}
+
+// an empty value stack is a compiler bug or a corrupt stream: loud,
+// never a silent 0 (the VM used to answer 0 on every pop)
+fn pop(stack: &mut Vec<i64>, at: &str) -> Result<i64, String> {
+    stack
+        .pop()
+        .ok_or_else(|| format!("stack underflow at {}", at))
 }
 
 impl<'p> Vm<'p> {
     fn run(&mut self) -> Result<(), String> {
         let mslots = self.prog.module_slots.max(1);
         self.slotarea.resize(mslots, 0);
+        self.slotbound.resize(mslots, false);
         self.frames.push(Frame {
             pc: 0,
             end: self.prog.module_len,
             base: 0,
             sbase: 0,
+            func: usize::MAX,
         });
         // env lookups are expensive; hoist the trace flag out of the
         // dispatch loop (checking per instruction cost ~as much as the
@@ -701,16 +820,16 @@ impl<'p> Vm<'p> {
             }
             let frame = self.frames.last().unwrap();
             if frame.pc >= frame.end {
-                // fell off the region end: implicit return 0
-                let ret = 0i64;
-                self.frames.pop();
-                if self.frames.is_empty() {
-                    return Ok(());
+                if frame.func != usize::MAX {
+                    // a function that reaches its end answered nothing
+                    // (CPython's None) - loud, never the old implicit 0
+                    return Err(format!(
+                        "function '{}' ended without a return",
+                        self.prog.funcs[frame.func].name
+                    ));
                 }
-                let base = self.frames.last().unwrap().base;
-                self.stack.truncate(base);
-                self.stack.push(ret);
-                continue;
+                // the module's last statement ran
+                return Ok(());
             }
             let code = &self.prog.code;
             let (fpc, fbase, fend, fsb, fdepth, op, stack_dbg) = if trace {
@@ -744,57 +863,89 @@ impl<'p> Vm<'p> {
             match op {
                 OP_LOAD_CONST => {
                     let idx = read_w(code, &mut frame.pc) as usize;
-                    let v = *self.prog.consts.get(idx).unwrap_or(&0);
+                    let v = *self.prog.consts.get(idx).ok_or_else(|| {
+                        format!("const {} is outside the const pool", idx)
+                    })?;
                     self.stack.push(v);
                 }
                 OP_LOAD_LOCAL => {
                     let slot = read_w(code, &mut frame.pc) as usize;
-                    let v = *self.slotarea.get(frame.sbase + slot).unwrap_or(&0);
+                    let si = frame.sbase + slot;
+                    if !*self
+                        .slotbound
+                        .get(si)
+                        .ok_or_else(|| format!("slot {} is outside the frame", slot))?
+                    {
+                        let names = if frame.func == usize::MAX {
+                            &self.prog.module_names
+                        } else {
+                            &self.prog.funcs[frame.func].slot_names
+                        };
+                        return Err(format!(
+                            "NameError: name '{}' is not defined",
+                            names.get(slot).map(String::as_str).unwrap_or("?")
+                        ));
+                    }
+                    let v = self.slotarea[si];
                     self.stack.push(v);
                 }
                 OP_STORE_LOCAL => {
                     let slot = read_w(code, &mut frame.pc) as usize;
-                    let v = self.stack.pop().unwrap_or(0);
+                    let v = pop(&mut self.stack, "store")?;
                     let si = frame.sbase + slot;
                     if si < self.slotarea.len() {
                         self.slotarea[si] = v;
+                        self.slotbound[si] = true;
                     }
                 }
                 OP_ADD | OP_SUB | OP_MUL | OP_FLOORDIV | OP_MOD | OP_POW => {
-                    let b = self.stack.pop().unwrap_or(0);
-                    let a = self.stack.pop().unwrap_or(0);
+                    let b = pop(&mut self.stack, "arithmetic")?;
+                    let a = pop(&mut self.stack, "arithmetic")?;
+                    // the words of the native planes' runtimes; a result
+                    // past i64 used to wrap silently
+                    let overflow = match op {
+                        OP_ADD => "integer overflow in add",
+                        OP_SUB => "integer overflow in sub",
+                        OP_MUL => "integer overflow in mul",
+                        OP_FLOORDIV => "integer overflow in floordiv",
+                        OP_POW => "integer exponentiation overflow",
+                        _ => "modulo by zero",
+                    };
                     let v = match op {
-                        OP_ADD => a.wrapping_add(b),
-                        OP_SUB => a.wrapping_sub(b),
-                        OP_MUL => a.wrapping_mul(b),
+                        OP_ADD => a.checked_add(b),
+                        OP_SUB => a.checked_sub(b),
+                        OP_MUL => a.checked_mul(b),
                         OP_FLOORDIV => {
                             if b == 0 {
-                                return Err("division by zero".into());
+                                return Err(ZERO_DIVISION.into());
                             }
-                            a.wrapping_div(b)
+                            floor_div(a, b)
                         }
                         OP_MOD => {
                             if b == 0 {
-                                return Err("modulo by zero".into());
+                                return Err(ZERO_DIVISION.into());
                             }
-                            a.wrapping_rem(b)
+                            floor_mod(a, b)
                         }
                         _ => {
-                            // negative exponent -> the documented
-                            // silent-0 (matches ir_interp)
+                            // a negative exponent leaves the int subset
+                            // (CPython answers a float; the native planes
+                            // raise) - loud, never the old silent 0
                             if b < 0 {
-                                0
-                            } else {
-                                ipow(a, b)
+                                return Err(
+                                    "TypeError: int pow with negative exponent".into()
+                                );
                             }
+                            ipow(a, b)
                         }
-                    };
+                    }
+                    .ok_or_else(|| format!("OverflowError: {}", overflow))?;
                     self.stack.push(v);
                 }
                 OP_CMP_EQ | OP_CMP_NE | OP_CMP_LT | OP_CMP_LE | OP_CMP_GT
                 | OP_CMP_GE => {
-                    let b = self.stack.pop().unwrap_or(0);
-                    let a = self.stack.pop().unwrap_or(0);
+                    let b = pop(&mut self.stack, "compare")?;
+                    let a = pop(&mut self.stack, "compare")?;
                     let v = match op {
                         OP_CMP_EQ => a == b,
                         OP_CMP_NE => a != b,
@@ -811,7 +962,7 @@ impl<'p> Vm<'p> {
                 }
                 OP_JUMP_IF_FALSE => {
                     let target = read_w(code, &mut frame.pc) as usize;
-                    let v = self.stack.pop().unwrap_or(0);
+                    let v = pop(&mut self.stack, "jump")?;
                     if v == 0 {
                         frame.pc = target;
                     }
@@ -820,7 +971,7 @@ impl<'p> Vm<'p> {
                     let argc = code[frame.pc] as usize;
                     frame.pc += 1;
                     let fidx = read_w(code, &mut frame.pc) as usize;
-                    let meta = match self.prog.funcs.get(fidx) {
+                    let (start, end, nslots) = match self.prog.funcs.get(fidx) {
                         Some(m) => (m.start, m.start + m.len, m.nslots),
                         None => return Err("call to unknown function".into()),
                     };
@@ -829,21 +980,24 @@ impl<'p> Vm<'p> {
                     }
                     let arg_start = self.stack.len() - argc;
                     let sb = self.slotarea.len();
-                    let nslots = meta.2.max(argc);
+                    let nslots = nslots.max(argc);
                     self.slotarea.resize(sb + nslots, 0);
+                    self.slotbound.resize(sb + nslots, false);
                     for (i, a) in self.stack[arg_start..].iter().enumerate() {
                         self.slotarea[sb + i] = *a;
+                        self.slotbound[sb + i] = true;
                     }
                     self.stack.truncate(arg_start);
                     self.frames.push(Frame {
-                        pc: meta.0,
-                        end: meta.1,
+                        pc: start,
+                        end,
                         base: self.stack.len(),
                         sbase: sb,
+                        func: fidx,
                     });
                 }
                 OP_RETURN => {
-                    let ret = self.stack.pop().unwrap_or(0);
+                    let ret = pop(&mut self.stack, "return")?;
                     // restore the stack to the depth AT THE CALL: the
                     // returning frame's own base (= the caller's depth
                     // after the args were moved into the frame slots).
@@ -853,6 +1007,11 @@ impl<'p> Vm<'p> {
                     // fib(n-1) + fib(n-2) - and every fib(n) silently
                     // became fib(n-2).
                     let base = frame.base;
+                    // and give the frame's slots back (they used to stay:
+                    // the area grew by one frame per call)
+                    let sbase = frame.sbase;
+                    self.slotarea.truncate(sbase);
+                    self.slotbound.truncate(sbase);
                     self.frames.pop();
                     if self.frames.is_empty() {
                         return Ok(());
@@ -877,10 +1036,17 @@ impl<'p> Vm<'p> {
                     self.stack.truncate(start);
                 }
                 OP_POP => {
-                    self.stack.pop();
+                    pop(&mut self.stack, "pop")?;
                 }
                 OP_LOAD_INT0 => self.stack.push(0),
                 OP_LOAD_INT1 => self.stack.push(1),
+                OP_DUP => {
+                    let v = *self
+                        .stack
+                        .last()
+                        .ok_or_else(|| "stack underflow at dup".to_string())?;
+                    self.stack.push(v);
+                }
                 _ => return Err(format!("unknown opcode {:#x}", op)),
             }
         }
@@ -894,18 +1060,19 @@ fn read_w(code: &[u8], pc: &mut usize) -> u16 {
     lo | (hi << 8)
 }
 
-fn ipow(mut base: i64, mut e: i64) -> i64 {
+// exponentiation by squaring; None when a product passes i64
+fn ipow(mut base: i64, mut e: i64) -> Option<i64> {
     let mut r: i64 = 1;
     while e > 0 {
         if e % 2 == 1 {
-            r = r.wrapping_mul(base);
+            r = r.checked_mul(base)?;
         }
         e /= 2;
         if e > 0 {
-            base = base.wrapping_mul(base);
+            base = base.checked_mul(base)?;
         }
     }
-    r
+    Some(r)
 }
 
 // ---------------- program assembly ------------------------------------
@@ -914,6 +1081,16 @@ fn ipow(mut base: i64, mut e: i64) -> i64 {
 // fresh locals map with params at slots 0..argc (the Call op fills
 // them from the value stack).
 fn assemble(comp: &mut Compiler, module_stmts: &J) -> Result<Program, String> {
+    // Silu calls main() after the module code and makes its answer the
+    // exit code; this tool runs the module statements only. A main()
+    // here would be compiled and never called - its output silently
+    // missing (selfhost/ir_interp.si refuses the same program)
+    if find_func_defs(module_stmts).iter().any(|d| d.0 == "main") {
+        return Err(
+            "the entry main() is outside this plane's subset: it runs the module statements only, never main()"
+                .into(),
+        );
+    }
     comp.collect_funcs(module_stmts);
     let module_len;
     let module_slots;
@@ -923,35 +1100,41 @@ fn assemble(comp: &mut Compiler, module_stmts: &J) -> Result<Program, String> {
     comp.code.patch();
     module_len = comp.code.here();
     module_slots = comp.nlocals.max(1);
+    let module_names = slot_names(&comp.locals);
 
     // function bodies: fresh locals per body, params at slots 0..argc
+    // (comp.funcs stays in place: a body's calls look their callees up
+    // there - with the list taken out, a recursive call indexed an
+    // empty one)
     let defs = find_func_defs(module_stmts);
-    let mut func_list = std::mem::take(&mut comp.funcs);
-    for f in func_list.iter_mut() {
+    for idx in 0..comp.funcs.len() {
         comp.locals.clear();
         comp.nlocals = 0;
-        let def = match defs.iter().find(|d| d.0 == f.name) {
+        let def = match defs.iter().find(|d| d.0 == comp.funcs[idx].name) {
             Some(d) => d,
             None => continue,
         };
         for p in def.1.arr() {
             comp.slot(p.s());
         }
-        f.start = comp.code.here();
+        comp.funcs[idx].start = comp.code.here();
         if comp.emit_block(&def.2).is_err() {
             return Err(comp.error.clone().unwrap_or_else(|| "compile error".into()));
         }
         comp.code.patch();
-        f.len = comp.code.here() - f.start;
-        f.nslots = comp.nlocals.max(f.params);
+        let here = comp.code.here();
+        let f = &mut comp.funcs[idx];
+        f.len = here - f.start;
+        f.nslots = comp.nlocals.max(f.params.len());
+        f.slot_names = slot_names(&comp.locals);
     }
-    comp.funcs = func_list;
     Ok(Program {
         consts: comp.consts.clone(),
         funcs: comp.funcs.clone(),
         code: comp.code.bytes.clone(),
         module_slots,
         module_len,
+        module_names,
     })
 }
 
@@ -1022,6 +1205,7 @@ fn main() {
         prog: &prog,
         stack: Vec::new(),
         slotarea: Vec::new(),
+        slotbound: Vec::new(),
         frames: Vec::new(),
         out: String::new(),
     };

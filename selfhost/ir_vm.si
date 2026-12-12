@@ -6,8 +6,13 @@
 # compiles and prints the bytecode as HEX (the cross-plane check vs
 # the Rust plane's IRVM_DUMP=1 - tools/irvm/bytecode_diff.sh diffs
 # them byte-identically); anything else compiles AND executes, printing
-# the program output. Loud bail (exit 3) outside the int-only subset,
-# matching selfhost/ir_interp.si's whitelist.
+# the program output. Loud bail (exit 3) outside the int subset, with
+# selfhost/ir_interp.si's whitelist: a constant that is not an int, a
+# node there is no opcode for, a call with the wrong number of
+# arguments, a program with a main() (Silu would call it; this VM runs
+# the module statements only), and at run time a name nothing bound, a
+# division by zero, a negative exponent, a function that ends without a
+# return or an empty value stack.
 #
 # Self-contained: no imports (the selfhost FE's import inlining and the
 # interpret plane's module resolution have different shapes; this file
@@ -41,6 +46,7 @@ OP_PRINT: int = 20
 OP_POP: int = 21
 OP_LOAD_INT0: int = 22
 OP_LOAD_INT1: int = 23
+OP_DUP: int = 24
 
 # program state (list-cell / parallel-list patterns; mutations go
 # through append / pop / subscript-assign - all gate-proven shapes)
@@ -50,6 +56,9 @@ CONST_KEYS: list[str] = []
 CONST_MAP: dict[str, int] = {}
 FN_NAME: list[str] = []
 FN_PARAMS: list[int] = []
+FN_PARAMS_NODE: list[JV] = []
+FN_SLOTS: list[list[str]] = []
+MODULE_SLOT_NAMES: list[str] = []
 FN_NSLOTS: list[int] = []
 FN_START: list[int] = []
 FN_LEN: list[int] = []
@@ -68,9 +77,14 @@ ERR: list[str] = []
 VSTACK: list[int] = []
 FRAME_SLOTBASE: list[int] = []
 FRAME_VBASE: list[int] = []
+FRAME_FUNC: list[int] = []
 FRAME_PC: list[int] = []
 FRAME_END: list[int] = []
 SLOTAREA: list[int] = []
+# per slot: 1 once a store put a value there (a load of a slot nothing
+# stored is a name nothing bound - it used to read the zero the area is
+# filled with)
+SLOTBOUND: list[int] = []
 OUT: list[str] = []
 NEXT_LABEL: list[int] = [0]
 MODULE_SLOTS: list[int] = [1]
@@ -327,6 +341,8 @@ def func_register(name: str, params: int) -> int:
     FUNC_IDX_VALS.append(len(FN_NAME))
     FN_NAME.append(name)
     FN_PARAMS.append(params)
+    FN_PARAMS_NODE.append(JV(4, False, 0, "", []))
+    FN_SLOTS.append([])
     FN_NSLOTS.append(0)
     FN_START.append(0)
     FN_LEN.append(0)
@@ -378,6 +394,59 @@ def label_offset(lid: int) -> int:
 
 
 # ---------------- compiler ----------------
+# CPython's words for a call with the wrong number of arguments
+def arity_names(missing: list[str], i: int) -> str:
+    # the quoted names of the missing parameters, CPython's way:
+    # 'a' / 'a' and 'b' / 'a', 'b' and 'c'
+    quoted: str = "'" + missing[i] + "'"
+    if i + 1 == len(missing):
+        return quoted
+    if i + 2 == len(missing):
+        return quoted + " and " + arity_names(missing, i + 1)
+    return quoted + ", " + arity_names(missing, i + 1)
+
+
+def arity_text(name: str, want: int, got: int, names: str) -> str:
+    # CPython's words for a call with the wrong number of arguments
+    if got > want:
+        if want == 1:
+            return name + "() takes 1 positional argument but " + str(got) + " were given"
+        return name + "() takes " + str(want) + " positional arguments but " + str(got) + " were given"
+    head: str = name + "() missing " + str(want - got) + " required positional argument"
+    if want - got != 1:
+        head = head + "s"
+    return head + ": " + names
+
+
+def missing_param_names(params: JV, got: int) -> str:
+    # the parameters a call did not pass, after the given ones (none
+    # when too many were given)
+    if got >= len(params.arr):
+        return ""
+    missing: list[str] = []
+    i: int = got
+    while i < len(params.arr):
+        missing.append(params.arr[i].s)
+        i += 1
+    return arity_names(missing, 0)
+
+
+def take_slot_names(target: list[str]) -> int:
+    # target := the names of the slots compiled last, by slot number
+    # (a load of a slot nothing stored names the variable)
+    while len(target) > 0:
+        target.pop()
+    i: int = 0
+    while i < len(LOCAL_KEYS):
+        target.append("")
+        i += 1
+    i = 0
+    while i < len(LOCAL_KEYS):
+        target[LOCAL_VALS[i]] = LOCAL_KEYS[i]
+        i += 1
+    return 0
+
+
 # pass A: collect func_def names (forward calls), program order
 
 
@@ -390,6 +459,7 @@ def collect_funcs(stmts: JV) -> int:
             name: str = st.arr[1].s
             if func_idx_of(name) < 0:
                 func_register(name, len(st.arr[2].arr))
+                FN_PARAMS_NODE[len(FN_NAME) - 1] = st.arr[2]
             collect_funcs(st.arr[3])
         elif t == "if":
             collect_funcs(st.arr[2])
@@ -414,6 +484,9 @@ def emit_expr(node: JV) -> int:
                 emit(OP_LOAD_INT1)
             else:
                 emit(OP_LOAD_INT0)
+            return 0
+        if cv.kind != 2:
+            bail("a constant outside the int subset")
             return 0
         v: int = cv.n
         if v == 0:
@@ -465,41 +538,42 @@ def emit_expr(node: JV) -> int:
             emit(OP_CMP_NE)
         return 0
     if t == "and" or t == "or":
-        # flat operand lists, short-circuit chains; result 0/1
-        # (matching ir_interp's documented and/or semantics)
+        # flat operand lists. The chain answers the operand CPython's
+        # does: the first false one of an `and`, the first true one of
+        # an `or`, else the last. The operand stays on the stack under
+        # its test - OP_DUP hands OP_JUMP_IF_FALSE (which pops) the
+        # copy - and one that lets the chain go on is popped. (The
+        # operand used to be popped by the test and again after it: the
+        # pop below it took the neighbour off the stack, and a statement
+        # of its own answered 0/1, not the operand: `x = 1 and 2` gave 1.)
         end: int = label_next()
         n: int = len(node.arr)
+        if n < 2:
+            bail("'and'/'or' without operands")
+            return 0
         oi: int = 1
-        while oi < n:
+        while oi < n - 1:
             emit_expr(node.arr[oi])
-            if oi < n - 1:
-                skip: int = label_next()
-                if t == "and":
-                    jump_to(OP_JUMP_IF_FALSE, end)
-                    emit(OP_POP)
-                else:
-                    jump_to(OP_JUMP_IF_FALSE, skip)
-                    emit(OP_POP)
-                    emit(OP_LOAD_INT1)
-                    jump_to(OP_JUMP, end)
-                    label_place(skip)
-                    emit(OP_POP)
+            nxt: int = label_next()
+            emit(OP_DUP)
+            if t == "and":
+                jump_to(OP_JUMP_IF_FALSE, end)
             else:
-                zero: int = label_next()
-                jump_to(OP_JUMP_IF_FALSE, zero)
-                emit(OP_LOAD_INT1)
+                jump_to(OP_JUMP_IF_FALSE, nxt)
                 jump_to(OP_JUMP, end)
-                label_place(zero)
-                emit(OP_POP)
-                emit(OP_LOAD_INT0)
+                label_place(nxt)
+            emit(OP_POP)
             oi += 1
+        emit_expr(node.arr[n - 1])
         label_place(end)
         return 0
     if t == "not":
         emit_expr(node.arr[1])
         zero: int = label_next()
         end: int = label_next()
+        emit(OP_DUP)
         jump_to(OP_JUMP_IF_FALSE, zero)
+        emit(OP_POP)
         emit(OP_LOAD_INT0)
         jump_to(OP_JUMP, end)
         label_place(zero)
@@ -533,6 +607,11 @@ def emit_expr(node: JV) -> int:
         args = node.arr[2]
         if len(args.arr) > 255:
             bail("call with more than 255 args")
+            return 0
+        # the count is known here: too many arguments used to be
+        # dropped, too few read as 0
+        if len(args.arr) != FN_PARAMS[fi]:
+            bail(arity_text(name, FN_PARAMS[fi], len(args.arr), missing_param_names(FN_PARAMS_NODE[fi], len(args.arr))))
             return 0
         ai = 0
         while ai < len(args.arr):
@@ -591,7 +670,11 @@ def emit_stmt(stmt: JV) -> int:
         return 0
     if t == "call":
         emit_expr(stmt)
-        emit(OP_POP)
+        # a user function's answer is dropped; print leaves nothing
+        # (OP_PRINT takes its args). The pop used to follow a print too
+        # and took one value off an empty stack
+        if jtag(stmt.arr[1]) != "name" or stmt.arr[1].arr[1].s != "print":
+            emit(OP_POP)
         return 0
     if t == "func_def":
         return 0
@@ -652,6 +735,7 @@ def compile_body(name: str, def_stmt: JV) -> int:
     patch_all()
     FN_LEN[fi] = len(CODE) - FN_START[fi]
     FN_NSLOTS[fi] = len(LOCAL_KEYS)
+    take_slot_names(FN_SLOTS[fi])
     if FN_NSLOTS[fi] < FN_PARAMS[fi]:
         FN_NSLOTS[fi] = FN_PARAMS[fi]
     return 0
@@ -668,6 +752,13 @@ def find_func_def(module_body: JV, name: str) -> JV:
 
 
 def assemble(module_body: JV) -> int:
+    # Silu calls main() after the module code and makes its answer the
+    # exit code; this VM runs the module statements only. A main() here
+    # would be compiled and never called - its output silently missing
+    # (selfhost/ir_interp.si refuses the same program)
+    if find_func_def(module_body, "main").kind != 0:
+        bail("the entry main() is outside this plane's subset: it runs the module statements only, never main()")
+        return 0
     collect_funcs(module_body)
     emit_block(module_body)
     if is_err() == 1:
@@ -675,6 +766,7 @@ def assemble(module_body: JV) -> int:
     patch_all()
     MODULE_LEN[0] = len(CODE)
     MODULE_SLOTS[0] = len(LOCAL_KEYS)
+    take_slot_names(MODULE_SLOT_NAMES)
     if MODULE_SLOTS[0] < 1:
         MODULE_SLOTS[0] = 1
     fi: int = 0
@@ -725,6 +817,16 @@ def vstack_pop() -> int:
 def vstack_truncate(n: int) -> int:
     while len(VSTACK) > n:
         VSTACK.pop()
+    return 0
+
+
+def slots_release(n: int) -> int:
+    # the slots of a returning frame go back (they used to stay: the
+    # area grew by one frame per call)
+    while len(SLOTAREA) > n:
+        SLOTAREA.pop()
+    while len(SLOTBOUND) > n:
+        SLOTBOUND.pop()
     return 0
 
 
@@ -780,11 +882,13 @@ def run_vm() -> int:
     zi: int = 0
     while zi < MODULE_SLOTS[0]:
         SLOTAREA.append(0)
+        SLOTBOUND.append(0)
         zi += 1
     FRAME_SLOTBASE.append(sb0)
     FRAME_PC.append(0)
     FRAME_END.append(MODULE_LEN[0])
     FRAME_VBASE.append(0)
+    FRAME_FUNC.append(-1)
     # frame state lives in bare scalars: each instruction updates the
     # locals and the parallel frame lists are only written/read at
     # frame switches (CALL writes the caller's resume pc; RETURN and
@@ -800,19 +904,14 @@ def run_vm() -> int:
     sb: int = 0
     while len(FRAME_PC) > 0:
         if pc >= end:
-            # fell off the region end: implicit return 0
-            FRAME_SLOTBASE.pop()
-            FRAME_PC.pop()
-            FRAME_END.pop()
-            vbase0: int = FRAME_VBASE.pop()
-            if len(FRAME_PC) == 0:
+            ffi: int = FRAME_FUNC[len(FRAME_FUNC) - 1]
+            if ffi >= 0:
+                # a function that reaches its end answered nothing
+                # (CPython's None) - loud, never the old implicit 0
+                bail("function '" + FN_NAME[ffi] + "' ended without a return")
                 return 0
-            vstack_truncate(vbase0)
-            VSTACK.append(0)
-            pc = FRAME_PC[len(FRAME_PC) - 1]
-            end = FRAME_END[len(FRAME_END) - 1]
-            sbase = FRAME_SLOTBASE[len(FRAME_SLOTBASE) - 1]
-            continue
+            # the module's last statement ran
+            return 0
         op: int = CODE[pc]
         pc += 1
         # arms ordered by dynamic frequency on the fib/loops corpus:
@@ -828,7 +927,8 @@ def run_vm() -> int:
                 w: int = CODE[pc + 1] + CODE[pc + 2] * 256
                 fi2: int = w
                 if fi2 >= len(FN_START):
-                    fi2 = 0
+                    bail("call to unknown function")
+                    return 0
                 argc: int = k
                 if len(VSTACK) < argc:
                     bail("stack underflow at call")
@@ -841,13 +941,16 @@ def run_vm() -> int:
                 zi2: int = 0
                 while zi2 < nslots:
                     SLOTAREA.append(0)
+                    SLOTBOUND.append(0)
                     zi2 += 1
                 ai2: int = 0
                 while ai2 < argc:
                     SLOTAREA[sb2 + ai2] = VSTACK[arg_start + ai2]
+                    SLOTBOUND[sb2 + ai2] = 1
                     ai2 += 1
                 vstack_truncate(arg_start)
                 FRAME_VBASE.append(arg_start)
+                FRAME_FUNC.append(fi2)
                 # the caller's resume point lands in its frame slot now;
                 # RETURN restores caller state from the lists
                 FRAME_PC[len(FRAME_PC) - 1] = pc + 3
@@ -859,12 +962,18 @@ def run_vm() -> int:
                 sbase = sb2
             case 19:
                 d = len(VSTACK)
+                if d < 1:
+                    bail("stack underflow at return")
+                    return 0
                 ret2: int = VSTACK[d - 1]
                 VSTACK.pop()
+                sb_ret: int = FRAME_SLOTBASE[len(FRAME_SLOTBASE) - 1]
                 FRAME_SLOTBASE.pop()
                 FRAME_PC.pop()
                 FRAME_END.pop()
+                FRAME_FUNC.pop()
                 vbase2: int = FRAME_VBASE.pop()
+                slots_release(sb_ret)
                 if len(FRAME_PC) == 0:
                     return 0
                 vstack_truncate(vbase2)
@@ -875,6 +984,9 @@ def run_vm() -> int:
             case 17:
                 w = CODE[pc] + CODE[pc + 1] * 256
                 d = len(VSTACK)
+                if d < 1:
+                    bail("stack underflow at jump")
+                    return 0
                 v: int = VSTACK[d - 1]
                 VSTACK.pop()
                 if v == 0:
@@ -884,6 +996,12 @@ def run_vm() -> int:
             case 2:
                 w = CODE[pc] + CODE[pc + 1] * 256
                 pc += 2
+                if SLOTBOUND[sbase + w] == 0:
+                    nm2: str = MODULE_SLOT_NAMES[w]
+                    if FRAME_FUNC[len(FRAME_FUNC) - 1] >= 0:
+                        nm2 = FN_SLOTS[FRAME_FUNC[len(FRAME_FUNC) - 1]][w]
+                    bail("NameError: name '" + nm2 + "' is not defined")
+                    return 0
                 VSTACK.append(SLOTAREA[sbase + w])
             case 1:
                 w = CODE[pc] + CODE[pc + 1] * 256
@@ -891,6 +1009,9 @@ def run_vm() -> int:
                 VSTACK.append(CONSTS[w])
             case 12:
                 d = len(VSTACK)
+                if d < 2:
+                    bail("stack underflow at compare")
+                    return 0
                 sa = VSTACK[d - 2]
                 sb = VSTACK[d - 1]
                 VSTACK.pop()
@@ -900,27 +1021,43 @@ def run_vm() -> int:
                     VSTACK[d - 2] = 0
             case 4:
                 d = len(VSTACK)
+                if d < 2:
+                    bail("stack underflow at arithmetic")
+                    return 0
                 VSTACK[d - 2] = VSTACK[d - 2] + VSTACK[d - 1]
                 VSTACK.pop()
             case 5:
                 d = len(VSTACK)
+                if d < 2:
+                    bail("stack underflow at arithmetic")
+                    return 0
                 VSTACK[d - 2] = VSTACK[d - 2] - VSTACK[d - 1]
                 VSTACK.pop()
             case 6:
                 d = len(VSTACK)
+                if d < 2:
+                    bail("stack underflow at arithmetic")
+                    return 0
                 VSTACK[d - 2] = VSTACK[d - 2] * VSTACK[d - 1]
                 VSTACK.pop()
             case 3:
                 w = CODE[pc] + CODE[pc + 1] * 256
                 pc += 2
                 d = len(VSTACK)
+                if d < 1:
+                    bail("stack underflow at store")
+                    return 0
                 SLOTAREA[sbase + w] = VSTACK[d - 1]
+                SLOTBOUND[sbase + w] = 1
                 VSTACK.pop()
             case 16:
                 w = CODE[pc] + CODE[pc + 1] * 256
                 pc = w
             case 10:
                 d = len(VSTACK)
+                if d < 2:
+                    bail("stack underflow at compare")
+                    return 0
                 sa = VSTACK[d - 2]
                 sb = VSTACK[d - 1]
                 VSTACK.pop()
@@ -930,6 +1067,9 @@ def run_vm() -> int:
                     VSTACK[d - 2] = 0
             case 11:
                 d = len(VSTACK)
+                if d < 2:
+                    bail("stack underflow at compare")
+                    return 0
                 sa = VSTACK[d - 2]
                 sb = VSTACK[d - 1]
                 VSTACK.pop()
@@ -939,6 +1079,9 @@ def run_vm() -> int:
                     VSTACK[d - 2] = 0
             case 13:
                 d = len(VSTACK)
+                if d < 2:
+                    bail("stack underflow at compare")
+                    return 0
                 sa = VSTACK[d - 2]
                 sb = VSTACK[d - 1]
                 VSTACK.pop()
@@ -948,6 +1091,9 @@ def run_vm() -> int:
                     VSTACK[d - 2] = 0
             case 14:
                 d = len(VSTACK)
+                if d < 2:
+                    bail("stack underflow at compare")
+                    return 0
                 sa = VSTACK[d - 2]
                 sb = VSTACK[d - 1]
                 VSTACK.pop()
@@ -957,6 +1103,9 @@ def run_vm() -> int:
                     VSTACK[d - 2] = 0
             case 15:
                 d = len(VSTACK)
+                if d < 2:
+                    bail("stack underflow at compare")
+                    return 0
                 sa = VSTACK[d - 2]
                 sb = VSTACK[d - 1]
                 VSTACK.pop()
@@ -966,31 +1115,42 @@ def run_vm() -> int:
                     VSTACK[d - 2] = 0
             case 7:
                 d = len(VSTACK)
+                if d < 2:
+                    bail("stack underflow at arithmetic")
+                    return 0
                 sa = VSTACK[d - 2]
                 sb = VSTACK[d - 1]
                 VSTACK.pop()
                 if sb == 0:
-                    bail("division by zero")
+                    bail("ZeroDivisionError: integer division or modulo by zero")
                     return 0
                 VSTACK[d - 2] = sa // sb
             case 8:
                 d = len(VSTACK)
+                if d < 2:
+                    bail("stack underflow at arithmetic")
+                    return 0
                 sa = VSTACK[d - 2]
                 sb = VSTACK[d - 1]
                 VSTACK.pop()
                 if sb == 0:
-                    bail("modulo by zero")
+                    bail("ZeroDivisionError: integer division or modulo by zero")
                     return 0
                 VSTACK[d - 2] = sa % sb
             case 9:
                 d = len(VSTACK)
+                if d < 2:
+                    bail("stack underflow at arithmetic")
+                    return 0
                 sa = VSTACK[d - 2]
                 sb = VSTACK[d - 1]
                 VSTACK.pop()
                 if sb < 0:
-                    VSTACK[d - 2] = 0
-                else:
-                    VSTACK[d - 2] = ipow_vm(sa, sb)
+                    # leaves the int subset (CPython answers a float;
+                    # the native planes raise) - never the old silent 0
+                    bail("TypeError: int pow with negative exponent")
+                    return 0
+                VSTACK[d - 2] = ipow_vm(sa, sb)
             case 20:
                 k = CODE[pc]
                 pc += 1
@@ -998,7 +1158,8 @@ def run_vm() -> int:
                     bail("stack underflow at print")
                     return 0
                 first: int = 1
-                vi: int = len(VSTACK) - k
+                start: int = len(VSTACK) - k
+                vi: int = start
                 while vi < len(VSTACK):
                     if first == 0:
                         OUT.append(" ")
@@ -1006,13 +1167,23 @@ def run_vm() -> int:
                     first = 0
                     vi += 1
                 OUT.append("\n")
-                vstack_truncate(vi)
+                # the printed values leave the stack (the loop's index
+                # used to be the truncation depth: it had reached the
+                # top, so a one-argument print left its value behind and
+                # the pop a print statement no longer emits took it)
+                vstack_truncate(start)
             case 21:
                 vstack_pop()
             case 22:
                 VSTACK.append(0)
             case 23:
                 VSTACK.append(1)
+            case 24:
+                d = len(VSTACK)
+                if d < 1:
+                    bail("stack underflow at dup")
+                    return 0
+                VSTACK.append(VSTACK[d - 1])
             case _:
                     bail("unknown opcode " + str(op))
                     return 0
@@ -1044,8 +1215,11 @@ def main() -> int:
         mode = "dump"
         src = src[6:]
     set_search(src)
-    assemble(SEARCH[0])
+    if is_err() == 0:
+        assemble(SEARCH[0])
     if is_err() == 1:
+        # (the assemble call used to be unconditional: on bad JSON SEARCH
+        # was empty and the lookup crashed with an IndexError instead)
         print("ir_vm bail: " + ERR[0])
         return 3
     if mode == "dump":

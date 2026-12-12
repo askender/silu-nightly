@@ -1,0 +1,7 @@
+# the int past 2**53 and both ends of i64 stay exact
+x = 9007199254740993
+y = -9223372036854775808
+z = 9223372036854775807
+print(x, y, z)
+print(x + 2, z - 1)
+print(y // 8, y % 7)

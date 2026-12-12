@@ -1,0 +1,19 @@
+# and / or answer the operand CPython's does; `not` answers 0/1
+print(1 and 2, 0 or 3)
+x = 2 and 3
+y = 0 or 9
+print(x, y)
+print(7, 0 or 2, 3 and 4, not 5, not 0)
+print(1 and 1 and 7, 1 and 0 and 7, 0 or 0 or 5)
+
+
+def f(a: int) -> int:
+    return a and a + 1
+
+
+print(f(3), f(0))
+i = 0
+while i < 5 and i != 3 and i < 9:
+    i += 1
+if i == 3 or i == 4 or i == 5:
+    print(i)

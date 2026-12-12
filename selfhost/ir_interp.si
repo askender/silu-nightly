@@ -5,8 +5,8 @@ from __future__ import annotations
 # Supported IR subset: module, line, const (int), name,
 # assign/ann_assign, aug_assign (name targets only), binops
 # (+ - * // % **), compare (< <= > >= == !=), if, while (with
-# break/continue), and/or/not (short-circuit truthiness in conditions,
-# 0/1 in int contexts), print(int-expr), call of user-defined int
+# break/continue), and/or/not (a chain answers the operand CPython's
+# does, short-circuited), print(int-expr), call of user-defined int
 # functions (with per-call env, recursion), func_def, return.
 # Anything OUTSIDE the subset fails LOUDLY: a two-pass pre-check walks
 # the whole tree (pass A collects func_def names, pass B validates)
@@ -16,7 +16,10 @@ from __future__ import annotations
 # module code and its int answer is the exit code (native planes, the
 # wasm backend); this interpreter runs module statements only, so it
 # refuses such a program instead of printing an output main() is
-# missing from.  Containers/floats/strs/classes live in the wasm
+# missing from.  At run time a failure is loud too (`ir_interp bail:`
+# + exit 3, no program output): a name nothing bound, a call with the
+# wrong number of arguments, a function that ends without a return, a
+# negative exponent.  Containers/floats/strs/classes live in the wasm
 # backend gate.
 # Usage: python -m silu ir prog.py --output prog.ir.json
 #        silu build ir_interp.si && ./ir_interp < prog.ir.json
@@ -147,7 +150,14 @@ class Json:
             ch = self.src[self.pos]
             if ch >= "0" and ch <= "9":
                 d: int = ord(ch) - 48
-                n = n * 10 + d
+                # accumulate in the number's own sign: i64's minimum
+                # has the digits of 2**63, one past the positive max
+                # (accumulated positively it overflowed and the parser
+                # crashed on -9223372036854775808)
+                if neg:
+                    n = n * 10 - d
+                else:
+                    n = n * 10 + d
                 nd += 1
                 self.pos += 1
             else:
@@ -160,8 +170,6 @@ class Json:
             if ch == "." or ch == "e" or ch == "E":
                 self.err = "non-int json number (float const)"
                 return jnull()
-        if neg:
-            return jnum(0 - n)
         return jnum(n)
 
     def array(self) -> JValue:
@@ -249,6 +257,42 @@ def fn_known(nm: str) -> int:
             return 1
         i += 1
     return 0
+
+
+def arity_names(missing: list[str], i: int) -> str:
+    # the quoted names of the missing parameters, CPython's way:
+    # 'a' / 'a' and 'b' / 'a', 'b' and 'c'
+    quoted: str = "'" + missing[i] + "'"
+    if i + 1 == len(missing):
+        return quoted
+    if i + 2 == len(missing):
+        return quoted + " and " + arity_names(missing, i + 1)
+    return quoted + ", " + arity_names(missing, i + 1)
+
+
+def arity_text(name: str, want: int, got: int, names: str) -> str:
+    # CPython's words for a call with the wrong number of arguments
+    if got > want:
+        if want == 1:
+            return name + "() takes 1 positional argument but " + str(got) + " were given"
+        return name + "() takes " + str(want) + " positional arguments but " + str(got) + " were given"
+    head: str = name + "() missing " + str(want - got) + " required positional argument"
+    if want - got != 1:
+        head = head + "s"
+    return head + ": " + names
+
+
+def missing_param_names(params: JValue, got: int) -> str:
+    # the parameters a call did not pass, after the given ones (none
+    # when too many were given)
+    if got >= len(params.arr):
+        return ""
+    missing: list[str] = []
+    i: int = got
+    while i < len(params.arr):
+        missing.append(params.arr[i].s)
+        i += 1
+    return arity_names(missing, 0)
 
 
 # pass A (mode 0) collects func_def names everywhere in the tree; pass B
@@ -382,7 +426,6 @@ class Interp:
     out: str
     funcs: dict[str, int]
     ret: int
-    has_ret: bool
     err: str
     depth: int
 
@@ -395,6 +438,8 @@ class Interp:
             return self.env[name]
         if name in self.genv:
             return self.genv[name]
+        # a name nothing bound is CPython's NameError - it used to read 0
+        self.err = "NameError: name '" + name + "' is not defined"
         return 0
 
     def call_user(self, name: str, args: JValue) -> int:
@@ -413,18 +458,32 @@ class Interp:
         while i < len(args.arr):
             vals.append(self.eval_int(elem(args, i)))
             i += 1
+        if self.err != "":
+            # an argument failed: the call never happens
+            return 0
+        params: JValue = fn_params_get(idx)
+        if self.err == "" and len(vals) != len(params.arr):
+            # after the arguments were evaluated, as CPython does (too
+            # many used to be accepted, too few crashed on the binding)
+            self.err = arity_text(name, len(params.arr), len(vals), missing_param_names(params, len(vals)))
+            return 0
         saved: dict[str, int] = self.env
         self.env = {}
-        params: JValue = fn_params_get(idx)
         i = 0
         while i < len(params.arr):
             self.env[params.arr[i].s] = vals[i]
             i += 1
-        self.has_ret = False
         self.ret = 0
-        self.exec_stmts(fn_body_get(idx))
+        # 1 from exec_stmts: a return statement of THIS body ran (a
+        # nested call's return does not reach it)
+        r: int = self.exec_stmts(fn_body_get(idx))
         self.depth -= 1
         self.env = saved
+        if r != 1 and self.err == "":
+            # reached its end without a return: it answered nothing
+            # (CPython's None) - loud, never the old implicit 0
+            self.err = "function '" + name + "' ended without a return"
+            return 0
         return self.ret
 
     def eval_int(self, node: JValue) -> int:
@@ -485,23 +544,23 @@ class Interp:
             if self.eval_int(elem(node, 1)) != self.eval_int(elem(node, 2)):
                 return 1
             return 0
-        if t == "and":
-            # the FE emits FLAT operand lists: every operand after the
-            # first two must short-circuit too (a 3-operand chain
-            # silently dropped the third before)
+        if t == "and" or t == "or":
+            # the FE emits FLAT operand lists. The chain answers the
+            # operand CPython's does: the first false one of an `and`,
+            # the first true one of an `or`, else the last (it used to
+            # answer 0/1: `x = 1 and 2` gave 1)
+            last: int = len(node.arr) - 1
             oi: int = 1
-            while oi < len(node.arr):
-                if self.eval_int(elem(node, oi)) == 0:
-                    return 0
+            while oi < last:
+                ov: int = self.eval_int(elem(node, oi))
+                if t == "and":
+                    if ov == 0:
+                        return 0
+                else:
+                    if ov != 0:
+                        return ov
                 oi += 1
-            return 1
-        if t == "or":
-            oi = 1
-            while oi < len(node.arr):
-                if self.eval_int(elem(node, oi)) != 0:
-                    return 1
-                oi += 1
-            return 0
+            return self.eval_int(elem(node, last))
         if t == "not":
             if self.eval_int(elem(node, 1)) == 0:
                 return 1
@@ -510,9 +569,11 @@ class Interp:
         return 0
 
     def ipow(self, base: int, e: int) -> int:
-        # int pow, exponentiation by squaring; negative exponent is a
-        # documented silent-0 gap (CPython would go float)
+        # int pow, exponentiation by squaring. A negative exponent
+        # leaves the int subset (CPython answers a float; the native
+        # planes raise) - loud, never the old silent 0
         if e < 0:
+            self.err = "TypeError: int pow with negative exponent"
             return 0
         r: int = 1
         while e > 0:
@@ -532,14 +593,11 @@ class Interp:
             if v.kind == JKind.BOOL:
                 return v.b
             return self.eval_int(node) != 0
-        if t == "and":
-            if not self.truthy(elem(node, 1)):
-                return False
-            return self.truthy(elem(node, 2))
-        if t == "or":
-            if self.truthy(elem(node, 1)):
-                return True
-            return self.truthy(elem(node, 2))
+        if t == "and" or t == "or":
+            # every operand of the flat chain, short-circuited by
+            # eval_int (this looked at the first two only: `1 and 1 and
+            # 0` was true, and a while on it never ended)
+            return self.eval_int(node) != 0
         if t == "not":
             return not self.truthy(elem(node, 1))
         if t == "<":
@@ -559,16 +617,28 @@ class Interp:
         return self.eval_int(node) != 0
 
     def show_int(self, v: int) -> str:
-        if v < 0:
-            return "-" + self.show_int(0 - v)
-        digits: str = ""
+        # digits of a negative number without negating it: i64's minimum
+        # has no positive twin (`0 - v` overflowed on it). Division is
+        # floor division: for a negative number the remainder counts
+        # from the next ten and the quotient is one below, so a nonzero
+        # remainder turns into `10 - r` and the quotient is cut toward
+        # zero (or -1 // 10 would stay -1 for ever)
         table: str = "0123456789"
+        digits: str = ""
         n: int = v
         while True:
-            digits = table[n % 10] + digits
-            n = n // 10
+            r: int = n % 10
+            q: int = n // 10
+            if n < 0 and r != 0:
+                r = 10 - r
+                q += 1
+            digits = table[r] + digits
+            n = q
             if n == 0:
-                return digits
+                break
+        if v < 0:
+            return "-" + digits
+        return digits
 
     def exec_stmts(self, stmts: JValue) -> int:
         i: int = 0
@@ -614,7 +684,10 @@ class Interp:
                 self.env[tgt] = self.ipow(cur, rhs)
             return 0
         if t == "print":
-            self.out = self.out + self.show_int(self.eval_int(elem(stmt, 1))) + "\n"
+            # the value first: an expression of it may print too, and
+            # `self.out + <that expression>` read self.out before it ran
+            piece: str = self.show_int(self.eval_int(elem(stmt, 1)))
+            self.out = self.out + piece + "\n"
             return 0
         if t == "func_def":
             self.funcs[elem_str(stmt, 1)] = len(FNP)
@@ -622,7 +695,6 @@ class Interp:
             return 0
         if t == "return":
             self.ret = self.eval_int(elem(stmt, 1))
-            self.has_ret = True
             return 1
         if t == "break":
             return 2
@@ -637,7 +709,9 @@ class Interp:
                 while i < len(args.arr):
                     if i > 0:
                         self.out = self.out + " "
-                    self.out = self.out + self.show_int(self.eval_int(elem(args, i)))
+                    # as the print statement: the value before self.out
+                    piece2: str = self.show_int(self.eval_int(elem(args, i)))
+                    self.out = self.out + piece2
                     i += 1
                 self.out = self.out + "\n"
             elif name in self.funcs:
@@ -692,7 +766,7 @@ def main() -> int:
     # module scope doubles as the global fallback: env and genv start
     # as the SAME dict, and call_user swaps env to a fresh dict per call
     menv: dict[str, int] = {}
-    interp: Interp = Interp(menv, menv, "", {}, 0, False, "", 0)
+    interp: Interp = Interp(menv, menv, "", {}, 0, "", 0)
     interp.exec_stmts(body)
     if interp.err != "":
         # nothing of the program output is printed - loud failure only

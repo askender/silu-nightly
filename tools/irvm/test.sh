@@ -2,12 +2,15 @@
 # irvm differential test: silu-irvm vs the reference ir_interp on the
 # int-only probe corpus. Every probe must produce identical stdout and
 # exit codes on both planes.
+#
+# tests/test_irvm.py is the gate (in the pytest layers): the same
+# probes plus the Silu twin, every one against CPython running it.
 set -e
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 IRVM="$REPO/tools/irvm/target/release/silu-irvm"
 INTERP="${IR_INTERP:-/tmp/ir_interp_O2}"
 FE="$REPO/silu_fe"
-PROBES="${*:-$REPO/tools/irvm/probes/c_and_or.si $REPO/tools/irvm/probes/fib.si $REPO/tools/irvm/probes/loops.si $REPO/tools/irvm/probes/unary.si $REPO/tools/irvm/probes/pow.si $REPO/tools/irvm/probes/boolint.si $REPO/tools/irvm/probes/bool_lit.si $REPO/tools/irvm/probes/fibseq.si $REPO/tools/irvm/probes/fib10.si $REPO/tools/irvm/probes/dbl.si}"
+PROBES="${*:-$(ls "$REPO"/tools/irvm/probes/*.si)}"
 pass=0; fail=0
 for f in $PROBES; do
   "$FE" < "$f" > /tmp/irvm_probe.json
