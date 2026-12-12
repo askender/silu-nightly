@@ -1452,6 +1452,182 @@ PROGRAMS = [
     print(str([1, "a"]), f"{[1, 2]}")
 """),
                  id="repr_value_forms"),
+    # tuple assignment: the value once, then the names (a literal's
+    # elements first, so a raising element binds nothing)
+    pytest.param(textwrap.dedent("""\
+    a, b = (1, 2)
+    print(a, b, a + b)
+    c, d = [3, 4]
+    print(c, d)
+    e, = [5]
+    print(e)
+"""),
+                 id="tuple_assign_literals"),
+    pytest.param(textwrap.dedent("""\
+    ws = ["a", "b"]
+    x, y = ws
+    x += "!"
+    print(ws[0], x, y)
+"""),
+                 id="tuple_assign_owns_its_str"),
+    pytest.param(textwrap.dedent("""\
+    def f() -> list[int]:
+        return [5, 6]
+
+    a, b = f()
+    print(a, b)
+    xs = [(1, 2), (3, 4)]
+    u, v = xs[1]
+    print(u, v)
+"""),
+                 id="tuple_assign_from_call_and_element"),
+    pytest.param(textwrap.dedent("""\
+    a, b = "xy"
+    print(a, b)
+    ys = []
+    ys.append(7)
+    ys.append(8)
+    c, d = ys
+    print(c, d)
+"""),
+                 id="tuple_assign_str_and_dynamic"),
+    pytest.param(textwrap.dedent("""\
+    xs = [1, 2, 3]
+    a, b = xs
+    print(a, b)
+"""),
+                 id="tuple_assign_runtime_mismatch"),
+    pytest.param(textwrap.dedent("""\
+    a = b = 2
+    print(a, b)
+    c = d = [3]
+    c[0] = 9
+    print(d[0])
+"""),
+                 id="multi_assign_names"),
+    pytest.param(textwrap.dedent("""\
+    def f():
+        pass
+
+    a = b = f()
+    print(a, b)
+    (c, d) = e = (1, 2)
+    print(c, d, e)
+"""),
+                 id="multi_assign_none_and_tuple"),
+    pytest.param(textwrap.dedent("""\
+    def f() -> int:
+        print("f")
+        return 0
+
+    def g() -> str:
+        print("g")
+        return "k"
+
+    xs = [0]
+    d = {"k": 0}
+    xs[f()] = d[g()] = 5
+    print(xs[0], d["k"])
+"""),
+                 id="multi_assign_order"),
+    pytest.param(textwrap.dedent("""\
+    xs = [1, 2, 3]
+    del xs[1]
+    print(xs)
+    del xs[-1]
+    print(xs)
+"""),
+                 id="delete_list"),
+    pytest.param(textwrap.dedent("""\
+    ws = ["a", "b"]
+    del ws[0]
+    print(ws)
+"""),
+                 id="delete_str_element"),
+    pytest.param(textwrap.dedent("""\
+    d = {"a": 1, "b": 2}
+    del d["a"]
+    print(len(d), d["b"])
+    n = {1: "x", 2: "y"}
+    del n[1]
+    print(len(n), n[2])
+"""),
+                 id="delete_dict"),
+    pytest.param(textwrap.dedent("""\
+    d = {"a": 1}
+    del d["z"]
+    print(d)
+"""),
+                 id="delete_missing_key"),
+    pytest.param(textwrap.dedent("""\
+    xs = [1, 2]
+    del xs[9]
+    print(xs)
+"""),
+                 id="delete_out_of_range"),
+    pytest.param(textwrap.dedent("""\
+    a = []
+    a.append(1)
+    a.append(2)
+    del a[0]
+    print(len(a), a[0])
+"""),
+                 id="delete_dynamic_list"),
+    pytest.param(textwrap.dedent("""\
+    t = (1, 2)
+    del t[0]
+    print(t)
+"""),
+                 id="delete_tuple_is_a_type_error"),
+    pytest.param(textwrap.dedent("""\
+    s = "ab"
+    del s[0]
+    print(s)
+"""),
+                 id="delete_str_is_a_type_error"),
+    pytest.param(textwrap.dedent("""\
+    def f(c: bool) -> int:
+        if c:
+            a, b = (1, 2)
+        return a
+
+    print(f(False))
+"""),
+                 id="unbound_after_conditional_unpack"),
+    # comprehension tuple targets and .items()
+    pytest.param(textwrap.dedent("""\
+    d = {"a": 1, "b": 2}
+    print([(k, v) for k, v in d.items()])
+    print([k + "=" + str(v) for k, v in d.items()])
+    print([v for k, v in d.items()])
+    print([k for k, v in d.items() if v > 1])
+"""),
+                 id="comp_items"),
+    pytest.param(textwrap.dedent("""\
+    d = {1: "x", 2: "y"}
+    print([k * 2 for k, v in d.items()])
+    print([pair for pair in d.items()])
+    print([len(pair) for pair in d.items()])
+"""),
+                 id="comp_items_int_keys"),
+    pytest.param(textwrap.dedent("""\
+    pairs = [(1, 2), (3, 4)]
+    print([a + b for a, b in pairs])
+    print([(b, a) for a, b in pairs])
+    rows = [[1, 2], [3, 4]]
+    print([a * 10 + b for a, b in rows])
+"""),
+                 id="comp_tuple_targets"),
+    pytest.param(textwrap.dedent("""\
+    d = {"x": (1, 2), "y": (3, 4)}
+    print([a + b for a, b in d.values()])
+"""),
+                 id="comp_values_tuple_targets"),
+    pytest.param(textwrap.dedent("""\
+    pairs = [(1, 2), (3, 4, 5)]
+    print([a for a, b in pairs])
+"""),
+                 id="comp_tuple_target_bad_len"),
 ]
 
 
@@ -1753,14 +1929,11 @@ def test_ir2c_refuses_a_callee_that_cannot_be_one_list(ir2c_bin, program,
 
 def test_ir2c_refuses_the_comprehension_shapes_it_cannot_lower(ir2c_bin,
                                                                tmp_path):
-    """A tuple target (a pair per element) and .items() have no lowering,
-    and a set has none at all (a set literal is refused the same way).
-    Each program is valid Python; the refusal is by name - never bytes."""
+    """A set has no lowering at all (a set literal is refused the same
+    way); tuple targets and .items() are supported now (the tests above).
+    The program itself is valid Python; the refusal is by name - never
+    bytes."""
     cases = [
-        ("xs = [(a, b) for a, b in [(1, 2)]]\nprint(xs)\n",
-         "a comprehension target must be a plain name"),
-        ("d = {'a': 1}\nxs = [k for k in d.items()]\nprint(xs)\n",
-         "needs a tuple target"),
         ("xs = {i for i in range(3)}\nprint(len(xs))\n",
          "set comprehensions are not supported"),
     ]
@@ -1771,6 +1944,25 @@ def test_ir2c_refuses_the_comprehension_shapes_it_cannot_lower(ir2c_bin,
         ref = subprocess.run([sys.executable, str(py)], capture_output=True,
                              text=True, timeout=60)
         assert ref.returncode == 0, ref.stderr
+        rc, text = _ir2c_verdict(ir2c_bin, si, tmp_path)
+        assert rc != 0, "ir2c accepted a shape it cannot lower:\n" + text[-400:]
+        assert words in text, text[-400:]
+
+
+def test_ir2c_refuses_the_unpack_shapes_it_cannot_lower(ir2c_bin, tmp_path):
+    """A statically known mismatched literal, a non-iterable right side,
+    and a tuple target over a typed int list are refused by name - the
+    first two used to be a runtime crash in the typed planes, never a
+    wrong answer here."""
+    cases = [
+        ("a, b = (1, 2, 3)\nprint(a, b)\n", "unpacking mismatch"),
+        ("a, b = 5\nprint(a, b)\n", "cannot unpack a int value"),
+        ("xs: list[int] = [1, 2]\nprint([a for a, b in xs])\n",
+         "a comprehension tuple target needs pairs"),
+    ]
+    si = tmp_path / "p.si"
+    for program, words in cases:
+        si.write_text(program)
         rc, text = _ir2c_verdict(ir2c_bin, si, tmp_path)
         assert rc != 0, "ir2c accepted a shape it cannot lower:\n" + text[-400:]
         assert words in text, text[-400:]

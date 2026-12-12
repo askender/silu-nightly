@@ -360,10 +360,6 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: eval expr: List([Str(\"dict_comp\"), List([List([Str(\"name\"), Str(\"k\")]), List([Str(\"*\"), List([Str(\"name\"), Str(\"k\")]), List([Str(\"name\"), Str(\"k\")])])]), List(["
     },
-    "dict/delete/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: delete"
-    },
     "dict/delete/pybuild": {
       "verdict": "REJECT",
       "why": "loud: Error building <tmp>/p.si: builtin 'bool' is not supported in compiled code"
@@ -379,10 +375,6 @@
     "dict/delete/siluc1": {
       "verdict": "REJECT",
       "why": "loud: NotImplementedError: builtin 'bool' is not supported in compiled code"
-    },
-    "dict/delete_during_iteration/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: delete"
     },
     "dict/delete_during_iteration/rust": {
       "verdict": "REJECT",
@@ -431,10 +423,6 @@
     "dict/matrix_typed_dsi_dsf_dii/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: dict.get(key) without a default on a dict with int keys"
-    },
-    "dict/matrix_typed_dss_2arg/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: delete"
     },
     "dict/matrix_typed_dss_2arg/rust": {
       "verdict": "REJECT",
@@ -535,10 +523,6 @@
     "float/repr/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: pow exponent"
-    },
-    "flow/chained_assignment/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: multi_assign"
     },
     "flow/chained_assignment/rust": {
       "verdict": "REJECT",
@@ -884,10 +868,6 @@
       "verdict": "REJECT",
       "why": "loud: M4 error line 3 : expected ']', got 'for'"
     },
-    "list/matrix_typed_int_float_str/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: delete"
-    },
     "list/matrix_typed_int_float_str/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: eval expr: List([Str(\"slice\"), List([Str(\"const\"), Int(1)]), List([Str(\"const\"), Int(3)]), Null])"
@@ -911,10 +891,6 @@
     "list/methods/siluc1": {
       "verdict": "REJECT",
       "why": "loud: NotImplementedError: method 'remove' is not supported on dynamic values"
-    },
-    "list/pop_del_clear/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: delete"
     },
     "list/pop_del_clear/rust": {
       "verdict": "REJECT",
@@ -963,10 +939,6 @@
     "list/typed_str/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: print instance"
-    },
-    "list/unpack/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: tuple_assign"
     },
     "list/unpack/rust": {
       "verdict": "REJECT",
@@ -1092,25 +1064,13 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: comprehension target n shadows a typed variable"
     },
-    "pin/match/comprehension_tuple_targets/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: a comprehension target must be a plain name, got tuple"
-    },
     "pin/match/comprehension_tuple_targets/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: pass"
     },
-    "pin/match/delete_list_elements/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: delete"
-    },
     "pin/match/delete_list_elements/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: delete"
-    },
-    "pin/match/dict_delete_then_break_is_fine/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: delete"
     },
     "pin/match/dict_delete_then_break_is_fine/rust": {
       "verdict": "REJECT",
@@ -1304,10 +1264,6 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: unknown function: sum"
     },
-    "pin/match/tuple_assign_mixed_kinds/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: tuple_assign"
-    },
     "pin/match/tuple_assign_mixed_kinds/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: tuple_assign"
@@ -1320,10 +1276,6 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: unknown function: tuple"
     },
-    "pin/match/tuple_rotate_strings/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: tuple_assign"
-    },
     "pin/match/tuple_rotate_strings/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: tuple_assign"
@@ -1332,25 +1284,13 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: eval expr: List([Str(\"slice\"), List([Str(\"const\"), Int(0)]), List([Str(\"const\"), Int(2)]), Null])"
     },
-    "pin/match/tuple_swap_in_function_and_annotated/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: tuple_assign"
-    },
     "pin/match/tuple_swap_in_function_and_annotated/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: tuple_assign"
     },
-    "pin/match/tuple_swap_strings/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: tuple_assign"
-    },
     "pin/match/tuple_swap_strings/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: tuple_assign"
-    },
-    "pin/match/tuple_unpack_from_call/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: tuple_assign"
     },
     "pin/match/tuple_unpack_from_call/rust": {
       "verdict": "REJECT",
@@ -1359,10 +1299,6 @@
     "pin/match/typed_dict_growth_keeps_insertion_order/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: for iter type in : List([Str(\"for\"), List([Str(\"name\"), Str(\"k\")]), List([Str(\"name\"), Str(\"d\")]), List([List([Str(\"line\"), Int(8)]), List([Str(\"assign\"), Str(\""
-    },
-    "pin/match/typed_dict_iteration_insertion_order/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: delete"
     },
     "pin/match/typed_dict_iteration_insertion_order/rust": {
       "verdict": "REJECT",
@@ -1383,10 +1319,6 @@
     "pin/panic/comprehension_range_zero_step_panics/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: list comp range: run-time step"
-    },
-    "pin/panic/dict_churn_under_loop/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: delete"
     },
     "pin/panic/dict_churn_under_loop/rust": {
       "verdict": "REJECT",
@@ -1490,7 +1422,7 @@
     },
     "pin/panic/tuple_unpack_arity_runtime/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: tuple_assign"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unpacking mismatch: 3 values into 2 targets"
     },
     "pin/panic/tuple_unpack_arity_runtime/rust": {
       "verdict": "REJECT",
@@ -1499,10 +1431,6 @@
     "pin/panic/typed_dict_delete_under_loop/interpret": {
       "verdict": "REJECT",
       "why": "loud: Runtime Error: dictionary changed size during iteration"
-    },
-    "pin/panic/typed_dict_delete_under_loop/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: delete"
     },
     "pin/panic/typed_dict_delete_under_loop/rust": {
       "verdict": "REJECT",
@@ -1938,15 +1866,11 @@
     },
     "tuple/function_returns/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: tuple_assign"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: name 'lo' is not defined"
     },
     "tuple/function_returns/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: tuple_assign"
-    },
-    "tuple/packing_unpacking/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: tuple_assign"
     },
     "tuple/packing_unpacking/rust": {
       "verdict": "REJECT",

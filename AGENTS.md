@@ -1004,6 +1004,20 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   格式化 panic 的运行时函数不再需要挪创建点，但新前缀函数仍须
   `regen_rust_prefix.py` + cargo build，且文案常量打印在创建它的
   函数之后（前缀快照的边界不变量）。
+- **ir2c 的赋值/删除语句（2026-12-13）**：`tuple_assign`/`multi_assign`/
+  `delete` 必须同时进 `flow_stmt` 与 `collect_assigned_names`——否则条件
+  绑定的名字漏进 `unsafe`，未走到的分支读到未初始化槽（静默垃圾）。
+  `multi_assign` 的每个嵌套语句带**同一个值节点**：只 `eval_once` 一次
+  （取第一个的 assign/subscript_assign 值位置；链里的 `tuple_assign`
+  用同一临时解包），目标从左到右、每个目标的 base/key 在自己回合求值；
+  属性目标拒绝（typed 平面也拒）。解包动态值先查 tag（4/5/6）——
+  `plen` 对非可迭代返回 0，不查就答 ValueError 而非 CPython 的
+  TypeError；`pget`/`plen` 本身支持 str 盒按码点解包。`del` 的 typed
+  list 用 `list_pop_at`（值丢弃、泄漏与 .ll 同）、obj list 用 `p_del`
+  （tag 6/4/其他 = TypeError；view 共享 List*，删除对别名可见）、typed
+  dict 用 `dict_del`/`dicti_del`。前端已拒嵌套元组目标、链式属性目标、
+  切片删除——后端不重复实现。推导式元组目标：每个名字独立循环变量与
+  遮蔽类型，`.items()` 键再值，动态 pair 序列先查 tag 再 plen。
 - **ir2c 的切片与推导式（2026-12-12）**：typed list 切片走
   `list_slice_raw`/`list_slice_str`（边界与 `p_slice` 同一套钳制；str
   元素拷入结果）。**切片操作数各求值一次、从左到右**——C 不保证实参

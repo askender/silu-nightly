@@ -1904,6 +1904,42 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **ir2c：tuple 赋值 / 链式赋值 / `del` / 推导式元组目标与 `.items()`
+  （2026-12-13 夜间第 13 轮，主树；`selfhost/ir2c.si` +约 330 行；
+  `tests/test_ir2c_semantics.py` +21 程序 +1 拒绝测试）**
+  **发现**：typed 平面接受 `a, b = …`、`a = b = …`、`del xs[i]` /
+  `del d[k]`、`[(a, b) for a, b in pairs]`、`[k for k in d.items()]`，
+  ir2c 全部按名拒绝（`unsupported statement: tuple_assign` /
+  `multi_assign` / `delete`、推导式目标只认名字）。**修法**：
+  ①`gen_tuple_assign`：RHS 求值一次（字面量先逐元素左到右求值，再绑
+  名字），list 查长度、str 查码点、动态值先查 tag（4/5/6；非可迭代答
+  CPython 的 TypeError，str 盒按码点解包），静态可知的字面量不匹配编译
+  期拒绝（与 typed 平面同口径）；②`gen_multi_assign`：每个嵌套语句带
+  **同一个值节点**——只 `eval_once` 一次，目标从左到右（每个目标的
+  base/key 在自己回合求值），链里的 `tuple_assign` 用同一临时解包，
+  属性目标拒绝（typed 平面也拒）；③`gen_delete`：容器先、下标后，
+  typed list 走 `list_pop_at`（值丢弃），obj list 走新运行时 `p_del`
+  （tag 6/4/其他 = TypeError；view 共享 List*，删除对别名可见），typed
+  dict 走 `dict_del`/`dicti_del`（缺键 KeyError），str 元素负载丢弃
+  （泄漏与 .ll 同）；④推导式目标可为元组：每个名字独立的循环变量与
+  遮蔽类型，`.items()` 键再值，动态 pair 序列（元素先查 tag 再 plen，
+  str 元素按码点），dict 值的元组；typed int list 配元组目标编译期拒绝。
+  **定值分析同改**：`flow_stmt`（tuple_assign/multi_assign/delete）与
+  `collect_assigned_names`——漏改的话条件解包的名字不进 `unsafe`，未
+  走到的分支会读到未初始化槽（静默垃圾）；现在 `f(False)` 答
+  `UnboundLocalError: cannot access local variable 'a' …`（与 CPython
+  同文案）。**探针**：语句族 27/29（两个非匹配 = 故意的编译期拒绝：
+  字面量不匹配、`a, b = 5`；后者在 typed 平面是 **SIGSEGV**，见下一
+  条）、推导式族 14/15（1 个故意拒绝）；`test_ir2c_semantics.py` 143
+  通过、wave5/wave9/asan_ir2c 307 通过+2 跳过；电池 19 个 STALE（旧
+  基线记 ir2c 拒绝，18 MATCH + 1 PANIC）→ 0 findings；gates 全绿。
+  **教训**：(a) 新增语句种类必须同时进 `flow_stmt` 与
+  `collect_assigned_names`，否则定值防线被绕过；(b) 动态解包不能只看
+  `plen`——它对非可迭代返回 0，要先查 tag 才是 CPython 的 TypeError；
+  (c) 链式赋值里"同一个值节点重复出现"是单次求值的提示，别逐句
+  `expr`；(d) 前端已拒的（嵌套元组目标、链式属性目标、切片删除）别在
+  后端重复实现，保持拒绝面一致。
+
 - [ ] **typed 平面（.ll）的 tuple 解包两族：非序列 RHS 段错误、dict RHS
   答错（2026-12-13 探针发现）**：
   ①`a, b = 5` 在 pybuild 上 **SIGSEGV**（`rc=-11`，无输出）——解释器答

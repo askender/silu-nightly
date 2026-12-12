@@ -5,6 +5,31 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### v1.26.0 (2026-12-12)
+ir2c: tuple assignment, chained assignment and `del` are compiled (all
+three were refused by name), and a comprehension's target may be a
+tuple (`[a + b for a, b in pairs]`, `[k for k, v in d.items()]`).
+`a, b = v` evaluates the right side once (a literal's elements left to
+right), then binds the names; a list checks its length, a str its
+codepoints, a dynamic value is tag-checked (a non-iterable is CPython's
+TypeError, a str box unpacks by codepoint), and a statically known
+mismatch is refused (the typed planes refuse it too). `a = b = v`
+evaluates the value once, then the targets left to right (a target's
+base and key at its turn; a tuple target in the chain unpacks the same
+value); an attribute target is refused, as the typed planes do.
+`del xs[i]` / `del d[k]` evaluate the container then the index; negative
+list indices, IndexError/KeyError, dynamic lists through `p_del` (a
+tuple or str is CPython's TypeError), a str element's payload dropped.
+The flow analysis and `collect_assigned_names` know all three
+statements, so a conditionally unpacked name still raises
+UnboundLocalError (`cannot access local variable 'a' ...`), never
+garbage. A comprehension tuple target binds each name to its own loop
+variable (shadowed, typed per name): pairs from `.items()` (key then
+value), a dynamic sequence of pairs/lists (a str element unpacks by
+codepoint), dict values that are tuples; a tuple target over a typed
+int list is refused. `selfhost/ir2c.si` +~330 lines;
+`tests/test_ir2c_semantics.py` gains 21 programs and a refusal test
+(143 in the file); the probe battery drops 19 now-accepted ir2c cells
+(18 MATCH, 1 PANIC as the .ll planes).
 ir2c: a typed list slice and a list/dict comprehension are compiled now
 (both were refused by name). A slice of a `list[int]`/`list[str]`/... is
 a new list with CPython's bounds (negative indices, out-of-range bounds,

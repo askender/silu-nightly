@@ -1120,6 +1120,46 @@ def flow_stmt(st: JValue, fl: Flow, locs: list[str], unsafe: list[str]) -> Flow:
         reads_unsafe(st.arr[1], fl.bound, locs, unsafe)
         reads_unsafe(st.arr[2], fl.bound, locs, unsafe)
         return fl
+    if t == "tuple_assign":
+        # a, b = v: the value is read once, then the names are bound
+        reads_unsafe(st.arr[2], fl.bound, locs, unsafe)
+        b0: list[str] = fl.bound
+        i0: int = 0
+        while i0 < len(st.arr[1].arr):
+            b0 = names_add(b0, st.arr[1].arr[i0].s)
+            i0 += 1
+        return flow_of(b0)
+    if t == "multi_assign":
+        # a = b = v: the same value node in every nested statement; the
+        # nested targets are bound left to right
+        b1: list[str] = fl.bound
+        i1: int = 0
+        while i1 < len(st.arr[1].arr):
+            sub0: JValue = elem(st.arr[1], i1)
+            tsub: str = tag(sub0)
+            if tsub == "assign":
+                if sub0.arr[2].kind == JKind.ARR:
+                    reads_unsafe(sub0.arr[2], b1, locs, unsafe)
+                if sub0.arr[1].kind == JKind.STR:
+                    b1 = names_add(b1, sub0.arr[1].s)
+            elif tsub == "tuple_assign":
+                if sub0.arr[2].kind == JKind.ARR:
+                    reads_unsafe(sub0.arr[2], b1, locs, unsafe)
+                k0: int = 0
+                while k0 < len(sub0.arr[1].arr):
+                    b1 = names_add(b1, sub0.arr[1].arr[k0].s)
+                    k0 += 1
+            elif tsub == "subscript_assign":
+                reads_unsafe(sub0.arr[3], b1, locs, unsafe)
+                reads_unsafe(sub0.arr[1], b1, locs, unsafe)
+                reads_unsafe(sub0.arr[2], b1, locs, unsafe)
+            i1 += 1
+        return flow_of(b1)
+    if t == "delete":
+        reads_unsafe(st.arr[1], fl.bound, locs, unsafe)
+        if st.arr[2].kind == JKind.ARR:
+            reads_unsafe(st.arr[2], fl.bound, locs, unsafe)
+        return fl
     if t == "return":
         if len(st.arr) > 1 and st.arr[1].kind == JKind.ARR:
             reads_unsafe(st.arr[1], fl.bound, locs, unsafe)
@@ -1253,7 +1293,7 @@ MOD_LATE: list[str] = []
 MOD_ROOT: list[JValue] = []
 # the dynamic-value (PObj) family of the runtime: a program whose code
 # mentions none of these gets the family stripped from its prelude
-OBJ_FNS: list[str] = ["PObj", "pmake(", "pint(", "pfloat(", "pbool(", "pstr(", "plist(", "ptuple(", "pnil(", "pget(", "p_slice(", "p_iadd(", "p_add(", "p_mul(", "p_cmp(", "p_index(", "p_occurrences(", "plen(", "p_is(", "p_truthy(", "pstr_of(", "prepr_str(", "p_eq(", "p_eq_str(", "p_in_list(", "pset(", "pappend(", "p_insert(", "p_extend(", "p_pop(", "plist_view(", "obj_to_", "obj_as_", "p_sub(", "p_tdiv(", "p_fdiv(", "p_mod(", "p_neg(", "p_pos(", "ipow_dyn(", "p_type_name(", "pinst(", "p_is_inst(", "obj_as_inst(", "list_put(", "silu_same_list(", "silu_exit_box(", "silu_not_callable_box("]
+OBJ_FNS: list[str] = ["PObj", "pmake(", "pint(", "pfloat(", "pbool(", "pstr(", "plist(", "ptuple(", "pnil(", "pget(", "p_slice(", "p_iadd(", "p_add(", "p_mul(", "p_cmp(", "p_index(", "p_occurrences(", "plen(", "p_is(", "p_truthy(", "pstr_of(", "prepr_str(", "p_eq(", "p_eq_str(", "p_in_list(", "pset(", "pappend(", "p_insert(", "p_extend(", "p_pop(", "p_del(", "plist_view(", "obj_to_", "obj_as_", "p_sub(", "p_tdiv(", "p_fdiv(", "p_mod(", "p_neg(", "p_pos(", "ipow_dyn(", "p_type_name(", "pinst(", "p_is_inst(", "obj_as_inst(", "list_put(", "silu_same_list(", "silu_exit_box(", "silu_not_callable_box("]
 # (the last two belong to the write-back of an unboxed dynamic list: the
 # generated code names silu_same_list only next to an obj_as_list_* call)
 
@@ -2536,12 +2576,12 @@ class Gen:
     def comp_expr(self, node: JValue) -> TE:
         # [elt for t in iter if c ...] / {k: v for t in iter if c ...} as
         # one statement expression. CPython evaluates the iterable in the
-        # enclosing scope, before the target is bound; the target is
-        # bound to a fresh C variable of the loop (a str target owns its
-        # copy) and shadows any function local of the same name while the
-        # conditions and the element are converted. Per iteration: the
-        # target, the conditions in order, then the element (or the key
-        # and then the value) exactly once
+        # enclosing scope, before the target is bound; the target (a name
+        # or a tuple of names) is bound to fresh C variables of the loop
+        # (a str target owns its copy) and shadows any function local of
+        # the same name while the conditions and the element are
+        # converted. Per iteration: the target, the conditions in order,
+        # then the element (or the key and then the value) exactly once
         head: str = tag(node)
         gens: JValue = node.arr[2]
         if gens.kind != JKind.ARR or len(gens.arr) != 1:
@@ -2551,49 +2591,101 @@ class Gen:
         target: JValue = gen.arr[0]
         it_node: JValue = gen.arr[1]
         conds: JValue = gen.arr[2]
-        if tag(target) != "name":
-            raise ValueError("ir2c: a comprehension target must be a plain name, got " + tag(target))
-        tname: str = target.arr[1].s
+        names: list[str] = []
+        if tag(target) == "name":
+            names.append(target.arr[1].s)
+        elif tag(target) == "tuple" or tag(target) == "tuple_unpack":
+            tlist: JValue = target.arr[1]
+            kt0: int = 0
+            while kt0 < len(tlist.arr):
+                el0: JValue = elem(tlist, kt0)
+                if el0.kind == JKind.STR:
+                    names.append(el0.s)
+                elif tag(el0) == "name":
+                    names.append(el0.arr[1].s)
+                else:
+                    raise ValueError("ir2c: a comprehension target must be plain names")
+                kt0 += 1
+        else:
+            raise ValueError("ir2c: a comprehension target must be a name or a tuple of names, got " + tag(target))
+        if len(names) == 0:
+            raise ValueError("ir2c: an empty comprehension target")
         # the iterable: range, a list, a str, a dynamic list, or a dict
-        # (plain, .keys(), .values())
+        # (plain, .keys(), .values(), .items())
         is_range: bool = tag(it_node) == "call" and tag(it_node.arr[1]) == "name" and it_node.arr[1].arr[1].s == "range"
         mode: str = "keys"
         src_node: JValue = it_node
         if tag(it_node) == "call" and tag(it_node.arr[1]) == "attribute":
             am: JValue = it_node.arr[1]
             mnm: str = am.arr[2].s
-            if mnm == "keys" or mnm == "values":
+            if mnm == "keys" or mnm == "values" or mnm == "items":
                 if len(it_node.arr[2].arr) != 0:
                     raise ValueError("ir2c: ." + mnm + "() takes no arguments")
                 mode = mnm
                 src_node = am.arr[1]
-            elif mnm == "items":
-                raise ValueError("ir2c: a comprehension over .items() needs a tuple target, which has no lowering here")
         it: TE = te("0", "none")
         it_ty: str = ""
-        tty: str = "int"
         if not is_range:
             it = self.expr(src_node)
             if it.ty == "any":
                 return te("0", "any")
             it_ty = it.ty
-            if is_list_ty(it.ty):
-                tty = list_elem_ty(it.ty)
-            elif it.ty == "str":
-                tty = "str"
-            elif is_obj_ty(it.ty):
-                tty = "obj"
-            elif is_dict_ty(it.ty):
-                if mode == "values":
-                    tty = dict_val_ty(it.ty)
-                elif dict_int_keys(it.ty):
-                    tty = "int"
-                else:
-                    tty = "str"
-            else:
+            if not (is_list_ty(it.ty) or it.ty == "str" or is_obj_ty(it.ty) or is_dict_ty(it.ty)):
                 raise ValueError("ir2c: cannot iterate over a " + it.ty + " value in a comprehension")
-        cv: str = self.uniq("cv")
-        self.shadow_push(tname, cv, tty)
+        # the target's type(s): one name takes the element kind; a tuple
+        # target needs pairs (.items(), or a dynamic sequence of pairs)
+        ttypes: list[str] = []
+        if len(names) == 1:
+            if is_range:
+                ttypes.append("int")
+            elif is_list_ty(it.ty):
+                ttypes.append(list_elem_ty(it.ty))
+            elif it.ty == "str":
+                ttypes.append("str")
+            elif is_obj_ty(it.ty):
+                ttypes.append("obj")
+            else:
+                if mode == "items":
+                    ttypes.append("obj")
+                elif mode == "values":
+                    ttypes.append(dict_val_ty(it.ty))
+                elif dict_int_keys(it.ty):
+                    ttypes.append("int")
+                else:
+                    ttypes.append("str")
+        else:
+            if mode == "items" and is_dict_ty(it.ty):
+                if len(names) != 2:
+                    raise ValueError("ir2c: .items() unpacks into 2 names")
+                if dict_int_keys(it.ty):
+                    ttypes.append("int")
+                else:
+                    ttypes.append("str")
+                ttypes.append(dict_val_ty(it.ty))
+            elif mode == "values" and is_dict_ty(it.ty) and dict_val_ty(it.ty) == "obj":
+                kt1: int = 0
+                while kt1 < len(names):
+                    ttypes.append("obj")
+                    kt1 += 1
+            elif is_list_ty(it.ty) and list_elem_ty(it.ty) == "obj":
+                kt1 = 0
+                while kt1 < len(names):
+                    ttypes.append("obj")
+                    kt1 += 1
+            elif is_obj_ty(it.ty):
+                kt1 = 0
+                while kt1 < len(names):
+                    ttypes.append("obj")
+                    kt1 += 1
+            else:
+                raise ValueError("ir2c: a comprehension tuple target needs pairs (.items() or a sequence of tuples)")
+        cvs: list[str] = []
+        kt2: int = 0
+        while kt2 < len(names):
+            cvn: str = self.uniq("cv")
+            cvs.append(cvn)
+            self.shadow_push(names[kt2], cvn, ttypes[kt2])
+            kt2 += 1
         ctes: list[TE] = []
         ci: int = 0
         while ci < len(conds.arr):
@@ -2608,7 +2700,10 @@ class Gen:
             vte = self.expr(pairw.arr[1])
         else:
             elt = self.expr(node.arr[1])
-        self.shadow_pop()
+        kt3: int = 0
+        while kt3 < len(names):
+            self.shadow_pop()
+            kt3 += 1
         # a kind the discovery pass has not fixed yet
         ci = 0
         while ci < len(ctes):
@@ -2676,7 +2771,7 @@ class Gen:
         # the loop skeleton for the iterable kind
         parts: list[str] = []
         loop_head: str = ""
-        bind: str = ""
+        bind_parts: list[str] = []
         pre: str = ""
         tail: str = ""
         free_after: str = ""
@@ -2705,25 +2800,45 @@ class Gen:
             parts.append("int64_t " + rp + " = (" + rstep + ");")
             parts.append("if (" + rp + " == 0) { fprintf(stderr, \"ValueError: range() arg 3 must not be zero\\n\"); exit(1); }")
             loop_head = "for (" + rc + " = " + rs + "; (" + rp + " > 0 ? " + rc + " < " + re2 + " : " + rc + " > " + re2 + "); (__builtin_add_overflow(" + rc + ", " + rp + ", &" + rc + ") ? (void)(" + rc + " = " + re2 + ") : (void)0)) {"
-            bind = "int64_t " + cv + " = " + rc + ";"
+            bind_parts.append("int64_t " + cvs[0] + " = " + rc + ";")
         elif is_list_ty(it_ty):
             itn: str = self.uniq("ll")
             parts.append("List* " + itn + " = (" + it.text + ");")
             ix: str = self.uniq("ix")
             loop_head = "for (int64_t " + ix + " = 0; " + ix + " < " + itn + "->len; " + ix + "++) {"
-            bind = cty(tty) + " " + cv + " = " + self.expect_ty(self.list_elem_read(it_ty, itn + "->items[" + ix + "]"), tty, "a comprehension target") + ";"
+            if len(names) == 1:
+                bind_parts.append(cty(ttypes[0]) + " " + cvs[0] + " = " + self.expect_ty(self.list_elem_read(it_ty, itn + "->items[" + ix + "]"), ttypes[0], "a comprehension target") + ";")
+            else:
+                ev0: str = self.uniq("ue")
+                bind_parts.append("PObj* " + ev0 + " = " + self.expect_ty(self.list_elem_read(it_ty, itn + "->items[" + ix + "]"), "obj", "a comprehension target") + ";")
+                bind_parts.append("if (" + ev0 + "->tag != 4 && " + ev0 + "->tag != 5 && " + ev0 + "->tag != 6) { fprintf(stderr, \"TypeError: cannot unpack non-iterable %s object\\n\", p_type_name(" + ev0 + ")); exit(1); }")
+                bind_parts.append("if (plen(" + ev0 + ") != " + self.show_int(len(names)) + ") { fprintf(stderr, \"ValueError: not enough/too many values to unpack\\n\"); exit(1); }")
+                kt4: int = 0
+                while kt4 < len(names):
+                    bind_parts.append("PObj* " + cvs[kt4] + " = pget(" + ev0 + ", " + self.show_int(kt4) + ");")
+                    kt4 += 1
         elif it_ty == "str":
             sn: str = self.uniq("sc")
             parts.append("Str* " + sn + " = str_copy(" + it.text + ");")
             si2: str = self.uniq("si")
             loop_head = "for (int64_t " + si2 + " = 0; " + si2 + " < " + sn + "->cp; " + si2 + "++) {"
-            bind = "Str* " + cv + " = str_at(" + sn + ", " + si2 + ");"
+            bind_parts.append("Str* " + cvs[0] + " = str_at(" + sn + ", " + si2 + ");")
         elif is_obj_ty(it_ty):
             on: str = self.uniq("ol")
             parts.append("PObj* " + on + " = (" + it.text + ");")
             oi: str = self.uniq("oi")
             loop_head = "for (int64_t " + oi + " = 0; " + oi + " < plen(" + on + "); " + oi + "++) {"
-            bind = "PObj* " + cv + " = pget(" + on + ", " + oi + ");"
+            if len(names) == 1:
+                bind_parts.append("PObj* " + cvs[0] + " = pget(" + on + ", " + oi + ");")
+            else:
+                ev1: str = self.uniq("uo")
+                bind_parts.append("PObj* " + ev1 + " = pget(" + on + ", " + oi + ");")
+                bind_parts.append("if (" + ev1 + "->tag != 4 && " + ev1 + "->tag != 5 && " + ev1 + "->tag != 6) { fprintf(stderr, \"TypeError: cannot unpack non-iterable %s object\\n\", p_type_name(" + ev1 + ")); exit(1); }")
+                bind_parts.append("if (plen(" + ev1 + ") != " + self.show_int(len(names)) + ") { fprintf(stderr, \"ValueError: not enough/too many values to unpack\\n\"); exit(1); }")
+                kt5: int = 0
+                while kt5 < len(names):
+                    bind_parts.append("PObj* " + cvs[kt5] + " = pget(" + ev1 + ", " + self.show_int(kt5) + ");")
+                    kt5 += 1
         elif is_dict_ty(it_ty):
             dn: str = self.uniq("dd")
             parts.append(cty(it_ty) + " " + dn + " = (" + it.text + ");")
@@ -2745,12 +2860,46 @@ class Gen:
             pre = "if ((" + dn + ")->ver != " + fv + ") silu_dict_loop_error((" + dn + ")->cnt != " + fc + "); int64_t " + sl + " = " + fo + "[" + fk + "]; if ((" + dn + ")->ents[" + sl + "].used != 1) continue;"
             tail = "if ((" + dn + ")->ver != " + fv + ") silu_dict_loop_error((" + dn + ")->cnt != " + fc + ");"
             free_after = "free(" + fo + ");"
-            if mode == "values":
-                bind = cty(tty) + " " + cv + " = " + self.expect_ty(self.dict_value_read(it_ty, "(" + dn + ")->ents[" + sl + "].val", True), tty, "a comprehension target") + ";"
-            elif dict_int_keys(it_ty):
-                bind = "int64_t " + cv + " = (" + dn + ")->ents[" + sl + "].key;"
+            if mode == "items":
+                if len(names) == 1:
+                    # one name: the pair as a tuple box
+                    kn2: str = self.uniq("ik")
+                    vn2: str = self.uniq("iw")
+                    if dict_int_keys(it_ty):
+                        bind_parts.append("int64_t " + kn2 + " = (" + dn + ")->ents[" + sl + "].key;")
+                    else:
+                        bind_parts.append("Str* " + kn2 + " = str_copy((Str*)(" + dn + ")->ents[" + sl + "].key);")
+                    bind_parts.append(cty(dict_val_ty(it_ty)) + " " + vn2 + " = " + self.dict_value_read(it_ty, "(" + dn + ")->ents[" + sl + "].val", True).text + ";")
+                    ln2: str = self.uniq("il")
+                    bind_parts.append("List* " + ln2 + " = list_new();")
+                    kty2: str = "int" if dict_int_keys(it_ty) else "str"
+                    bind_parts.append("list_push(" + ln2 + ", (int64_t)(" + self.box_store(te(kn2, kty2)) + "));")
+                    bind_parts.append("list_push(" + ln2 + ", (int64_t)(" + self.box_store(te(vn2, dict_val_ty(it_ty))) + "));")
+                    bind_parts.append("PObj* " + cvs[0] + " = ptuple(" + ln2 + ");")
+                else:
+                    # two names: the key, then the value
+                    if dict_int_keys(it_ty):
+                        bind_parts.append("int64_t " + cvs[0] + " = (" + dn + ")->ents[" + sl + "].key;")
+                    else:
+                        bind_parts.append("Str* " + cvs[0] + " = str_copy((Str*)(" + dn + ")->ents[" + sl + "].key);")
+                    bind_parts.append(cty(ttypes[1]) + " " + cvs[1] + " = " + self.expect_ty(self.dict_value_read(it_ty, "(" + dn + ")->ents[" + sl + "].val", True), ttypes[1], "a comprehension target") + ";")
+            elif mode == "values":
+                if len(names) == 1:
+                    bind_parts.append(cty(ttypes[0]) + " " + cvs[0] + " = " + self.expect_ty(self.dict_value_read(it_ty, "(" + dn + ")->ents[" + sl + "].val", True), ttypes[0], "a comprehension target") + ";")
+                else:
+                    ev2: str = self.uniq("uv")
+                    bind_parts.append("PObj* " + ev2 + " = " + self.expect_ty(self.dict_value_read(it_ty, "(" + dn + ")->ents[" + sl + "].val", True), "obj", "a comprehension target") + ";")
+                    bind_parts.append("if (" + ev2 + "->tag != 4 && " + ev2 + "->tag != 5 && " + ev2 + "->tag != 6) { fprintf(stderr, \"TypeError: cannot unpack non-iterable %s object\\n\", p_type_name(" + ev2 + ")); exit(1); }")
+                    bind_parts.append("if (plen(" + ev2 + ") != " + self.show_int(len(names)) + ") { fprintf(stderr, \"ValueError: not enough/too many values to unpack\\n\"); exit(1); }")
+                    kt6: int = 0
+                    while kt6 < len(names):
+                        bind_parts.append("PObj* " + cvs[kt6] + " = pget(" + ev2 + ", " + self.show_int(kt6) + ");")
+                        kt6 += 1
             else:
-                bind = "Str* " + cv + " = str_copy((Str*)(" + dn + ")->ents[" + sl + "].key);"
+                if dict_int_keys(it_ty):
+                    bind_parts.append("int64_t " + cvs[0] + " = (" + dn + ")->ents[" + sl + "].key;")
+                else:
+                    bind_parts.append("Str* " + cvs[0] + " = str_copy((Str*)(" + dn + ")->ents[" + sl + "].key);")
         else:
             raise ValueError("ir2c: cannot iterate over a " + it_ty + " value in a comprehension")
         # the conditions are evaluated left to right and stop at the
@@ -2768,7 +2917,10 @@ class Gen:
         parts.append(loop_head)
         if pre != "":
             parts.append(pre)
-        parts.append(bind)
+        kt7: int = 0
+        while kt7 < len(bind_parts):
+            parts.append(bind_parts[kt7])
+            kt7 += 1
         if cond_text2 != "":
             parts.append("if (" + cond_text2 + ") {")
         pi: int = 0
@@ -4757,6 +4909,154 @@ class Gen:
             return 0
         raise ValueError("ir2c: unsupported assignment target: " + tag(stmt.arr[1]))
 
+    def unpack_names(self, targets: JValue, tv: TE) -> int:
+        # a, b = <already evaluated and named tv>. A list checks its
+        # length, a str its codepoints; a dynamic value is plen-checked
+        # and read with pget. Each name is bound in order; a str element
+        # is copied, so the slot owns its text
+        n: int = len(targets.arr)
+        if is_list_ty(tv.ty):
+            self.emit("if (" + tv.text + "->len != " + self.show_int(n) + ") { fprintf(stderr, \"ValueError: not enough/too many values to unpack\\n\"); exit(1); }")
+            i: int = 0
+            while i < n:
+                self.bind_name(targets.arr[i].s, "", self.list_elem_read(tv.ty, tv.text + "->items[" + self.show_int(i) + "]"))
+                i += 1
+            return 0
+        if is_obj_ty(tv.ty):
+            # a dynamic value: a str box unpacks by codepoint (plen/pget
+            # already take tag 4), a list/tuple by element; anything else
+            # is CPython's TypeError, never a ValueError from plen()'s 0
+            self.emit("if (" + tv.text + "->tag != 4 && " + tv.text + "->tag != 5 && " + tv.text + "->tag != 6) { fprintf(stderr, \"TypeError: cannot unpack non-iterable %s object\\n\", p_type_name(" + tv.text + ")); exit(1); }")
+            self.emit("if (plen(" + tv.text + ") != " + self.show_int(n) + ") { fprintf(stderr, \"ValueError: not enough/too many values to unpack\\n\"); exit(1); }")
+            i = 0
+            while i < n:
+                self.bind_name(targets.arr[i].s, "", te("pget(" + tv.text + ", " + self.show_int(i) + ")", "obj"))
+                i += 1
+            return 0
+        if tv.ty == "str":
+            self.emit("if (" + tv.text + "->cp != " + self.show_int(n) + ") { fprintf(stderr, \"ValueError: not enough/too many values to unpack\\n\"); exit(1); }")
+            i = 0
+            while i < n:
+                self.bind_name(targets.arr[i].s, "", te_own("str_at(" + tv.text + ", " + self.show_int(i) + ")"))
+                i += 1
+            return 0
+        raise ValueError("ir2c: cannot unpack a " + tv.ty + " value")
+
+    def gen_tuple_assign(self, stmt: JValue) -> int:
+        targets: JValue = stmt.arr[1]
+        value: JValue = stmt.arr[2]
+        n: int = len(targets.arr)
+        i: int = 0
+        while i < n:
+            if targets.arr[i].kind != JKind.STR:
+                raise ValueError("ir2c: unsupported tuple assignment target")
+            i += 1
+        if tag(value) == "tuple" or tag(value) == "list":
+            # a literal: a statically known mismatch is refused (the
+            # typed planes refuse it too); the elements are evaluated
+            # once each, left to right, before any name is bound
+            w: JValue = value.arr[1]
+            m: int = 0
+            if w.kind == JKind.ARR:
+                m = len(w.arr)
+            if m != n:
+                raise ValueError("ir2c: unpacking mismatch: " + self.show_int(m) + " values into " + self.show_int(n) + " targets")
+            tes: list[TE] = []
+            i = 0
+            while i < n:
+                tes.append(self.eval_once(self.expr(elem(w, i))))
+                i += 1
+            i = 0
+            while i < n:
+                self.bind_name(targets.arr[i].s, "", tes[i])
+                i += 1
+            return 0
+        val: TE = self.expr(value)
+        if val.ty == "any":
+            return 0
+        tv: TE = self.eval_once(val)
+        return self.unpack_names(targets, tv)
+
+    def gen_multi_assign(self, stmt: JValue) -> int:
+        # a = b = v: the value once, then the nested targets left to
+        # right (CPython's order; a target's base and key are evaluated
+        # at its turn)
+        subs: JValue = stmt.arr[1]
+        if len(subs.arr) == 0:
+            return 0
+        first: JValue = elem(subs, 0)
+        vnode: JValue = first.arr[2]
+        if tag(first) == "subscript_assign":
+            vnode = first.arr[3]
+        val: TE = self.expr(vnode)
+        if val.ty == "any":
+            return 0
+        tv: TE = self.eval_once(val)
+        i: int = 0
+        while i < len(subs.arr):
+            sub: JValue = elem(subs, i)
+            st2: str = tag(sub)
+            if st2 == "assign":
+                tgt2: JValue = sub.arr[1]
+                if tgt2.kind == JKind.STR:
+                    self.bind_name(tgt2.s, "", tv)
+                elif tgt2.kind == JKind.ARR and tag(tgt2) == "attribute":
+                    raise ValueError("ir2c: a chained assignment with an attribute target is not supported")
+                else:
+                    raise ValueError("ir2c: unsupported chained assignment target: " + tag(tgt2))
+            elif st2 == "tuple_assign":
+                self.unpack_names(sub.arr[1], tv)
+            elif st2 == "subscript_assign":
+                base2: TE = self.eval_once(self.expr(sub.arr[1]))
+                key2: TE = self.eval_once(self.expr(sub.arr[2]))
+                self.emit_store(base2, key2, tv, sub.arr[1])
+            else:
+                raise ValueError("ir2c: unsupported chained assignment: " + st2)
+            i += 1
+        return 0
+
+    def gen_delete(self, stmt: JValue) -> int:
+        # del base[index]: the container first, then the index (CPython's
+        # order), each once; a str element's payload is dropped (the
+        # runtime leaks it, like the .ll planes)
+        base_node: JValue = stmt.arr[1]
+        idx_node: JValue = stmt.arr[2]
+        if idx_node.kind == JKind.NIL:
+            raise ValueError("ir2c: `del` of a name is not supported")
+        if tag(idx_node) == "slice":
+            raise ValueError("ir2c: slice deletion is not supported")
+        base: TE = self.expr(base_node)
+        if base.ty == "any":
+            return 0
+        idx: TE = self.expr(idx_node)
+        b: TE = self.eval_once(base)
+        if is_list_ty(b.ty):
+            ix: TE = self.seq_idx_te(idx)
+            iname: str = self.eval_once(ix).text
+            self.emit("list_pop_at(" + b.text + ", " + iname + ");")
+            return 0
+        if is_dict_ty(b.ty):
+            intk: bool = dict_int_keys(b.ty)
+            if intk and idx.ty == "bool":
+                raise ValueError("ir2c: bool dict keys are not supported")
+            self.check_key(b.ty, idx)
+            if intk:
+                kn: str = self.eval_once(self.seq_idx_te(idx)).text
+                self.emit("dicti_del(" + b.text + ", " + kn + ");")
+            else:
+                kn2: str = self.eval_once(idx).text
+                self.emit("dict_del(" + b.text + ", " + kn2 + ");")
+            return 0
+        if is_obj_ty(b.ty):
+            ix2: TE = self.seq_idx_te(idx)
+            iname2: str = self.eval_once(ix2).text
+            self.emit("p_del(" + b.text + ", " + iname2 + ");")
+            return 0
+        if b.ty == "str":
+            self.emit("fprintf(stderr, \"TypeError: 'str' object doesn't support item deletion\\n\"); exit(1);")
+            return 0
+        raise ValueError("ir2c: cannot delete an element of a " + b.ty + " value")
+
     # ---- container stores and augmented assignment ----
 
     def eval_once(self, v: TE) -> TE:
@@ -5041,6 +5341,12 @@ class Gen:
             key_sa: TE = self.eval_once(self.expr(stmt.arr[2]))
             self.emit_store(base_sa, key_sa, val_sa, stmt.arr[1])
             return 0
+        if t == "tuple_assign":
+            return self.gen_tuple_assign(stmt)
+        if t == "multi_assign":
+            return self.gen_multi_assign(stmt)
+        if t == "delete":
+            return self.gen_delete(stmt)
         if t == "aug_assign":
             return self.gen_aug_assign(stmt)
         if t == "attribute_aug_assign":
@@ -6058,6 +6364,24 @@ def collect_assigned_names(stmts: JValue, out: list[str]) -> int:
         t: str = tag(st)
         if (t == "assign" or t == "ann_assign") and len(st.arr) >= 2 and st.arr[1].kind == JKind.STR:
             out.append(st.arr[1].s)
+        elif t == "tuple_assign":
+            k1: int = 0
+            while k1 < len(st.arr[1].arr):
+                out.append(st.arr[1].arr[k1].s)
+                k1 += 1
+        elif t == "multi_assign":
+            k4: int = 0
+            while k4 < len(st.arr[1].arr):
+                sub1: JValue = elem(st.arr[1], k4)
+                tsub1: str = tag(sub1)
+                if tsub1 == "assign" and sub1.arr[1].kind == JKind.STR:
+                    out.append(sub1.arr[1].s)
+                elif tsub1 == "tuple_assign":
+                    k5: int = 0
+                    while k5 < len(sub1.arr[1].arr):
+                        out.append(sub1.arr[1].arr[k5].s)
+                        k5 += 1
+                k4 += 1
         elif t == "if":
             collect_assigned_names(elem(st, 2), out)
             if len(st.arr) > 3:
@@ -8006,6 +8330,7 @@ RUNTIME: list[str] = [
     "static void list_remove_s(List* l, Str* v) { for (int64_t i = 0; i < l->len; i++) if (str_eq((Str*)(intptr_t)l->items[i], v)) { for (int64_t k = i; k + 1 < l->len; k++) l->items[k] = l->items[k + 1]; l->len--; l->items[l->len] = 0; return; } silu_not_in_list_s(str_repr_escape(v)); }",
     "static void list_remove_f(List* l, double v) { for (int64_t i = 0; i < l->len; i++) { double d; memcpy(&d, &l->items[i], 8); if (d == v) { for (int64_t k = i; k + 1 < l->len; k++) l->items[k] = l->items[k + 1]; l->len--; l->items[l->len] = 0; return; } } silu_not_in_list_f(v); }",
     "static PObj* p_pop(PObj* o) { if (o->tag != 5) { fprintf(stderr, \"AttributeError: '%s' object has no attribute 'pop'\\n\", p_type_name(o)); exit(1); } if (o->items->len == 0) { fprintf(stderr, \"IndexError: pop from empty list\\n\"); exit(1); } o->items->len--; PObj* e = p_at(o, o->items->len); o->items->items[o->items->len] = 0; return e; }",
+    "static void p_del(PObj* o, int64_t i) { if (o->tag == 6) { fprintf(stderr, \"TypeError: 'tuple' object doesn't support item deletion\\n\"); exit(1); } if (o->tag != 5) { fprintf(stderr, \"TypeError: '%s' object doesn't support item deletion\\n\", p_type_name(o)); exit(1); } if (i < 0) i += o->items->len; if (i < 0 || i >= o->items->len) { fprintf(stderr, \"IndexError: list assignment index out of range\\n\"); exit(1); } for (int64_t k = i; k + 1 < o->items->len; k++) o->items->items[k] = o->items->items[k + 1]; o->items->len--; }",
     "static int p_in_list(PObj* needle, PObj* hay) { if (hay->tag != 5 && hay->tag != 6) { fprintf(stderr, \"TypeError: argument is not iterable\\n\"); exit(1); } for (int64_t i = 0; i < hay->items->len; i++) { if (p_eq(needle, p_at(hay, i))) return 1; } return 0; }",
     "static Str* str_mod(Str* fmt, int64_t v) { char buf[64]; const char* f = fmt->data; char* o = buf; while (*f) { if (*f == '%' && f[1]) { f++; if (*f == 'd') { o += sprintf(o, \"%lld\", (long long)v); } else if (*f == 'x') { o += sprintf(o, \"%llx\", (unsigned long long)v); } else if (*f == 's') { o += sprintf(o, \"%lld\", (long long)v); } else { int w = 0; while (*f >= '0' && *f <= '9') { w = w * 10 + (*f - '0'); f++; } if (*f == 'x') { o += sprintf(o, \"%0*llx\", w, (unsigned long long)v); } else { o += sprintf(o, \"%lld\", (long long)v); } } f++; } else { *o++ = *f++; } } *o = 0; return str_of(buf); }",
     "static int str_in_str(Str* needle, Str* hay) { if (needle->len == 0) return 1; for (int64_t i = 0; i + needle->len <= hay->len; i++) if (memcmp(hay->data + i, needle->data, needle->len) == 0) return 1; return 0; }",
