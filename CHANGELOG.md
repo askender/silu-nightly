@@ -5,6 +5,33 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### v1.25.1 (2026-12-11)
+Oracle: the kept-copy scan follows the copy a call answered through the
+values the program builds around it, and tells the keeper's own
+structural change from a change through its elements. `x = [get()] + []`,
+`x = [get()] * 2`, `x = y`, `x = y[0]`, `x = [y][0]`, `x = [v for v in
+y][0]`, `x = [y][0:]` all keep the copy: the records of the names the
+value reads become the new name's (`kept_follow`/`kept_follow_at` -
+the name IS the copy when the value is the name the copy is bound to or
+an element of a container that keeps it), a comprehension's result
+keeps what its literal iterable or its iterable name keeps, and the
+elements a name holds are followed into stores and mutator arguments.
+`x.append(7)` beside a keeper adds an element and changes no copy;
+`x[0].append(7)` - a change THROUGH an element path - does
+(`kept_mutate(root, through)`).
+
+A 2,137-probe family set (s/g/e/l/h/o/p/q/p2/k/tt/t2/t3/t4/el/em/en,
+CPython deciding) had 77 cells the old oracle answered off the stale
+copy; every one is refused now, and each of the 92 cells it still
+accepts was compiled and answers as CPython does. Five cells the saved
+build accepted silently are refused too: `x = [[get()], []][0]` and
+`x = [[get()] for _ in [1]][0]` - a constant index into a container
+expression, decided element by element (`kept_follow_subscript`: the
+holder of an ELEMENT is the copy itself, a store through it changes it,
+while a slice's holder only keeps the elements) - and `k2.append([get()])`,
+an answer a mutator stores inside a literal, which the call arm now
+registers (`reference/rust/src/bin/silu-conv.rs`;
+the oracle pins of `tests/test_wave11_answer_call.py`).
+
 Converter: a copy a call answered is followed through the values the
 program builds around it, and the change of a KEEPER is told apart from
 a change of what it keeps.

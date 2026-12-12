@@ -721,6 +721,7 @@ fn kept_elements(node: &Val) -> Vec<Val> {
         "list_comp" | "set_comp" => elems.push(node.get(1)),
         "and" | "or" => elems = node.items().iter().skip(1).cloned().collect(),
         "if_expr" => elems = node.items().iter().skip(2).cloned().collect(),
+        "+" | "*" => elems = node.items().iter().skip(1).cloned().collect(),
         _ => elems = node.get(1).items(),
     }
     elems
@@ -729,7 +730,8 @@ fn kept_elements(node: &Val) -> Vec<Val> {
 /// does a container expression KEEP its elements (so what they are - a
 /// typed container a name holds - is kept by whoever holds the container)
 fn keeps_elements(head: &str) -> bool {
-    matches!(head, "list" | "tuple" | "set" | "dict" | "list_comp" | "set_comp" | "dict_comp")
+    matches!(head, "list" | "tuple" | "set" | "dict" | "list_comp" | "set_comp" | "dict_comp"
+        | "+" | "*")
 }
 
 /// the typed container NAMES a container literal keeps (those of the
@@ -774,8 +776,9 @@ fn kept_read(name: &str) {
     if !hit.is_empty() { bail(&hit); }
 }
 
-/// something is changed in place through the name `root`
-fn kept_mutate(root: &str) {
+/// something is changed in place through the name `root` - at the name
+/// itself, or (through) at one of its elements
+fn kept_mutate(root: &str, through: bool) {
     let in_fn = IN_FN.with(|v| *v.borrow());
     let typed = container_kind(&Val::List(vec![
         Val::Str("name".into()), Val::Str(root.into())])).is_some();
@@ -790,6 +793,12 @@ fn kept_mutate(root: &str) {
                      This oracle cannot follow the copy closer",
                     root, rec.holder, kept_noun(&rec.source), rec.source);
                 break;
+            }
+            if through {
+                // the change reaches an element of the name: what the
+                // name keeps, the element may be it
+                if root == rec.holder { rec.copy_changed = true; }
+                continue;
             }
             if root == rec.source {
                 rec.source_changed = true;
@@ -876,7 +885,7 @@ fn kept_scan_call(func: &Val, args: &[Val]) {
         match kept_root(&func.get(1)) {
             Some(root) => {
                 if KEPT_MUTATORS.contains(&mname.as_str()) {
-                    kept_mutate(&root);
+                    kept_mutate(&root, func.get(1).head() != "name");
                 } else if !alias_is_function(&mname) {
                     // a builtin method of a dynamic receiver may
                     // change what it reaches
@@ -906,19 +915,27 @@ fn kept_scan(st: &Val) {
         "aug_assign" => {
             if kids.len() >= 4 { kept_scan_expr(&st.get(3)); }
             if let Some(root) = kept_root(&st.get(1)) {
-                if st.get(1).head() == "subscript" { kept_mutate(&root); }
+                if st.get(1).head() == "subscript" {
+                    kept_mutate(&root, st.get(1).get(1).head() != "name");
+                }
             }
         }
         "subscript_assign" | "subscript_aug_assign" => {
             if head == "subscript_assign" { kept_scan_expr(&st.get(3)); }
-            if let Some(root) = kept_root(&st.get(1)) { kept_mutate(&root); }
+            if let Some(root) = kept_root(&st.get(1)) {
+                kept_mutate(&root, st.get(1).head() == "subscript"
+                    && st.get(1).get(1).head() != "name");
+            }
             kept_scan_expr(&st.get(2));
             if head == "subscript_aug_assign" && kids.len() >= 5 {
                 kept_scan_expr(&st.get(4));
             }
         }
         "delete" => {
-            if let Some(root) = kept_root(&st.get(1)) { kept_mutate(&root); }
+            if let Some(root) = kept_root(&st.get(1)) {
+                kept_mutate(&root, st.get(1).head() == "subscript"
+                    && st.get(1).get(1).head() != "name");
+            }
             if kids.len() >= 3 { kept_scan_expr(&st.get(2)); }
         }
         "attribute_aug_assign" | "attribute_assign" => {
@@ -1032,10 +1049,7 @@ fn field_stored_bail(v: &Val) {
 
 /// the typed container fields a container literal keeps
 fn field_stored_lit(lit: &Val) {
-    let elems: Vec<Val> = if lit.head() == "dict" {
-        lit.get(1).items().iter()
-            .filter(|p| p.items().len() >= 2).map(|p| p.items()[1].clone()).collect()
-    } else { lit.get(1).items() };
+    let elems: Vec<Val> = kept_elements(lit);
     for el in &elems {
         if el.head() == "attribute" { field_stored_bail(el); }
         else if matches!(el.head(), "list" | "tuple" | "set" | "dict") { field_stored_lit(el); }
@@ -1062,13 +1076,14 @@ fn detach_keep_check(st: &Val) {
         let value = st.get(2);
         if let Val::Str(name) = target {
             let mut kept = Vec::new();
-            if matches!(value.head(), "list" | "tuple" | "set" | "dict") {
+            if matches!(value.head(),
+                "list" | "tuple" | "set" | "dict" | "+" | "*") {
                 field_stored_lit(&value);
                 literal_kept_names(&value, &mut kept);
             } else if matches!(value.head(), "list_comp" | "set_comp" | "dict_comp") {
                 for gen in value.get(2).items() {
                     let iterable = gen.items().get(1).cloned().unwrap_or(Val::Null);
-                    if matches!(iterable.head(), "list" | "tuple" | "set") {
+                    if matches!(iterable.head(), "list" | "tuple" | "set" | "+" | "*") {
                         field_stored_lit(&iterable);
                         literal_kept_names(&iterable, &mut kept);
                     }
@@ -2070,6 +2085,10 @@ fn element_answer_sources(el: &Val, out: &mut Vec<(String, String)>) {
     if el.head() == "name" && container_kind(el).is_some() {
         let name = el.get(1).str_of();
         push(out, name);
+    } else if let Some(srcs) = kept_held_sources(el) {
+        // a name that holds a copy, or an element of one: the container
+        // that keeps the element keeps the copy the same way
+        for s in srcs { push(out, s); }
     } else if let Some((more, _)) = call_copy_names(el) {
         for s in more { push(out, s); }
     } else if keeps_elements(el.head()) {
@@ -2089,6 +2108,189 @@ fn element_answer_sources(el: &Val, out: &mut Vec<(String, String)>) {
                  typed container shares the container)", got));
         }
     }
+}
+
+/// a name bound to ONE element of a container expression (`x =
+/// [[get()], []][0]`, `x = [[get()] for _ in [1]][0]`): what that
+/// element keeps, the name keeps. A constant index picks the element of
+/// a literal; any other index (a name, a slice, a negative or out of
+/// range one) may be any element, so every element stays suspect
+fn kept_follow_subscript(holder: &str, value: &Val) {
+    let base = value.get(1);
+    if !matches!(base.head(),
+        "list" | "tuple" | "set" | "dict" | "list_comp" | "set_comp" | "dict_comp")
+    {
+        kept_follow(holder, value);
+        return;
+    }
+    let elems = kept_elements(&base);
+    let index = match value.get(2) {
+        Val::List(_) if value.get(2).head() == "const" => match value.get(2).get(1) {
+            Val::Int(i) => Some(i),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut chosen: Vec<Val> = Vec::new();
+    let is_element = value.get(2).head() != "slice";
+    if matches!(base.head(), "list_comp" | "set_comp") {
+        // any iteration of the comprehension may be the one the index
+        // lands on: its element expression keeps what it keeps
+        if let Some(el) = elems.first() { chosen.push(el.clone()); }
+    } else if let Some(i) = index {
+        if i >= 0 && (i as usize) < elems.len() {
+            chosen.push(elems[i as usize].clone());
+        } else {
+            chosen = elems;
+        }
+    } else {
+        chosen = elems;
+    }
+    let mut kept: Vec<(String, String)> = Vec::new();
+    for el in &chosen {
+        element_answer_sources(el, &mut kept);
+    }
+    if matches!(base.head(), "list_comp" | "set_comp" | "dict_comp") {
+        for gen in base.get(2).items() {
+            let iterable = gen.items().get(1).cloned().unwrap_or(Val::Null);
+            if keeps_elements(iterable.head()) {
+                literal_answer_sources(&iterable, &mut kept);
+            } else if let Some(srcs) = kept_held_sources(&iterable) {
+                for s in srcs {
+                    if !kept.iter().any(|(h, s2)| h.is_empty() && *s2 == s) {
+                        kept.push((String::new(), s));
+                    }
+                }
+            }
+        }
+    }
+    for (_, src) in kept {
+        // an element of a container expression IS what it keeps (a
+        // slice is a new container keeping its elements)
+        kept_add_answer(holder, &src, !is_element);
+    }
+}
+
+/// what the KEPT records say a VALUE expression of this scope keeps:
+/// the sources of the copies a name holds, or those of the elements of
+/// a name's container (a subscript/attribute chain's root)
+fn kept_held_sources(value: &Val) -> Option<Vec<String>> {
+    let root = match value.head() {
+        "name" => Some(value.get(1).str_of()),
+        "subscript" | "attribute" => kept_root(value),
+        _ => None,
+    }?;
+    let mut out: Vec<String> = Vec::new();
+    KEPT.with(|k| {
+        for rec in k.borrow().iter() {
+            if rec.holder == root && !out.contains(&rec.source) {
+                out.push(rec.source.clone());
+            }
+        }
+    });
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// does this value keep what its parts hold? a name, a container
+/// literal / comprehension / concat / repeat (its elements), an `if`
+/// expression / `and` / `or` (its operands), an element of a container,
+/// a field read, a builder's result (the arguments' elements) - but not
+/// a call of the program (its answer is call_copy_names' to follow, or
+/// is refused where it is bound)
+fn kept_keeps(value: &Val) -> bool {
+    match value.head() {
+        "name" | "list" | "tuple" | "set" | "dict" | "list_comp" | "set_comp"
+        | "dict_comp" | "if_expr" | "and" | "or" | "+" | "*" | "subscript"
+        | "attribute" => true,
+        "call" => {
+            let func = value.get(1);
+            if func.head() == "name" {
+                let f = func.get(1).str_of();
+                !alias_is_function(&f)
+                    && matches!(f.as_str(),
+                        "list" | "tuple" | "set" | "dict" | "sorted" | "zip")
+            } else if func.head() == "attribute" {
+                matches!(func.get(2).str_of().as_str(),
+                    "copy" | "keys" | "values" | "items")
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// a name of this scope bound to a value that keeps a copy (a name, an
+/// element, a builder's result): the records of what it keeps are the
+/// name's own from here on - the name IS the copy when the value is the
+/// name the copy is bound to, or an element of a container that keeps it
+fn kept_follow(holder: &str, value: &Val) {
+    if keeps_elements(value.head()) {
+        // the value is a container literal / comprehension / concat: what
+        // its elements are, the holder keeps - as the name of a container
+        // literal bound by an assignment keeps them
+        let mut kept: Vec<(String, String)> = Vec::new();
+        literal_answer_sources(value, &mut kept);
+        if matches!(value.head(), "list_comp" | "set_comp" | "dict_comp") {
+            for gen in value.get(2).items() {
+                let iterable = gen.items().get(1).cloned().unwrap_or(Val::Null);
+                if keeps_elements(iterable.head()) {
+                    literal_answer_sources(&iterable, &mut kept);
+                } else if let Some(srcs) = kept_held_sources(&iterable) {
+                    for s in srcs {
+                        if !kept.iter().any(|(h, s2)| h.is_empty() && *s2 == s) {
+                            kept.push((String::new(), s));
+                        }
+                    }
+                }
+            }
+        }
+        for (_, src) in kept { kept_add_answer(holder, &src, true); }
+        return;
+    }
+    let is_name = value.head() == "name";
+    let is_element = value.head() == "subscript" && value.get(2).head() != "slice";
+    let mut roots: Vec<String> = Vec::new();
+    match kept_root(value) {
+        Some(root) => roots.push(root),
+        None => kept_names(value, &mut roots),
+    }
+    for root in roots {
+        kept_follow_at(holder, &root, is_name, is_element);
+    }
+}
+
+/// the records a binding at the root's value makes: (source, the new
+/// name IS the copy, the copy is an answer)
+fn kept_follow_at(holder: &str, root: &str, is_name: bool, is_element: bool) {
+    let mut found: Vec<(String, bool, bool)> = Vec::new();
+    KEPT.with(|k| {
+        for rec in k.borrow().iter() {
+            if rec.holder != root { continue; }
+            let the_copy = (rec.is_copy && is_name) || (!rec.is_copy && is_element);
+            found.push((rec.source.clone(), the_copy, rec.answer));
+        }
+    });
+    for (source, the_copy, answer) in found {
+        kept_push(holder, &source, the_copy, answer);
+    }
+}
+
+/// record a copy the analysis follows into a name the keeping value
+/// makes - without the refusals of a direct keeping (kept_add): the
+/// value keeps the copy exactly as the root's records say
+fn kept_push(holder: &str, source: &str, the_copy: bool, answer: bool) {
+    let module = !IN_FN.with(|v| *v.borrow());
+    KEPT.with(|k| {
+        let mut k = k.borrow_mut();
+        if k.iter().any(|r| r.holder == holder && r.source == source
+            && r.is_copy == the_copy) { return; }
+        k.push(Kept {
+            holder: holder.to_string(), source: source.to_string(),
+            copy_changed: false, source_changed: false, module, is_copy: the_copy,
+            answer,
+        });
+    });
 }
 
 /// the copy a call answered, at the statement that does something with
@@ -2133,6 +2335,15 @@ fn answer_check(st: &Val) {
                         let iterable = gen.items().get(1).cloned().unwrap_or(Val::Null);
                         if keeps_elements(iterable.head()) {
                             literal_answer_sources(&iterable, &mut kept);
+                        } else if let Some(srcs) = kept_held_sources(&iterable) {
+                            // the comprehension reads its elements off a
+                            // container that keeps copies: the result
+                            // keeps them too
+                            for s in srcs {
+                                if !kept.iter().any(|(h, s2)| h.is_empty() && *s2 == s) {
+                                    kept.push((String::new(), s));
+                                }
+                            }
                         }
                     }
                 }
@@ -2145,6 +2356,15 @@ fn answer_check(st: &Val) {
                     element_answer_sources(operand, &mut kept);
                 }
                 for (_, src) in kept { kept_add_answer(&name, &src, true); }
+            } else if value.head() == "subscript" {
+                // a name bound to one element of a container expression:
+                // what that element keeps, the name keeps
+                kept_follow_subscript(&name, &value);
+            } else if kept_keeps(&value) {
+                // a name, an element, a builder's result: the copies the
+                // value keeps (by the records of the names it reads) are
+                // this name's from here on
+                kept_follow(&name, &value);
             }
             return;
         }
@@ -2212,6 +2432,10 @@ fn answer_check(st: &Val) {
                 None => answer_unnamed(&format!(
                     "the store of the answer of {}", answer_text(&value)), &value, ""),
             }
+        } else if kept_keeps(&value) {
+            if let Some(holder) = kept_root(&where_) {
+                kept_follow(&holder, &value);
+            }
         }
         return;
     }
@@ -2270,6 +2494,13 @@ fn answer_check(st: &Val) {
                             None => answer_unnamed(&format!(
                                 "the store of the answer of {} through {}()",
                                 answer_text(arg), mname), arg, ""),
+                        }
+                    } else if kept_keeps(arg) {
+                        // an argument that keeps a copy by its name: the
+                        // receiver keeps it as the argument does
+                        if read_only { continue; }
+                        if let Some(holder) = kept_root(&recv) {
+                            kept_follow(&holder, arg);
                         }
                     }
                 }

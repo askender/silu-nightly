@@ -1890,9 +1890,48 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [x] **神谕 D2/D3：副本经派生值跟随、keeper 自身变更与经元素路径之分、常量下标
+  （2026-12-12 夜间第 11 轮续，工作树 `w11-unpack`；`silu-conv.rs`
+  +244/−13、2,137 个探针逐格对拍）**
+  **背景**：神谕（Rust 参照）只按"持有副本的那一个名字"跟随答案副本；
+  本轮 Python 平面的 E 把副本经派生值（拼接/重复/元素/切片/别名/推导式/
+  元组目标）的跟随补齐后，神谕在同一族探针上还剩 77 格"主线接受、神谕/或
+  两边都答陈旧值"的静默错答案。**修法**（`reference/rust/src/bin/silu-conv.rs`）：
+  ①`kept_elements`/`keeps_elements` 认识 `+`/`*`（运算结果是新容器，留住
+  两个操作数的元素；`field_stored_lit` 改走 `kept_elements`）；②
+  `element_answer_sources` 认"持有副本的名字"与"keeper 的元素"
+  （`kept_held_sources`），`x = [y]`、`x = [y[0]]`、`x = {'k': y}`、
+  `x = [v for v in y]` 都登记；③`kept_follow`/`kept_follow_at`/`kept_push`：
+  `x = y`、`x = y[0]`、`x = [y][0]`、`x = list(y)` 接管被读名字的记录
+  （"名字**就是**副本" = 值是副本名本身，或值是 keeper 的一个元素——
+  `the_copy = (rec.is_copy && is_name) || (!rec.is_copy && is_element)`）；
+  ④`kept_mutate(root, through)`：经**元素路径**的变更（接收者/目标基座不是
+  名字：`x[0].append(7)`、`x[0][0] = 9`、`x[0] += v`、`del x[0][1]`）才把
+  keeper 的副本标脏；名字自身的结构/存储（`x.append`、`x[0] = v`）不动副本；
+  ⑤赋值/元素存储/变更方法实参三个臂都跟随"经名字留住的副本"
+  （`k2.append(y)`、`k2[0] = y`）；⑥D3 `kept_follow_subscript`：常量下标
+  取容器表达式的一个元素（列表/元组/集合/字典字面量按位取，推导式取元素
+  表达式 + 字面量可迭代对象），下标未知/越界/负数则每个元素都算；**元素的
+  holder 就是副本本身**（经它的存储改副本），切片的 holder 只保留元素。
+  **验证**：本轮开工时 D2 源码已被我误操作丢失（见教训），按行为重建后与
+  保存的 D2 二进制在全部 2,137 个探针上逐格对拍：**除 5 格静默洞外行为
+  完全一致**（2,040 格同拒、92 格同接受且 .ll 逐字节相同）；那 5 格
+  （4 个常量下标 `x = [[get()], []][0]` 答 3 应 5，1 个
+  `k2.append([get()])` 答 1 应 2）现在响亮拒绝。92 个接受格全部用 clang
+  编译执行、与 CPython 逐字节相同。**门禁**：`tools/gates.sh --no-pytest`
+  全绿（ll conv rustconv 36/36、ll conv pyll 36/36）；神谕相关 pytest
+  （wave11_answer_call 的 38 个神谕钉、wave8_oracle_scope、wave7_alias_call、
+  wave8_alias_assign、wave11_pydict_unbox、rust_return_types）全绿。
+  **教训**：(a) **绝不在有未提交工作的树上 `git checkout <file>`**——这轮
+  用它"恢复"一个文件，把 D2 的未提交源码抹掉了；正确做法是
+  `cp` 备份/`git stash`/另开工作树，且先 `cp` 到 /tmp；(b) 源码丢了也不必
+  重写整个分析——把行为对齐旧二进制（逐探针对拍判决 + .ll 字节）比重读
+  记忆可靠；(c) 神谕与 Python 平面的"留副本的形状"要两侧同改，否则同一族
+  探针一边静默一边响。
+
 - [x] **答案副本经"程序自己造的值"跟随；keeper 自身的结构/存储 ≠ 经元素的路径
   （2026-12-12 夜间第 11 轮续，工作树 `w11-unpack`；`silu/typed_codegen.py`
-  689 行级改动、`tests/test_wave11_answer_call.py` 234 → 418 项）**
+  +640/−75、`tests/test_wave11_answer_call.py` 234 → 418 项）**
   **发现**：答案检查只按"持有答案的那一个名字"跟随副本——容器字面量/推导式
   留住的副本认字面量，调用点绑的名字认名字。程序在这之外造出的值全是盲区：
   拼接 `x = [get()] + []`、重复 `x = [get()] * 2`、取元素 `x = y[0]` /

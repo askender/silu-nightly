@@ -1000,6 +1000,15 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   格式化 panic 的运行时函数不再需要挪创建点，但新前缀函数仍须
   `regen_rust_prefix.py` + cargo build，且文案常量打印在创建它的
   函数之后（前缀快照的边界不变量）。
+- **神谕也跟随派生值：`kept_follow`/`kept_held_sources`/`kept_mutate(through)`**
+  （2026-12-12）：`x = y`、`x = y[0]`、`x = [y][0]`、`x = [y][0:]`、
+  `x = [get()] + []`、`x = [get()] * 2`、`x = [v for v in y]`——被读名字的
+  记录由新名字接管（值是副本名本身或 keeper 的元素 → 新名字**就是**副本）；
+  `kept_mutate(root, through)` 只有**经元素路径**（接收者/目标基座不是名字：
+  `x[0].append`、`x[0][0] = v`）才标脏，`x.append`/`x[0] = v` 是增删元素；
+  赋值、元素存储、变更方法实参三个臂都跟"经名字留住的副本"；常量下标取
+  容器表达式的一个元素（`kept_follow_subscript`），未知/越界下标算每个元素。
+  新增"会留下副本"的值形状时 Python 平面与神谕**两侧同改**。
 - **答案副本经"程序自己造的值"跟随；keeper 自身结构/存储 ≠ 经元素的路径**
   （2026-12-12）：`x = get() + [1]`、`x = get() * 2`、`x = y[0]`、`x = [y][0]`、
   `x = y[0:]`、`x = y`、`x = [v for v in y]`、`r, z = get() if c else (None, 0)`
