@@ -1271,16 +1271,12 @@ class SiluInterpreter(BaseASTProcessor):
                 _, target_names = target
 
                 def assign_unpacked(item):
-                    if not isinstance(item, (tuple, list)):
-                        raise ValueError(
-                            f"Cannot unpack non-sequence {type(item).__name__}"
-                        )
-                    if len(item) != len(target_names):
-                        raise ValueError(
-                            f"Too many values to unpack (expected {len(target_names)}, got {len(item)})"
-                        )
-                    for name, value in zip(target_names, item):
-                        self.env.set(name, value)
+                    # each element is unpacked as `a, b = item` is
+                    # (CPython): a str by its characters, a dict by its
+                    # keys, a TypeError naming the type of what has no
+                    # iteration. This refused every str and dict element
+                    # and raised ValueError where CPython raises TypeError
+                    self.process_tuple_assign(list(target_names), item)
 
                 self._run_for_loop(kwargs, assign_unpacked)
 

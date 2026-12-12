@@ -180,6 +180,18 @@ MATCH_CPYTHON = [
      'p = "s"\nq = "t"\np, q = [3, 4]\nprint(p + q)\n'),
     ("chained_assign_rebinds_float_name",
      "p = 0.5\nq = 0\np = q = 3\nprint(p + q)\n"),
+    # --- for a, b in <iterable>: every element is unpacked like a tuple
+    # assignment. A dict element answered KeyError (the loop subscripted
+    # with ints), and the reference interpreter refused every str and
+    # dict element
+    ("for_unpack_dict_elements",
+     'for a, b in [{"k": 1, "j": 2}]:\n    print(a, b)\n'),
+    ("for_unpack_str_elements",
+     'for a, b in ["ab", "hé"]:\n    print(a, b)\n'),
+    ("for_unpack_dict_items_pairs",
+     'd = {"k": 1, "j": 2}\nfor a, b in d.items():\n    print(a, b)\n'),
+    ("comp_unpack_dict_elements",
+     'print([a + b for a, b in [{"k": 1, "j": 2}]])\n'),
     # --- count / index: the boxed method map is keyed by NAME only
     ("str_count",
      's = "ababab"\nprint(s.count("a"), s.count("z"), s.count("ab"), s.count(""), '
@@ -780,6 +792,12 @@ MUST_PANIC = [
     ("tuple_unpack_none_at_run_time",
      "def f(c):\n    if c:\n        return None\n    return [1, 2]\na, b = f(1)\n",
      "", "TypeError: cannot unpack non-iterable NoneType object"),
+    ("for_unpack_non_iterable_element",
+     "print('before')\nfor a, b in [1]:\n    print(a, b)\n",
+     "before\n", "TypeError: cannot unpack non-iterable int object"),
+    ("comp_unpack_non_iterable_element",
+     "print([a for a, b in [1]])\n",
+     "", "TypeError: cannot unpack non-iterable int object"),
     # --- mutating a dict or set under its own loop is a RuntimeError in
     # CPython. The compiled planes walked a stale snapshot (dynamic) or
     # freed arrays (typed). The check sits at the loop head, before the

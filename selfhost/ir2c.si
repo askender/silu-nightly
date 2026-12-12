@@ -5746,6 +5746,10 @@ class Gen:
                 if self.var_declared(unm) and self.var_type(unm) != "obj":
                     raise ValueError("ir2c: loop variable '" + unm + "' reused with conflicting type: " + self.var_type(unm) + " vs obj")
                 ui += 1
+            # CPython: an element that has no iteration is a TypeError
+            # naming its type, read before any count (plen answers 0 for
+            # None and for a scalar: a ValueError for a TypeError)
+            self.emit("if (" + ev + "->tag != 4 && " + ev + "->tag != 5 && " + ev + "->tag != 6) { fprintf(stderr, \"TypeError: cannot unpack non-iterable %s object\\n\", p_type_name(" + ev + ")); exit(1); }")
             self.emit("if (plen(" + ev + ") != " + self.show_int(un) + ") { fprintf(stderr, \"ValueError: not enough/too many values to unpack\\n\"); exit(1); }")
             ui = 0
             while ui < un:

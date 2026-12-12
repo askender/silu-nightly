@@ -1628,6 +1628,24 @@ PROGRAMS = [
     print([a for a, b in pairs])
 """),
                  id="comp_tuple_target_bad_len"),
+    # a for-loop tuple target: an element without an iteration is
+    # CPython's TypeError naming its type. plen answered 0 for it, so a
+    # None or a scalar element was a ValueError
+    pytest.param(textwrap.dedent("""\
+    xs = []
+    xs.append(None)
+    for a, b in xs:
+        print(a, b)
+"""),
+                 id="for_tuple_target_none_element"),
+    pytest.param(textwrap.dedent("""\
+    xs = []
+    xs.append(7)
+    print("before")
+    for a, b in xs:
+        print(a, b)
+"""),
+                 id="for_tuple_target_scalar_element"),
 ]
 
 

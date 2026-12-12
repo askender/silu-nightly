@@ -91,14 +91,15 @@ for x, y in []:
         assert interpreter.env.get("result") == 0
 
     def test_unpacking_error_non_sequence(self):
-        """Test error when trying to unpack non-sequence."""
+        """Test error when trying to unpack a non-iterable element
+        (CPython's class and text)."""
         code = """
 for x, y in [1, 2, 3]:
     pass
 """
         interpreter = SiluInterpreter()
         tree = ast.parse(code)
-        with pytest.raises(ValueError, match="Cannot unpack non-sequence"):
+        with pytest.raises(TypeError, match="cannot unpack non-iterable int object"):
             interpreter.visit(tree)
 
     def test_unpacking_error_wrong_size_too_many(self):
@@ -109,7 +110,7 @@ for x, y in [(1, 2, 3)]:
 """
         interpreter = SiluInterpreter()
         tree = ast.parse(code)
-        with pytest.raises(ValueError, match="Too many values to unpack"):
+        with pytest.raises(ValueError, match=r"too many values to unpack \(expected 2\)"):
             interpreter.visit(tree)
 
     def test_unpacking_error_wrong_size_too_few(self):
@@ -120,7 +121,7 @@ for x, y, z in [(1, 2)]:
 """
         interpreter = SiluInterpreter()
         tree = ast.parse(code)
-        with pytest.raises(ValueError, match="Too many values to unpack"):
+        with pytest.raises(ValueError, match=r"not enough values to unpack \(expected 3, got 2\)"):
             interpreter.visit(tree)
 
     def test_unpacking_with_nested_data(self):
@@ -213,7 +214,7 @@ for x, y in [1, 2]:
 
         # Execute IR
         ir_interpreter = IRInterpreter()
-        with pytest.raises(ValueError, match="Cannot unpack non-sequence"):
+        with pytest.raises(TypeError, match="cannot unpack non-iterable int object"):
             ir_interpreter.execute(ir)
 
 

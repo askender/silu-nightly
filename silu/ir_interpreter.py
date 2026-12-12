@@ -561,7 +561,12 @@ class IRInterpreter:
 
     def _execute_tuple_assign(self, targets: Tuple[str, ...], value: Any) -> None:
         """Execute tuple unpacking assignment: a, b = value"""
-        evaluated_value = self.execute(value)
+        self._unpack_into_targets(targets, self.execute(value))
+
+    def _unpack_into_targets(self, targets: Tuple[str, ...], evaluated_value: Any) -> None:
+        """Bind an already evaluated value to the target names, as a
+        tuple assignment and as each element of a `for a, b in ...`
+        loop are unpacked (CPython's rule for both)."""
 
         # Convert value to list/tuple if it's iterable
         try:
@@ -769,19 +774,10 @@ class IRInterpreter:
         if isinstance(target, tuple) and target[0] == "tuple_unpack":
             _, target_names = target
             for item in iterable:
-                # Perform tuple unpacking
-                if not isinstance(item, (tuple, list)):
-                    raise ValueError(
-                        f"Cannot unpack non-sequence {type(item).__name__}"
-                    )
-                if len(item) != len(target_names):
-                    raise ValueError(
-                        f"Too many values to unpack (expected {len(target_names)}, got {len(item)})"
-                    )
-
-                # Assign each unpacked value to corresponding variable
-                for name, value in zip(target_names, item):
-                    self._set_variable(name, value)
+                # each element is unpacked as `a, b = item` is (CPython):
+                # a str by its characters, a dict by its keys, a TypeError
+                # naming the type of what has no iteration
+                self._unpack_into_targets(target_names, item)
 
                 result = self._execute_block(body)
 

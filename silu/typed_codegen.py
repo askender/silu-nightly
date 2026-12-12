@@ -26367,6 +26367,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             and target[0] == "tuple"
         ):
             targets = target[1]
+            # as _unpack_boxed_into_targets: the element list of the
+            # generic iteration behind the unpack's own gate
+            item = b.call(self.pyobj_unpack_keys, [item])
             actual_n = b.call(self.pyobj_len_raw, [item])
             self._panic_if(
                 b.icmp_signed(
@@ -27943,10 +27946,18 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self.current_builder.store(tv[1], self.variables[name])
 
     def _unpack_boxed_into_targets(self, item: Any, names: list) -> None:
-        """Check `len(item) == len(names)` and bind each indexed element
-        into its target variable (raising ValueError on mismatch and
-        TypeError on non-sized values via pyobj_len_raw)."""
+        """Unpack one iterated element into the loop's target variables:
+        the element list of the generic iteration (a dict by its keys, a
+        str by its characters - and what cannot be unpacked is refused
+        there in CPython's words), then `len == len(names)` and each
+        indexed element bound into its target.
+
+        The element used to be measured by pyobj_len_raw and subscripted
+        with ints: a dict element answered KeyError where CPython yields
+        its keys, and a scalar was refused with "object of type 'int'
+        has no len()" for "cannot unpack non-iterable int object"."""
         b = self.current_builder
+        item = b.call(self.pyobj_unpack_keys, [item])
         actual_n = b.call(self.pyobj_len_raw, [item])
         self._panic_if(
             b.icmp_signed(

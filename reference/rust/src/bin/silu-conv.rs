@@ -9562,10 +9562,17 @@ fn conv_dyn_for(b: &mut FnB, st: &Val, loops: &mut Vec<String>) {
         }
     }
     if is_unpack {
+        // mirror of _unpack_boxed_into_targets: the element list of the
+        // generic iteration (a dict by its keys, a str by its characters)
+        // behind the unpack's own gate
+        let elems = b.nx();
+        b.line(format!(
+            "  %\"{}\" = call {{i32, i8*}}* @\"pyobj_unpack_keys\"({{i32, i8*}}* %\"{}\")",
+            elems, val));
         let actual_n = b.nx();
         b.line(format!(
             "  %\"{}\" = call i64 @\"pyobj_len_raw\"({{i32, i8*}}* %\"{}\")",
-            actual_n, val));
+            actual_n, elems));
         let ne = b.nx();
         b.line(format!(
             "  %\"{}\" = icmp ne i64 %\"{}\", {}", ne, actual_n, targets.len()));
@@ -9577,7 +9584,7 @@ fn conv_dyn_for(b: &mut FnB, st: &Val, loops: &mut Vec<String>) {
             let part = b.nx();
             b.line(format!(
                 "  %\"{}\" = call {{i32, i8*}}* @\"pyobj_subscript\"({{i32, i8*}}* %\"{}\", {{i32, i8*}}* %\"{}\")",
-                part, val, idx_obj));
+                part, elems, idx_obj));
             if !is_py(tname) {
                 // the name takes a pyobj slot. Refused as before for a
                 // declared module global or a module-level instance of
@@ -14158,10 +14165,16 @@ fn eval_list_comp(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
             b.line(format!(
                 "  store {{i32, i8*}}* {}, {{i32, i8*}}** {}", elem, py_slot(tname)));
         } else {
+            // mirror of the comprehension's tuple target: the element
+            // list of the generic iteration behind the unpack's own gate
+            let elems = b.nx();
+            b.line(format!(
+                "  %\"{}\" = call {{i32, i8*}}* @\"pyobj_unpack_keys\"({{i32, i8*}}* {})",
+                elems, elem));
             let actual_n = b.nx();
             b.line(format!(
-                "  %\"{}\" = call i64 @\"pyobj_len_raw\"({{i32, i8*}}* {})",
-                actual_n, elem));
+                "  %\"{}\" = call i64 @\"pyobj_len_raw\"({{i32, i8*}}* %\"{}\")",
+                actual_n, elems));
             let ne = b.nx();
             b.line(format!(
                 "  %\"{}\" = icmp ne i64 %\"{}\", {}", ne, actual_n, targets.len()));
@@ -14172,8 +14185,8 @@ fn eval_list_comp(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                     "  %\"{}\" = call {{i32, i8*}}* @\"create_int\"(i64 {})", idx_obj, t_idx));
                 let field = b.nx();
                 b.line(format!(
-                    "  %\"{}\" = call {{i32, i8*}}* @\"pyobj_subscript\"({{i32, i8*}}* {}, {{i32, i8*}}* %\"{}\")",
-                    field, elem, idx_obj));
+                    "  %\"{}\" = call {{i32, i8*}}* @\"pyobj_subscript\"({{i32, i8*}}* %\"{}\", {{i32, i8*}}* %\"{}\")",
+                    field, elems, idx_obj));
                 if !is_py(tname) {
                     reg_py(tname);
                 }
