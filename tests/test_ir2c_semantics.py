@@ -1294,6 +1294,164 @@ PROGRAMS = [
     print(len(a), len(b), b[1])
 """),
                  id="fresh_list_of_conditional_returns"),
+    # a typed list slice: CPython's bounds (negative, out of range, a
+    # step); the result is a new list, a str element copied into it
+    pytest.param(textwrap.dedent("""\
+    xs: list[int] = [0, 1, 2, 3, 4]
+    print(xs[-3:-1], xs[1:100], xs[-100:2], xs[4:1], xs[::2], xs[4:0:-2])
+    print(xs[:], xs[3:], xs[:2])
+"""),
+                 id="typed_slice_bounds"),
+    pytest.param(textwrap.dedent("""\
+    ws: list[str] = ["a", "b", "c"]
+    ys = ws[1:]
+    ys[0] += "!"
+    print(ws[1], ys[0])
+"""),
+                 id="typed_slice_str_copies"),
+    pytest.param(textwrap.dedent("""\
+    fs: list[float] = [1.5, 2.5, 3.5]
+    bs: list[bool] = [True, False, True]
+    print(fs[::-1], bs[1:])
+"""),
+                 id="typed_slice_float_bool"),
+    # base, lo and hi each once, left to right (C fixes no order between
+    # a call's arguments; the bounds used to be read as written)
+    pytest.param(textwrap.dedent("""\
+    def base() -> list[int]:
+        print("base")
+        return [10, 11, 12]
+
+    def lo() -> int:
+        print("lo")
+        return 1
+
+    def hi() -> int:
+        print("hi")
+        return 3
+
+    print(base()[lo():hi()])
+"""),
+                 id="typed_slice_operands_once"),
+    # a str slice with the default hi bound read base->cp a second time:
+    # s()[lo():] printed s()'s work twice
+    pytest.param(textwrap.dedent("""\
+    def s() -> str:
+        print("base")
+        return "abcd"
+
+    def lo() -> int:
+        print("lo")
+        return 1
+
+    print(s()[lo():])
+"""),
+                 id="str_slice_default_hi_once"),
+    # a comprehension: the target is scoped to it (an outer name of the
+    # same value survives), the conditions run in order, each once
+    pytest.param(textwrap.dedent("""\
+    i = 10
+    xs = [i * 2 for i in range(3) if i > 0]
+    print(i, xs)
+"""),
+                 id="comp_range_shadow"),
+    pytest.param(textwrap.dedent("""\
+    s = "aé𝄞b"
+    print([c for c in s])
+    print([c for c in s if c != "é"])
+"""),
+                 id="comp_over_str"),
+    pytest.param(textwrap.dedent("""\
+    ws = ["aa", "b"]
+    print([w.upper() for w in ws], [len(w) for w in ws])
+"""),
+                 id="comp_over_str_list"),
+    pytest.param(textwrap.dedent("""\
+    w = "a"
+    xs = [w for _ in range(2)]
+    xs[0] += "!"
+    print(w, xs[0], xs[1])
+"""),
+                 id="comp_target_owns_its_str"),
+    pytest.param(textwrap.dedent("""\
+    def keep(x: int) -> bool:
+        print("k", x)
+        return x % 2 == 0
+
+    print([x for x in range(4) if keep(x)])
+"""),
+                 id="comp_conditions_left_to_right"),
+    pytest.param(textwrap.dedent("""\
+    def src() -> list[int]:
+        print("src")
+        return [1, 2]
+
+    print([x * 2 for x in src()])
+"""),
+                 id="comp_iterable_once"),
+    pytest.param(textwrap.dedent("""\
+    print([[j for j in range(2)] for i in range(2)])
+    xs: list[int] = [0, 1, 2, 3]
+    print([x + 10 for x in xs[1:3]])
+"""),
+                 id="comp_nested"),
+    pytest.param(textwrap.dedent("""\
+    d = {"a": 1, "b": 2}
+    print([k for k in d])
+    print([v for v in d.values()])
+    e = {3: "x", 1: "y"}
+    print([k for k in e])
+"""),
+                 id="comp_over_dict"),
+    pytest.param(textwrap.dedent("""\
+    print({k % 2: k for k in range(4)})
+    d = {"a": 1, "b": 2}
+    print({k: k + "!" for k in d})
+"""),
+                 id="dict_comp"),
+    pytest.param(textwrap.dedent("""\
+    def key(k: int) -> int:
+        print("k", k)
+        return k
+
+    def val(k: int) -> str:
+        print("v", k)
+        return "v" + str(k)
+
+    print({key(k): val(k) for k in range(2)})
+"""),
+                 id="dict_comp_key_then_value"),
+    pytest.param(textwrap.dedent("""\
+    print({k % 3: k for k in range(6)})
+"""),
+                 id="dict_comp_overwrites_keep_position"),
+    pytest.param(textwrap.dedent("""\
+    print([None for _ in range(2)])
+    print([(i, i + 1) for i in range(2)])
+    print([[i] for i in range(2)])
+"""),
+                 id="comp_dynamic_elts"),
+    pytest.param(textwrap.dedent("""\
+    rows = [[1, 2], [3, 4]]
+    print([row[0] for row in rows])
+"""),
+                 id="comp_over_list_of_lists"),
+    pytest.param(textwrap.dedent("""\
+    xs = [i for i in range(3)]
+    xs[0] = 9
+    xs.append(4)
+    print(xs)
+    print(f"{[i for i in range(2)]}")
+"""),
+                 id="comp_result_mutate_and_fmt"),
+    # repr value forms (the 2026-11-28 battery-round entry's last
+    # leftover): containers and a string with a quote, str() and an
+    # f-string on a container)
+    pytest.param(textwrap.dedent("""\
+    print(repr([1, 2]), repr({"a": 1}), repr("x'y"), repr((1, 2)))
+    print(str([1, "a"]), f"{[1, 2]}")
+"""),
+                 id="repr_value_forms"),
 ]
 
 
@@ -1591,6 +1749,31 @@ def test_ir2c_refuses_a_callee_that_cannot_be_one_list(ir2c_bin, program,
     assert rc != 0, "ir2c compiled a program whose callee cannot be one list with its caller:\n" + text[-400:]
     assert "ir2c: cannot pass a dynamic list to 'g' for its parameter 'ys'" in text, text[-400:]
     assert words in text, text[-400:]
+
+
+def test_ir2c_refuses_the_comprehension_shapes_it_cannot_lower(ir2c_bin,
+                                                               tmp_path):
+    """A tuple target (a pair per element) and .items() have no lowering,
+    and a set has none at all (a set literal is refused the same way).
+    Each program is valid Python; the refusal is by name - never bytes."""
+    cases = [
+        ("xs = [(a, b) for a, b in [(1, 2)]]\nprint(xs)\n",
+         "a comprehension target must be a plain name"),
+        ("d = {'a': 1}\nxs = [k for k in d.items()]\nprint(xs)\n",
+         "needs a tuple target"),
+        ("xs = {i for i in range(3)}\nprint(len(xs))\n",
+         "set comprehensions are not supported"),
+    ]
+    py, si = tmp_path / "p.py", tmp_path / "p.si"
+    for program, words in cases:
+        py.write_text(program)
+        si.write_text(program)
+        ref = subprocess.run([sys.executable, str(py)], capture_output=True,
+                             text=True, timeout=60)
+        assert ref.returncode == 0, ref.stderr
+        rc, text = _ir2c_verdict(ir2c_bin, si, tmp_path)
+        assert rc != 0, "ir2c accepted a shape it cannot lower:\n" + text[-400:]
+        assert words in text, text[-400:]
 
 
 def test_ir2c_a_mixed_answer_keeps_the_callers_list(ir2c_bin, tmp_path):

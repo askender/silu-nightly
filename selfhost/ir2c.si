@@ -1428,6 +1428,13 @@ class Gen:
     # a name is dynamic from the start has to take other element kinds
     # (`xf = [0.0]; xf[0] = 2`)
     existing: list[str]
+    # the comprehension targets currently in scope, innermost last:
+    # source name, C variable of the loop, Silu type. A target shadows a
+    # function local of the same name while the element and the
+    # conditions are converted (CPython scopes it to the comprehension)
+    shadow_names: list[str]
+    shadow_c: list[str]
+    shadow_ty: list[str]
 
     def emit(self, line: str) -> int:
         pad: str = "    "
@@ -1985,6 +1992,12 @@ class Gen:
     # ---- variable table ----
 
     def var_type(self, name: str) -> str:
+        # a comprehension target shadows a function local of the same
+        # name while its element/conditions are converted (the class of
+        # a record element is read through this table)
+        si: int = self.shadow_find(name)
+        if si >= 0:
+            return self.shadow_ty[si]
         i: int = 0
         while i < len(self.names):
             if self.names[i] == name:
@@ -2238,6 +2251,14 @@ class Gen:
             return te(self.lit(node.arr[1].s), "bytes")
         if t == "name":
             nm: str = node.arr[1].s
+            si: int = self.shadow_find(nm)
+            if si >= 0:
+                # a comprehension target: the element/condition sees the
+                # loop variable (a str target owns its copy)
+                st: str = self.shadow_ty[si]
+                if st == "str":
+                    return TE(self.shadow_c[si], "str", True, "", "")
+                return te(self.shadow_c[si], st)
             if self.in_fn_assigned(nm) and not self.var_declared(nm):
                 # no assignment of this local was converted before this
                 # read: run, it is an UnboundLocalError (the slot has no
@@ -2427,15 +2448,342 @@ class Gen:
             else:
                 has_st = True
                 st_s = self.seq_idx_te(st_e).text
+        # C fixes no order between a call's arguments: when more than one
+        # of base/lo/hi/step does work, every one that does is named
+        # first, left to right (CPython's order, each exactly once). The
+        # str default hi used to read base->cp a second time, so s()[lo():]
+        # printed s()'s work twice
+        work: int = 0
+        if self.does_work(base.text):
+            work += 1
+        if has_lo == "1" and self.does_work(lo_s):
+            work += 1
+        if has_hi == "1" and self.does_work(hi_s):
+            work += 1
+        if has_st and self.does_work(st_s):
+            work += 1
+        sequenced: bool = False
+        if work > 1:
+            if self.does_work(base.text):
+                base = te(self.seq_decl(base), base.ty)
+            if has_lo == "1" and self.does_work(lo_s):
+                lo_s = self.seq_decl(te(lo_s, "int"))
+            if has_hi == "1" and self.does_work(hi_s):
+                hi_s = self.seq_decl(te(hi_s, "int"))
+            if has_st and self.does_work(st_s):
+                st_s = self.seq_decl(te(st_s, "int"))
+            sequenced = True
         if base.ty == "str":
             if not has_st:
                 if has_hi == "0":
+                    if self.does_work(base.text):
+                        base = te(self.seq_decl(base), base.ty)
+                        sequenced = True
                     hi_s = "(" + base.text + ")->cp"
-                return te_own("str_slice(" + base.text + ", " + lo_s + ", " + hi_s + ")")
-            return te_own("str_slice_step(" + base.text + ", " + lo_s + ", " + has_lo + ", " + hi_s + ", " + has_hi + ", " + st_s + ")")
+                text2: str = "str_slice(" + base.text + ", " + lo_s + ", " + hi_s + ")"
+                if sequenced:
+                    return te_own(self.seq_wrap(text2))
+                return te_own(text2)
+            text3: str = "str_slice_step(" + base.text + ", " + lo_s + ", " + has_lo + ", " + hi_s + ", " + has_hi + ", " + st_s + ")"
+            if sequenced:
+                return te_own(self.seq_wrap(text3))
+            return te_own(text3)
         if is_obj_ty(base.ty):
-            return te("p_slice(" + base.text + ", " + lo_s + ", " + has_lo + ", " + hi_s + ", " + has_hi + ", " + st_s + ")", base.ty)
+            text4: str = "p_slice(" + base.text + ", " + lo_s + ", " + has_lo + ", " + hi_s + ", " + has_hi + ", " + st_s + ")"
+            if sequenced:
+                return te(self.seq_wrap(text4), base.ty)
+            return te(text4, base.ty)
+        if is_list_ty(base.ty):
+            # a typed list: the bounds are the dynamic p_slice's (CPython
+            # clamps them); a str element is copied into the result -
+            # the slice owns its text, a variable's buffer may grow
+            ety: str = list_elem_ty(base.ty)
+            fn: str = "list_slice_raw"
+            if ety == "str":
+                fn = "list_slice_str"
+            text5: str = fn + "(" + base.text + ", " + lo_s + ", " + has_lo + ", " + hi_s + ", " + has_hi + ", " + st_s + ")"
+            if sequenced:
+                return te(self.seq_wrap(text5), base.ty)
+            return te(text5, base.ty)
         raise ValueError("ir2c: unsupported slice on " + base.ty)
+
+    # ---- comprehension targets ----
+
+    def shadow_find(self, nm: str) -> int:
+        # the innermost comprehension target named nm, -1 when none
+        i: int = len(self.shadow_names) - 1
+        while i >= 0:
+            if self.shadow_names[i] == nm:
+                return i
+            i -= 1
+        return -1
+
+    def shadow_push(self, nm: str, cn: str, ty: str) -> int:
+        self.shadow_names.append(nm)
+        self.shadow_c.append(cn)
+        self.shadow_ty.append(ty)
+        return 0
+
+    def shadow_pop(self) -> int:
+        # drop the innermost entry; the three lists stay parallel
+        n: int = len(self.shadow_names)
+        if n > 0:
+            self.shadow_names = self.shadow_names[:n - 1]
+            self.shadow_c = self.shadow_c[:n - 1]
+            self.shadow_ty = self.shadow_ty[:n - 1]
+        return 0
+
+    def comp_expr(self, node: JValue) -> TE:
+        # [elt for t in iter if c ...] / {k: v for t in iter if c ...} as
+        # one statement expression. CPython evaluates the iterable in the
+        # enclosing scope, before the target is bound; the target is
+        # bound to a fresh C variable of the loop (a str target owns its
+        # copy) and shadows any function local of the same name while the
+        # conditions and the element are converted. Per iteration: the
+        # target, the conditions in order, then the element (or the key
+        # and then the value) exactly once
+        head: str = tag(node)
+        gens: JValue = node.arr[2]
+        if gens.kind != JKind.ARR or len(gens.arr) != 1:
+            # the front end refuses more than one 'for' clause already
+            raise ValueError("ir2c: a comprehension needs exactly one 'for' clause")
+        gen: JValue = gens.arr[0]
+        target: JValue = gen.arr[0]
+        it_node: JValue = gen.arr[1]
+        conds: JValue = gen.arr[2]
+        if tag(target) != "name":
+            raise ValueError("ir2c: a comprehension target must be a plain name, got " + tag(target))
+        tname: str = target.arr[1].s
+        # the iterable: range, a list, a str, a dynamic list, or a dict
+        # (plain, .keys(), .values())
+        is_range: bool = tag(it_node) == "call" and tag(it_node.arr[1]) == "name" and it_node.arr[1].arr[1].s == "range"
+        mode: str = "keys"
+        src_node: JValue = it_node
+        if tag(it_node) == "call" and tag(it_node.arr[1]) == "attribute":
+            am: JValue = it_node.arr[1]
+            mnm: str = am.arr[2].s
+            if mnm == "keys" or mnm == "values":
+                if len(it_node.arr[2].arr) != 0:
+                    raise ValueError("ir2c: ." + mnm + "() takes no arguments")
+                mode = mnm
+                src_node = am.arr[1]
+            elif mnm == "items":
+                raise ValueError("ir2c: a comprehension over .items() needs a tuple target, which has no lowering here")
+        it: TE = te("0", "none")
+        it_ty: str = ""
+        tty: str = "int"
+        if not is_range:
+            it = self.expr(src_node)
+            if it.ty == "any":
+                return te("0", "any")
+            it_ty = it.ty
+            if is_list_ty(it.ty):
+                tty = list_elem_ty(it.ty)
+            elif it.ty == "str":
+                tty = "str"
+            elif is_obj_ty(it.ty):
+                tty = "obj"
+            elif is_dict_ty(it.ty):
+                if mode == "values":
+                    tty = dict_val_ty(it.ty)
+                elif dict_int_keys(it.ty):
+                    tty = "int"
+                else:
+                    tty = "str"
+            else:
+                raise ValueError("ir2c: cannot iterate over a " + it.ty + " value in a comprehension")
+        cv: str = self.uniq("cv")
+        self.shadow_push(tname, cv, tty)
+        ctes: list[TE] = []
+        ci: int = 0
+        while ci < len(conds.arr):
+            ctes.append(self.expr(elem(conds, ci)))
+            ci += 1
+        elt: TE = te("0", "none")
+        kte: TE = te("0", "none")
+        vte: TE = te("0", "none")
+        if head == "dict_comp":
+            pairw: JValue = node.arr[1]
+            kte = self.expr(pairw.arr[0])
+            vte = self.expr(pairw.arr[1])
+        else:
+            elt = self.expr(node.arr[1])
+        self.shadow_pop()
+        # a kind the discovery pass has not fixed yet
+        ci = 0
+        while ci < len(ctes):
+            if ctes[ci].ty == "any":
+                return te("0", "any")
+            ci += 1
+        if head == "dict_comp":
+            if kte.ty == "any" or vte.ty == "any":
+                return te("0", "any")
+        elif elt.ty == "any":
+            return te("0", "any")
+        # the result container and what one iteration stores into it
+        out: str = self.uniq("co")
+        ret_ty: str = "obj"
+        decl: str = ""
+        push: list[str] = []
+        if head == "dict_comp":
+            kt: str = kte.ty
+            if kt != "int" and kt != "str":
+                raise ValueError("ir2c: dict comprehension keys must be int or str, got " + kt)
+            vt: str = vte.ty
+            if vt == "none" or vt == "tuple" or vt == "mixed":
+                vt = "obj"
+            if not (vt == "obj" or vt == "int" or vt == "float" or vt == "str" or vt == "bool" or is_ptr_ty(vt)):
+                raise ValueError("ir2c: dict values of type " + vt + " are not supported")
+            setter: str = "dict_set"
+            if kt == "int":
+                decl = "DictI* " + out + " = dicti_new();"
+                setter = "dicti_set"
+            else:
+                decl = "Dict* " + out + " = dict_new();"
+            kn: str = self.uniq("ck")
+            vn: str = self.uniq("cw")
+            # the key first, then the value, each exactly once
+            push.append(cty(kt) + " " + kn + " = " + self.expect_ty(kte, kt, "a dict key") + ";")
+            if vt == "obj":
+                push.append("PObj* " + vn + " = " + self.box_store(vte) + ";")
+                push.append(setter + "(" + out + ", " + kn + ", (int64_t)" + vn + ");")
+            else:
+                push.append(cty(vt) + " " + vn + " = " + self.expect_ty(vte, vt, "a dict value") + ";")
+                payload: str = vn
+                if vt == "float":
+                    payload = "bits_i(" + vn + ")"
+                elif is_ptr_ty(vt):
+                    payload = "(int64_t)(intptr_t)" + vn
+                push.append(setter + "(" + out + ", " + kn + ", " + payload + ");")
+            ret_ty = dict_of_ty(kt, vt)
+        else:
+            oty: str = elt.ty
+            if oty == "int" or oty == "bool" or oty == "float" or oty == "str" or find_class(oty) is not None:
+                decl = "List* " + out + " = list_new();"
+                if oty == "float":
+                    push.append("list_push_f(" + out + ", " + self.expect_ty(elt, "float", "a comprehension element") + ");")
+                elif oty == "str" or find_class(oty) is not None:
+                    push.append("list_push(" + out + ", (int64_t)(intptr_t)(" + self.expect_ty(elt, oty, "a comprehension element") + "));")
+                else:
+                    push.append("list_push(" + out + ", " + self.expect_ty(elt, oty, "a comprehension element") + ");")
+                ret_ty = "list:" + oty
+            else:
+                # a nested container, a tuple, None: the result is a
+                # dynamic list of boxes
+                decl = "PObj* " + out + " = plist(list_new());"
+                push.append("pappend(" + out + ", " + self.box_store(elt) + ");")
+                ret_ty = "obj"
+        # the loop skeleton for the iterable kind
+        parts: list[str] = []
+        loop_head: str = ""
+        bind: str = ""
+        pre: str = ""
+        tail: str = ""
+        free_after: str = ""
+        if is_range:
+            rargs: JValue = it_node.arr[2]
+            rn: int = len(rargs.arr)
+            if rn < 1 or rn > 3:
+                raise ValueError("ir2c: range() takes 1 to 3 arguments")
+            rstart: str = "0"
+            rstop: str = ""
+            rstep: str = "1"
+            if rn == 1:
+                rstop = self.range_arg(self.expr(elem(rargs, 0))).text
+            else:
+                rstart = self.range_arg(self.expr(elem(rargs, 0))).text
+                rstop = self.range_arg(self.expr(elem(rargs, 1))).text
+                if rn == 3:
+                    rstep = self.range_arg(self.expr(elem(rargs, 2))).text
+            rc: str = self.uniq("rc")
+            rs: str = self.uniq("rs")
+            re2: str = self.uniq("re")
+            rp: str = self.uniq("rp")
+            parts.append("int64_t " + rc + ";")
+            parts.append("int64_t " + rs + " = (" + rstart + ");")
+            parts.append("int64_t " + re2 + " = (" + rstop + ");")
+            parts.append("int64_t " + rp + " = (" + rstep + ");")
+            parts.append("if (" + rp + " == 0) { fprintf(stderr, \"ValueError: range() arg 3 must not be zero\\n\"); exit(1); }")
+            loop_head = "for (" + rc + " = " + rs + "; (" + rp + " > 0 ? " + rc + " < " + re2 + " : " + rc + " > " + re2 + "); (__builtin_add_overflow(" + rc + ", " + rp + ", &" + rc + ") ? (void)(" + rc + " = " + re2 + ") : (void)0)) {"
+            bind = "int64_t " + cv + " = " + rc + ";"
+        elif is_list_ty(it_ty):
+            itn: str = self.uniq("ll")
+            parts.append("List* " + itn + " = (" + it.text + ");")
+            ix: str = self.uniq("ix")
+            loop_head = "for (int64_t " + ix + " = 0; " + ix + " < " + itn + "->len; " + ix + "++) {"
+            bind = cty(tty) + " " + cv + " = " + self.expect_ty(self.list_elem_read(it_ty, itn + "->items[" + ix + "]"), tty, "a comprehension target") + ";"
+        elif it_ty == "str":
+            sn: str = self.uniq("sc")
+            parts.append("Str* " + sn + " = str_copy(" + it.text + ");")
+            si2: str = self.uniq("si")
+            loop_head = "for (int64_t " + si2 + " = 0; " + si2 + " < " + sn + "->cp; " + si2 + "++) {"
+            bind = "Str* " + cv + " = str_at(" + sn + ", " + si2 + ");"
+        elif is_obj_ty(it_ty):
+            on: str = self.uniq("ol")
+            parts.append("PObj* " + on + " = (" + it.text + ");")
+            oi: str = self.uniq("oi")
+            loop_head = "for (int64_t " + oi + " = 0; " + oi + " < plen(" + on + "); " + oi + "++) {"
+            bind = "PObj* " + cv + " = pget(" + on + ", " + oi + ");"
+        elif is_dict_ty(it_ty):
+            dn: str = self.uniq("dd")
+            parts.append(cty(it_ty) + " " + dn + " = (" + it.text + ");")
+            fk: str = self.uniq("fk")
+            fc: str = self.uniq("fc")
+            fn: str = self.uniq("fn")
+            fv: str = self.uniq("fv")
+            fo: str = self.uniq("fo")
+            sl: str = self.uniq("fs")
+            order: str = "dict_order"
+            if dict_int_keys(it_ty):
+                order = "dicti_order"
+            parts.append("int64_t " + fk + ";")
+            parts.append("int64_t " + fc + " = (" + dn + ")->cnt;")
+            parts.append("int64_t* " + fo + " = (int64_t*)malloc(sizeof(int64_t) * (" + fc + " + 1));")
+            parts.append("int64_t " + fn + " = " + order + "(" + dn + ", " + fo + ");")
+            parts.append("int64_t " + fv + " = (" + dn + ")->ver;")
+            loop_head = "for (" + fk + " = 0; " + fk + " < " + fn + "; " + fk + "++) {"
+            pre = "if ((" + dn + ")->ver != " + fv + ") silu_dict_loop_error((" + dn + ")->cnt != " + fc + "); int64_t " + sl + " = " + fo + "[" + fk + "]; if ((" + dn + ")->ents[" + sl + "].used != 1) continue;"
+            tail = "if ((" + dn + ")->ver != " + fv + ") silu_dict_loop_error((" + dn + ")->cnt != " + fc + ");"
+            free_after = "free(" + fo + ");"
+            if mode == "values":
+                bind = cty(tty) + " " + cv + " = " + self.expect_ty(self.dict_value_read(it_ty, "(" + dn + ")->ents[" + sl + "].val", True), tty, "a comprehension target") + ";"
+            elif dict_int_keys(it_ty):
+                bind = "int64_t " + cv + " = (" + dn + ")->ents[" + sl + "].key;"
+            else:
+                bind = "Str* " + cv + " = str_copy((Str*)(" + dn + ")->ents[" + sl + "].key);"
+        else:
+            raise ValueError("ir2c: cannot iterate over a " + it_ty + " value in a comprehension")
+        # the conditions are evaluated left to right and stop at the
+        # first false (CPython's order; && short-circuits the same way)
+        cond_text2: str = ""
+        ci = 0
+        while ci < len(ctes):
+            ct: str = self.cond_text(ctes[ci])
+            if cond_text2 == "":
+                cond_text2 = ct
+            else:
+                cond_text2 = "(" + cond_text2 + " && " + ct + ")"
+            ci += 1
+        parts.append(decl)
+        parts.append(loop_head)
+        if pre != "":
+            parts.append(pre)
+        parts.append(bind)
+        if cond_text2 != "":
+            parts.append("if (" + cond_text2 + ") {")
+        pi: int = 0
+        while pi < len(push):
+            parts.append(push[pi])
+            pi += 1
+        if cond_text2 != "":
+            parts.append("}")
+        if tail != "":
+            parts.append(tail)
+        parts.append("}")
+        if free_after != "":
+            parts.append(free_after)
+        parts.append(out + ";")
+        return te("({ " + " ".join(parts) + " })", ret_ty)
 
     def subscript_idx(self, base: TE, idx: TE) -> TE:
         # base[idx] on two already evaluated operands. The reads go through
@@ -3059,6 +3407,10 @@ class Gen:
             if tv.ty != fv.ty or tv.ty == "none":
                 return te("(" + self.cond_text(cond0) + " ? " + self.box_store(tv) + " : " + self.box_store(fv) + ")", "obj")
             return te("(" + self.cond_text(cond0) + " ? " + tv.text + " : " + fv.text + ")", tv.ty)
+        if t == "list_comp" or t == "dict_comp":
+            return self.comp_expr(node)
+        if t == "set_comp":
+            raise ValueError("ir2c: set comprehensions are not supported (sets have no lowering)")
         raise ValueError("ir2c: unsupported expression: " + t)
 
     def membership_te(self, a_in: TE, b_in: TE) -> TE:
@@ -5487,6 +5839,9 @@ class Gen:
         self.unsafe = []
         self.assigned = []
         self.dead = False
+        self.shadow_names = []
+        self.shadow_c = []
+        self.shadow_ty = []
         # the module's own statements (no function, class or enum body)
         stmts: list[JValue] = []
         i: int = 0
@@ -5554,6 +5909,9 @@ class Gen:
         self.dead = False
         self.may_none = []
         self.pending_none = ""
+        self.shadow_names = []
+        self.shadow_c = []
+        self.shadow_ty = []
         i: int = 0
         while i < len(self.fn_assigned):
             if not self.name_in(fn.params, self.fn_assigned[i]):
@@ -6217,7 +6575,7 @@ def discover_rets(g: Gen) -> int:
         PARAM_KEYS.clear()
         PARAM_KINDS.clear()
         n_forced: int = len(SLOT_OBJ) + len(DICT_OBJ) + len(PARAM_FORCE_OBJ)
-        mgx: Gen = Gen("", 0, [], [], g.lits, [], [], [], "none", "", [], 0, 0, "<module>", [], [], [], False, [], [], "", False, [], False, False, False, [], False, [])
+        mgx: Gen = Gen("", 0, [], [], g.lits, [], [], [], "none", "", [], 0, 0, "<module>", [], [], [], False, [], [], "", False, [], False, False, False, [], False, [], [], [], [])
         mgx.probing = True
         mgx.gen_module(top)
         g.g_names = []
@@ -6229,7 +6587,7 @@ def discover_rets(g: Gen) -> int:
             # every function, annotated or not: the variables assigned
             # several kinds are looked for in all of them (only the result
             # type is an unannotated function's business)
-            pg: Gen = Gen("", 0, [], [], g.lits, [], g.g_names, g.g_types, "none", "", [], 0, 0, "", [], [], [], False, [], [], "", False, [], False, False, False, [], False, [])
+            pg: Gen = Gen("", 0, [], [], g.lits, [], g.g_names, g.g_types, "none", "", [], 0, 0, "", [], [], [], False, [], [], "", False, [], False, False, False, [], False, [], [], [], [])
             pg.probing = True
             if fnp.cls == "":
                 pg.gen_func(fnp)
@@ -7354,7 +7712,7 @@ def discover_sealing(g: Gen) -> int:
     i = 0
     while i < len(FUNCS):
         fn: FnInfo = FUNCS[i]
-        sg: Gen = Gen("", 0, [], [], g.lits, [], g.g_names, g.g_types, "none", "", [], 0, 0, "", [], [], [], False, [], [], "", False, [], False, False, False, [], False, [])
+        sg: Gen = Gen("", 0, [], [], g.lits, [], g.g_names, g.g_types, "none", "", [], 0, 0, "", [], [], [], False, [], [], "", False, [], False, False, False, [], False, [], [], [], [])
         sg.probing = True
         sg.sealing = True
         if fn.cls == "":
@@ -7529,6 +7887,11 @@ RUNTIME: list[str] = [
     "static int str_starts_with(Str* s, Str* p) { return s->len >= p->len && memcmp(s->data, p->data, p->len) == 0; }",
     "static int str_ends_with(Str* s, Str* p) { return s->len >= p->len && memcmp(s->data + s->len - p->len, p->data, p->len) == 0; }",
     "static Str* str_copy(Str* s) { Str* r = str_new(\"\", 0); r->data = silu_malloc(s->len + 1); memcpy(r->data, s->data, s->len); r->len = s->len; r->cap = s->len; r->cp = s->cp; return r; }",
+    # a slice of a typed list: CPython's clamping (the same bounds as
+    # p_slice), the result a new list; a str element is copied (the
+    # slice owns its text), every other kind rides its slot
+    "static List* list_slice_raw(List* l, int64_t lo, int has_lo, int64_t hi, int has_hi, int64_t step) { if (step == 0) { fprintf(stderr, \"ValueError: slice step cannot be zero\\n\"); exit(1); } int64_t n = l->len; if (step > 0) { if (!has_lo) lo = 0; else { if (lo < 0) lo += n; if (lo < 0) lo = 0; if (lo > n) lo = n; } if (!has_hi) hi = n; else { if (hi < 0) hi += n; if (hi < 0) hi = 0; if (hi > n) hi = n; } } else { if (!has_lo) lo = n - 1; else { if (lo < 0) lo += n; if (lo < -1) lo = -1; if (lo >= n) lo = n - 1; } if (!has_hi) hi = -1; else { if (hi < 0) hi += n; if (hi < -1) hi = -1; if (hi >= n) hi = n - 1; } } List* out = list_new(); for (int64_t i = lo; step > 0 ? i < hi : i > hi; i += step) list_push(out, l->items[i]); return out; }",
+    "static List* list_slice_str(List* l, int64_t lo, int has_lo, int64_t hi, int has_hi, int64_t step) { if (step == 0) { fprintf(stderr, \"ValueError: slice step cannot be zero\\n\"); exit(1); } int64_t n = l->len; if (step > 0) { if (!has_lo) lo = 0; else { if (lo < 0) lo += n; if (lo < 0) lo = 0; if (lo > n) lo = n; } if (!has_hi) hi = n; else { if (hi < 0) hi += n; if (hi < 0) hi = 0; if (hi > n) hi = n; } } else { if (!has_lo) lo = n - 1; else { if (lo < 0) lo += n; if (lo < -1) lo = -1; if (lo >= n) lo = n - 1; } if (!has_hi) hi = -1; else { if (hi < 0) hi += n; if (hi < -1) hi = -1; if (hi >= n) hi = n - 1; } } List* out = list_new(); for (int64_t i = lo; step > 0 ? i < hi : i > hi; i += step) list_push(out, (int64_t)str_copy((Str*)l->items[i])); return out; }",
     "static Str* str_replace(Str* s, Str* old, Str* nw) { if (old->len == 0) { Str* racc = str_new(nw->data, nw->len); if (s->len == 0) return racc; int64_t rseg = 0; for (int64_t ri = 0; ri < s->len; ri++) { if ((((unsigned char)s->data[ri]) & 0xC0) == 0x80) continue; if (ri > 0) { racc = str_add(racc, str_new(s->data + rseg, ri - rseg)); racc = str_add(racc, str_new(nw->data, nw->len)); rseg = ri; } } racc = str_add(racc, str_new(s->data + rseg, s->len - rseg)); racc = str_add(racc, str_new(nw->data, nw->len)); return racc; } int64_t cnt = 0; for (int64_t i = 0; i + old->len <= s->len; ) { int match = 1; for (int64_t j = 0; j < old->len; j++) if (s->data[i + j] != old->data[j]) { match = 0; break; } if (match) { cnt++; i += old->len; } else i++; } if (cnt == 0) return str_copy(s); int64_t total = s->len - cnt * old->len + cnt * nw->len; char* buf = silu_malloc(total + 1); int64_t o = 0, i = 0; while (i < s->len) { int match = 0; if (i + old->len <= s->len) { match = 1; for (int64_t j = 0; j < old->len; j++) if (s->data[i + j] != old->data[j]) { match = 0; break; } } if (match) { memcpy(buf + o, nw->data, nw->len); o += nw->len; i += old->len; } else { buf[o++] = s->data[i++]; } } return str_new(buf, total); }",
     "static int c_is_ws(char c) { return c == 32 || (c >= 9 && c <= 13); }",
     "static Str* str_lstrip(Str* s) { int64_t lo = 0; while (lo < s->len && c_is_ws(s->data[lo])) lo++; return str_new(s->data + lo, s->len - lo); }",
@@ -7813,7 +8176,7 @@ def main() -> int:
     # which functions answer a container the caller may reach another way:
     # their result is boxed as a view of it, never as a copy
     collect_assigned_names(elem(root, 1), MODULE_ASSIGNED)
-    gen: Gen = Gen("", 0, [], [], [], [], [], [], "none", "", [], 0, 0, "", [], [], [], False, [], [], "", False, [], False, False, False, [], False, [])
+    gen: Gen = Gen("", 0, [], [], [], [], [], [], "none", "", [], 0, 0, "", [], [], [], False, [], [], "", False, [], False, False, False, [], False, [], [], [], [])
     top: JValue = elem(root, 1)
     # The module body is generated FIRST, into its own Gen: the variable
     # table it builds is then the one every function sees. Functions used
@@ -7845,7 +8208,7 @@ def main() -> int:
     discover_sealing(gen)
     seal_names: list[str] = cn_copy(gen.g_names)
     seal_types: list[str] = cn_copy(gen.g_types)
-    mg: Gen = Gen("", 0, [], [], gen.lits, [], [], [], "none", "", [], 0, 0, "<module>", [], [], [], False, [], [], "", False, [], False, False, False, [], False, [])
+    mg: Gen = Gen("", 0, [], [], gen.lits, [], [], [], "none", "", [], 0, 0, "<module>", [], [], [], False, [], [], "", False, [], False, False, False, [], False, [], [], [], [])
     mg.gen_module(top)
     gen.g_names = []
     gen.g_types = []

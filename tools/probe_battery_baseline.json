@@ -150,7 +150,7 @@
     },
     "builtins/sorted/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building <tmp>/p.si: call to unknown function '_builtin_sorted'"
+      "why": "loud: Error building <tmp>/p.si: builtin 'sorted' is not supported in compiled code"
     },
     "builtins/sorted/rust": {
       "verdict": "REJECT",
@@ -158,11 +158,11 @@
     },
     "builtins/sorted/siluc": {
       "verdict": "REJECT",
-      "why": "loud: siluc: siluc1 failed on the input: NotImplementedError: call to unknown function '_builtin_sorted'"
+      "why": "loud: siluc: siluc1 failed on the input: NotImplementedError: builtin 'sorted' is not supported in compiled code"
     },
     "builtins/sorted/siluc1": {
       "verdict": "REJECT",
-      "why": "loud: NotImplementedError: call to unknown function '_builtin_sorted'"
+      "why": "loud: NotImplementedError: builtin 'sorted' is not supported in compiled code"
     },
     "builtins/sum/ir2c": {
       "verdict": "REJECT",
@@ -210,7 +210,7 @@
     },
     "builtins/zip/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building <tmp>/p.si: call to unknown function '_builtin_zip'"
+      "why": "loud: Error building <tmp>/p.si: builtin 'zip' is not supported in compiled code"
     },
     "builtins/zip/rust": {
       "verdict": "REJECT",
@@ -218,11 +218,11 @@
     },
     "builtins/zip/siluc": {
       "verdict": "REJECT",
-      "why": "loud: siluc: siluc1 failed on the input: NotImplementedError: call to unknown function '_builtin_zip'"
+      "why": "loud: siluc: siluc1 failed on the input: NotImplementedError: builtin 'zip' is not supported in compiled code"
     },
     "builtins/zip/siluc1": {
       "verdict": "REJECT",
-      "why": "loud: NotImplementedError: call to unknown function '_builtin_zip'"
+      "why": "loud: NotImplementedError: builtin 'zip' is not supported in compiled code"
     },
     "class/class_attrs/interpret": {
       "verdict": "REJECT",
@@ -356,10 +356,6 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: method base type"
     },
-    "dict/comprehension/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported expression: dict_comp"
-    },
     "dict/comprehension/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: eval expr: List([Str(\"dict_comp\"), List([List([Str(\"name\"), Str(\"k\")]), List([Str(\"*\"), List([Str(\"name\"), Str(\"k\")]), List([Str(\"name\"), Str(\"k\")])])]), List(["
@@ -370,7 +366,7 @@
     },
     "dict/delete/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building <tmp>/p.si: call to unknown function '_builtin_bool'"
+      "why": "loud: Error building <tmp>/p.si: builtin 'bool' is not supported in compiled code"
     },
     "dict/delete/rust": {
       "verdict": "REJECT",
@@ -378,11 +374,11 @@
     },
     "dict/delete/siluc": {
       "verdict": "REJECT",
-      "why": "loud: siluc: siluc1 failed on the input: NotImplementedError: call to unknown function '_builtin_bool'"
+      "why": "loud: siluc: siluc1 failed on the input: NotImplementedError: builtin 'bool' is not supported in compiled code"
     },
     "dict/delete/siluc1": {
       "verdict": "REJECT",
-      "why": "loud: NotImplementedError: call to unknown function '_builtin_bool'"
+      "why": "loud: NotImplementedError: builtin 'bool' is not supported in compiled code"
     },
     "dict/delete_during_iteration/ir2c": {
       "verdict": "REJECT",
@@ -410,7 +406,7 @@
     },
     "dict/items_values/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building <tmp>/p.si: call to unknown function '_builtin_sorted'"
+      "why": "loud: Error building <tmp>/p.si: builtin 'sorted' is not supported in compiled code"
     },
     "dict/items_values/rust": {
       "verdict": "REJECT",
@@ -418,11 +414,11 @@
     },
     "dict/items_values/siluc": {
       "verdict": "REJECT",
-      "why": "loud: siluc: siluc1 failed on the input: NotImplementedError: call to unknown function '_builtin_sorted'"
+      "why": "loud: siluc: siluc1 failed on the input: NotImplementedError: builtin 'sorted' is not supported in compiled code"
     },
     "dict/items_values/siluc1": {
       "verdict": "REJECT",
-      "why": "loud: NotImplementedError: call to unknown function '_builtin_sorted'"
+      "why": "loud: NotImplementedError: builtin 'sorted' is not supported in compiled code"
     },
     "dict/iteration_order/ir2c": {
       "verdict": "REJECT",
@@ -434,7 +430,7 @@
     },
     "dict/matrix_typed_dsi_dsf_dii/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: dict key type"
+      "why": "loud: silu-conv: unsupported in R2 milestone: dict.get(key) without a default on a dict with int keys"
     },
     "dict/matrix_typed_dss_2arg/ir2c": {
       "verdict": "REJECT",
@@ -454,7 +450,7 @@
     },
     "dict/nested/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: subscript base"
+      "why": "loud: silu-conv: unsupported in R2 milestone: subscript_assign base"
     },
     "dict/typed_int_str/rust": {
       "verdict": "REJECT",
@@ -494,7 +490,7 @@
     },
     "float/comparison_and_bool/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building <tmp>/p.si: call to unknown function '_builtin_bool'"
+      "why": "loud: Error building <tmp>/p.si: builtin 'bool' is not supported in compiled code"
     },
     "float/comparison_and_bool/rust": {
       "verdict": "REJECT",
@@ -502,11 +498,11 @@
     },
     "float/comparison_and_bool/siluc": {
       "verdict": "REJECT",
-      "why": "loud: siluc: siluc1 failed on the input: NotImplementedError: call to unknown function '_builtin_bool'"
+      "why": "loud: siluc: siluc1 failed on the input: NotImplementedError: builtin 'bool' is not supported in compiled code"
     },
     "float/comparison_and_bool/siluc1": {
       "verdict": "REJECT",
-      "why": "loud: NotImplementedError: call to unknown function '_builtin_bool'"
+      "why": "loud: NotImplementedError: builtin 'bool' is not supported in compiled code"
     },
     "float/int_mix/interpret": {
       "verdict": "PANIC",
@@ -782,7 +778,7 @@
     },
     "int/bool_as_int/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building <tmp>/p.si: call to unknown function '_builtin_bool'"
+      "why": "loud: Error building <tmp>/p.si: builtin 'bool' is not supported in compiled code"
     },
     "int/bool_as_int/rust": {
       "verdict": "REJECT",
@@ -790,11 +786,11 @@
     },
     "int/bool_as_int/siluc": {
       "verdict": "REJECT",
-      "why": "loud: siluc: siluc1 failed on the input: NotImplementedError: call to unknown function '_builtin_bool'"
+      "why": "loud: siluc: siluc1 failed on the input: NotImplementedError: builtin 'bool' is not supported in compiled code"
     },
     "int/bool_as_int/siluc1": {
       "verdict": "REJECT",
-      "why": "loud: NotImplementedError: call to unknown function '_builtin_bool'"
+      "why": "loud: NotImplementedError: builtin 'bool' is not supported in compiled code"
     },
     "int/comparisons/rust": {
       "verdict": "REJECT",
@@ -846,7 +842,7 @@
     },
     "list/aliasing/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported slice on list:int"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported call: list"
     },
     "list/aliasing/rust": {
       "verdict": "REJECT",
@@ -854,7 +850,7 @@
     },
     "list/basic/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building <tmp>/p.si: call to unknown function '_builtin_bool'"
+      "why": "loud: Error building <tmp>/p.si: builtin 'bool' is not supported in compiled code"
     },
     "list/basic/rust": {
       "verdict": "REJECT",
@@ -862,11 +858,11 @@
     },
     "list/basic/siluc": {
       "verdict": "REJECT",
-      "why": "loud: siluc: siluc1 failed on the input: NotImplementedError: call to unknown function '_builtin_bool'"
+      "why": "loud: siluc: siluc1 failed on the input: NotImplementedError: builtin 'bool' is not supported in compiled code"
     },
     "list/basic/siluc1": {
       "verdict": "REJECT",
-      "why": "loud: NotImplementedError: call to unknown function '_builtin_bool'"
+      "why": "loud: NotImplementedError: builtin 'bool' is not supported in compiled code"
     },
     "list/comprehension/ir2c": {
       "verdict": "REJECT",
@@ -890,7 +886,7 @@
     },
     "list/matrix_typed_int_float_str/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported slice on list:int"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported statement: delete"
     },
     "list/matrix_typed_int_float_str/rust": {
       "verdict": "REJECT",
@@ -959,10 +955,6 @@
     "list/typed_float/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: print instance"
-    },
-    "list/typed_int/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported slice on list:int"
     },
     "list/typed_int/rust": {
       "verdict": "REJECT",
@@ -1046,11 +1038,11 @@
     },
     "misc/type_error_concat/siluc": {
       "verdict": "REJECT",
-      "why": "loud: siluc: siluc1 failed on the input: ValueError: cannot coerce i64 to rawstr"
+      "why": "loud: siluc: siluc1 failed on the input: TypeError: cannot coerce i64 to rawstr"
     },
     "misc/type_error_concat/siluc1": {
       "verdict": "REJECT",
-      "why": "loud: ValueError: cannot coerce i64 to rawstr"
+      "why": "loud: TypeError: cannot coerce i64 to rawstr"
     },
     "misc/typed_locals/rust": {
       "verdict": "REJECT",
@@ -1060,13 +1052,9 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: float arg type"
     },
-    "pin/interp/comprehension_target_shadows_a_maybe_unbound_local/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported expression: list_comp"
-    },
     "pin/interp/comprehension_target_shadows_a_maybe_unbound_local/rust": {
       "verdict": "REJECT",
-      "why": "loud: a pre-existing gap of the oracle (not the definite-assignment refusal): silu-conv: unsupported in R2 milestone: i1 expr: List([Str(\"name\"), Str(\"n\")]) - a comprehension whose result is a list value"
+      "why": "loud: silu-conv: unsupported in R2 milestone: i1 expr: List([Str(\"name\"), Str(\"n\")])"
     },
     "pin/interp/constructor_keyword_arguments/rust": {
       "verdict": "REJECT",
@@ -1074,7 +1062,7 @@
     },
     "pin/interp/instance_list_argument/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: list lit elem"
+      "why": "loud: silu-conv: unsupported in R2 milestone: list literal arg for a 'list:JValue' parameter"
     },
     "pin/interp/instance_slot_rebound_from_list_element/rust": {
       "verdict": "REJECT",
@@ -1086,7 +1074,7 @@
     },
     "pin/interp/match_binds_its_captures_before_the_guard/rust": {
       "verdict": "REJECT",
-      "why": "loud: the Rust oracle carries the definite-assignment analysis but lowers no flag - a read that may be unbound is refused by name (a match capture read after the match is not certainly bound)"
+      "why": "loud: silu-conv: unsupported in R2 milestone: a module variable may be read before any statement that assigns it has run (r, n) - definite assignment is not lowered here"
     },
     "pin/interp/maybe_unbound_but_bound_at_run_time/rust": {
       "verdict": "REJECT",
@@ -1100,45 +1088,17 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: expr_i64 type"
     },
-    "pin/match/comprehension_range_down/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported expression: list_comp"
-    },
-    "pin/match/comprehension_range_start/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported expression: list_comp"
-    },
-    "pin/match/comprehension_range_start_step_cond/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported expression: list_comp"
-    },
-    "pin/match/comprehension_range_step/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported expression: list_comp"
-    },
-    "pin/match/comprehension_restores_shadowed_name/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported expression: list_comp"
-    },
     "pin/match/comprehension_restores_shadowed_name/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: comprehension target n shadows a typed variable"
     },
-    "pin/match/comprehension_three_conditions/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported expression: list_comp"
-    },
     "pin/match/comprehension_tuple_targets/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported expression: list_comp"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: a comprehension target must be a plain name, got tuple"
     },
     "pin/match/comprehension_tuple_targets/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: pass"
-    },
-    "pin/match/comprehension_two_conditions/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported expression: list_comp"
     },
     "pin/match/delete_list_elements/ir2c": {
       "verdict": "REJECT",
@@ -1322,7 +1282,7 @@
     },
     "pin/match/str_valued_dict_as_parameter/rust": {
       "verdict": "REJECT",
-      "why": "loud: silu-conv: unsupported in R2 milestone: call arg type"
+      "why": "loud: silu-conv: unsupported in R2 milestone: expr_i64 type"
     },
     "pin/match/str_valued_dict_iteration_binds_copies/rust": {
       "verdict": "REJECT",
@@ -1419,10 +1379,6 @@
     "pin/match/typed_str_repeat/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: mixed"
-    },
-    "pin/panic/comprehension_range_zero_step_panics/ir2c": {
-      "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unsupported expression: list_comp"
     },
     "pin/panic/comprehension_range_zero_step_panics/rust": {
       "verdict": "REJECT",
@@ -1622,7 +1578,7 @@
     },
     "set/basic/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building <tmp>/p.si: call to unknown function '_builtin_sorted'"
+      "why": "loud: Error building <tmp>/p.si: builtin 'sorted' is not supported in compiled code"
     },
     "set/basic/rust": {
       "verdict": "REJECT",
@@ -1630,11 +1586,11 @@
     },
     "set/basic/siluc": {
       "verdict": "REJECT",
-      "why": "loud: siluc: siluc1 failed on the input: NotImplementedError: call to unknown function '_builtin_sorted'"
+      "why": "loud: siluc: siluc1 failed on the input: NotImplementedError: builtin 'sorted' is not supported in compiled code"
     },
     "set/basic/siluc1": {
       "verdict": "REJECT",
-      "why": "loud: NotImplementedError: call to unknown function '_builtin_sorted'"
+      "why": "loud: NotImplementedError: builtin 'sorted' is not supported in compiled code"
     },
     "set/methods/ir2c": {
       "verdict": "REJECT",
@@ -1662,7 +1618,7 @@
     },
     "set/operations/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building <tmp>/p.si: call to unknown function '_builtin_sorted'"
+      "why": "loud: Error building <tmp>/p.si: builtin 'sorted' is not supported in compiled code"
     },
     "set/operations/rust": {
       "verdict": "REJECT",
@@ -1670,11 +1626,11 @@
     },
     "set/operations/siluc": {
       "verdict": "REJECT",
-      "why": "loud: siluc: siluc1 failed on the input: NotImplementedError: call to unknown function '_builtin_sorted'"
+      "why": "loud: siluc: siluc1 failed on the input: NotImplementedError: builtin 'sorted' is not supported in compiled code"
     },
     "set/operations/siluc1": {
       "verdict": "REJECT",
-      "why": "loud: NotImplementedError: call to unknown function '_builtin_sorted'"
+      "why": "loud: NotImplementedError: builtin 'sorted' is not supported in compiled code"
     },
     "set/repr/ir2c": {
       "verdict": "REJECT",
@@ -1690,7 +1646,7 @@
     },
     "set/strings/pybuild": {
       "verdict": "REJECT",
-      "why": "loud: Error building <tmp>/p.si: call to unknown function '_builtin_sorted'"
+      "why": "loud: Error building <tmp>/p.si: builtin 'sorted' is not supported in compiled code"
     },
     "set/strings/rust": {
       "verdict": "REJECT",
@@ -1698,11 +1654,11 @@
     },
     "set/strings/siluc": {
       "verdict": "REJECT",
-      "why": "loud: siluc: siluc1 failed on the input: NotImplementedError: call to unknown function '_builtin_sorted'"
+      "why": "loud: siluc: siluc1 failed on the input: NotImplementedError: builtin 'sorted' is not supported in compiled code"
     },
     "set/strings/siluc1": {
       "verdict": "REJECT",
-      "why": "loud: NotImplementedError: call to unknown function '_builtin_sorted'"
+      "why": "loud: NotImplementedError: builtin 'sorted' is not supported in compiled code"
     },
     "str/case_methods/ir2c": {
       "verdict": "REJECT",

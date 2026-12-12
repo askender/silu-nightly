@@ -5,6 +5,36 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### v1.26.0 (2026-12-12)
+ir2c: a typed list slice and a list/dict comprehension are compiled now
+(both were refused by name). A slice of a `list[int]`/`list[str]`/... is
+a new list with CPython's bounds (negative indices, out-of-range bounds,
+a step; `list_slice_raw`/`list_slice_str`; a str element is copied into
+the result, every other kind rides its 8-byte slot). The operands of a
+slice are evaluated once, left to right: C fixes no order between a
+call's arguments, so when more than one of base/lo/hi/step does work
+they are named first in a statement expression. That fixed a
+pre-existing bug - a str slice with the default hi bound read
+`base->cp` a second time, so `s()[lo():]` printed `s()`'s work twice.
+A comprehension - `[elt for t in iter if c...]`, `{k: v for t in
+iter if c...}` - becomes one statement expression: the iterable is
+evaluated once in the enclosing scope (before the target is bound), the
+target is a loop variable that shadows any function local of the same
+name (CPython scopes it to the comprehension; a str target owns its
+copy), the conditions run in order, then the element (or the key and
+then the value) exactly once. Iterables: `range` (the same
+overflow-safe step as a range loop), typed lists, str (codepoint
+snapshots), dynamic lists, dicts (plain / `.keys()` / `.values()`:
+insertion order with the eventual-modification RuntimeError). The
+result is a typed list of the element kind - or a dynamic list of boxes
+for a nested container, a tuple or None; a dict comprehension picks the
+key kind (int/str) and the value kind (a typed slot, or a box). Still
+refused, consistently with the compiled `.ll` planes (which have no
+lowering for them either): set comprehensions (ir2c has no set type at
+all), tuple targets and `.items()` in a comprehension, `list.sort()` /
+`sorted()`, `dict.update()` and slice assignment. `selfhost/ir2c.si`
++379 lines; `tests/test_ir2c_semantics.py` gains 19 programs and a
+refusal test (119 in the file); the probe battery drops 11 now-accepted
+ir2c cells (all MATCH) and regenerates its message texts.
 Build metadata: the package version has one source. `silu/__init__.py`
 spells `__version__`; `pyproject.toml` reads it through
 `[tool.setuptools.dynamic]` and `setup.py` reads the same literal. The

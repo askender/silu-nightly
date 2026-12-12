@@ -1904,6 +1904,66 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+- [ ] **typed 平面（.ll）的 tuple 解包两族：非序列 RHS 段错误、dict RHS
+  答错（2026-12-13 探针发现）**：
+  ①`a, b = 5` 在 pybuild 上 **SIGSEGV**（`rc=-11`，无输出）——解释器答
+  `Runtime Error: cannot unpack non-sequence int`、CPython
+  `TypeError: cannot unpack non-iterable int object`；②
+  `a, b = {"x": 1, "y": 2}` 答 `KeyError: key not found`——CPython 与
+  解释器都按插入序解包**键**（`x y`）。根因疑似 typed_codegen 的
+  `tuple_assign` lowering 按 `rhs[0], rhs[1]…` 发下标读，没有按 RHS
+  种类分派：非序列被当指针/index 解引用（信号 11），str 键 dict 被当
+  int 键表查（KeyError）。**Rust 神谕对 `tuple_assign` 整体 bail
+  （rc=3）**，无镜像输出要改。修法：①静态已知的非可迭代 RHS → 运行期
+  `TypeError: cannot unpack non-iterable <type> object`（与 CPython 同类
+  同文案）或编译期拒绝，绝不能再段错误；②dict RHS 按插入序解包键
+  （与解释器/CPython 一致），做不到则编译期响亮拒绝并文档化。ir2c 的
+  同名语句在 2026-12-13 第 13 轮补齐时应拒绝/实现同样的口径，别把
+  这两族错误字节带进 C 后端。
+
+- [x] **ir2c：typed list 切片 + list/dict 推导式（2026-12-12 夜间第 12 轮，
+  主树；`selfhost/ir2c.si` +379；`tests/test_ir2c_semantics.py` +19 程序
+  +1 拒绝测试）**
+  **发现**：.ll 编译平面接受 `xs[1:]` 与 `[i for i in ...]`/`{k: v for
+  ...}`，ir2c 按名拒绝（`unsupported slice on list:int` /
+  `unsupported expression: list_comp`）；整型列表的切片与最常见的
+  推导式在 C 后端不可用。而 `sort`/`sorted`/`dict.update`/切片赋值
+  连 .ll 平面也拒（`method 'sort' is not supported on rawlist_i64`、
+  `builtin 'sorted' is not supported in compiled code`、
+  `unsupported IR node: 'slice'`），它们不在编译子集里，ir2c 保持
+  响亮拒绝是**一致**，不是缺口。
+  **修法**：①typed list 切片走新运行时 `list_slice_raw`/
+  `list_slice_str`（边界钳制与 `p_slice` 完全相同；str 元素拷入结果，
+  其余按 8 字节槽搬）。②切片操作数**各求值一次、从左到右**——C 不保证
+  实参顺序，base/lo/hi/step 里“有工作”的多于一个时先 `seq_decl` 落名
+  （见教训 a）。③`comp_expr`：一个语句表达式——可迭代对象在外层作用域
+  求值一次（`[x for x in x]` 的 iter 读外层 x），目标绑定到循环变量，
+  经 `shadow_names`/`shadow_c`/`shadow_ty` 遮蔽同名函数局部量，条件按
+  序短路，元素（或键再值）每轮一次；str 目标持有自己的拷贝。可迭代：
+  range（与 range 循环同一防溢出步进）、typed list、str（码点快照）、
+  动态 list、dict（裸 / `.keys()` / `.values()`：插入序 + 中途改动的
+  RuntimeError）。结果：元素的 typed list，或嵌套容器/元组/None 的
+  动态盒列表；dict 推导式按 key 种类（int/str）与 value 种类选槽。
+  ④仍然拒绝（与 .ll 平面一致）：set 推导式（ir2c 无 set 类型）、元组
+  目标、推导式里的 `.items()`、`sort`/`sorted`/`dict.update`/切片赋值。
+  **连带**：修掉一个**既有**求值顺序 bug——str 切片默认上界读
+  `base->cp` 让 `s()[lo():]` 把 `s()` 干掉两次（探针：CPython
+  `base lo bcd`，旧 ir2c `base lo base bcd`）；现在切片路径统一先物化。
+  **探针**：37/39（两个非匹配 = 故意的切片赋值拒绝 + 记录类程序拿
+  CPython 当参照不成立，解释器答案 `0 1` 与 ir2c 一致）；17/17 求值顺序
+  与值种类；边界批（dict 的 list 值、`[]`/元组迭代、`ps[0].n`、重复 str
+  键、None 基座）全对；电池 11 个 STALE（旧基线记 ir2c 拒绝，现全
+  MATCH）→ 0 findings；`test_ir2c_semantics.py` 119 通过、wave5/wave9
+  276 通过、`test_asan_ir2c.py` 31 通过+2 跳过；`tools/gates.sh
+  --no-pytest` 全绿。**教训**：(a) 新增“一次调用里多个操作数”的发射臂
+  必须把有工作的操作数先落名——C 实参顺序未定义，且 str 切片的默认
+  上界还把 base 用了第二次；(b) 推导式目标不只遮蔽 name 臂——
+  `var_type` 是记录类元素字段读（`class_of_expr`）的入口，也要先查
+  遮蔽表；(c) 给编译器加能力前先问 .ll 平面支不支持——`sort`/
+  `sorted`/`update`/切片赋值是**整个编译子集**的缺口，ir2c 单边实现
+  等于引入新语言特性；(d) `Gen` 的类体字段是按位置构造的，加字段要
+  同步全部 5 处 `Gen(...)`。
+
 - [x] **ir2c：函数答案的 view/copy 之判——读参数不等于答案是人家的
   （2026-12-12 夜间第 11 轮续，工作树 `w11-unpack`；`selfhost/ir2c.si`
   +201/−5；`tests/test_ir2c_semantics.py` +7 个程序）**
@@ -4434,14 +4494,16 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   同步：py 发射器、flat 孪生（自动）、rs（逐字节镜像）、ir2c。
   **先量再做**：统计 selfhost/ 与 benchmarks/ 源码里此类读取的数量，
   决定能否用编译期拒绝替代运行期检查。
-- [ ] **ir2c 电池外缺口（2026-12-04 实测，30 个电池外形状一次性探针）**：
-  ①`for i, v in enumerate(动态列表)` **打印错答案**（DIFF：应为 `0 a`
-  实得空行）——静默错误，先修；②`a = [1]; a += [2]` 与
-  `d.setdefault('k', s)` **生成编不过的 C**（BADCODE）；③条件赋值后读取
-  → BADCODE（随上一条定值分析一并解决，至少先响亮）；④响亮拒绝但属
-  常见写法的：`list + list`、`list * n`、链式比较 `1 < x < 10`、
-  `'a' < 'b' < 'c'`、typed list 切片、嵌套 dict 值——按根治优先度排。
-  **子代理只读审计报告、尚未复核**：ir2c 类字段默认值/`__init__` 未
+- [x] **ir2c 电池外缺口（2026-12-04 实测；2026-12-12 复核关闭）**：
+  **①–④ 全部实测已修**：①`for i, v in enumerate(动态列表)` 现
+  `0 x` / `1 y`（CPython 相同）；②`a = [1]; a += [2]` 与
+  `d.setdefault("k", s)` 编译运行正确；③条件赋值后读取走定值分析
+  （`def f(c): if c: x = 1; return x` 与 CPython 同）；④`list + list`、
+  `list * n`、链式比较、嵌套 dict 值、`repr([1, 2])`、typed list 切片
+  全部 MATCH（切片是 2026-12-12 第 12 轮补上的）。**剩余**：子代理
+  只读审计线索未复核，拆成下一条。
+- [ ] **子代理只读审计线索复核（2026-12-04 报告，2026-12-12 拆出）**：
+  ir2c 类字段默认值/`__init__` 未
   拒绝/未知字段静默按 int、参数类型推断靠 `name[...]` 启发式、
   `box_te` 对类类型值静默返回 `pnil()`、kwargs 实参按形参序而非源码序
   求值；`tools/siluc_main.c` `try_forward` 1 字节堆越界写 + 两个无界
@@ -4639,7 +4701,8 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   siluc1 / rust 五平面在 290 探针上全部 0 BADCODE / 0 SILENT /
   0 CRASH / 0 OPEN BUG**（基线 557→547）。
 
-- [ ] **电池轮 P1 静默错误字节清单（2026-11-28 凌晨，按优先级）**：
+- [x] **电池轮 P1 静默错误字节清单（2026-11-28 凌晨，按优先级；
+  2026-12-13 关闭）**：
   ✅①`-2 ** 2` 优先级（6444a95）；✅⑥f-string spec 响亮化（6444a95）；
   ✅✅解释器响亮一致性：`global`/`nonlocal`/walrus 三者在共享解析关卡
   （importer._reject_unsupported_subset，与 `;`/default-args 同点）
@@ -4680,13 +4743,21 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   证据与明细见 §3.38。**电池脚本已丢失**（12-03 核实：
   /tmp/silu_night/battery.py 与 /tmp 下的 *.si 探针随系统清理消失，
   仓库内无副本）——续跑前须按语义门禁钉板重建，并**入仓保存**
-  （/tmp 不可作长期存放处）。
-- [ ] **发布态（12-03 核实）**：v1.25.0 是最新 tag；main 领先 v1.25.0
+  （/tmp 不可作长期存放处）。**2026-12-13 复核关闭**：⑤b 余项全部
+  复核——ir2c `print(repr([1, 2]))` 实测 `[1, 2]`（不再是坏 C）；
+  语义门禁已有 repr 值形式钉板（`test_semantics_vs_cpython.py`）；
+  解释器 `repr({5, 3, 8, 1})` 实测 `{8, 1, 3, 5}` 与 CPython 一致；
+  本地全量逐文件门禁已补跑；电池已重建为 `tools/probe_battery.py`
+  并入了门禁。
+- [x] **发布态（12-03 核实；2026-12-12 关闭）**：v1.25.0 是最新 tag；main 领先 v1.25.0
   十余个提交（含 10 个代码修复，其余为文档），其中 **7ed974c 修的
   正是 v1.25.0 tag 上红掉的 wasm
   作业**（wat2wasm 空标识符），另有 pow 优先级/find 参数/tuple
   tag-9/replace 空针/repr 值形式等语义修复。是否发 v1.26.0（或
-  1.25.1 补丁）由用户裁决——不擅自打 tag。
+  1.25.1 补丁）由用户裁决——不擅自打 tag。**用户已裁决并发布
+  v1.26.0（tag `v1.26.0`，release run 48965208318 四平台产物；
+  2026-12-12 经 `tools/promote_release.sh` promote 到 silu-lang）**；
+  本条是当时的快照，关闭。
 
 - [ ] **`upper()` / `lower()` 的 Unicode 边界——用户裁决：暂缓**
   （2026-11-27）：维持文档化边界（只映射 ASCII 字母，非 ASCII 原样；
@@ -4703,10 +4774,11 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   `printf`，Python 平面装箱 `pyobj_print`——不是 bail，是未被语料钉住
   的字节分歧）。每项先拿 `silu-conv` 单跑最小探针看 bail 位置；补齐后
   把对应形状入钉板（否则这些能力只受语义门禁保护、rs 不参与）。
-- [ ] **ir2c 的 str 所有权**：✅`d[k] = v` 与 list 元素 store 的指针
+- [x] **ir2c 的 str 所有权**：✅`d[k] = v` 与 list 元素 store 的指针
   别名已修（f4e463b，m3 钉板 8；12-03 核对旧文本后改状态）。仅余
   `str_concat` 对 `f() + "x"` 类左操作数每次新拷贝（调用结果是
-  独占的，可原地）——纯性能项，不是正确性问题。
+  独占的，可原地）——纯性能项，不是正确性问题。**2026-12-13 关闭**
+  （正确性项已清零，性能项不再作为 TODO 跟踪）。
 - [x] **一参 `d.get(k)` 在 `dict[str, str]` 上改响亮拒绝（2026-12-04）**：
   此前编译平面未命中静默返回 `""`（与解释器/CPython 的 `None` 分歧）。
   现四侧（`typed_call.py`、自举孪生、`silu-conv.rs`、`ir2c.si`）统一

@@ -295,10 +295,13 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   线索（见 STATUS §四）。**教训**：按名字查的模块作用域表（种类、
   类提示、出口释放表）都会替同名局部量作答——新增任何名字键注册表
   时，查询前先问"这个名字在本函数里有没有自己的槽"。**CI 认知更正**：
-  push 触发的 CI 只跑 `fast`（ruff + 快层 pytest），`gates`（慢层）与
-  `wasm` 作业只在 schedule / workflow_dispatch / tag 时跑——本地
-  `tools/gates.sh` 才是全量；wasm 层已接进去（`tools/wasm_gates.sh`，
-  全量模式默认跑、`--no-pytest --wasm` 单独加、缺工具链明确报 SKIP）。
+  push 触发的 CI 只跑 `fast`（ruff + 快层 pytest）；`ci.yml` 的
+  `gates`（慢层）只在 schedule / workflow_dispatch 时跑，**tag 的慢层
+  在 `release.yml` 的 gates 作业**（macOS；2026-12-12 核实，此前本文
+  写成 tag 也跑 ci.yml 的 gates 是不准的）；`wasm` 在 ci.yml 里于
+  schedule / tag / dispatch 跑。本地 `tools/gates.sh` 才是全量；wasm
+  层已接进去（`tools/wasm_gates.sh`，全量模式默认跑、
+  `--no-pytest --wasm` 单独加、缺工具链明确报 SKIP）。
 - **字符池 + 解释器 + C 驱动 + 增强赋值顺序（2026-12-05，STATUS §四 前四条）**：
   ①**单码点池块永不写**（db3a0a6）：`c = s[0]; c += "x"` 把共享池块
   原地改写，此后每个 `"x"` 都成 `"cx"`（四个编译平面同错）→
@@ -1001,6 +1004,23 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   格式化 panic 的运行时函数不再需要挪创建点，但新前缀函数仍须
   `regen_rust_prefix.py` + cargo build，且文案常量打印在创建它的
   函数之后（前缀快照的边界不变量）。
+- **ir2c 的切片与推导式（2026-12-12）**：typed list 切片走
+  `list_slice_raw`/`list_slice_str`（边界与 `p_slice` 同一套钳制；str
+  元素拷入结果）。**切片操作数各求值一次、从左到右**——C 不保证实参
+  顺序，base/lo/hi/step 里有工作的多于一个时先用 `seq_decl` 落名；str
+  切片的默认上界曾读 `base->cp` 第二次（`s()[lo():]` 把 `s()` 跑两遍）。
+  推导式 `comp_expr` 是一个语句表达式：可迭代对象在外层作用域求值一次
+  （先于目标绑定），目标绑定循环变量，经
+  `shadow_names`/`shadow_c`/`shadow_ty` 遮蔽同名函数局部量；**`var_type`
+  也要先查遮蔽表**（记录类元素的字段读经 `class_of_expr` 走它，只改
+  name 臂不够）。条件按序短路，元素（或键再值）每轮一次；str 目标持
+  自有拷贝。可迭代：range（同一防溢出步进）、typed list、str（码点
+  快照）、动态 list、dict（裸/`.keys()`/`.values()`，插入序 + 中途
+  改动 RuntimeError）；结果是元素的 typed list 或嵌套值的动态盒列表，
+  dict 推导式按 key/value 种类选槽。**加能力前先确认 .ll 平面也支持**：
+  `sort`/`sorted`/`dict.update`/切片赋值不在编译子集（.ll 平面也拒），
+  ir2c 单边实现 = 引入新语言特性；set 推导式随 set 整体缺席而拒绝。
+  `Gen` 的类体字段按位置构造——加字段要同步全部 5 处 `Gen(...)`。
 - **ir2c 的 view/copy 之判从"返回"出发**（2026-12-12）：`fn_reasons`
   扫**返回语句**（`held_value`/`held_bind`/`held_stmts` 的不动点：参数对象、
   模块容器、字段、元素、别人答案），任何"fresh"答案（函数自己造的容器）
