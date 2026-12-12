@@ -4,7 +4,9 @@
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
 > **换客户端第一站 = §四 顶部（2026-12-12，夜间第 11 轮已收口）**：
-> 第 11 轮 9 笔（`156b00b..HEAD`）已推 `nightly main`：A+B（KEEPER：留下
+> 第 11 轮 10 笔（`156b00b..HEAD`，含 `release: v1.26.0`）已推 `nightly main`，
+> tag `v1.26.0` 已打（release 工作流打包四平台，`tools/promote_release.sh`
+> 发布）：A+B（KEEPER：留下
 > 答案副本的容器先走值、再绑名）、D（神谕：表达式里的调用也套用被调方
 > 摘要）、E（副本经派生值跟随；keeper 自身结构/存储 ≠ 经元素路径；元组
 > 目标；新族 tt/el/em/en 主线 185 格陈旧答案 → 0；`test_wave11_answer_call`

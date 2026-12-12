@@ -17,7 +17,11 @@ language's behavior. It exists to answer three questions with data:
 
 ## Contract
 
-- **Pinned version**: silu 1.25.1 (tuple tag split + str find/startswith start/end arguments across all four planes + Python's int()/float() string grammar: rawstr_parse_int / rawstr_parse_float) (the semantics round: containers that
+- **Pinned version**: silu 1.26.0 (the kept-copy scan follows the values
+  the program builds around the copy - derived values, tuple targets, a
+  keeper's own structural change told apart from a change through its
+  elements; the C backend's answer is a view only when it may be a
+  container somebody else reaches; tuple tag split + str find/startswith start/end arguments across all four planes + Python's int()/float() string grammar: rawstr_parse_int / rawstr_parse_float) (the semantics round: containers that
   change under their own loop, comprehension scope, the borrowed entries
   of a str-valued dict; plus the memory-safety round of the same day -
   code point offsets read one byte past the buffer, `s = s + s` read

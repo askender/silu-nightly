@@ -4,7 +4,7 @@ All notable changes, organized by version tag.
 
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
-### v1.25.1 (2026-12-11)
+### v1.26.0 (2026-12-12)
 ir2c: a function's answer is boxed as a VIEW only when every answer may
 be a container somebody else reaches; a function that answers a
 container it builds itself answers a COPY. The decision (`fn_reasons`)
@@ -339,6 +339,7 @@ import only such a program carries: every other program keeps the WAT
 it had, and the wasm gates' three trap probes became a notcall group
 that pins the typed planes' words (`wasm/test_backend.mjs`).
 
+### v1.25.1 (2026-12-11)
 Converter: a dynamic container bound into a typed slot is an unboxed copy
 that the detached-alias check now follows (`silu/typed_codegen.py`; the
 self-hosted twin regenerated; no emission changes - 94 hand-written
