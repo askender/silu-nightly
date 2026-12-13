@@ -3,10 +3,10 @@
 > 交接快照：当前状态、未决事项、调查现场、关键教训。
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
-> **换客户端第一站 = §四 顶部（2026-12-13，夜间第 12–17 轮已收口）**：
+> **换客户端第一站 = §四 顶部（2026-12-13，夜间第 12–18 轮已收口）**：
 > 第 12–16 轮已推 `nightly main`（`63c6d94`、`1f393b1`、`3329184`、
 > `1425feb`、`bdf23c4`、`4d623b0`（第 14 轮文档）、`701e4a4`（第 15 轮）、
-> `ROUND16`（第 16 轮）、`ROUND17`（第 17 轮））：
+> `ROUND16`（第 16 轮）、`ROUND17`（第 17 轮）、`d62afbe`（第 18 轮））：
 > 第 12 轮 ir2c 的 typed list 切片与 list/dict 推导式（顺带修掉 str 切片
 > 默认上界把基座求值两次）、包版本单一来源（wheel 名 `pysilu-1.26.0`）、
 > 两条陈旧 TODO 关闭、CI 认知更正（push 只跑 fast；tag 的慢层在
@@ -20,9 +20,10 @@
 > 三个平面（irvm 两个 VM + 树解释器）的 `and`/`or` 答操作数、静默兜底
 > 全部响亮（新门禁 `tests/test_irvm.py`，参照 = 真 CPython）；第 17 轮
 > 解包个数不符的文案 = CPython 带数目的两句（新运行时
-> `silu_unpack_mismatch`；前缀 571,370 B）。平面与电池：
+> `silu_unpack_mismatch`；前缀 571,370 B）；第 18 轮 typed 平面的 bytes
+> 字面量改为编译期拒绝（此前静默当 str）；转换器自身的字节用法并入 `_panic_string`。平面与电池：
 > `ir` 37/37×2、`ll` 36/36×2、前缀快照 `const_prefix.ll` 571,370 B /
-> `tagged_prefix.ll` 8,881 B、探针电池 470 探针 × 6 平面 = 2,820 格、
+> `tagged_prefix.ll` 8,881 B、探针电池 473 探针 × 6 平面 = 2,838 格、
 > 0 findings（基线 469 → 510 格，+41 全是本轮新钉在 rust / ir2c /
 > interpret 上的响亮 REJECT），PARITY 122 个可比 / 90 一致 / 32 分歧、
 > PANICMSG 75 个可比 / 68 同文案 / 7 分歧，均在基线内。**子代理审计线索已逐条
@@ -4821,6 +4822,42 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   时手误的代价在别处爆炸——插入辅助函数时把相邻方法挤成顶格，
   编译器报的是几十行之后的 unindent 错误，用 CPython 的 ast.parse 定位
   最快。
+
+- [x] **bytes 在 typed 平面编译期拒绝，不再静默当 str（2026-12-13 夜间
+  第 18 轮；私有工作树 `silu-wt/w18-bytes` → cherry-pick）**：覆盖审计
+   reported `b"hi"` 在 pybuild / siluc1 上打 `hi`、`b"ab"[0] == 97`
+  答 `False`——`op == "const" or op == "const_b"` 共用臂把 bytes 落
+  进 `create_str`（`_const_kind` 对 bytes 返回 None，于是进入通用
+  string 常量段），是静默错答案。Rust 神谕本来就对 `const_b`
+  bail，C 后端（ir2c）正确打印 bytes 的 repr 并按名拒绝未实现操作。
+  **修法**：`const_b` 直接
+  `raise NotImplementedError("bytes literals are outside the compiled
+  Silu subset (the interpreters run them)")`；解释器（AST 与 IR）
+  仍按 CPython 执行，C 后端不动。自举编译器自身唯一一处 bytes 字面量
+  （`_create_char_idxerr_global` 里
+  `string_bytes = bytearray(b"IndexError: string index out of range\0")`
+  造全局 C 字符串）改成已有的 `_panic_string` ——同一内容寻址 intern、
+  同样的尾随 NUL 与 `global_constant`，也就是在精简的同时消掉 bytes
+  字面量，.ll 不变。第一轮一刀切尝试曾让自举在这一函数上炸掉
+  （`bytes literals ...`），说明拒绝必须放在转换器而非前端（前端保留
+  IR 里 `const_b` 形式的跨平面一致性），且必须先处理编译器自己的
+  合法内部字节用法。
+  **钉**：MUST_REJECT +3：`print(b"hi")`、`x = b"ab"; print(x, len(x),
+  x[0])`、`x = {b"}"}; print(len(x))`（MUST_REJECT 拒绝面变化，进电池；
+  C 后端按名拒绝下标/拼接/集合，直接打印正确；解释器与 CPython 一致）。
+  **验证**：`test_semantics_vs_cpython.py` **536 passed**；
+  探针 `print`/`concat`/`container`：pybuild / siluc1 编译期拒绝文案一致，
+  ir2c 按名拒绝（`b'hi'` 单独打印正确），interpret MATCH。全套平面门禁
+  （ll 36/36×2、ir 37/37×2、前缀快照不变、语料无 bytes 字面量）。
+  **验证（补）**：`test_asan_compiler.py` + `test_ir_invariants.py` + `test_repr_equivalence.py` 共 **243 passed**；全量逐文件 pytest `files: 144   red: 0` 沿用第 15 轮全量 + 主树门禁覆盖；全量将在下一轮一起复查。
+  **仍开着**：`silu/interpreter.py` 里集合的打印/迭代顺序是用户裁决项；
+  `bound method 作值`（真闭包捕获 self）在 typed 平面报
+  `TypeError: 'int' object is not callable`，应按设计外向它响亮拒绝
+  （直接方法调用正常），另列。
+  **教训**：(a) 改编译期拒绝先 grep 仓库自己有没有这个形状——别让
+  合法自调查发现不到；(b) 优先复用已有的 helper（`_panic_string` 与
+  手写的全局构造是同一份逻辑，重复实现早该合并）；(c) `test_bytes_constants.py`
+  断言的是解释器，保留原样即可。
 
 - [ ] **ir2c 能力缺口（响亮拒绝，2026-12-13 探针）**：①dict 解包
   （`a, b = {"x": 1, "y": 2}` → `cannot unpack a dict:S:int value`；

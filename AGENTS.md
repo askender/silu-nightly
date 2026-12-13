@@ -1065,6 +1065,16 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   新前缀函数必须 `regen_rust_prefix.py` + `cargo build` 并在
   `tests/test_asan_reachers.py` 补到达程序（本轮前缀 571,370 B）。
 
+- **编译期拒绝一类值之前先看仓库自己（2026-12-13 bytes）**：`const_b`
+  现在在 typed 转换器里按名拒绝（`bytes literals are outside the
+  compiled Silu subset`）；新增同型拒绝时，先 grep 仓库自身有没有该
+  构造（编译器自己的合法用法要先消掉或复用现成 helper），否则自举
+  链当场断。前端三份保持不变（IR 里 `const_b` 继续一致），拒绝在
+  typed 转换器落点；Rust 神谕本来就对 `const_b` bail，ir2c 是正确
+  打印 repr、按名拒绝未实现操作的后端，别统一误伤它。C 后端的
+  `_panic_string`（panic 消息 C 字符串全局的 intern 构造）就是
+  `_create_char_idxerr_global` 手写版本的现成替身。
+
 - **ir2c 的赋值/删除语句（2026-12-13）**：`tuple_assign`/`multi_assign`/
   `delete` 必须同时进 `flow_stmt` 与 `collect_assigned_names`——否则条件
   绑定的名字漏进 `unsafe`，未走到的分支读到未初始化槽（静默垃圾）。

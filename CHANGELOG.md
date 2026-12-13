@@ -5,6 +5,20 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### v1.26.0 (2026-12-12)
+bytes: the typed planes refuse bytes literals at compile time rather
+than treating them as strings. On pybuild and siluc1 `b"hi"` printed
+hi, `b"ab"[0] == 97` answered False (bytes landed in create_str). The
+literal is now refused by name, `bytes literals are outside the
+compiled Silu subset (the interpreters run them)`, matching the Rust
+oracle's bail. The interpreter still runs bytes like CPython, and the
+C backend prints a bytes literal's repr and rejects the operations it
+does not implement by name. The compiler's one byte use
+(_create_char_idxerr_global's `bytearray(b"...\0")`) is now the
+existing _panic_string helper for the same C-string global, with no
+change of the emitted declaration. Pins: three MUST_REJECT programs
+against all compiled planes (a printed literal, a literal subscripted
+and measured, a literal inside a set), and the semantic gate counts
+536 passed.
 unpacking: CPython's words when the counts do not match. The typed
 planes said "ValueError: unpacking mismatch" and the C backend
 "ValueError: not enough/too many values to unpack"; CPython says
