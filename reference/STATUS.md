@@ -3,10 +3,10 @@
 > 交接快照：当前状态、未决事项、调查现场、关键教训。
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
-> **换客户端第一站 = §四 顶部（2026-12-13，夜间第 12–16 轮已收口）**：
+> **换客户端第一站 = §四 顶部（2026-12-13，夜间第 12–17 轮已收口）**：
 > 第 12–16 轮已推 `nightly main`（`63c6d94`、`1f393b1`、`3329184`、
 > `1425feb`、`bdf23c4`、`4d623b0`（第 14 轮文档）、`701e4a4`（第 15 轮）、
-> `ROUND16`（第 16 轮））：
+> `ROUND16`（第 16 轮）、`ROUND17`（第 17 轮））：
 > 第 12 轮 ir2c 的 typed list 切片与 list/dict 推导式（顺带修掉 str 切片
 > 默认上界把基座求值两次）、包版本单一来源（wheel 名 `pysilu-1.26.0`）、
 > 两条陈旧 TODO 关闭、CI 认知更正（push 只跑 fast；tag 的慢层在
@@ -18,12 +18,14 @@
 > 进行：a.si 的 `import d` 不再让主文件的 `print(d.v)` 读到模块——
 > CPython 是 NameError；0 回归矩阵 420 程序）；第 16 轮 int-only
 > 三个平面（irvm 两个 VM + 树解释器）的 `and`/`or` 答操作数、静默兜底
-> 全部响亮（新门禁 `tests/test_irvm.py`，参照 = 真 CPython）。平面与电池：
-> `ir` 37/37×2、`ll` 36/36×2、前缀快照 `const_prefix.ll` 569,833 B /
-> `tagged_prefix.ll` 8,881 B、探针电池 465 探针 × 6 平面 = 2,790 格、
-> 0 findings（基线 469 → 498 格，+29 全是本轮新钉在 rust / ir2c /
-> interpret 上的响亮 REJECT），PARITY 121 个可比 / 89 一致 / 32 分歧、
-> PANICMSG 70 个可比 / 63 同文案 / 7 分歧，均在基线内。**子代理审计线索已逐条
+> 全部响亮（新门禁 `tests/test_irvm.py`，参照 = 真 CPython）；第 17 轮
+> 解包个数不符的文案 = CPython 带数目的两句（新运行时
+> `silu_unpack_mismatch`；前缀 571,370 B）。平面与电池：
+> `ir` 37/37×2、`ll` 36/36×2、前缀快照 `const_prefix.ll` 571,370 B /
+> `tagged_prefix.ll` 8,881 B、探针电池 470 探针 × 6 平面 = 2,820 格、
+> 0 findings（基线 469 → 510 格，+41 全是本轮新钉在 rust / ir2c /
+> interpret 上的响亮 REJECT），PARITY 122 个可比 / 90 一致 / 32 分歧、
+> PANICMSG 75 个可比 / 68 同文案 / 7 分歧，均在基线内。**子代理审计线索已逐条
 > 复核**（§四对应用 `[x]` 条）：仍开的是 ir2c 与 wasm 的能力缺口、
 > 若干错误文案（都响亮）。被导入文件的**裸名**在导入方可读是内联模型的本意
 > （`siluc.si` 自己就裸名调用 `fe_compile`），不是 bug。
@@ -4769,6 +4771,56 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   test.sh 只比 irvm 与 ir_interp 两个平面）对"两个平面同错"没有
   防御力；(d) `silu` 的 `//`、`%` 是向下取整语义，负数上取 digit
   要自己向零截断。
+
+- [x] **解包个数不符的文案 = CPython 带数目的两句（2026-12-13 夜间第
+  17 轮；私有工作树 `silu-wt/w17-unpacktext` → cherry-pick）**：typed
+  平面说 `ValueError: unpacking mismatch`、ir2c 说
+  `ValueError: not enough/too many values to unpack`，CPython 则连期望
+  个数与实际个数一起报：
+  `ValueError: not enough values to unpack (expected N, got M)` 与
+  `ValueError: too many values to unpack (expected N)`。本轮把这个"第
+  14 轮仍开着"的项收口。
+  **修法**：新运行时 helper `silu_unpack_mismatch(expected, got)`
+  （`silu/silu_ir_to_llvm.py`，紧跟 `silu_panic` 创建，行号与退出约定
+  与 `silu_panic` 相同；前缀 569,833 → 571,370 B）。typed 平面七处发射点：
+  `tuple_assign` 通用分支、推导式元组目标、`_unpack_boxed_into_targets`
+  （for 元组目标，含 `.keys()/.values()` 的对）、
+  `_unpack_rawstr_into_targets`（str 键的键目标）、str for 的元组目标
+  （`len(names) != 1` 无条件下，expected=N、got=1）、raw/boxed dict 的
+  `items()` 元数 != 2（expected=N、got=2）——条件处发
+  `_panic_unpack_if(expected, actual)`（`panic_bad`/`panic_ok` 与
+  `_panic_if` 同布局，`call silu_unpack_mismatch` + `unreachable`），
+  无条件处发 `_emit_unpack_mismatch`。编译期已知的字面量不符
+  （`a, b = (1, 2, 3)`）也换成带数目的 CPython 文案。神谕两处 mirror
+  （`conv_dyn_for` 的 for 元组目标、推导式元组目标）：新
+  `unpack_check`（`overflow_check` 同布局），`regen_rust_prefix.py` +
+  `cargo build`。ir2c 七处运行时文案改由 `unpack_count_c` 一处生成
+  （`{ long long u_len = <count>; if (u_len != N) { if (N > u_len)
+  fprintf(...expected N, got %lld) ... else fprintf(...expected N) ...
+  exit(1); } }`），静态拒绝同样换成 CPython 原文。解释器（AST 与 IR）
+  本来就是 CPython 的文案，未动。
+  **钉**：`tests/test_semantics_vs_cpython.py` 六条精确文案（MUST_PANIC）：
+  `a, b = [1, 2, 3]` / `a, b = [1]`（MUST_PANIC 旧钉 `ValueError` 收紧）、
+  `for a, b in [[1]]`、`for a, b in "ab"`、`for a, b, c in {"x": 1}.items()`、
+  推导式元组目标；`tests/test_asan_reachers.py` 加到达程序
+  `tuple_unpack_count_mismatch`（`a, b, c = [1, 2]` 与 `"ab"` 的推导式），
+  `test_ir2c_semantics.py` 的静态钉改成 CPython 原文。五个平面的探针
+  （`assign_few/many/three/literal/call`、`for_few/many/for_str`、
+  `comp_few`、`items_three/one`）输出与 CPython 的数目一致；ir2c 的静态
+  字面量 list 拒绝与 dict 循环元数拒绝是既定子集边界（响亮）。
+  **验证**：`test_semantics_vs_cpython` 530 passed、`test_ir2c_semantics` 145 passed、`test_llvmlite_text`/`test_typed_codegen`/`test_class_typed_codegen`/`test_rust_oracle_ir_validity` 300 passed、`test_asan_reachers`+`test_asan_compiler` 105 passed / 2 xfailed、工作树门禁全绿（前缀 571,370 B、电池 0 findings；parity 122/90、panicmsg 75/68，均基线内）、ruff 净；主树落地后全量逐文件（第 16+17 轮合并跑）。。
+  **仍开着**：ir2c 的 `for a, b in <str>` 元组目标（`cannot unpack an
+  element of a str value`）与 dict 循环元数（`unpacks into 2 names`）
+  是响亮子集边界；.ll 的 panic 行尾仍有 `(line N)`，ir2c 与编译期拒绝
+  不带行号（既定）。
+  **教训**：(a) 新增前缀函数还是老规矩——`regen_rust_prefix.py` +
+  `cargo build` + 一个 ASan 到达程序；(b) 神谕的两处元组目标是自己
+  lowering 的，改文案必须同 commit 镜像，否则 `.ll` 门禁（36 个语料）
+  当场 DIFF；(c) ir2c 里的大段 C 文本要经一个小 helper 生成
+  （`unpack_count_c`），复制六份就会在改文案时漏一份；(d) 改 Silu 源
+  时手误的代价在别处爆炸——插入辅助函数时把相邻方法挤成顶格，
+  编译器报的是几十行之后的 unindent 错误，用 CPython 的 ast.parse 定位
+  最快。
 
 - [ ] **ir2c 能力缺口（响亮拒绝，2026-12-13 探针）**：①dict 解包
   （`a, b = {"x": 1, "y": 2}` → `cannot unpack a dict:S:int value`；

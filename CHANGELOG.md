@@ -5,6 +5,20 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### v1.26.0 (2026-12-12)
+unpacking: CPython's words when the counts do not match. The typed
+planes said "ValueError: unpacking mismatch" and the C backend
+"ValueError: not enough/too many values to unpack"; CPython says
+"ValueError: not enough values to unpack (expected N, got M)" and
+"ValueError: too many values to unpack (expected N)" - and the counts
+are what makes the message useful. Both compilers, the C backend and
+the interpreters now say CPython's, with both counts wherever the
+lengths are known, from a new runtime helper, silu_unpack_mismatch
+(prefix snapshot 569,833 -> 571,370 B). The Rust oracle mirrors the
+two lowering sites that share its gate. The C backend's statically
+known mismatched literal is refused in CPython's words too. Pins: six
+programs with their exact messages in
+tests/test_semantics_vs_cpython.py, a reacher for the new helper, and
+the C backend's static needle reworded.
 irvm planes: the operand for `and` / `or`, and no silent answer
 outside the int subset. The three int-only planes - tools/irvm (the
 Rust bytecode VM), selfhost/ir_vm.si (its Silu twin, the same bytes)

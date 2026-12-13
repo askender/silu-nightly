@@ -1052,6 +1052,19 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   `INTERP_LOUD` 是"ir_interp 会 bail 的示例"清单，ir_interp 能跑的
   示例变了就要同步。
 
+- **解包个数不符的文案（2026-12-13）**：`ValueError: not enough values to
+  unpack (expected N, got M)` / `too many values to unpack (expected N)`，
+  由运行时 helper `silu_unpack_mismatch`（`silu/silu_ir_to_llvm.py`
+  里 `silu_panic` 旁边创建）打印，行号与退出约定与 `silu_panic` 相同。
+  typed 平面：条件触发用 `_panic_unpack_if(expected, actual)`（与
+  `_panic_if` 同 block 布局，一条 `call silu_unpack_mismatch` +
+  `unreachable`），无条件处用 `_emit_unpack_mismatch`；别再拼不带数目的
+  `ValueError: unpacking mismatch`。神谕对应 `unpack_check`（
+  `overflow_check` 同布局），ir2c 的 C 文本只由 `unpack_count_c` 一处生成。
+  编译期已知的字面量不符也带两个数目。新增解包形状时三侧同改；
+  新前缀函数必须 `regen_rust_prefix.py` + `cargo build` 并在
+  `tests/test_asan_reachers.py` 补到达程序（本轮前缀 571,370 B）。
+
 - **ir2c 的赋值/删除语句（2026-12-13）**：`tuple_assign`/`multi_assign`/
   `delete` 必须同时进 `flow_stmt` 与 `collect_assigned_names`——否则条件
   绑定的名字漏进 `unsafe`，未走到的分支读到未初始化槽（静默垃圾）。
