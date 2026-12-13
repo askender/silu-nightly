@@ -396,6 +396,53 @@ class SiluToLLVMConverter(PyobjRuntimeMixin):
         builder.call(self.exit_func, [ir.const_(ir.IntType(32), 1)])
         builder.unreachable()
 
+        # void silu_unpack_mismatch(i64 expected, i64 got) - CPython's
+        # words for a tuple unpack whose lengths differ, with both
+        # counts, then the same line and exit(1) as silu_panic
+        self.silu_unpack_mismatch = ir.func_(
+            self.module,
+            ir.FunctionType(ir.VoidType(), [ir.IntType(64), ir.IntType(64)], False),
+            'silu_unpack_mismatch',
+        )
+        mismatch = self.silu_unpack_mismatch
+        entry = mismatch.append_basic_block("entry")
+        few_blk = mismatch.append_basic_block("uk_few")
+        many_blk = mismatch.append_basic_block("uk_many")
+        done_blk = mismatch.append_basic_block("uk_done")
+        uline = mismatch.append_basic_block("with_line")
+        unone = mismatch.append_basic_block("no_line")
+        expected, actual = mismatch.args[0], mismatch.args[1]
+        b = ir.builder_(entry)
+        b.cbranch(b.icmp_signed(">", expected, actual), few_blk, many_blk)
+
+        b.position_at_end(few_blk)
+        few_fmt = self._create_global_string_with_builder(
+            "ValueError: not enough values to unpack (expected %lld, got %lld)", b
+        )
+        b.call(self.printf, [few_fmt, expected, actual])
+        b.branch(done_blk)
+
+        b.position_at_end(many_blk)
+        many_fmt = self._create_global_string_with_builder(
+            "ValueError: too many values to unpack (expected %lld)", b
+        )
+        b.call(self.printf, [many_fmt, expected])
+        b.branch(done_blk)
+
+        b.position_at_end(done_blk)
+        cur_line = b.load(self.line_global)
+        b.cbranch(b.icmp_signed(">", cur_line, ir.const_(ir.IntType(64), 0)), uline, unone)
+        b.position_at_end(uline)
+        line_fmt = self._create_global_string_with_builder(" (line %d)\n", b)
+        b.call(self.printf, [line_fmt, cur_line])
+        b.call(self.exit_func, [ir.const_(ir.IntType(32), 1)])
+        b.unreachable()
+        b.position_at_end(unone)
+        nl_fmt = self._create_global_string_with_builder("\n", b)
+        b.call(self.printf, [nl_fmt])
+        b.call(self.exit_func, [ir.const_(ir.IntType(32), 1)])
+        b.unreachable()
+
         # libc helpers for Python-style float printing
         # (fmt is a fixed parameter of snprintf, not a vararg)
         snprintf_ty = ir.FunctionType(

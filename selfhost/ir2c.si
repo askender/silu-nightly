@@ -215,6 +215,16 @@ class Json:
                 tail.nxt = pair
 
 
+def unpack_count_c(count: str, expected: int) -> str:
+    # CPython's words for a tuple unpack whose lengths differ (both
+    # counts); the count expression is read once, in its own scope
+    n: str = str(expected)
+    return ("{ long long u_len = " + count + "; if (u_len != " + n + ") { "
+            + "if (" + n + " > u_len) fprintf(stderr, \"ValueError: not enough values to unpack (expected " + n + ", got %lld)\\n\", u_len); "
+            + "else fprintf(stderr, \"ValueError: too many values to unpack (expected " + n + ")\\n\"); "
+            + "exit(1); } }")
+
+
 def tag(node: JValue) -> str:
     return node.arr[0].s
 
@@ -2812,7 +2822,7 @@ class Gen:
                 ev0: str = self.uniq("ue")
                 bind_parts.append("PObj* " + ev0 + " = " + self.expect_ty(self.list_elem_read(it_ty, itn + "->items[" + ix + "]"), "obj", "a comprehension target") + ";")
                 bind_parts.append("if (" + ev0 + "->tag != 4 && " + ev0 + "->tag != 5 && " + ev0 + "->tag != 6) { fprintf(stderr, \"TypeError: cannot unpack non-iterable %s object\\n\", p_type_name(" + ev0 + ")); exit(1); }")
-                bind_parts.append("if (plen(" + ev0 + ") != " + self.show_int(len(names)) + ") { fprintf(stderr, \"ValueError: not enough/too many values to unpack\\n\"); exit(1); }")
+                bind_parts.append(unpack_count_c("plen(" + ev0 + ")", len(names)))
                 kt4: int = 0
                 while kt4 < len(names):
                     bind_parts.append("PObj* " + cvs[kt4] + " = pget(" + ev0 + ", " + self.show_int(kt4) + ");")
@@ -2834,7 +2844,7 @@ class Gen:
                 ev1: str = self.uniq("uo")
                 bind_parts.append("PObj* " + ev1 + " = pget(" + on + ", " + oi + ");")
                 bind_parts.append("if (" + ev1 + "->tag != 4 && " + ev1 + "->tag != 5 && " + ev1 + "->tag != 6) { fprintf(stderr, \"TypeError: cannot unpack non-iterable %s object\\n\", p_type_name(" + ev1 + ")); exit(1); }")
-                bind_parts.append("if (plen(" + ev1 + ") != " + self.show_int(len(names)) + ") { fprintf(stderr, \"ValueError: not enough/too many values to unpack\\n\"); exit(1); }")
+                bind_parts.append(unpack_count_c("plen(" + ev1 + ")", len(names)))
                 kt5: int = 0
                 while kt5 < len(names):
                     bind_parts.append("PObj* " + cvs[kt5] + " = pget(" + ev1 + ", " + self.show_int(kt5) + ");")
@@ -2890,7 +2900,7 @@ class Gen:
                     ev2: str = self.uniq("uv")
                     bind_parts.append("PObj* " + ev2 + " = " + self.expect_ty(self.dict_value_read(it_ty, "(" + dn + ")->ents[" + sl + "].val", True), "obj", "a comprehension target") + ";")
                     bind_parts.append("if (" + ev2 + "->tag != 4 && " + ev2 + "->tag != 5 && " + ev2 + "->tag != 6) { fprintf(stderr, \"TypeError: cannot unpack non-iterable %s object\\n\", p_type_name(" + ev2 + ")); exit(1); }")
-                    bind_parts.append("if (plen(" + ev2 + ") != " + self.show_int(len(names)) + ") { fprintf(stderr, \"ValueError: not enough/too many values to unpack\\n\"); exit(1); }")
+                    bind_parts.append(unpack_count_c("plen(" + ev2 + ")", len(names)))
                     kt6: int = 0
                     while kt6 < len(names):
                         bind_parts.append("PObj* " + cvs[kt6] + " = pget(" + ev2 + ", " + self.show_int(kt6) + ");")
@@ -4916,7 +4926,7 @@ class Gen:
         # is copied, so the slot owns its text
         n: int = len(targets.arr)
         if is_list_ty(tv.ty):
-            self.emit("if (" + tv.text + "->len != " + self.show_int(n) + ") { fprintf(stderr, \"ValueError: not enough/too many values to unpack\\n\"); exit(1); }")
+            self.emit(unpack_count_c(tv.text + "->len", n))
             i: int = 0
             while i < n:
                 self.bind_name(targets.arr[i].s, "", self.list_elem_read(tv.ty, tv.text + "->items[" + self.show_int(i) + "]"))
@@ -4927,14 +4937,14 @@ class Gen:
             # already take tag 4), a list/tuple by element; anything else
             # is CPython's TypeError, never a ValueError from plen()'s 0
             self.emit("if (" + tv.text + "->tag != 4 && " + tv.text + "->tag != 5 && " + tv.text + "->tag != 6) { fprintf(stderr, \"TypeError: cannot unpack non-iterable %s object\\n\", p_type_name(" + tv.text + ")); exit(1); }")
-            self.emit("if (plen(" + tv.text + ") != " + self.show_int(n) + ") { fprintf(stderr, \"ValueError: not enough/too many values to unpack\\n\"); exit(1); }")
+            self.emit(unpack_count_c("plen(" + tv.text + ")", n))
             i = 0
             while i < n:
                 self.bind_name(targets.arr[i].s, "", te("pget(" + tv.text + ", " + self.show_int(i) + ")", "obj"))
                 i += 1
             return 0
         if tv.ty == "str":
-            self.emit("if (" + tv.text + "->cp != " + self.show_int(n) + ") { fprintf(stderr, \"ValueError: not enough/too many values to unpack\\n\"); exit(1); }")
+            self.emit(unpack_count_c(tv.text + "->cp", n))
             i = 0
             while i < n:
                 self.bind_name(targets.arr[i].s, "", te_own("str_at(" + tv.text + ", " + self.show_int(i) + ")"))
@@ -4960,7 +4970,10 @@ class Gen:
             if w.kind == JKind.ARR:
                 m = len(w.arr)
             if m != n:
-                raise ValueError("ir2c: unpacking mismatch: " + self.show_int(m) + " values into " + self.show_int(n) + " targets")
+                if m < n:
+                    # CPython's words, both counts (compile-time refusal)
+                    raise ValueError("not enough values to unpack (expected " + self.show_int(n) + ", got " + self.show_int(m) + ")")
+                raise ValueError("too many values to unpack (expected " + self.show_int(n) + ")")
             tes: list[TE] = []
             i = 0
             while i < n:
@@ -5750,7 +5763,7 @@ class Gen:
             # naming its type, read before any count (plen answers 0 for
             # None and for a scalar: a ValueError for a TypeError)
             self.emit("if (" + ev + "->tag != 4 && " + ev + "->tag != 5 && " + ev + "->tag != 6) { fprintf(stderr, \"TypeError: cannot unpack non-iterable %s object\\n\", p_type_name(" + ev + ")); exit(1); }")
-            self.emit("if (plen(" + ev + ") != " + self.show_int(un) + ") { fprintf(stderr, \"ValueError: not enough/too many values to unpack\\n\"); exit(1); }")
+            self.emit(unpack_count_c("plen(" + ev + ")", un))
             ui = 0
             while ui < un:
                 self.bind_loop_var(utgts.arr[ui].s, te("pget(" + ev + ", " + self.show_int(ui) + ")", "obj"))

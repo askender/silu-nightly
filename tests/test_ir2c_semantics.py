@@ -1973,7 +1973,8 @@ def test_ir2c_refuses_the_unpack_shapes_it_cannot_lower(ir2c_bin, tmp_path):
     first two used to be a runtime crash in the typed planes, never a
     wrong answer here."""
     cases = [
-        ("a, b = (1, 2, 3)\nprint(a, b)\n", "unpacking mismatch"),
+        ("a, b = (1, 2, 3)\nprint(a, b)\n",
+         "too many values to unpack (expected 2)"),
         ("a, b = 5\nprint(a, b)\n", "cannot unpack a int value"),
         ("xs: list[int] = [1, 2]\nprint([a for a, b in xs])\n",
          "a comprehension tuple target needs pairs"),

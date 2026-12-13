@@ -42,6 +42,37 @@ no_line:
 @"str._25s" = constant [3 x i8] c"%s\00"
 @"str._20_28line_20_25d_29_0a" = constant [12 x i8] c" (line %d)\0a\00"
 @"str._0a" = constant [2 x i8] c"\0a\00"
+define void @"silu_unpack_mismatch"(i64 %".1", i64 %".2")
+{
+entry:
+  %".4" = icmp sgt i64 %".1", %".2"
+  br i1 %".4", label %"uk_few", label %"uk_many"
+uk_few:
+  %".6" = getelementptr [66 x i8], [66 x i8]* @"str.ValueError_3a_20not_20enough_20values_20to_20unpack_20_28expected_20_25lld_2c_20got_20_25lld_29", i32 0, i32 0
+  %".7" = call i32 (i8*, ...) @"printf"(i8* %".6", i64 %".1", i64 %".2")
+  br label %"uk_done"
+uk_many:
+  %".9" = getelementptr [54 x i8], [54 x i8]* @"str.ValueError_3a_20too_20many_20values_20to_20unpack_20_28expected_20_25lld_29", i32 0, i32 0
+  %".10" = call i32 (i8*, ...) @"printf"(i8* %".9", i64 %".1")
+  br label %"uk_done"
+uk_done:
+  %".12" = load i64, i64* @"__silu_line"
+  %".13" = icmp sgt i64 %".12", 0
+  br i1 %".13", label %"with_line", label %"no_line"
+with_line:
+  %".15" = getelementptr [12 x i8], [12 x i8]* @"str._20_28line_20_25d_29_0a", i32 0, i32 0
+  %".16" = call i32 (i8*, ...) @"printf"(i8* %".15", i64 %".12")
+  call void @"exit"(i32 1)
+  unreachable
+no_line:
+  %".19" = getelementptr [2 x i8], [2 x i8]* @"str._0a", i32 0, i32 0
+  %".20" = call i32 (i8*, ...) @"printf"(i8* %".19")
+  call void @"exit"(i32 1)
+  unreachable
+}
+
+@"str.ValueError_3a_20not_20enough_20values_20to_20unpack_20_28expected_20_25lld_2c_20got_20_25lld_29" = constant [66 x i8] c"ValueError: not enough values to unpack (expected %lld, got %lld)\00"
+@"str.ValueError_3a_20too_20many_20values_20to_20unpack_20_28expected_20_25lld_29" = constant [54 x i8] c"ValueError: too many values to unpack (expected %lld)\00"
 declare i32 @"snprintf"(i8* %".1", i64 %".2", i8* %".3", ...)
 
 declare double @"strtod"(i8* %".1", i8** %".2")

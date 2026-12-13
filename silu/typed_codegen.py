@@ -17540,6 +17540,27 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self._panic_if_in(
             self.current_function, self.current_builder, condition, message)
 
+    def _emit_unpack_mismatch(self, expected: Any, actual: Any) -> None:
+        """CPython's words for a tuple unpack whose lengths differ:
+        the runtime names both counts (silu_unpack_mismatch)."""
+        b = self.current_builder
+        b.call(self.silu_unpack_mismatch, [expected, actual])
+        b.unreachable()
+
+    def _panic_unpack_if(self, expected: Any, actual: Any) -> None:
+        """The same, when the counts differ; the block layout is
+        _panic_if's (bad block + ok block)."""
+        func = self.current_function
+        b = self.current_builder
+        bad_block = func.append_basic_block("panic_bad")
+        ok_block = func.append_basic_block("panic_ok")
+        b.cbranch(b.icmp_signed("!=", actual, expected), bad_block, ok_block)
+        b.position_at_end(bad_block)
+        b.call(self.silu_unpack_mismatch, [expected, actual])
+        b.unreachable()
+        b.position_at_end(ok_block)
+
+
     def _panic_if_in(self, func: Any, builder: Any, condition: Any,
                      message: str) -> None:
         """Abort with message when condition holds, emitted into `func`
@@ -24061,9 +24082,15 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     # CPython raises on a literal arity mismatch; this
                     # arm used to skip the surplus side silently
                     if len(elements) != len(targets):
+                        # CPython's words: the compile-time refusal
+                        # carries both counts too
+                        if len(elements) < len(targets):
+                            raise ValueError(
+                                "not enough values to unpack (expected "
+                                f"{len(targets)}, got {len(elements)})")
                         raise ValueError(
-                            f"unpacking mismatch: {len(elements)} values "
-                            f"into {len(targets)} targets")
+                            "too many values to unpack (expected "
+                            f"{len(targets)})")
                     evaluated = []
                     owned_copies = set()
                     for index, e in enumerate(elements):
@@ -24156,13 +24183,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     actual_n = self._load_number_as_i64(
                         self.current_builder, actual
                     )
-                    self._panic_if(
-                        self.current_builder.icmp_signed(
-                            "!=", actual_n,
-                            ir.const_(ir.IntType(64), len(targets)),
-                        ),
-                        "ValueError: unpacking mismatch",
-                    )
+                    self._panic_unpack_if(
+                        ir.const_(ir.IntType(64), len(targets)), actual_n)
                     for index, target in enumerate(targets):
                         idx_obj = self.current_builder.call(
                             self.create_int,
@@ -26371,12 +26393,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             # generic iteration behind the unpack's own gate
             item = b.call(self.pyobj_unpack_keys, [item])
             actual_n = b.call(self.pyobj_len_raw, [item])
-            self._panic_if(
-                b.icmp_signed(
-                    "!=", actual_n, ir.const_(ir.IntType(64), len(targets))
-                ),
-                "ValueError: unpacking mismatch",
-            )
+            self._panic_unpack_if(
+                ir.const_(ir.IntType(64), len(targets)), actual_n)
             for t_idx, part in enumerate(targets):
                 if (
                     isinstance(part, (list, tuple))
@@ -27474,11 +27492,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     self.current_builder.call(self.rawstr_free, [char_ptr])
                     self._bind_loop_var(var_name, (OBJ, boxed))
             else:
-                msg = self._create_global_string_with_builder(
-                    "ValueError: unpacking mismatch",
-                    self.current_builder,
+                # a character is a one-item sequence: CPython's counts
+                self._emit_unpack_mismatch(
+                    ir.const_(ir.IntType(64), len(names)),
+                    ir.const_(ir.IntType(64), 1),
                 )
-                self._emit_panic(self.current_builder, msg)
         else:
             raise ValueError("unsupported for-loop target")
 
@@ -27959,12 +27977,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         b = self.current_builder
         item = b.call(self.pyobj_unpack_keys, [item])
         actual_n = b.call(self.pyobj_len_raw, [item])
-        self._panic_if(
-            b.icmp_signed(
-                "!=", actual_n, ir.const_(ir.IntType(64), len(names))
-            ),
-            "ValueError: unpacking mismatch",
-        )
+        self._panic_unpack_if(
+            ir.const_(ir.IntType(64), len(names)), actual_n)
         for t_idx, t_name in enumerate(names):
             if not isinstance(t_name, str):
                 continue
@@ -27982,10 +27996,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         i64 = ir.IntType(64)
         s_struct = b.bitcast(raw_ptr, ir.PointerType(self.rawstr_struct_type))
         cp_len = _rawstr_load_cp(b, s_struct)
-        self._panic_if(
-            b.icmp_signed("!=", cp_len, ir.const_(i64, len(names))),
-            "ValueError: unpacking mismatch",
-        )
+        self._panic_unpack_if(ir.const_(i64, len(names)), cp_len)
         for t_idx, t_name in enumerate(names):
             if not isinstance(t_name, str):
                 continue
@@ -28222,10 +28233,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             b.call(self.pyobj_push, [pair_obj, val_box])
             self._bind_loop_var(t_first, (OBJ, pair_obj))
         elif t_shape == "unpack_mismatch":
-            msg = self._create_global_string_with_builder(
-                "ValueError: unpacking mismatch", b
+            # a pair is a two-item sequence: CPython's counts
+            self._emit_unpack_mismatch(
+                ir.const_(ir.IntType(64), len(target_node[1])),
+                ir.const_(ir.IntType(64), 2),
             )
-            self._emit_panic(b, msg)
         else:
             # t_shape == "unpack" (keys/values with a tuple target)
             if mode == "keys":
@@ -28393,10 +28405,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             b.call(self.pyobj_push, [pair_obj, val_obj])
             self._bind_loop_var(t_first, (OBJ, pair_obj))
         elif t_shape == "unpack_mismatch":
-            msg = self._create_global_string_with_builder(
-                "ValueError: unpacking mismatch", b
+            # a pair is a two-item sequence: CPython's counts
+            self._emit_unpack_mismatch(
+                ir.const_(ir.IntType(64), len(target_node[1])),
+                ir.const_(ir.IntType(64), 2),
             )
-            self._emit_panic(b, msg)
         else:
             # t_shape == "unpack" (keys/values with a tuple target)
             if mode == "keys":

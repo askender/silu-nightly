@@ -1380,6 +1380,10 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: mixed"
     },
+    "pin/panic/comp_unpack_count_mismatch/interpret": {
+      "verdict": "REJECT",
+      "why": "loud: Runtime Error: not enough values to unpack (expected 2, got 1)"
+    },
     "pin/panic/comp_unpack_non_iterable_element/interpret": {
       "verdict": "REJECT",
       "why": "loud: Runtime Error: cannot unpack non-iterable int object"
@@ -1432,9 +1436,41 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: pow exponent"
     },
+    "pin/panic/for_items_three_targets/interpret": {
+      "verdict": "REJECT",
+      "why": "loud: Runtime Error: not enough values to unpack (expected 3, got 2)"
+    },
+    "pin/panic/for_items_three_targets/ir2c": {
+      "verdict": "REJECT",
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: a dict loop unpacks into 2 names (key, value), got 3"
+    },
+    "pin/panic/for_items_three_targets/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: method base in : List([Str(\"call\"), List([Str(\"attribute\"), List([Str(\"dict\"), List([List([List([Str(\"const\"), Str(\"x\")]), List([Str(\"const\"), Int(1)])])])]), S"
+    },
+    "pin/panic/for_unpack_count_mismatch/interpret": {
+      "verdict": "REJECT",
+      "why": "loud: Runtime Error: not enough values to unpack (expected 2, got 1)"
+    },
+    "pin/panic/for_unpack_count_mismatch/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: pass"
+    },
     "pin/panic/for_unpack_non_iterable_element/ir2c": {
       "verdict": "REJECT",
       "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: cannot unpack an element of a int value"
+    },
+    "pin/panic/for_unpack_str_element_mismatch/interpret": {
+      "verdict": "REJECT",
+      "why": "loud: Runtime Error: not enough values to unpack (expected 2, got 1)"
+    },
+    "pin/panic/for_unpack_str_element_mismatch/ir2c": {
+      "verdict": "REJECT",
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: cannot unpack an element of a str value"
+    },
+    "pin/panic/for_unpack_str_element_mismatch/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: str for target"
     },
     "pin/panic/function_reads_module_variable_before_its_assignment/rust": {
       "verdict": "REJECT",
@@ -1498,7 +1534,7 @@
     },
     "pin/panic/tuple_unpack_arity_runtime/ir2c": {
       "verdict": "REJECT",
-      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unpacking mismatch: 3 values into 2 targets"
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: too many values to unpack (expected 2)"
     },
     "pin/panic/tuple_unpack_arity_runtime/rust": {
       "verdict": "REJECT",
@@ -1541,6 +1577,18 @@
       "why": "loud: Runtime Error: cannot unpack non-iterable NoneType object"
     },
     "pin/panic/tuple_unpack_none_at_run_time/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: tuple_assign"
+    },
+    "pin/panic/tuple_unpack_not_enough/interpret": {
+      "verdict": "REJECT",
+      "why": "loud: Runtime Error: not enough values to unpack (expected 2, got 1)"
+    },
+    "pin/panic/tuple_unpack_not_enough/ir2c": {
+      "verdict": "REJECT",
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: not enough values to unpack (expected 2, got 1)"
+    },
+    "pin/panic/tuple_unpack_not_enough/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: tuple_assign"
     },

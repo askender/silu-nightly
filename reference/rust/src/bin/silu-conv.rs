@@ -2887,6 +2887,24 @@ impl FnB {
         let n = self.panic_defs();
         if n == 0 { String::new() } else { format!(".{}", n) }
     }
+    // the unpack length check: CPython's words, with both counts -
+    // the same block layout as overflow_check, the runtime doing the
+    // formatting (silu_unpack_mismatch)
+    fn unpack_check(&mut self, flag: &str, expected: &str, actual: &str) {
+        self.silent(); // cbr
+        let suffix = self.panic_suffix();
+        self.line(format!(
+            "  br i1 {}, label %\"panic_bad{}\", label %\"panic_ok{}\"", flag, suffix, suffix));
+        let bad = self.add_block(&format!("panic_bad{}", suffix));
+        self.silent(); // void call
+        self.blocks[bad].1.push(format!(
+            "  call void @\"silu_unpack_mismatch\"(i64 {}, i64 {})", expected, actual));
+        self.silent(); // unreachable
+        self.blocks[bad].1.push("  unreachable".into());
+        let ok = self.add_block(&format!("panic_ok{}", suffix));
+        self.pos(ok);
+    }
+
     fn emit_panic_body(&mut self, bad: usize, msg: &str) {
         let name = add_str(msg);
         let g = self.nx();
@@ -9576,7 +9594,7 @@ fn conv_dyn_for(b: &mut FnB, st: &Val, loops: &mut Vec<String>) {
         let ne = b.nx();
         b.line(format!(
             "  %\"{}\" = icmp ne i64 %\"{}\", {}", ne, actual_n, targets.len()));
-        b.overflow_check(&format!("%\"{}\"", ne), "ValueError: unpacking mismatch");
+        b.unpack_check(&format!("%\"{}\"", ne), &format!("{}", targets.len()), &format!("%\"{}\"", actual_n));
         for (t_idx, tname) in targets.iter().enumerate() {
             let idx_obj = b.nx();
             b.line(format!(
@@ -14178,7 +14196,7 @@ fn eval_list_comp(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
             let ne = b.nx();
             b.line(format!(
                 "  %\"{}\" = icmp ne i64 %\"{}\", {}", ne, actual_n, targets.len()));
-            b.overflow_check(&format!("%\"{}\"", ne), "ValueError: unpacking mismatch");
+            b.unpack_check(&format!("%\"{}\"", ne), &format!("{}", targets.len()), &format!("%\"{}\"", actual_n));
             for (t_idx, tname) in targets.iter().enumerate() {
                 let idx_obj = b.nx();
                 b.line(format!(

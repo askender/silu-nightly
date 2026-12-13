@@ -224,6 +224,15 @@ REACHERS = [
      "f, g = [1, 2]\nh, i = (3, 4)\nprint(f + g, h + i)\n",
      b"",
      ("pyobj_unpack_keys",)),
+    # CPython's words for a tuple unpack whose lengths differ carry
+    # both counts: silu_unpack_mismatch (the general tuple-assignment
+    # arm, a comprehension's tuple target, the rawstr targets). The
+    # mismatched branch is compiled but never runs here - the program
+    # must answer and exit 0 like every other reacher
+    ("tuple_unpack_count_mismatch",
+     "a, b = [1, 2]\nprint(a, b)\nx = 0\nif x:\n    c, d, e = [1, 2]\n"
+     "print([p for p, q in [[3, 4]]])\nprint(x + 1)\n",
+     b"", ("silu_unpack_mismatch",)),
 ]
 
 # The one program that SHOULD reach pyobj_fn_self - a bound method
