@@ -135,10 +135,10 @@ class IRInterpreter:
                 result = getattr(self, handler_name)(*ir_node[1:])
                 return result
             except Exception as e:
-                # Ignore specific error related to _fields attribute
-                if "'ClassType' object has no attribute '_fields'" == str(e):
-                    # This is a known issue with class implementation, just continue
-                    return []
+                # Do not answer [] for a class missing _fields: the
+                # general branches below fix that attribute or report
+                # the real attribute error (the swallow used to answer
+                # an empty list instead of failing)
                 # Provide more context about which opcode failed
                 # Pass the original exception through if it's a struct attribute error
                 if opcode == "attribute" and "struct object has no attribute" in str(e):

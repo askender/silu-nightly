@@ -503,18 +503,3 @@ def _insert_self_calls(body, needing):
         rebuilt = tuple(_insert_self_calls(x, needing) for x in body)
         return list(rebuilt) if isinstance(body, list) else rebuilt
     return body
-    if (
-        body[0] == "call"
-        and isinstance(body[1], (list, tuple))
-        and len(body[1]) == 2
-        and body[1][0] == "name"
-        and body[1][1] in needing
-    ):
-        return (
-            body[0], body[1],
-            (("name", "self"),) + tuple(
-                _insert_self_calls(a, needing) for a in body[2]
-            ),
-            body[3],
-        )
-    return tuple(_insert_self_calls(x, needing) for x in body)

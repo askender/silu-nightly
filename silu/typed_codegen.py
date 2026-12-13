@@ -5,7 +5,8 @@ Static type annotations drive the representation:
     int   -> i64 on the stack
     float -> double on the stack
     bool  -> i1 on the stack
-    str / list / dict / unannotated -> PyObject* (the dynamic runtime)
+    str -> owned rawstr; typed list[T] / dict[K,V] -> raw containers
+    unannotated / object -> PyObject* (the dynamic runtime)
 
 Unannotated names stay on PyObject storage unless a conservative
 pre-pass proves that every assignment to the name in one scope yields
@@ -21357,21 +21358,6 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             # mask 0: the receiver gate's AttributeError, naming the
             # type the box carries
             self._require_tag(b, obj, 0, name)
-            b.unreachable()
-        b.position_at_end(cell)
-        cid = b.call(self.pyobj_instance_cid, [obj])
-        inst = b.call(self.pyobj_instance_ptr, [obj])
-        return b, cid, inst
-        tag = b.load(b.gep(obj, [ir.const_(ir.IntType(32), 0),
-                                 ir.const_(ir.IntType(32), 0)]))
-        is_inst = b.icmp_signed("==", tag, ir.const_(ir.IntType(32), 6))
-        b.cbranch(is_inst, cell, bad)
-        b.position_at_end(bad)
-        if non_inst_blk is not None:
-            b.branch(non_inst_blk)
-        else:
-            # mask 0: the gate's own AttributeError, with the type name
-            self._require_tag(b, obj, 0, member)
             b.unreachable()
         b.position_at_end(cell)
         cid = b.call(self.pyobj_instance_cid, [obj])

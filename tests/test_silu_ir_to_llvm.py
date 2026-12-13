@@ -163,6 +163,33 @@ class TestSiluToLLVMConverter:
         assert 'define i32 @"main"' in llvm_ir
         assert 'call void @"pyobj_print"' in llvm_ir
 
+    def test_unknown_ir_node_cannot_silently_disappear(self):
+        """An unknown statement must name the unsupported op, not
+        disappear from main (probe on this file before the fix: main
+        was a bare `ret i32 0`)."""
+        ir = ["module", [["line", 1], ["bogus", 5]]]
+        with pytest.raises(NotImplementedError, match="bogus"):
+            SiluToLLVMConverter().convert(json.dumps(ir))
+
+    def test_unknown_print_argument_cannot_be_skipped(self):
+        """An unknown argument used to print a bare newline."""
+        ir = ["module", [["line", 1],
+                         ["call", ["name", "print"], [["bogus", 5]], []]]]
+        with pytest.raises(NotImplementedError, match="bogus"):
+            SiluToLLVMConverter().convert(json.dumps(ir))
+
+    def test_subscript_assignment_cannot_lose_its_value(self):
+        """A right side nobody lowered used to drop the whole store:
+        main loaded xs and created the key, then ret."""
+        ir = ["module", [
+            ["line", 1], ["assign", "xs", ["list", [["const", 1]]], None],
+            ["line", 2],
+            ["subscript_assign", ["name", "xs"], ["const", 0], ["bogus", 5]],
+        ]]
+        with pytest.raises(NotImplementedError, match="bogus"):
+            SiluToLLVMConverter().convert(json.dumps(ir))
+
+
     def test_for_loop_converted(self):
         """For loops over range must produce loop basic blocks."""
         llvm_ir = _convert(

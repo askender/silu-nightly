@@ -1871,7 +1871,8 @@ class SiluToLLVMConverter(PyobjRuntimeMixin):
                     return self.current_builder.call(
                         self.pyobj_subscript, [obj_val, index_val]
                     )
-            return None
+            raise NotImplementedError(
+                "unsupported subscript form")
 
         elif op == "subscript_assign":
             if len(node) >= 4:
@@ -1882,7 +1883,10 @@ class SiluToLLVMConverter(PyobjRuntimeMixin):
                     self.current_builder.call(
                         self.pyobj_subscript_set, [obj_val, index_val, value_val]
                     )
-            return None
+                    return value_val
+            # A missing operand used to drop the entire store silently
+            raise NotImplementedError(
+                "unsupported subscript assignment form")
 
         elif op == "delete":
             # del obj[key]: dict_pop tombstones the entry and panics
@@ -1947,8 +1951,9 @@ class SiluToLLVMConverter(PyobjRuntimeMixin):
             return null_val
 
         else:
-            # Ignore unknown operations for now
-            return None
+            # Never silently drop a statement: an op nobody translated
+            # used to disappear, leaving a main with no calls at all
+            raise NotImplementedError(f"unsupported IR node: {op}")
 
     def _generate_function_body(self, func: ir.Function, func_def: Any):
         """Generate the body of a user-defined function."""
