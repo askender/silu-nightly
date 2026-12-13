@@ -1060,6 +1060,14 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: expr_i64 type"
     },
+    "pin/match/chained_assign_rebinds_float_name/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: multi_assign"
+    },
+    "pin/match/comp_unpack_dict_elements/ir2c": {
+      "verdict": "REJECT",
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: no dynamic form for a dict:S:int value"
+    },
     "pin/match/comprehension_restores_shadowed_name/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: comprehension target n shadows a typed variable"
@@ -1111,6 +1119,18 @@
     "pin/match/float_pow_specials/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: pow exponent"
+    },
+    "pin/match/for_unpack_dict_elements/ir2c": {
+      "verdict": "REJECT",
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: no dynamic form for a dict:S:int value"
+    },
+    "pin/match/for_unpack_dict_items_pairs/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: method base type"
+    },
+    "pin/match/for_unpack_str_elements/ir2c": {
+      "verdict": "REJECT",
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: cannot unpack an element of a str value"
     },
     "pin/match/keyword_arguments_bound_by_name/rust": {
       "verdict": "REJECT",
@@ -1292,7 +1312,51 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: tuple_assign"
     },
+    "pin/match/tuple_unpack_dict_from_call/ir2c": {
+      "verdict": "REJECT",
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: cannot unpack a dict:S:int value"
+    },
+    "pin/match/tuple_unpack_dict_from_call/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: tuple_assign"
+    },
+    "pin/match/tuple_unpack_dict_from_typed_dict/ir2c": {
+      "verdict": "REJECT",
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: cannot unpack a dict:S:int value"
+    },
+    "pin/match/tuple_unpack_dict_from_typed_dict/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: tuple_assign"
+    },
+    "pin/match/tuple_unpack_dict_keys/ir2c": {
+      "verdict": "REJECT",
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: cannot unpack a dict:S:int value"
+    },
+    "pin/match/tuple_unpack_dict_keys/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: tuple_assign"
+    },
     "pin/match/tuple_unpack_from_call/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: tuple_assign"
+    },
+    "pin/match/tuple_unpack_int_name_takes_float/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: tuple_assign"
+    },
+    "pin/match/tuple_unpack_rebinds_float_name/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: tuple_assign"
+    },
+    "pin/match/tuple_unpack_rebinds_in_function/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: tuple_assign"
+    },
+    "pin/match/tuple_unpack_str_code_points/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: tuple_assign"
+    },
+    "pin/match/tuple_unpack_str_name_takes_int/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: tuple_assign"
     },
@@ -1315,6 +1379,14 @@
     "pin/match/typed_str_repeat/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: mixed"
+    },
+    "pin/panic/comp_unpack_non_iterable_element/interpret": {
+      "verdict": "REJECT",
+      "why": "loud: Runtime Error: cannot unpack non-iterable int object"
+    },
+    "pin/panic/comp_unpack_non_iterable_element/ir2c": {
+      "verdict": "REJECT",
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: a comprehension tuple target needs pairs (.items() or a sequence of tuples)"
     },
     "pin/panic/comprehension_range_zero_step_panics/rust": {
       "verdict": "REJECT",
@@ -1359,6 +1431,10 @@
     "pin/panic/float_pow_zero_negative_panics/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: pow exponent"
+    },
+    "pin/panic/for_unpack_non_iterable_element/ir2c": {
+      "verdict": "REJECT",
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: cannot unpack an element of a int value"
     },
     "pin/panic/function_reads_module_variable_before_its_assignment/rust": {
       "verdict": "REJECT",
@@ -1425,6 +1501,46 @@
       "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: unpacking mismatch: 3 values into 2 targets"
     },
     "pin/panic/tuple_unpack_arity_runtime/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: tuple_assign"
+    },
+    "pin/panic/tuple_unpack_non_iterable_call/interpret": {
+      "verdict": "REJECT",
+      "why": "loud: Runtime Error: cannot unpack non-iterable int object"
+    },
+    "pin/panic/tuple_unpack_non_iterable_call/ir2c": {
+      "verdict": "REJECT",
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: cannot unpack a int value"
+    },
+    "pin/panic/tuple_unpack_non_iterable_call/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: tuple_assign"
+    },
+    "pin/panic/tuple_unpack_non_iterable_float/ir2c": {
+      "verdict": "REJECT",
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: cannot unpack a float value"
+    },
+    "pin/panic/tuple_unpack_non_iterable_float/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: tuple_assign"
+    },
+    "pin/panic/tuple_unpack_non_iterable_int/interpret": {
+      "verdict": "REJECT",
+      "why": "loud: Runtime Error: cannot unpack non-iterable int object"
+    },
+    "pin/panic/tuple_unpack_non_iterable_int/ir2c": {
+      "verdict": "REJECT",
+      "why": "ir2c subset boundary (loud reject): ir2c: ValueError: ir2c: cannot unpack a int value"
+    },
+    "pin/panic/tuple_unpack_non_iterable_int/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: tuple_assign"
+    },
+    "pin/panic/tuple_unpack_none_at_run_time/interpret": {
+      "verdict": "REJECT",
+      "why": "loud: Runtime Error: cannot unpack non-iterable NoneType object"
+    },
+    "pin/panic/tuple_unpack_none_at_run_time/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: tuple_assign"
     },

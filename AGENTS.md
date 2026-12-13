@@ -1004,6 +1004,24 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   格式化 panic 的运行时函数不再需要挪创建点，但新前缀函数仍须
   `regen_rust_prefix.py` + cargo build，且文案常量打印在创建它的
   函数之后（前缀快照的边界不变量）。
+- **解包一律过 `pyobj_unpack_keys`（2026-12-13）**：元组赋值的通用右值、
+  for 元组目标的元素（`_unpack_boxed_into_targets`，含 boxed dict 的
+  `.keys()/.values()` 对）、推导式元组目标——凡是"把一个值拆成几个
+  名字"的发射点都先过这个入口（`pyobj_iter_keys` 的元素列表 + 解包自己
+  的门：`TypeError: cannot unpack non-iterable %s object`），再读长度、
+  再下标。别自己 `pyobj_len`/`pyobj_len_raw` + `pyobj_subscript`：标量答
+  null（解引用即段错误）、dict 按 int 下标答 KeyError、`pyobj_len` 对
+  str 盒按字节计长——三个发射点各写过一遍，三处同错。神谕在两处循环
+  目标自己发射，新增/移动调用点要同改（`conv_dyn_for`、推导式元组
+  目标；`tuple_assign` 神谕整体 bail）。**种类推断**：
+  `_add_tuple_candidate` 的非容器元素带种类记进 `mixed`，
+  `_walk_assign_kinds` 末尾对"另有标量候选且种类不同"的名字置 None
+  ——给名字绑值的新路径若绕过 `_add_kind_candidate`，就会出现"槽的
+  种类站住、值被静默改写"（`p = 0.5; p, q = 3, 4` 答 `7.0`）。参照
+  解释器的 for 元组目标与元组赋值共用同一个解包例程（两个解释器
+  `interpreter.py`、`ir_interpreter.py` 同改）；它自己也会落后于 CPython，
+  修编译平面前先拿它和 CPython 逐形状比。`pyobj_unpack_keys` 对空盒子
+  的检查只是这个入口自己的——迭代入口读空盒子的行为没动（用户裁决项）。
 - **ir2c 的赋值/删除语句（2026-12-13）**：`tuple_assign`/`multi_assign`/
   `delete` 必须同时进 `flow_stmt` 与 `collect_assigned_names`——否则条件
   绑定的名字漏进 `unsafe`，未走到的分支读到未初始化槽（静默垃圾）。

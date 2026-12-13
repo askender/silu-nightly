@@ -5,6 +5,40 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### v1.26.0 (2026-12-12)
+tuple unpacking: a tuple assignment, a for-loop tuple target and a
+comprehension's tuple target unpack what CPython unpacks on the typed
+planes. The three lowered the value with `pyobj_len` / `pyobj_len_raw`
+and subscripted it with ints: a scalar answered null (`a, b = 5` was a
+segfault, `a, b = None` a trap; a loop element answered "object of type
+'int' has no len()"), a dict answered `KeyError: key not found` where
+CPython yields its keys, and "hé" counted 3 bytes for 2 characters. All
+three now go through a new runtime entry, `pyobj_unpack_keys`: the
+element list of the generic iteration behind a gate in CPython's words,
+`TypeError: cannot unpack non-iterable int object` (the iteration entry
+keeps "'int' object is not iterable"; a None met at run time is the same
+TypeError with `NoneType`, the None literal is refused at compile
+time). The Rust oracle lowers the two loop sites itself and mirrors the
+call.
+The kind walk let a float, int or str slot stand through a tuple or a
+chained assignment: `p = 0.5; p, q = 3, 4` answered 7.0 where CPython
+says 7, and an int or str slot refused the value a dynamic unpack
+really held (a TypeError on a valid program). The element's kind now
+merges with the name's other assignments - two kinds make it dynamic; a
+name only the unpack binds stays as it was.
+The reference interpreters (AST and IR) refused every str and dict
+element of `for a, b in ...` ("Cannot unpack non-sequence str"), raised
+ValueError where CPython raises TypeError, said "too many values" for
+too few, and "cannot unpack non-sequence int" for `a, b = 5`. Each
+element is now unpacked by the tuple-assignment routine of the same
+interpreter, in CPython's words. `tests/test_tuple_unpacking.py` held
+the interpreter's own words; its four expectations now hold CPython's.
+ir2c reads a for-loop tuple target's element without a tag check, so a
+None or a scalar element answered a ValueError where CPython raises
+TypeError; the tuple assignment's tag check stands in front of the
+count now.
+Pins: 13 programs against CPython, 6 loud failures with CPython's
+text, 1 compile-time refusal, 2 more for ir2c, and a reacher that runs
+the new entry under ASan.
 ir2c: tuple assignment, chained assignment and `del` are compiled (all
 three were refused by name), and a comprehension's target may be a
 tuple (`[a + b for a, b in pairs]`, `[k for k, v in d.items()]`).

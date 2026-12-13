@@ -1,9 +1,28 @@
-# 会话状态与 TODO（2026-12-12，交接锚点）
+# 会话状态与 TODO（2026-12-13，交接锚点）
 
 > 交接快照：当前状态、未决事项、调查现场、关键教训。
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
-> **换客户端第一站 = §四 顶部（2026-12-12，夜间第 11 轮已收口）**：
+> **换客户端第一站 = §四 顶部（2026-12-13，夜间第 12–14 轮已收口）**：
+> 第 12–14 轮已推 `nightly main`（`63c6d94`、`1f393b1`、`3329184`、
+> `1425feb`、`bdf23c4` 与其后的文档笔）：第 12 轮 ir2c 的 typed list 切片
+> 与 list/dict 推导式（顺带修掉 str 切片默认上界把基座求值两次）、包
+> 版本单一来源（wheel 名 `pysilu-1.26.0`）、两条陈旧 TODO 关闭、CI 认知
+> 更正（push 只跑 fast；tag 的慢层在 `release.yml`）；第 13 轮 ir2c 的
+> tuple 赋值 / 链式赋值 / `del` / 推导式元组目标与 `.items()`；第 14 轮
+> 解包按 CPython（新运行时入口 `pyobj_unpack_keys`：元组赋值、for 元组
+> 目标、推导式元组目标的 dict 按键 / str 按码点 / 非可迭代 CPython 原文；
+> 种类推断；两个参照解释器；神谕镜像）。平面与电池：`ir` 37/37×2、
+> `ll` 36/36×2、前缀快照 `const_prefix.ll` 569,833 B /
+> `tagged_prefix.ll` 8,881 B、探针电池 465 探针 × 6 平面 = 2,790 格、
+> 0 findings（基线 469 → 498 格，+29 全是本轮新钉在 rust / ir2c /
+> interpret 上的响亮 REJECT），PARITY 121 个可比 / 89 一致 / 32 分歧、
+> PANICMSG 70 个可比 / 63 同文案 / 7 分歧，均在基线内。**子代理审计线索已逐条
+> 复核**（§四对应用 `[x]` 条）：仍开的是导入的模块名全程序可见（三个
+> 前端）、irvm 两个平面的 `and`/`or` 弹栈、ir2c 与 wasm 的能力缺口、
+> 若干错误文案（都响亮）。CI 以
+> `gh run list -R askender/silu-nightly --limit 3` 为准。
+> 上一段（2026-12-12，夜间第 11 轮）的交接快照：
 > 第 11 轮 10 笔（`156b00b..HEAD`，含 `release: v1.26.0`）已推 `nightly main`，
 > tag `v1.26.0` 已打（release 工作流 run 48965208318 打包四平台，
 > `tools/promote_release.sh` 已发布：
@@ -181,9 +200,10 @@
 > `docs/class_design.md` 的字段强转规则一致，`docs/python_differences.md` 未列。
 > ④ **其余低优/既定边界**：
 >   - **Rust 神谕**：定值检查只拒绝不镜像；缺 `chained_compare` / `method base type` 等响亮 bail。
->   - **ir2c**：`tuple_assign`/`multi_assign`/`list_comp` 与自编源码仍响亮拒绝（已实证 `if_expr`/`and`/`or`
->     内 `seq_stmt` 无泄漏，6 探针全 MATCH）。
->   - **wasm**：局部量同时持有 float 与另一类型（WAT 类型不匹配，响亮）；能力组 11 仍响亮。
+>   - **ir2c**：dict 解包、typed dict 传无注解形参、`-> tuple` 返回值、自编源码仍响亮拒绝
+>     （切片、推导式、tuple 赋值、链式赋值、`del` 是 2026-12-12/13 第 12–13 轮补上的）。
+>   - **wasm**：局部量同时持有 float 与另一类型（WAT 类型不匹配，响亮）；能力组 11 仍响亮；
+>     条件表达式与两参 `min`/`max` 在实例化时 trap。
 >   - **.ll 平面**：`list.index` 未命中固定串 `list.index(x): x not in list`（电池 panicmsg 3 条基线）。
 >   - **frontends2 宽松项**：嵌套 import 别名/模块级同名冲突/符号执行器比较链求值。
 >   - **用户裁决**：None 作动态操作数空指针入口检查；set 打印/迭代序；版本重钉与 tag（未满足 `CronPauseSelf` 条件）。
@@ -1940,22 +1960,83 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   `expr`；(d) 前端已拒的（嵌套元组目标、链式属性目标、切片删除）别在
   后端重复实现，保持拒绝面一致。
 
-- [ ] **typed 平面（.ll）的 tuple 解包两族：非序列 RHS 段错误、dict RHS
-  答错（2026-12-13 探针发现）**：
-  ①`a, b = 5` 在 pybuild 上 **SIGSEGV**（`rc=-11`，无输出）——解释器答
-  `Runtime Error: cannot unpack non-sequence int`、CPython
-  `TypeError: cannot unpack non-iterable int object`；②
-  `a, b = {"x": 1, "y": 2}` 答 `KeyError: key not found`——CPython 与
-  解释器都按插入序解包**键**（`x y`）。根因疑似 typed_codegen 的
-  `tuple_assign` lowering 按 `rhs[0], rhs[1]…` 发下标读，没有按 RHS
-  种类分派：非序列被当指针/index 解引用（信号 11），str 键 dict 被当
-  int 键表查（KeyError）。**Rust 神谕对 `tuple_assign` 整体 bail
-  （rc=3）**，无镜像输出要改。修法：①静态已知的非可迭代 RHS → 运行期
-  `TypeError: cannot unpack non-iterable <type> object`（与 CPython 同类
-  同文案）或编译期拒绝，绝不能再段错误；②dict RHS 按插入序解包键
-  （与解释器/CPython 一致），做不到则编译期响亮拒绝并文档化。ir2c 的
-  同名语句在 2026-12-13 第 13 轮补齐时应拒绝/实现同样的口径，别把
-  这两族错误字节带进 C 后端。
+- [x] **解包按 CPython：元组赋值 / for 元组目标 / 推导式元组目标
+  （2026-12-13 夜间第 14 轮；主树当时在跑第 13 轮的逐文件门禁，先在
+  私有工作树 `silu-wt/w13-unpack` 开发再 cherry-pick 回主树；
+  `1425feb` + `bdf23c4`）**
+  **发现**（参照解释器在 33 个形状上与 CPython 的 stdout/退出码全部
+  一致，typed 平面错了五族）：①`a, b = 5`、`x = 2.5; a, b = x`、返回
+  int 的调用 → **SIGSEGV**（`pyobj_len` 对非容器答 null，随后解引用），
+  `a, b = None` → SIGTRAP；②`a, b = {"x": 1, "y": 2}`（字面量 / 动态 /
+  typed / 函数返回）→ `KeyError: key not found`（按下标 0 查 int 键表）；
+  ③`s = "héllo"; a, b = s[:2]` → `ValueError: unpacking mismatch`
+  （`pyobj_len` 对 str 盒读字节长）；④种类推断：`p = 0.5; p, q = 3, 4`
+  静默答 `7.0`（`p, q = [3, 4]`、`xs: list[int]` 同错），
+  `p = 1; p, q = [3.5, 4]` 合法程序运行期 `TypeError: expected an int
+  value`、`p = "s"; p, q = [3, 4]` 报 `expected str`；⑤for 元组目标与
+  推导式元组目标同形：dict 元素 `KeyError`、标量元素
+  `TypeError: object of type 'int' has no len()`。
+  **修法**：(a) 新运行时入口 **`pyobj_unpack_keys`**
+  （`pyobj_runtime.py::_create_unpack_runtime`）：`pyobj_iter_keys` 的
+  元素列表（list 元素、dict 活键、str 码点）前面一道只属于解包的门
+  ——tag 不在 {str,list,dict,set,tuple} 或空盒子 →
+  `TypeError: cannot unpack non-iterable %s object`（CPython 原文；迭代
+  入口保持 `'int' object is not iterable`）。三个发射点统一改走它：
+  `tuple_assign` 通用分支、`_unpack_boxed_into_targets`（for 元组目标，
+  含 boxed dict 的 `.keys()/.values()` 对）、推导式元组目标；之后照旧
+  `pyobj_len(_raw)` + `pyobj_subscript`。`None` 字面量右值
+  `_refuse_none_node` 编译期拒绝（同文案）。**空盒子的检查只是这个
+  入口自己的**——迭代入口读空盒子的行为没动（`for c in <运行期
+  None>` 仍 SIGSEGV，用户裁决项）。(b) 种类推断
+  `_add_tuple_candidate`：非容器元素带种类记进 `mixed`，
+  `_walk_assign_kinds` 末尾"容器候选，或标量候选且与元素种类不同"
+  → None；只被解包绑定的名字保持原样（动态）。链式赋值 `p = q = 3`
+  同一条路。(c) 参照解释器两个（`interpreter.py` 的 for 元组目标；
+  `ir_interpreter.py` 抽出 `_unpack_into_targets` 接已求值的值）改用
+  同一解释器的元组赋值解包——原来 for 元素拒绝一切 str/dict
+  （`Cannot unpack non-sequence str`，且是 ValueError）、太少也说 too
+  many，`a, b = 5` 说 `cannot unpack non-sequence int`；现在都是 CPython
+  的类别与文案。(d) 神谕镜像：`conv_dyn_for` 与推导式元组目标两处自己
+  发射 `pyobj_len_raw`，同 commit 补 `pyobj_unpack_keys`（工作树第一次
+  门禁 35/36 就是它；`tuple_assign` 神谕整体 bail，无镜像）。(e) ir2c：
+  for 元组目标的元素缺 tag 检查（`plen(None)`/标量答 0 → ValueError），
+  补上与 `gen_tuple_assign` 相同的一行。
+  **钉**：语义门禁 MATCH_CPYTHON +13、MUST_PANIC +6（CPython 原文）、
+  MUST_REJECT +1；`tests/test_tuple_unpacking.py` 四条旧钉（解释器自己
+  的话）按真 CPython 3.12 重新生成，`test_interpreter.py` /
+  `test_ir_interpreter.py` 各一条文案；ir2c PROGRAMS +2；reacher
+  `tuple_unpack_iterables`（新入口过真 ASan）。前缀 568,694 → 569,833 B
+  （`regen_rust_prefix.py` + `cargo build`）。
+  **验证**：私有工作树上 `tools/gates.sh --no-pytest` 全绿（ruff、`ir`
+  37/37×2、`ll` 36/36×2 含 verifier、前缀快照、探针电池 0 findings）；
+  wasm 层 `tools/wasm_gates.sh` 8/8 全绿（无被跟踪文件变化）；主树
+  cherry-pick 后门禁再跑一遍全绿，定向 pytest 1952 passed / 3 skipped /
+  2 xfailed（18 分 31 秒：`test_asan_runtime`、`test_asan_reachers`、
+  `test_asan_ir2c`、`test_ir_invariants`、`test_repr_equivalence`、
+  `test_semantics_vs_cpython`、`test_interpreter`、`test_ir_interpreter`、
+  `test_tuple_unpacking`、`test_rust_oracle_ir_validity`、`test_import`、
+  `test_frontend_agreement`、`test_runtime_reachability`、
+  `test_wave5_typed_slots`、`test_wave9_ir2c`）；全量逐文件 pytest `tools/pytest_per_file.sh`：
+  **files: 144，red: 0**（`test_asan_runtime` / `test_ir_invariants` /
+  `test_repr_equivalence` 等均绿）。接受面变化：只被解包绑定的名字
+  现在保持动态，`p = 1; p, q = [3.5, 4]` 从运行期 TypeError 变成
+  CPython 的答案。
+  **仍开着**：①解包个数不符的文案——typed 平面 `ValueError: unpacking
+  mismatch`、ir2c `not enough/too many values to unpack`，CPython 是带
+  数目的两句（.ll 平面要先给 panic 接数字格式化）；②ir2c 的 dict 解包
+  （`a, b = d`、dict 元素）与 str 元素的推导式元组目标仍按名拒绝；
+  ③`for c in <运行期 None>` typed 平面 SIGSEGV（用户裁决项）。
+  **教训**：(a) "把一个值拆成几个名字"的每个新发射点都过
+  `pyobj_unpack_keys`，别自己 `pyobj_len` + 下标——三个发射点各写了
+  一遍，三处同错；(b) 给名字绑值的路径绕过 `_add_kind_candidate` 就会
+  出现"槽的种类站住、值被静默改写"；(c) 参照解释器自己也会落后于
+  CPython（错误类别与文案、str/dict 元素）——修编译平面前先把解释器
+  的输出和 CPython 逐形状比一遍；(d) 改发射点前先 grep 神谕里的同名
+  运行时调用，它自己 lowering 的地方都要镜像；(e) 主树在跑逐文件门禁
+  时，下一轮在私有工作树里做（`git worktree add` + 私有
+  `XDG_CACHE_HOME`），门禁结束再 cherry-pick——两棵树的逐文件门禁不能
+  并发（`test_bool_singleton`/`test_strbuf`/`test_typed_codegen`/
+  `test_siluc_driver` 用固定的 /tmp 文件名）。
 
 - [x] **ir2c：typed list 切片 + list/dict 推导式（2026-12-12 夜间第 12 轮，
   主树；`selfhost/ir2c.si` +379；`tests/test_ir2c_semantics.py` +19 程序
@@ -4538,20 +4619,89 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   `list * n`、链式比较、嵌套 dict 值、`repr([1, 2])`、typed list 切片
   全部 MATCH（切片是 2026-12-12 第 12 轮补上的）。**剩余**：子代理
   只读审计线索未复核，拆成下一条。
-- [ ] **子代理只读审计线索复核（2026-12-04 报告，2026-12-12 拆出）**：
-  ir2c 类字段默认值/`__init__` 未
-  拒绝/未知字段静默按 int、参数类型推断靠 `name[...]` 启发式、
-  `box_te` 对类类型值静默返回 `pnil()`、kwargs 实参按形参序而非源码序
-  求值；`tools/siluc_main.c` `try_forward` 1 字节堆越界写 + 两个无界
-  栈缓冲 + `read_all` 负长度；`selfhost/ir_vm.si` and/or/not/print 栈
-  失衡；`selfhost/wasm_backend.si` 负数解析、`$str_slice4`、for 内
-  `continue`；`silu_fe.si` 分隔符缺 `TokKind.OP` 检查、菱形导入栈污染、
-  `import as` 别名丢弃；`silu/importer.py` `_reject_unsupported_subset`
-  黑名单式（try/with/starred 被静默执行）；解释器 starred 实参取值错、
-  `"abc".upper` 崩、导入覆盖顶层名；`silu/silu_ir_to_llvm.py` 7 处块中
-  alloca + 未知 op 静默丢弃；`silu/typed_call.py:479` 实参静默截断、
-  `int(xs)`/`float(xs)`/`len(None)` 静默 0。**处置原则**：逐条用六平面
-  探针复现后再动手（AGENTS.md 已有先例：审计报告的"语言级 bug"有误报）。
+- [x] **子代理只读审计线索复核（2026-12-04 报告，2026-12-12 拆出，
+  2026-12-13 逐条探针复核；CPython / 解释器 / pybuild / siluc1 / ir2c
+  对拍）**——逐条结论：
+  - 已修好或已响亮：ir2c 类字段默认值（`class P: x: int = 5; P()` 答
+    5）、`__init__` 未拒绝（现编译期拒绝）、未知字段静默按 int（与
+    解释器同为响亮）、参数类型推断靠 `name[...]` 启发式（下标 / 切片 /
+    `len` 对 str、list、tuple 全对）、kwargs 实参求值序（源码序）；
+    `tools/siluc_main.c` 四项（12-05 真 ASan 轮）；解释器 starred 实参
+    （解析期拒绝）、`"abc".upper` 取属性即崩（解释器不崩）、导入覆盖
+    顶层名（`import alias reused` / `import collision`）；
+    `silu/importer.py` 黑名单式（12-05 表驱动预检，`try` 响亮）；
+    `silu/silu_ir_to_llvm.py` 块中 alloca（只剩 `_entry_alloca` 自身与
+    参数 prologue）与未知 op（`NotImplementedError`）；
+    `silu/typed_call.py:479` 实参截断（26 个实参个数形状全平面响亮
+    TypeError）；`int(xs)`/`float(xs)`/`len(None)` 静默 0（已响亮）；
+    `silu_fe.si` 菱形导入栈污染（12-07 修，探针确认）、分隔符缺
+    `TokKind.OP` 检查（63 个间隔 / 字面量 / 符号形状三前端与 CPython
+    一致，未复现）；`selfhost/wasm_backend.si` 负数解析、`$str_slice4`、
+    for 内 `continue`（42 探针 40 对，三条旧线索都修好；余 2 = 条件
+    表达式与两参 `min`/`max` 的能力缺口，trap 响亮）。
+  - 仍开、已复现 → 拆成下面五条。
+  - 既有条目：`f = "abc".upper`（方法作为值）在编译平面运行期
+    `AttributeError: 'str' object has no attribute 'upper'`——bound
+    method funcref，`tests/test_asan_reachers.py` 的 strict xfail 钉着。
+- [ ] **导入的模块名是全程序可见的（2026-12-13 探针确认，三个前端
+  同错）**：文件被内联进一个模块后，别名表是全程序的。①`import m as
+  n` 同时绑定了 `m`（`print(m.v)` 答 3，CPython `NameError`）；
+  ②a.si `import d`，main 没导入却用 `d.v` → 答 1（CPython `NameError`）；
+  ③a.si `import d as n`，main 用 `n.v` → 答 1；④`from m import v` 之后
+  `print(m.f())` → 答 4（CPython `NameError`）。三个平面（解释器 /
+  pybuild / siluc1）行为相同，都是"非法程序被静默接受"。**修法设计**：
+  别名表按文件——每个文件只认自己的 import 语句绑定的名字（`import
+  m` 记 `m`，`import m as n` 只记 `n`，from-import 不记模块名）；每个
+  文件在 splice 之前用自己的表重写自己的语句（按 `id` 区分本文件的
+  节点与拼进来的子文件节点——子文件已被它自己的 `_expand` 重写过，
+  不能再被父文件的表扫一遍），最后那次全程序重写删掉。**三处同形**：
+  `silu/importer.py`（`_expand`/`_resolve_import_node`/
+  `_AliasRewriter`）、`selfhost/silu_fe.si`（`fe_expand_imports`、
+  `alias_names`/`alias_exports`）、`reference/rust/src/main.rs`
+  （`hoist_module`）。改的是接受面 → 落地前跑全量逐文件 pytest。
+  附带的小文案：`import m as n; print(n.w)`（w 不是导出名）解释器说
+  `Name 'n' is not defined`，CPython 是 `AttributeError: module 'm' has
+  no attribute 'w'`。
+- [ ] **irvm 两个平面的 `and`/`or` lowering 弹两次栈（2026-12-13 探针
+  确认；`tools/irvm/src/main.rs` 与 `selfhost/ir_vm.si`，不在任何门禁
+  里）**：`OP_JUMP_IF_FALSE` 弹条件，lowering 在落空路径又 `OP_POP`
+  一次。`print(1, 0 or 2)` → `irvm bail: stack underflow at print`；
+  `print(1 and 1 and 0 and 1)` 同；Rust VM `print(1 and 2)` 答 `1`
+  （CPython `2`——注释写的 "result 0/1 (matching ir_interp's documented
+  and/or semantics)" 已过期，ir_interp 早改成答操作数）；Silu 孪生
+  `print(1 and 0)`、`x = 1 and 2` 就 `value stack underflow`（它对空栈
+  POP 不像 Rust 版那样静默忽略——两个平面已经不一致）。32 个探针里
+  30 个不匹配；`silu exec`（树解释器）与 typed 平面全对。**修法设计**：
+  加 `OP_DUP`（两个 VM 同加，字节码门禁要求一致），
+  `and`：每个非末操作数 `DUP; JIF end; POP`，末操作数的值就是结果；
+  `or`：`DUP; JIF Lf; JMP end; Lf: POP`；`not`：`DUP; JIF Lt; POP;
+  LOAD_INT1; JMP end; Lt: POP; LOAD_INT0`。bool 打印成 0/1 是这两个
+  平面的 int-only 口径（`boolint.si` 探针钉着），另议。改完把
+  `tools/irvm/test.sh` 的参照从 ir_interp 换成/加上 CPython。
+- [ ] **ir2c 能力缺口（响亮拒绝，2026-12-13 探针）**：①dict 解包
+  （`a, b = {"x": 1, "y": 2}` → `cannot unpack a dict:S:int value`；
+  for / 推导式的 dict 元素 → `no dynamic form for a dict:S:int value`）；
+  ②typed dict 传给无注解形参（`def f(xs): return len(xs)`;
+  `f({1: 2})` → `no dynamic form for a dict:S:int value`）——ir2c 没有
+  动态 dict 盒子；③`def f() -> tuple: return (1, 2); a, b = f()` →
+  `cannot unpack a int value`（把答案当成了 int）；④`print(str())` →
+  `str() takes 1 argument`（CPython 合法，答空串）；⑤str 元素的推导式
+  元组目标（`[a + b for a, b in ["ab"]]` → `needs pairs`）。
+- [ ] **错误文案与 CPython 的出入（类别都对、都响亮；2026-12-13 探针）**：
+  ①解包个数不符（见第 14 轮条目"仍开着"）；②实参个数——解释器
+  `f() takes 1 arguments but 2 were given` /
+  `f() missing 1 required argument(s): b`（CPython：`takes 1 positional
+  argument but 2 were given` / `missing 1 required positional argument:
+  'b'`），typed 平面 `pop() takes at most 1 argument (2 given)`（CPython
+  `pop expected at most 1 argument, got 2`）；③解释器缺 `round`
+  （`Name 'round' is not defined`），`isinstance(1, int, int)` 泄漏内部名
+  `Environment._isinstance() takes 3 positional arguments but 4 were
+  given`；④lambda 作为值：`f = lambda: 7` 编译平面 `unsupported IR
+  node: 'lambda'`，立即调用的 lambda 说
+  `call to unknown function '['lambda', ['x'], ...]'`（IR 内部表示泄进
+  用户文案）。
+- [ ] **wasm 后端能力缺口（trap 响亮，2026-12-13 探针）**：条件表达式
+  `x if c else y` 与两参 `min`/`max` 在实例化时 `unreachable`。
 - [x] **类型化列表下标：全部访问路径双侧边界检查（2026-12-04）**：
   ①`silu/typed_codegen.py` 八处手写列表下标检查，三处双侧、五处只测
   `adj < len`（`rawlist_get`、`rawlist_set`、`rawlist_str_set`、内联元素
