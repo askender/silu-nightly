@@ -3,25 +3,29 @@
 > 交接快照：当前状态、未决事项、调查现场、关键教训。
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
-> **换客户端第一站 = §四 顶部（2026-12-13，夜间第 12–14 轮已收口）**：
-> 第 12–14 轮已推 `nightly main`（`63c6d94`、`1f393b1`、`3329184`、
-> `1425feb`、`bdf23c4` 与其后的文档笔）：第 12 轮 ir2c 的 typed list 切片
-> 与 list/dict 推导式（顺带修掉 str 切片默认上界把基座求值两次）、包
-> 版本单一来源（wheel 名 `pysilu-1.26.0`）、两条陈旧 TODO 关闭、CI 认知
-> 更正（push 只跑 fast；tag 的慢层在 `release.yml`）；第 13 轮 ir2c 的
-> tuple 赋值 / 链式赋值 / `del` / 推导式元组目标与 `.items()`；第 14 轮
-> 解包按 CPython（新运行时入口 `pyobj_unpack_keys`：元组赋值、for 元组
-> 目标、推导式元组目标的 dict 按键 / str 按码点 / 非可迭代 CPython 原文；
-> 种类推断；两个参照解释器；神谕镜像）。平面与电池：`ir` 37/37×2、
-> `ll` 36/36×2、前缀快照 `const_prefix.ll` 569,833 B /
+> **换客户端第一站 = §四 顶部（2026-12-13，夜间第 12–15 轮已收口）**：
+> 第 12–15 轮已推 `nightly main`（`63c6d94`、`1f393b1`、`3329184`、
+> `1425feb`、`bdf23c4`、`4d623b0`（第 14 轮文档）、`701e4a4`（第 15 轮））：
+> 第 12 轮 ir2c 的 typed list 切片与 list/dict 推导式（顺带修掉 str 切片
+> 默认上界把基座求值两次）、包版本单一来源（wheel 名 `pysilu-1.26.0`）、
+> 两条陈旧 TODO 关闭、CI 认知更正（push 只跑 fast；tag 的慢层在
+> `release.yml`）；第 13 轮 ir2c 的 tuple 赋值 / 链式赋值 / `del` /
+> 推导式元组目标与 `.items()`；第 14 轮解包按 CPython（新运行时入口
+> `pyobj_unpack_keys`：元组赋值、for 元组目标、推导式元组目标的 dict
+> 按键 / str 按码点 / 非可迭代 CPython 原文；种类推断；两个参照解释器；
+> 神谕镜像）；第 15 轮导入的模块名只属于导入它的文件（内联改写按文件
+> 进行：a.si 的 `import d` 不再让主文件的 `print(d.v)` 读到模块——
+> CPython 是 NameError；0 回归矩阵 420 程序）。平面与电池：
+> `ir` 37/37×2、`ll` 36/36×2、前缀快照 `const_prefix.ll` 569,833 B /
 > `tagged_prefix.ll` 8,881 B、探针电池 465 探针 × 6 平面 = 2,790 格、
 > 0 findings（基线 469 → 498 格，+29 全是本轮新钉在 rust / ir2c /
 > interpret 上的响亮 REJECT），PARITY 121 个可比 / 89 一致 / 32 分歧、
 > PANICMSG 70 个可比 / 63 同文案 / 7 分歧，均在基线内。**子代理审计线索已逐条
-> 复核**（§四对应用 `[x]` 条）：仍开的是导入的模块名全程序可见（三个
-> 前端）、irvm 两个平面的 `and`/`or` 弹栈、ir2c 与 wasm 的能力缺口、
-> 若干错误文案（都响亮）。CI 以
-> `gh run list -R askender/silu-nightly --limit 3` 为准。
+> 复核**（§四对应用 `[x]` 条）：仍开的是 irvm 两个平面的 `and`/`or`
+> 弹栈（第 16 轮已修，待落地）、ir2c 与 wasm 的能力缺口、若干错误文案
+> （都响亮）。被导入文件的**裸名**在导入方可读是内联模型的本意
+> （`siluc.si` 自己就裸名调用 `fe_compile`），不是 bug。
+> CI 以 `gh run list -R askender/silu-nightly --limit 3` 为准。
 > 上一段（2026-12-12，夜间第 11 轮）的交接快照：
 > 第 11 轮 10 笔（`156b00b..HEAD`，含 `release: v1.26.0`）已推 `nightly main`，
 > tag `v1.26.0` 已打（release 工作流 run 48965208318 打包四平台，
@@ -4643,25 +4647,58 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   - 既有条目：`f = "abc".upper`（方法作为值）在编译平面运行期
     `AttributeError: 'str' object has no attribute 'upper'`——bound
     method funcref，`tests/test_asan_reachers.py` 的 strict xfail 钉着。
-- [ ] **导入的模块名是全程序可见的（2026-12-13 探针确认，三个前端
-  同错）**：文件被内联进一个模块后，别名表是全程序的。①`import m as
-  n` 同时绑定了 `m`（`print(m.v)` 答 3，CPython `NameError`）；
-  ②a.si `import d`，main 没导入却用 `d.v` → 答 1（CPython `NameError`）；
-  ③a.si `import d as n`，main 用 `n.v` → 答 1；④`from m import v` 之后
-  `print(m.f())` → 答 4（CPython `NameError`）。三个平面（解释器 /
-  pybuild / siluc1）行为相同，都是"非法程序被静默接受"。**修法设计**：
-  别名表按文件——每个文件只认自己的 import 语句绑定的名字（`import
-  m` 记 `m`，`import m as n` 只记 `n`，from-import 不记模块名）；每个
-  文件在 splice 之前用自己的表重写自己的语句（按 `id` 区分本文件的
-  节点与拼进来的子文件节点——子文件已被它自己的 `_expand` 重写过，
-  不能再被父文件的表扫一遍），最后那次全程序重写删掉。**三处同形**：
-  `silu/importer.py`（`_expand`/`_resolve_import_node`/
-  `_AliasRewriter`）、`selfhost/silu_fe.si`（`fe_expand_imports`、
-  `alias_names`/`alias_exports`）、`reference/rust/src/main.rs`
-  （`hoist_module`）。改的是接受面 → 落地前跑全量逐文件 pytest。
-  附带的小文案：`import m as n; print(n.w)`（w 不是导出名）解释器说
-  `Name 'n' is not defined`，CPython 是 `AttributeError: module 'm' has
-  no attribute 'w'`。
+- [x] **导入的模块名只属于导入它的文件（2026-12-13 夜间第 15 轮；私有
+  工作树 `silu-wt/w13-unpack` → cherry-pick；`13cd32b`）**：内联把
+  `a.X` 改写成 `X`，改写用的别名表是**整个程序**的
+  （`expand_imports_tree` 末尾对内联后的整棵树跑一次
+  `_AliasRewriter(aliases)`，自举与 Rust 前端同形）→ 某个文件
+  `import d` 之后，`d` 在**所有**文件里都是别名：主文件没有导入 d
+  却写 `print(d.v)`，读到了模块的值（pybuild / siluc / siluc1 静默
+  答 `1`，CPython `NameError: name 'd' is not defined`）；
+  `import d as n`、`from d import v`（只绑定 `n` / `v`，不绑定模块名）
+  同理；一个文件的语句还会被"导入它的那个文件"的别名改写。
+  **修法**：改写按文件进行，只用**本文件**的 import 语句绑定的名字
+  （函数体内的 import 提升到模块级，所以它的名字算整个文件的）。
+  `silu/importer.py`：`_resolve_import_node` 多一个 `visible` 集合
+  （`ast.Import` 才登记别名，from-import 不登记），`_expand` 记下
+  自己的顶层语句（按 `id`），嵌套导入提升之后只对它们跑
+  `_AliasRewriter({name: aliases[name] for name in visible})`；整棵树
+  的那次改写删掉。`silu_fe.si` / `main.rs` 同形：与语句表平行的
+  own 标志（`is_own`；line 标志弹出/放回时两边同动），
+  `fe_hoist_nested` 返回 `["module", out, out_own]`，`fe_expand_imports`
+  末尾只改写自己的语句。**自举前端的形状**：own 标志是不注解的
+  动态列表（旁边的 `out` 就是），复用已有的 `fe_drop_tail`——第一次
+  写成 `list[bool]` 局部量、又把下标表达式直接放进 `if` 条件，Rust
+  神谕编译 `silu_fe.si` 自身时响亮 bail（`local list elem`、
+  `i1 expr`），`ll` 门禁 35/36。**结果**：别的文件里的 `d.X` 是对未
+  绑定名字的属性读——typed 平面编译期拒绝（`name 'd' is not
+  defined`）、解释器运行期抛出、神谕转换器与 C 后端按自己的话拒绝
+  属性读。**钉**：`tests/test_frontend_agreement.py` 三前端一致 +
+  IR 同一 + 各平面对 CPython（4 个取值程序、4 个 NameError 程序、
+  一个嵌套导入；修前在主树上四个 NameError 程序 pybuild 全是
+  SILENT），新助手 `_against_cpython_raising`（CPython 抛错的孪生）；
+  `docs/python_differences.md` 的内联模型段。**验证**：工作树门禁
+  （`ir` 37/37×2、`ll` 36/36×2、前缀快照、电池 0 findings）、前端
+  测试 373 passed；**回归矩阵**（`/tmp/w12_p3/audit/m_import.py`：7
+  种 a.si × 主文件 5 种导入 × 6 种用法 × 模块级/函数内 = 420 个
+  程序，每个过三前端、pybuild、siluc、解释器，新旧两棵树逐格比）：
+  **0 回归、138 格由静默答错变响亮**。主树落地后 （主树全量逐文件 pytest：`files: 144   red: 0`）。
+  **仍开着**：①模块对象作值（`print(d)`）三个平面拒绝，文案却是
+  `name 'd' is not defined`（应说明内联保不住模块对象）；②函数里
+  的 import 提升后，同文件里在它之前定义的函数读这个名字也算合法
+  （CPython 里那是 NameError）——提升模型的既定近似。
+  **矩阵里另一类"静默"不是 bug**：被导入文件的**裸名**在导入方可读
+  （`import a` 后主文件 `print(n)` 读到 a.si 的 `n = 5`；CPython 是
+  NameError）——内联 = 文本并入，被导入文件的定义并入同一个模块，
+  `siluc.si` 自己就裸名调用 `fe_compile` / `conv_convert`；
+  `import collision` 拒绝同名也是这个模型。本轮在
+  `docs/python_differences.md` 的内联模型段把它写清楚，不是加拒绝。
+  **教训**：(a) 平行列表要与主列表同进同出（第一次漏了"弹出 line
+  标志"的那一处，菱形导入探针答 NameError）；(b) 神谕编译
+  `silu_fe.si` 自身是 `ll` 门禁的一部分，自举前端里新写的形状必须
+  留在神谕的字母表内；(c) 接受面变化用矩阵对拍两棵树，比手挑的
+  探针更能说明"没有回归"。
+
 - [ ] **irvm 两个平面的 `and`/`or` lowering 弹两次栈（2026-12-13 探针
   确认；`tools/irvm/src/main.rs` 与 `selfhost/ir_vm.si`，不在任何门禁
   里）**：`OP_JUMP_IF_FALSE` 弹条件，lowering 在落空路径又 `OP_POP`

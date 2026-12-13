@@ -5,6 +5,27 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### v1.26.0 (2026-12-12)
+imports: a module's name belongs to the files that import it. The
+inliner rewrites `a.X` to `X` where `a` is the module; the alias table
+it rewrote with was the whole program's, so a module one file imported
+was a name in every other file too. With `import d` inside a.si the
+main file's `print(d.v)` printed the module's 1 where CPython raises
+`NameError: name 'd' is not defined` - the same for `import d as n` and
+`from d import v` of another file, which bind `n` and `v`, not the
+module's name - and a file's statements were rewritten against an alias
+of a file that imported it. Each file is now rewritten against the
+names its own import statements bind (`import a` binds `a`, `import a
+as f` binds `f` alone, a from-import binds no module name; an import
+nested in a function hoists, so its name counts for the file it is
+written in). Python, self-hosted and Rust front ends alike. In the
+other files `d.X` is an attribute read on a name nothing binds: the
+typed planes refuse the program, the interpreter raises, the Rust
+oracle converter and the C backend refuse the read on their own terms.
+Pins: three front ends, one IR, and the planes against CPython for
+nine programs (four raised NameError that the python plane answered
+before); a matrix of 420 import programs run through the old and the
+new importer, cell by cell: 0 regressions, 138 cells that printed
+where CPython raises.
 tuple unpacking: a tuple assignment, a for-loop tuple target and a
 comprehension's tuple target unpack what CPython unpacks on the typed
 planes. The three lowered the value with `pyobj_len` / `pyobj_len_raw`

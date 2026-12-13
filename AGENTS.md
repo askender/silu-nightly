@@ -1022,6 +1022,18 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   `interpreter.py`、`ir_interpreter.py` 同改）；它自己也会落后于 CPython，
   修编译平面前先拿它和 CPython 逐形状比。`pyobj_unpack_keys` 对空盒子
   的检查只是这个入口自己的——迭代入口读空盒子的行为没动（用户裁决项）。
+- **导入的模块名是文件自己的名字（2026-12-13）**：内联把 `a.X` 改写成
+  `X`，改写表只含**本文件**的 import 语句绑定的名字（`import a` 绑定
+  `a`、`import a as f` 只绑定 `f`、from-import 不绑定模块名；函数体内
+  的 import 提升后算整个文件的）。三个前端同形：`silu/importer.py::_expand`
+  记下自己的顶层语句（按 `id`）与 `visible`，只改写它们；
+  `silu_fe.si` / `main.rs` 用与语句表平行的 own 标志（`is_own`——自举端
+  是不注解的动态列表，神谕没有 `list[bool]` 局部量）。`aliases` 表仍是
+  整个程序的（别名 → 导出名），别的文件的语句进 `out` 之前已按它自己
+  文件的 import 改写过，**不能再被父文件的表扫一遍**。新增"往语句表里
+  放语句"的站点要同步维护平行标志（弹出/放回 line 标志时两边同动）。
+  改的是接受面 → 落地前跑全量逐文件，并用矩阵对拍新旧两棵树。
+
 - **ir2c 的赋值/删除语句（2026-12-13）**：`tuple_assign`/`multi_assign`/
   `delete` 必须同时进 `flow_stmt` 与 `collect_assigned_names`——否则条件
   绑定的名字漏进 `unsafe`，未走到的分支读到未初始化槽（静默垃圾）。
