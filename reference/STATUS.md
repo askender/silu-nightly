@@ -3,9 +3,10 @@
 > 交接快照：当前状态、未决事项、调查现场、关键教训。
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
-> **换客户端第一站 = §四 顶部（2026-12-13，夜间第 12–15 轮已收口）**：
-> 第 12–15 轮已推 `nightly main`（`63c6d94`、`1f393b1`、`3329184`、
-> `1425feb`、`bdf23c4`、`4d623b0`（第 14 轮文档）、`701e4a4`（第 15 轮））：
+> **换客户端第一站 = §四 顶部（2026-12-13，夜间第 12–16 轮已收口）**：
+> 第 12–16 轮已推 `nightly main`（`63c6d94`、`1f393b1`、`3329184`、
+> `1425feb`、`bdf23c4`、`4d623b0`（第 14 轮文档）、`701e4a4`（第 15 轮）、
+> `ROUND16`（第 16 轮））：
 > 第 12 轮 ir2c 的 typed list 切片与 list/dict 推导式（顺带修掉 str 切片
 > 默认上界把基座求值两次）、包版本单一来源（wheel 名 `pysilu-1.26.0`）、
 > 两条陈旧 TODO 关闭、CI 认知更正（push 只跑 fast；tag 的慢层在
@@ -15,15 +16,16 @@
 > 按键 / str 按码点 / 非可迭代 CPython 原文；种类推断；两个参照解释器；
 > 神谕镜像）；第 15 轮导入的模块名只属于导入它的文件（内联改写按文件
 > 进行：a.si 的 `import d` 不再让主文件的 `print(d.v)` 读到模块——
-> CPython 是 NameError；0 回归矩阵 420 程序）。平面与电池：
+> CPython 是 NameError；0 回归矩阵 420 程序）；第 16 轮 int-only
+> 三个平面（irvm 两个 VM + 树解释器）的 `and`/`or` 答操作数、静默兜底
+> 全部响亮（新门禁 `tests/test_irvm.py`，参照 = 真 CPython）。平面与电池：
 > `ir` 37/37×2、`ll` 36/36×2、前缀快照 `const_prefix.ll` 569,833 B /
 > `tagged_prefix.ll` 8,881 B、探针电池 465 探针 × 6 平面 = 2,790 格、
 > 0 findings（基线 469 → 498 格，+29 全是本轮新钉在 rust / ir2c /
 > interpret 上的响亮 REJECT），PARITY 121 个可比 / 89 一致 / 32 分歧、
 > PANICMSG 70 个可比 / 63 同文案 / 7 分歧，均在基线内。**子代理审计线索已逐条
-> 复核**（§四对应用 `[x]` 条）：仍开的是 irvm 两个平面的 `and`/`or`
-> 弹栈（第 16 轮已修，待落地）、ir2c 与 wasm 的能力缺口、若干错误文案
-> （都响亮）。被导入文件的**裸名**在导入方可读是内联模型的本意
+> 复核**（§四对应用 `[x]` 条）：仍开的是 ir2c 与 wasm 的能力缺口、
+> 若干错误文案（都响亮）。被导入文件的**裸名**在导入方可读是内联模型的本意
 > （`siluc.si` 自己就裸名调用 `fe_compile`），不是 bug。
 > CI 以 `gh run list -R askender/silu-nightly --limit 3` 为准。
 > 上一段（2026-12-12，夜间第 11 轮）的交接快照：
@@ -4699,22 +4701,75 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   留在神谕的字母表内；(c) 接受面变化用矩阵对拍两棵树，比手挑的
   探针更能说明"没有回归"。
 
-- [ ] **irvm 两个平面的 `and`/`or` lowering 弹两次栈（2026-12-13 探针
-  确认；`tools/irvm/src/main.rs` 与 `selfhost/ir_vm.si`，不在任何门禁
-  里）**：`OP_JUMP_IF_FALSE` 弹条件，lowering 在落空路径又 `OP_POP`
-  一次。`print(1, 0 or 2)` → `irvm bail: stack underflow at print`；
-  `print(1 and 1 and 0 and 1)` 同；Rust VM `print(1 and 2)` 答 `1`
-  （CPython `2`——注释写的 "result 0/1 (matching ir_interp's documented
-  and/or semantics)" 已过期，ir_interp 早改成答操作数）；Silu 孪生
-  `print(1 and 0)`、`x = 1 and 2` 就 `value stack underflow`（它对空栈
-  POP 不像 Rust 版那样静默忽略——两个平面已经不一致）。32 个探针里
-  30 个不匹配；`silu exec`（树解释器）与 typed 平面全对。**修法设计**：
-  加 `OP_DUP`（两个 VM 同加，字节码门禁要求一致），
-  `and`：每个非末操作数 `DUP; JIF end; POP`，末操作数的值就是结果；
-  `or`：`DUP; JIF Lf; JMP end; Lf: POP`；`not`：`DUP; JIF Lt; POP;
-  LOAD_INT1; JMP end; Lt: POP; LOAD_INT0`。bool 打印成 0/1 是这两个
-  平面的 int-only 口径（`boolint.si` 探针钉着），另议。改完把
-  `tools/irvm/test.sh` 的参照从 ir_interp 换成/加上 CPython。
+- [x] **int-only 三个平面：`and`/`or` 答操作数，静默兜底全部响亮
+  （2026-12-13 夜间第 16 轮；私有工作树 `silu-wt/w16-irvm` →
+  cherry-pick）**：`tools/irvm`（Rust 字节码 VM）、`selfhost/ir_vm.si`
+  （孪生，字节码逐字节相同）、`selfhost/ir_interp.si`（树解释器，
+  wasm run 门禁的参照）。此前那条 `[ ]` 里写的"ir_interp 早改成答
+  操作数"是错的——三个平面都答 0/1。
+  **发现**（探针对 CPython）：①`print(1 and 2)` 三个平面都答 `1`
+  （应 `2`）；两个 VM 的 lowering 在 `OP_JUMP_IF_FALSE`（弹栈）之后
+  又 `OP_POP`，弹掉栈下的邻居：`print(1, 0 or 2)` →
+  `stack underflow at print`；树解释器 `truthy` 只看链的前两个操作
+  数：`if 1 and 1 and 0` 为真、`while 1 and 1 and 0` 死循环。
+  ②Rust VM 的静默答案：`print("hi")` → `0`；`x = 7.5` → `7`；
+  `9007199254740993` → `9007199254740992`（常量经 f64）；i64 溢出
+  回绕；`2 ** -1` → `0`；带 `main()` 的程序把 main 编了从不调用；
+  每次空栈 `pop()` 答 0；`-7 // 3`、`-7 % 3` 是 C 语义（`-2`、`-1`，
+  应 `-3`、`2`——Rust 的 `/`、`%` 向零截断）；实参多传被丢弃、少传
+  读 0；没赋值过的变量读 0（槽区零初始化）。③树解释器：`print(q)`
+  → `0`；实参多传被接受、少传 `IndexError` 崩溃；函数落空答 `0`；
+  `print(g(3))`（g 里面打印）丢了 g 的输出（`self.out + <表达式>`
+  先读了 `self.out`）；i64 最小值字面量解析时溢出崩溃、打印时
+  `0 - v` 溢出。④孪生里两个 bug 互相抵消：`print` 语句多发射一个
+  `OP_POP`（Rust 端被静默弹栈吞掉），`OP_PRINT` 的循环把下标走到
+  栈顶才截断、其实没清栈（正好由那个 POP 擦掉一个）；另外
+  `OP_CALL` 遇到未知函数号静默改成 0 号，JSON 出错时
+  `assemble(SEARCH[0])` 崩溃。⑤两个 VM 的槽区在函数返回后不回收
+  （按调用次数线性增长）。
+  **修法**：(a) 新操作码 `OP_DUP`（0x18，两个 VM 同加）：操作数
+  留在栈下，`DUP; JIF end; POP`（`and`）/ `DUP; JIF next; JMP end;
+  next: POP`（`or`），`not` 同形答 0/1；树解释器 `eval_int` 的
+  and/or 答操作数，`truthy` 直接用 `eval_int`。(b) `print(...)` 语句
+  不再跟 `OP_POP`（`OP_PRINT` 自己取走实参）；孪生 `OP_PRINT` 截断
+  到 `start`。(c) Rust：`J::Int(i64)`（常量精确）、浮点/非整常量
+  bail、`main()` 拒绝、`pop()` 空栈响亮、`checked_*` + 原生平面的
+  文案（`OverflowError: integer overflow in add` 等）、
+  `floor_div` / `floor_mod`、实参个数编译期检查（CPython 文案
+  `arity_text`）、`slotbound: Vec<bool>`（读没存过的槽是 NameError，
+  按槽名表 `slot_names` / `module_names` 点名）、返回时截断槽区、
+  落到函数末尾没有 return 响亮。(d) 孪生逐项镜像
+  （`SLOTBOUND`、`FN_PARAMS_NODE`、`FN_SLOTS`、`MODULE_SLOT_NAMES`、
+  `FRAME_FUNC`、`slots_release`、`arity_text`），12 个二元臂加
+  下溢检查。(e) 树解释器：`get_int` 找不到名字 → `NameError`；
+  `call_user` 求值实参之后查个数（`arity_text`，CPython 原文）；
+  `exec_stmts` 的返回码 1 才算 return（共享的 `has_ret` 只写不读，
+  删掉），否则 `function 'f' ended without a return`；`ipow` 负指数
+  → `TypeError: int pow with negative exponent`；数字按自身符号累加
+  （i64 最小值可解析）；`show_int` 不取负（余数非零时 `10 - r`、
+  商向零截断——`//` 是向下取整，`-1 // 10` 永远是 `-1`）；打印先
+  求值再拼接。
+  **门禁**：新文件 `tests/test_irvm.py`——参照 = 真 CPython 运行
+  程序本身（bool 打印成 0/1 是唯一既定差异），三个平面都要答它；
+  两个 VM 的字节码必须逐字节相同；子集外每个平面非零退出且先输出
+  的只能是自己的 bail 行。13 个探针 + 8 个取值程序 + 18 个响亮程序
+  （40 passed）；它第一次运行就抓到负数除法、实参个数、未绑定
+  变量三处。新探针 `andor.si`、`int_edges.si`、`print_order.si`，
+  `pow.si` 去掉 `2 ** -1`；`tools/irvm/test.sh` 与 `bytecode_diff.sh`
+  的默认清单改成目录里的全部探针（13/13、13/13）。
+  **验证**：`tests/test_irvm.py` 40 passed（三个平面）；手工门禁 `tools/irvm/test.sh` 13/13、`bytecode_diff.sh` 13/13；`tools/wasm_gates.sh` 8 步全绿（wat2wasm 61/61）；工作树 `tools/gates.sh --no-pytest` 全绿（`ir` 37/37×2、`ll` 36/36×2、前缀、电池 0 findings）；性能 fib(28) 旧 → 新：Rust VM 54.8 → 55.8 ms、孪生 89.1 → 96.9 ms、树解释器 4145 → 4250 ms。。
+  **仍开着**：孪生的溢出/除零文案来自宿主 Silu 的 panic
+  （`OverflowError: integer overflow in mul (line N)`，退出码 1；
+  Rust 端是 `irvm bail: ...`，退出码 3）——响亮但渠道和措辞不同；
+  bool 打印成 0/1。
+  **教训**：(a) 把"静默兜底"改成响亮之后，才会暴露互相抵消的一对
+  bug（多出的 POP + 没清栈的 PRINT）——每个平面单独看都"能跑"；
+  (b) Rust 的 `/`、`%` 不是 Python 的，VM 里新加算术一律过
+  `floor_div` / `floor_mod`；(c) 没有 CPython 作参照的门禁（原来的
+  test.sh 只比 irvm 与 ir_interp 两个平面）对"两个平面同错"没有
+  防御力；(d) `silu` 的 `//`、`%` 是向下取整语义，负数上取 digit
+  要自己向零截断。
+
 - [ ] **ir2c 能力缺口（响亮拒绝，2026-12-13 探针）**：①dict 解包
   （`a, b = {"x": 1, "y": 2}` → `cannot unpack a dict:S:int value`；
   for / 推导式的 dict 元素 → `no dynamic form for a dict:S:int value`）；

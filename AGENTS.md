@@ -1034,6 +1034,24 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   放语句"的站点要同步维护平行标志（弹出/放回 line 标志时两边同动）。
   改的是接受面 → 落地前跑全量逐文件，并用矩阵对拍新旧两棵树。
 
+- **int-only 平面没有静默答案（2026-12-13）**：`tools/irvm`（Rust 字节码
+  VM）、`selfhost/ir_vm.si`（孪生，字节码必须逐字节相同）、
+  `selfhost/ir_interp.si`（树解释器）在 int 子集上答 CPython 的答案
+  （bool 打印成 0/1 是唯一既定差异），子集之外一律非零退出、不输出
+  程序结果。门禁 `tests/test_irvm.py`（参照 = 真 CPython 运行程序本身）。
+  改这三个平面时：(a) 表达式 lowering 的栈效应要配平——
+  `OP_JUMP_IF_FALSE` 会弹栈，操作数要留在栈下时先 `OP_DUP`；
+  `print(...)` 语句不跟 `OP_POP`（`OP_PRINT` 自己取走实参）；(b) Rust
+  的 `/`、`%` 向零截断，Python 的向下取整——走 `floor_div` /
+  `floor_mod`；(c) VM 里 `pop().unwrap_or(0)`、`get(..).unwrap_or(&0)`
+  一类兜底一律是响亮错误；(d) 槽区零初始化 ≠ 已绑定：`slotbound`
+  （孪生 `SLOTBOUND`），读没存过的槽是 NameError；函数返回时截断槽区；
+  (e) 改了 `ir_interp.si` 要跑 `tools/wasm_gates.sh`（它在
+  `wasm/test_compile.mjs` 的清单里，也是 `wasm/test_run.mjs` 的参照，
+  `/tmp/ir_interp_native` 按源码 mtime 重建）；`wasm/test_run.mjs` 的
+  `INTERP_LOUD` 是"ir_interp 会 bail 的示例"清单，ir_interp 能跑的
+  示例变了就要同步。
+
 - **ir2c 的赋值/删除语句（2026-12-13）**：`tuple_assign`/`multi_assign`/
   `delete` 必须同时进 `flow_stmt` 与 `collect_assigned_names`——否则条件
   绑定的名字漏进 `unsafe`，未走到的分支读到未初始化槽（静默垃圾）。

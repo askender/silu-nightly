@@ -5,6 +5,44 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### v1.26.0 (2026-12-12)
+irvm planes: the operand for `and` / `or`, and no silent answer
+outside the int subset. The three int-only planes - tools/irvm (the
+Rust bytecode VM), selfhost/ir_vm.si (its Silu twin, the same bytes)
+and selfhost/ir_interp.si (the tree interpreter) - answer what CPython
+answers on the int subset and fail loudly outside it.
+
+`and` / `or` answer the operand. Every plane answered 0/1 (`x = 1 and
+2` gave 1), the two VMs popped the operand twice (`print(1, 0 or 2)`
+bailed "stack underflow at print"), and the tree interpreter looked at
+the first two operands of a chain in a condition: `if 1 and 1 and 0`
+was true and `while 1 and 1 and 0` never ended. The VMs keep the
+operand under its test with a new OP_DUP.
+
+Where the Rust VM had no answer it gave one silently: a str const read
+as 0 (`print("hi")` printed 0), a float const cut (`7.5` -> 7), an int
+past 2**53 rounded through an f64, arithmetic past i64 wrapped,
+`2 ** -1` gave 0, a program's main() was compiled and never called,
+every pop of an empty stack gave 0, `-7 // 3` and `-7 % 3` were C's
+(-2 and -1 where CPython says -3 and 2), too many arguments were
+dropped and too few read as 0, and a variable read before its first
+assignment was 0. All loud now, in CPython's words where it has them.
+
+The tree interpreter read a name nothing bound as 0, took too many
+arguments, crashed on too few, answered 0 for a function that ended
+without a return, lost the output of a call in print's own argument
+(`print(g(3))` with g printing dropped the 3), and could neither parse
+nor print i64's minimum.
+
+In the twin a print statement's extra OP_POP and OP_PRINT leaving its
+values on the stack cancelled each other, an unknown function index
+called function 0, and bad JSON crashed it. Both VMs kept every call's
+frame slots until the program ended.
+
+tests/test_irvm.py is the gate: CPython runs each program (a bool
+prints as 0/1 on these planes - the one deviation), and the two VMs
+must compile to one byte stream. Probes andor, int_edges and
+print_order join the directory; pow.si loses `2 ** -1` (a loud failure
+now); the two shell gates take every probe in the directory.
 imports: a module's name belongs to the files that import it. The
 inliner rewrites `a.X` to `X` where `a` is the module; the alias table
 it rewrote with was the whole program's, so a module one file imported
