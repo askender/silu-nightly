@@ -916,6 +916,15 @@ MUST_REJECT = [
      "def dec(f):\n    return f\n@dec\ndef g() -> int:\n    return 1\nprint(g())\n",
      "only @export is supported"),
     ("tuple_unpack_arity", "a, b = 1, 2, 3\n", "too many values to unpack (expected 2)"),
+    # --- bytes: a value on the interpreters (and printed correctly by
+    # the C backend), not a kind this converter has: it used to land in
+    # create_str, so b"hi" printed hi, b"ab"[0] == 97 answered False
+    ("bytes_literal_print", "print(b\"hi\")\n",
+     "bytes literals are outside the compiled Silu subset"),
+    ("bytes_literal_subscript", "x = b\"ab\"\nprint(x, len(x), x[0])\n",
+     "bytes literals are outside the compiled Silu subset"),
+    ("bytes_literal_in_container", "x = {b\"}\"}\nprint(len(x))\n",
+     "bytes literals are outside the compiled Silu subset"),
     ("tuple_unpack_none_literal", "a, b = None\nprint(a, b)\n",
      "TypeError: cannot unpack non-iterable NoneType object"),
     ("container_method_on_str_append", "s = 'ab'\nprint(s.append('c'))\n",

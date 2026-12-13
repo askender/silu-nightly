@@ -23321,7 +23321,16 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 raise NameError(f"funcref to unknown function '{mangled}'")
             return ("func:" + mangled, fn)
 
-        if op == "const" or op == "const_b":
+        if op == "const_b":
+            # bytes are a real value on the interpreters, not on the
+            # compiled planes: there is no bytes box (and sharing str's
+            # made b"hi" print hi, b"ab"[0] == 97 answer False).
+            # Refused at compile time, like the Rust oracle's bail.
+            raise NotImplementedError(
+                "bytes literals are outside the compiled Silu subset "
+                "(the interpreters run them)")
+
+        if op == "const":
             value = node[1]
             if value is None:
                 return (OBJ, null_obj)
@@ -27590,23 +27599,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
     def _create_char_idxerr_global(self):
         """The panic message global for char-view bounds errors (created
         once; the per-site gep lives in each emitter's error block)."""
-        string_bytes = bytearray(
-            b"IndexError: string index out of range\0"
-        )
-        string_type = ir.ArrayType(ir.IntType(8), len(string_bytes))
-        # P6: same content-addressed naming as every other string
-        # global (this site historically inlined the old counter form).
-        # P2: intern against an existing identical constant (e.g. the
-        # pystr-domain subscript error) instead of adding a second one.
-        base = self._str_global_name(
-            "IndexError: string index out of range"
-        )
-        if base in self.module.globals:
-            return self.module.globals[base]
-        gv = ir.gvar_(self.module, string_type, base)
-        gv.global_constant = True
-        gv.initializer = ir.const_(string_type, string_bytes)
-        return gv
+        # _panic_string is this message's C-string global already (the
+        # content-addressed name interns it with the pystr-domain
+        # subscript error), including the trailing NUL
+        return self._panic_string("IndexError: string index out of range")
 
     def _emit_char_view(self, str_ptr: Any, index: Any):
         """s[index] as a borrowed {i8* data, i64 seq} SSA window into
