@@ -5,6 +5,21 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### v1.26.0 (2026-12-12)
+a hygiene round: no silent gaps in the dynamic IR-to-LLVM converter,
+and no dead code in either converter. `silu/silu_ir_to_llvm.py`'s
+`_convert_node` now raises `NotImplementedError("unsupported IR node:
+<op>")` for an op it does not translate (previously it returned None
+and the statement disappeared: an unknown statement left a main that
+was a bare `ret i32 0`). Its `subscript` and `subscript_assign` arms
+no longer skip a store when an operand is not handled, and a
+subscript assignment yields its stored value - a missing operand is a
+named error, never an absent store. A `_fields` exception swallowed
+into an empty answer in the IR interpreter is gone too. Two
+unreachable or duplicated blocks in `typed_codegen.py` and
+`nested_hoist.py` are deleted, and the converter's header no longer
+says every annotated container is a PyObject. Three regression pins in
+test_silu_ir_to_llvm.py (51 passed); the nested-def tests and the IR
+interpreter checks pass; the full plane gates and ASan reachers follow.
 bytes: the typed planes refuse bytes literals at compile time rather
 than treating them as strings. On pybuild and siluc1 `b"hi"` printed
 hi, `b"ab"[0] == 97` answered False (bytes landed in create_str). The

@@ -1075,6 +1075,17 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   `_panic_string`（panic 消息 C 字符串全局的 intern 构造）就是
   `_create_char_idxerr_global` 手写版本的现成替身。
 
+- **别让未知 IR 节点静默变空语句（2026-12-13）**：动态转换器
+  `silu/silu_ir_to_llvm.py::_convert_node` 的 else 是
+  `NotImplementedError("unsupported IR node: ...")`。新增为它的类填
+  分支时别把分支写成 `if obj_val and key_val and val_val:` 这类把
+  未处理操作数当假值跳过的静默兜底——`subscript` 与
+  `subscript_assign` 已在
+  `tests/test_silu_ir_to_llvm.py` 钉住（未知 op 必响亮），而已知的合法
+  空返回值不是这个含义。`_fields` 异常在 `silu/ir_interpreter.py` 也不再
+  吞掉。有重复实现先找现成 helper（上轮 `_panic_string`；本轮删死代码），
+  把大块分派拆小不是目标：保持清晰与本仓库自己的差分纪律。
+
 - **ir2c 的赋值/删除语句（2026-12-13）**：`tuple_assign`/`multi_assign`/
   `delete` 必须同时进 `flow_stmt` 与 `collect_assigned_names`——否则条件
   绑定的名字漏进 `unsafe`，未走到的分支读到未初始化槽（静默垃圾）。

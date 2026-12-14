@@ -3,10 +3,10 @@
 > 交接快照：当前状态、未决事项、调查现场、关键教训。
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
-> **换客户端第一站 = §四 顶部（2026-12-13，夜间第 12–18 轮已收口）**：
+> **换客户端第一站 = §四 顶部（2026-12-13，夜间第 12–19 轮已收口）**：
 > 第 12–16 轮已推 `nightly main`（`63c6d94`、`1f393b1`、`3329184`、
 > `1425feb`、`bdf23c4`、`4d623b0`（第 14 轮文档）、`701e4a4`（第 15 轮）、
-> `ROUND16`（第 16 轮）、`ROUND17`（第 17 轮）、`d62afbe`（第 18 轮））：
+> `b7ec43e`（第 16 轮）、`319df10`（第 17 轮）、`d62afbe`（第 18 轮）、`fa25e1c`（第 19 轮））：
 > 第 12 轮 ir2c 的 typed list 切片与 list/dict 推导式（顺带修掉 str 切片
 > 默认上界把基座求值两次）、包版本单一来源（wheel 名 `pysilu-1.26.0`）、
 > 两条陈旧 TODO 关闭、CI 认知更正（push 只跑 fast；tag 的慢层在
@@ -21,7 +21,7 @@
 > 全部响亮（新门禁 `tests/test_irvm.py`，参照 = 真 CPython）；第 17 轮
 > 解包个数不符的文案 = CPython 带数目的两句（新运行时
 > `silu_unpack_mismatch`；前缀 571,370 B）；第 18 轮 typed 平面的 bytes
-> 字面量改为编译期拒绝（此前静默当 str）；转换器自身的字节用法并入 `_panic_string`。平面与电池：
+> 字面量改为编译期拒绝（此前静默当 str）；转换器自身的字节用法并入 `_panic_string`；第 19 轮动态转换器未知 op 响亮拒绝 + 三处死代码与过时头注释清理。平面与电池：
 > `ir` 37/37×2、`ll` 36/36×2、前缀快照 `const_prefix.ll` 571,370 B /
 > `tagged_prefix.ll` 8,881 B、探针电池 473 探针 × 6 平面 = 2,838 格、
 > 0 findings（基线 469 → 510 格，+41 全是本轮新钉在 rust / ir2c /
@@ -4858,6 +4858,41 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   合法自调查发现不到；(b) 优先复用已有的 helper（`_panic_string` 与
   手写的全局构造是同一份逻辑，重复实现早该合并）；(c) `test_bytes_constants.py`
   断言的是解释器，保留原样即可。
+
+- [x] **整理轮：动态转换器未知 op 响亮拒绝 + 三处死代码（2026-12-13
+  夜间第 19 轮；私有工作树 `silu-wt/w19-hygiene` → cherry-pick）**：
+  二次只读质量审计指出：(a) 动态 `silu/silu_ir_to_llvm.py` 的 `_convert_node`
+  884 行分派器末尾 `else: return None`，顶层未知 op 静默产出 `ret i32 0`；
+  (b) `subscript`/`subscript_assign` 的 `if obj_val and ...` 把未处理的
+  操作数一并当假值、整块语句跳过；(c) `silu/ir_interpreter.py` 把
+  `ClassType: no _fields` 异常吞成 `[]`；(d) `nested_hoist.py` 与
+  `typed_codegen.py::_dyn_dispatch_head` 各有一段 `return` 后的
+  重复旧实现；头部还把 typed 容器一律说成 PyObject。
+  **修法**：`_convert_node` 未知 op 改为
+  `raise NotImplementedError("unsupported IR node: <op>")`；
+  `subscript_assign` 命名报错并 `return value_val`（不能漏存值），
+  `subscript` 命名报错；`_fields` 静默 `return []` 去掉（交给下面已有的
+  “补字段重试 / 按名报属性错误”路径）。删除 `_dyn_dispatch_head`
+  return 后重复整段、`nested_hoist._insert_self_calls` return 后
+  重复 tail；转换器头注改成 rawstr/rawlist/rawdict 与动态盒两族。
+  **实证（先红后绿）**：未知语句之前令 main 只有 `ret i32 0`；
+  print 的未知实参之前打的是裸换行；下标赋值未知右值之前
+  main 读对象、算下标然后直接 ret，`pyobj_subscript_set` 没了。
+  新增 3 钉（`test_silu_ir_to_llvm.py` 共 **51 passed**），相关
+  `test_nested_hoist`/`test_nested_defs`/`test_ir_interpreter` 全绿，
+  不受影响。探针副作用复核：注解转换在 AST 与 IR 两个参照解释器
+  上与 typed 不一致（`x: int = "abc"` typed 是 TypeError、两个
+  参照打 abc）是既有分歧，不在本轮动手；`ir_interpreter` 未知名读取
+  已按 NameError 处理，不是审计里“猜 str”的情形。
+  **仍开着**：bound method 作值（真闭包捕获 self，设计外）；
+  typed 大类动态盒的动态转换器 `_convert_node` 的大块分派仍需按
+  AGENTS 的门禁慢慢整理，没有试图合并平行的三个实现。
+  **验证**：主树 `fa25e1c` 上 `tools/gates.sh --no-pytest` 全绿
+  （ruff；ir 37/37×2；ll 36/36×2 含 verifier；前缀快照 571,370 B /
+  8,881 B；电池 473×6=2,838 格 0 发现）；`test_silu_ir_to_llvm.py`
+  51 passed；`test_ir_interpreter`/`test_bytes_constants` 67 passed；
+  `test_llvmlite_text`/`test_ir_invariants`/`test_repr_equivalence`
+  250 passed；`test_asan_reachers` 67 passed / 2 xfailed。
 
 - [ ] **ir2c 能力缺口（响亮拒绝，2026-12-13 探针）**：①dict 解包
   （`a, b = {"x": 1, "y": 2}` → `cannot unpack a dict:S:int value`；
