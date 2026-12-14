@@ -235,25 +235,20 @@ REACHERS = [
      b"", ("silu_unpack_mismatch",)),
 ]
 
-# The one program that SHOULD reach pyobj_fn_self - a bound method
-# taken as a value. It reaches nothing today: the call does not reach
-# the method (the pin below says what it answers instead).
-BOUND_METHOD = (
-    "bound_method_funcref",
-    "class C:\n    n: int\n\n"
-    "    def twice(self, x: int) -> int:\n        return x * 2\n\n"
-    "c = C(21)\nf = c.twice\nprint(f(2))\n",
-    b"", ())
-
+# A bound method taken as a value (`f = c.twice`) used to sit here, to
+# reach pyobj_fn_self. It never reached it (the call did not reach the
+# method), and the shape is now a compile-time refusal instead - see
+# the MUST_REJECT pins in tests/test_semantics_vs_cpython.py - so
+# pyobj_fn_self stays reachable from no gate program.
 IO_TEXT = b"line one\nline two\n"
 
 
 def gate_programs(io_stdin=b""):
-    """(id, source bytes, stdin, planes): the reachers, plus the bound
-    method program. `io_stdin` is what io_builtins reads (the test
-    fixture builds it; the reachability invariant passes nothing)."""
+    """(id, source bytes, stdin, planes): the reachers. `io_stdin` is
+    what io_builtins reads (the test fixture builds it; the
+    reachability invariant passes nothing)."""
     out = []
-    for pid, src, _stdin, _reaches in REACHERS + [BOUND_METHOD]:
+    for pid, src, _stdin, _reaches in REACHERS:
         stdin = io_stdin if pid == "io_builtins" else b""
         out.append(("reach/" + pid, src.encode("utf-8"), stdin, BOTH))
     return out
@@ -281,20 +276,6 @@ def _stdin(pid, io_stdin):
 CASES = [(pid, plane) for pid, _s, _i, planes in gate_programs()
          for plane in planes]
 
-# The two programs with an answer pin below. The pin says their answer
-# is still wrong; for the memory-safety half a loud refusal is as good
-# as a right answer - a compiler that refuses the program refuses it
-# safely - so for these the plain build may exit non-zero, but only by
-# explaining itself: exit status 1 and a last line on stdout, the shape
-# tools/probe_battery.py calls PANIC. A signal is never that.
-PINNED = ("reach/" + BOUND_METHOD[0],)
-
-
-def _explains_itself(plain):
-    rc, out = plain
-    lines = out.splitlines()
-    return rc == 1 and bool(lines) and bool(lines[-1].strip())
-
 
 @pytest.mark.parametrize("pid,plane", CASES,
                          ids=[p + "[" + pl + "]" for p, pl in CASES])
@@ -304,11 +285,7 @@ def test_reacher_is_memory_safe(built, pid, plane):
     result, plain = ap.verdict(asan_binary, plain_binary, stdin)
     assert result.kind is None, "%s: %s\n%s" % (
         pid, result.summary, result.stderr[-3000:])
-    if pid in PINNED:
-        assert (plain[0] == 0 and plain[1]) or _explains_itself(plain), (
-            "%s[%s]: the plain build %r" % (pid, plane, plain))
-    else:
-        assert plain[0] == 0 and plain[1], "%s: the plain build %r" % (pid, plain)
+    assert plain[0] == 0 and plain[1], "%s: the plain build %r" % (pid, plain)
     assert (result.returncode, result.stdout) == plain, (
         "%s[%s]: instrumented run %r, plain %r" % (
             pid, plane, (result.returncode, result.stdout), plain))
@@ -329,32 +306,16 @@ def test_reacher_reaches_what_it_exists_for(built, pid, src, stdin, reaches):
 
 
 # --- pins: wrong answers the reachers uncovered ------------------------
-# Not memory-safety findings. Both root causes are converter arms
-# outside the runtime emitters (where another workstream was editing at
-# the time), so they are pinned, not fixed. Strict: the fix turns them
-# red until the pin is dropped - and the bound-method fix also makes
-# tests/test_runtime_reachability.py flag pyobj_fn_self as STALE.
-
-BOUND_METHOD_REASON = (
-    "a bound method taken as a value and called does not answer 4 on "
-    "either compiled plane (interpreter and CPython: 4): the funcref "
-    "dispatch has no table entry whose first parameter is the "
-    "instance, so the call does not reach the method - it answered "
-    "None with exit code 0 when this was pinned (2026-12-05), and a "
-    "loud `TypeError: object is not callable` would be the same wrong "
-    "answer; pyobj_fn_self is therefore reachable from no program")
+# Not memory-safety findings: converter arms outside the runtime
+# emitters, pinned rather than fixed. The one pin left (an extern C
+# argument) is checked below; the bound-method one is gone - the shape
+# is now a compile-time refusal, pinned in
+# tests/test_semantics_vs_cpython.py.
 
 
 def _stdout(built, pid, plane, io_stdin):
     _work, _asan, plain_binary = built[0][(pid, plane)]
     return ap.run_plain(plain_binary, _stdin(pid, io_stdin))[1]
-
-
-@pytest.mark.parametrize("plane", BOTH)
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason=BOUND_METHOD_REASON)
-def test_bound_method_funcref_answers_the_method(built, plane):
-    assert _stdout(built, "reach/" + BOUND_METHOD[0], plane, built[1]) == b"4\n"
 
 
 @pytest.mark.parametrize("plane", BOTH)

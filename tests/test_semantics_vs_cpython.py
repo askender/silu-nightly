@@ -925,6 +925,23 @@ MUST_REJECT = [
      "bytes literals are outside the compiled Silu subset"),
     ("bytes_literal_in_container", "x = {b\"}\"}\nprint(len(x))\n",
      "bytes literals are outside the compiled Silu subset"),
+    # --- a method taken as a value: the funcref box binds the CURRENT
+    # self, so another instance's method would ride a null self - both
+    # compiled planes SIGSEGV'd on `f = c.twice; f(2)` (the interpreter
+    # answers 4). A typed signature cannot ride the all-boxed funcref
+    # table either: it was boxed as its address and the call panicked
+    # "'int' object is not callable" (the interpreter answers the
+    # method). Both refuse at compile time now.
+    ("method_value_of_another_instance",
+     "class C:\n    def twice(self, x):\n        return x * 2\n"
+     "c = C()\nf = c.twice\nprint(f(2))\n",
+     "a method value of another instance is outside the compiled Silu subset"),
+    ("typed_method_value",
+     "class C:\n    def twice(self, x: int) -> int:\n"
+     "        return x * 2\n    def take(self) -> int:\n"
+     "        f = self.twice\n        return f(21)\nc: C = C()\n"
+     "print(c.take())\n",
+     "signature is not all-boxed is outside the compiled Silu subset"),
     ("tuple_unpack_none_literal", "a, b = None\nprint(a, b)\n",
      "TypeError: cannot unpack non-iterable NoneType object"),
     ("container_method_on_str_append", "s = 'ab'\nprint(s.append('c'))\n",

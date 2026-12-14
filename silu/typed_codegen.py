@@ -21628,11 +21628,40 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         mangled = self._class_layouts[cls]["methods"].get(attr)
         if mangled is not None:
             # a method referenced as a value: funcref to the compiled
-            # function (bound dispatch is static at the call site)
+            # function (bound dispatch is static at the call site).
+            # The funcref box binds the CURRENT self (see _box), so only
+            # self.<method> can be taken as a value: any other receiver
+            # would ride a null self, and calling the box read the
+            # function address as a cell pointer (both compiled planes
+            # SIGSEGV on `f = c.twice; f(2)`; the interpreter answers 4).
+            # Binding another receiver is a method closure - outside the
+            # subset - so refuse instead of emitting bytes that crash.
+            is_self = (
+                isinstance(obj_node, (list, tuple))
+                and len(obj_node) >= 2
+                and obj_node[0] == "name"
+                and obj_node[1] == "self"
+                and "self" in self.variables
+            )
+            if not is_self:
+                raise NotImplementedError(
+                    "a method value of another instance is outside the "
+                    "compiled Silu subset (only self.<method> can be "
+                    "taken as a value)")
             fn = self.functions.get(mangled) or self.static_funcs.get(
                 mangled, (None, None, None)
             )[2]
             if fn is not None:
+                if fn not in self._fn_table:
+                    # a typed signature (an int answer, a raw container)
+                    # cannot ride the all-boxed funcref table: it would
+                    # be boxed as its address and the call would panic
+                    # "'int' object is not callable" (the interpreter
+                    # answers the method). Refuse instead.
+                    raise NotImplementedError(
+                        "a method value whose signature is not all-boxed "
+                        "is outside the compiled Silu subset ('" + attr
+                        + "')")
                 return ("func:" + mangled, fn)
         raise AttributeError(f"'{cls}' object has no attribute '{attr}'")
 
