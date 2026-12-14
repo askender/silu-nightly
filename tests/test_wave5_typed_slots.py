@@ -499,7 +499,9 @@ MUST_PANIC = [
     ("dyn_none_into_list_int", "def mk():\n    return None\nq: list[int] = [1]\nq = mk()\nprint(q)\n", _LIST),
     ("dyn_none_into_list_str", "def mk():\n    return None\nq: list[str] = ['a']\nq = mk()\nprint(q)\n", _LIST),
     ("dyn_dict_into_list_int", "def mk():\n    return {'a': 1}\nq: list[int] = [1]\nq = mk()\nprint(q)\n", _LIST),
-    ("bytes_literal_into_list_int", "q: list[int] = [1]\nq = b'ab'\nprint(q)\n", _LIST),
+    # `q = b'ab'` used to land here (a box that fails the list unbox); a
+    # bytes literal is now refused at compile time before any slot is
+    # built - tests/test_semantics_vs_cpython.py's MUST_REJECT pins it.
     ("multi_assign_dict_into_list_int", "q: list[int] = [1]\nz = 0\nq = z = {'a': 1}\nprint(q)\n", _LIST),
     # ... into a typed list parameter
     ("dict_literal_into_list_int_param", "def f(xs: list[int]) -> int:\n    return len(xs)\nprint(f({'a': 1}))\n", _LIST),
