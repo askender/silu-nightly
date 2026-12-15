@@ -1364,6 +1364,51 @@ class TestMultipleTargetAssignmentIRInterpreter:
         assert self.interpreter._get_variable("bool2") is True
 
 
+class TestAnnotatedAssignmentContract:
+    """A failed annotation conversion must not bind the original value."""
+
+    def setup_method(self):
+        self.interpreter = IRInterpreter()
+
+    @pytest.mark.parametrize("annotation,value,message", [
+        ("int", "abc", "expected an int value"),
+        ("int", 1.9, "float cannot be used as int"),
+        ("float", "abc", "expected a float value"),
+        ("str", 3, "expected str"),
+    ])
+    def test_failed_conversion_is_loud(self, annotation, value, message):
+        ir = (
+            "module",
+            (("ann_assign", "x", ("const", value), ("name", annotation)),),
+        )
+        with pytest.raises(TypeError, match=message):
+            self.interpreter.execute_program(ir)
+        with pytest.raises(NameError):
+            self.interpreter._get_variable("x")
+
+    def test_successful_conversions_use_the_annotated_type(self):
+        ir = (
+            "module",
+            (
+                ("ann_assign", "n", ("const", 2), ("name", "int")),
+                ("ann_assign", "f", ("const", 2), ("name", "float")),
+                ("ann_assign", "s", ("const", "ok"), ("name", "str")),
+            ),
+        )
+        self.interpreter.execute_program(ir)
+        assert self.interpreter._get_variable("n") == 2
+        assert self.interpreter._get_variable("f") == 2.0
+        assert self.interpreter._get_variable("s") == "ok"
+
+    def test_bool_annotation_still_uses_truthiness(self):
+        ir = (
+            "module",
+            (("ann_assign", "b", ("const", "false"), ("name", "bool")),),
+        )
+        self.interpreter.execute_program(ir)
+        assert self.interpreter._get_variable("b") is False
+
+
 class TestGenericEnumTypedef:
     """Tests for generic enum typedef handling in IR interpreter."""
 

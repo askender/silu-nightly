@@ -500,8 +500,14 @@ class IRInterpreter:
                         pass
                 # For pointer types or other types, keep as None
             else:
-                # Type conversion for non-null values
-                if annotation == "int":
+                # Type conversion for non-null values. Generated IR wraps
+                # annotations in a name node; legacy hand-written IR may
+                # use the bare string. A failed conversion is a broken
+                # user contract, never permission to bind the old value.
+                annotation_name = self._annotation_name(annotation)
+                if annotation_name == "int":
+                    if isinstance(evaluated_value, float):
+                        raise TypeError("float cannot be used as int")
                     try:
                         if isinstance(evaluated_value, str):
                             evaluated_value = int(
@@ -510,29 +516,24 @@ class IRInterpreter:
                         else:
                             evaluated_value = int(evaluated_value)
                     except (ValueError, TypeError):
-                        pass  # Keep original value if conversion fails
-                elif annotation == "float" or annotation == "double":
+                        raise TypeError("expected an int value") from None
+                elif annotation_name in ("float", "double"):
                     try:
                         evaluated_value = float(evaluated_value)
                     except (ValueError, TypeError):
-                        pass  # Keep original value if conversion fails
-                elif annotation == "bool":
-                    try:
-                        if isinstance(evaluated_value, str):
-                            evaluated_value = evaluated_value.lower() in (
-                                "true",
-                                "1",
-                                "yes",
-                            )
-                        else:
-                            evaluated_value = bool(evaluated_value)
-                    except (ValueError, TypeError):
-                        pass  # Keep original value if conversion fails
-                elif annotation == "str" or annotation == "char*":
-                    try:
-                        evaluated_value = str(evaluated_value)
-                    except (ValueError, TypeError):
-                        pass  # Keep original value if conversion fails
+                        raise TypeError("expected a float value") from None
+                elif annotation_name == "bool":
+                    if isinstance(evaluated_value, str):
+                        evaluated_value = evaluated_value.lower() in (
+                            "true",
+                            "1",
+                            "yes",
+                        )
+                    else:
+                        evaluated_value = bool(evaluated_value)
+                elif annotation_name in ("str", "char*"):
+                    if not isinstance(evaluated_value, str):
+                        raise TypeError("expected str")
 
         # Handle complex target expressions
         if isinstance(target, (tuple, list)):
