@@ -5,6 +5,18 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### v1.26.0 (2026-12-12)
+the IR interpreter no longer keeps the original value when an annotated
+assignment cannot convert it. Generated IR wraps an annotation in a
+name node, but the assignment conversion arms compared bare strings;
+`x: int = "abc"` therefore bound and printed `abc`, and a failed int,
+float or str conversion could silently do the same. The assignment now
+extracts the annotation's base name, preserves the existing bool
+truthiness rule, and raises TypeError on a failed conversion (including
+float -> int), matching the typed contract instead of leaving a value
+of the wrong kind. Six pins cover the loud failure, the absence of a
+partial binding, successful conversions and bool; 74 related tests and
+472 ASan/structural tests pass, and the four compiled planes remain
+byte-identical.
 a method taken as a value of another instance is refused at compile
 time instead of crashing. `f = c.twice; f(2)` segfaulted on both
 compiled planes (the interpreter answers 4): the funcref box binds the

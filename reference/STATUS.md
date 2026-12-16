@@ -3,10 +3,10 @@
 > 交接快照：当前状态、未决事项、调查现场、关键教训。
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
-> **换客户端第一站 = §四 顶部（2026-12-13，夜间第 12–20 轮已收口）**：
+> **换客户端第一站 = §四 顶部（2026-12-13，夜间第 12–21 轮已收口）**：
 > 第 12–16 轮已推 `nightly main`（`63c6d94`、`1f393b1`、`3329184`、
 > `1425feb`、`bdf23c4`、`4d623b0`（第 14 轮文档）、`701e4a4`（第 15 轮）、
-> `b7ec43e`（第 16 轮）、`319df10`（第 17 轮）、`d62afbe`（第 18 轮）、`fa25e1c`（第 19 轮）、`e92a50a`（第 20 轮））：
+> `b7ec43e`（第 16 轮）、`319df10`（第 17 轮）、`d62afbe`（第 18 轮）、`fa25e1c`（第 19 轮）、`e92a50a`（第 20 轮）、`7204232`（第 21 轮））：
 > 第 12 轮 ir2c 的 typed list 切片与 list/dict 推导式（顺带修掉 str 切片
 > 默认上界把基座求值两次）、包版本单一来源（wheel 名 `pysilu-1.26.0`）、
 > 两条陈旧 TODO 关闭、CI 认知更正（push 只跑 fast；tag 的慢层在
@@ -21,7 +21,7 @@
 > 全部响亮（新门禁 `tests/test_irvm.py`，参照 = 真 CPython）；第 17 轮
 > 解包个数不符的文案 = CPython 带数目的两句（新运行时
 > `silu_unpack_mismatch`；前缀 571,370 B）；第 18 轮 typed 平面的 bytes
-> 字面量改为编译期拒绝（此前静默当 str）；转换器自身的字节用法并入 `_panic_string`；第 19 轮动态转换器未知 op 响亮拒绝 + 三处死代码与过时头注释清理；第 20 轮方法作值（另一个实例的方法、非全盒签名）改为编译期拒绝（修前两平面段错误）。平面与电池：
+> 字面量改为编译期拒绝（此前静默当 str）；转换器自身的字节用法并入 `_panic_string`；第 19 轮动态转换器未知 op 响亮拒绝 + 三处死代码与过时头注释清理；第 20 轮方法作值（另一个实例的方法、非全盒签名）改为编译期拒绝（修前两平面段错误）；第 21 轮 IR 解释器注解赋值转换失败不再静默绑定原值。平面与电池：
 > `ir` 37/37×2、`ll` 36/36×2、前缀快照 `const_prefix.ll` 571,370 B /
 > `tagged_prefix.ll` 8,881 B、探针电池 473 探针 × 6 平面 = 2,838 格、
 > 0 findings（基线 469 → 510 格，+41 全是本轮新钉在 rust / ir2c /
@@ -4938,6 +4938,39 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   `test_wave5_typed_slots`、`test_rust_return_types`、`test_ir2c_semantics`
   145、`test_semantics_vs_cpython` 540、自举 M4 64、wave8_oracle_scope
   1151）。主树 cherry-pick 后复跑门禁见推送 HEAD。
+
+- [x] **IR 解释器注解赋值：转换失败不再绑定原值（2026-12-15 夜间第
+  21 轮；私有工作树 `silu-wt/w21-ir-hygiene` → cherry-pick）**：
+  审计 `_execute_assign` 发现两层静默：真实生成 IR 的注解形状是
+  `["name", "int"]`，而转换臂只比较裸 `"int"`，连合法转换都常不执行；
+  即便进入转换，`int/float/str` 失败都 `pass`，把原值继续绑定。
+  探针实测 `x: int = "abc"; print(x)` 与 `x: int = 1.9` 在 IR 解释器
+  答 `abc` / `1.9`；typed 平面分别响亮 `TypeError: expected an int value`
+  与 `float cannot be used as int`。
+  **修法**：复用 `_annotation_name` 取注解基名（兼容旧手写 IR 的裸
+  字符串），失败转换改 `TypeError`，不再保留原值；`bool` 既有
+  truthiness 规则原样保留，容器/None 分支不动，AST 参考解释器与编译
+  平面不动。新增 6 钉：四种失败响亮且变量未绑定、成功转换后的类型、
+  bool 行为。`test_ir_interpreter.py` + `test_bytes_constants.py` +
+  lint 共 **74 passed**；`test_asan_runtime.py` +
+  `test_ir_invariants.py` + `test_repr_equivalence.py` **472 passed**。
+  平面门禁 ir 37/37×2、ll 36/36×2、前缀 571,370/8,881 B、电池
+  473×6=2,838 格 0 findings。`gates.sh` 的 CI 行在该私有 HEAD 指向
+  37a5290 时读到 scheduled runner 取消；不是测试失败，推送后按新 HEAD
+  重核。
+  **仍开着**：`_looks_like_string_literal` 的未绑定名猜测与 `printf`
+  格式错误拼接兜底是另外两条路径，未混入本轮；AST/IR 注解转换的
+  其余跨解释器分歧需逐项对照，未一概改成 CPython 规则。
+  **验证**：私有树 w21 上相关 `test_ir_interpreter` +
+  `test_bytes_constants` + lint **74 passed**；
+  `test_asan_runtime` + `test_ir_invariants` + `test_repr_equivalence`
+  **472 passed**；`tools/gates.sh --no-pytest` 的 ruff、ir 37/37×2、
+  ll 36/36×2（含 verifier）、前缀 571,370/8,881 B、电池
+  **473×6=2,838 格 0 findings** 全绿。其 CI 行读的是当时同一
+  37a5290 的 scheduled 取消（日志仅 shutdown/cancel，fast 两分片
+  成功），不是本轮测试红；推送新 HEAD 后重核。第 20 轮已先做完整
+  145 文件逐文件验证；本轮只改 IR 解释器与其单测，不改编译器接受
+  面，未另开一轮两小时全量逐文件。
 
 - [ ] **ir2c 能力缺口（响亮拒绝，2026-12-13 探针）**：①dict 解包
   （`a, b = {"x": 1, "y": 2}` → `cannot unpack a dict:S:int value`；

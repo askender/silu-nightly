@@ -1096,6 +1096,15 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   钉在 `tests/test_semantics_vs_cpython.py` 的
   `method_value_of_another_instance` / `typed_method_value`。
 
+- **IR 注解不是裸字符串，失败转换不得保留原值（2026-12-15）**：
+  `silu/ir_interpreter.py::_execute_assign` 的注解先用
+  `_annotation_name` 取基名（真实 IR 为 `["name", T]`，旧手写 IR 可为
+  裸字符串）；`int/float/str` 转换失败必须 TypeError，不能 `pass` 后
+  继续 `_set_variable`。新增注解种类时同时覆盖“名字节点形状、失败不
+  绑定、成功后的值类型”三面；`bool` 的 truthiness 与字段的严格
+  `_coerce_for_annotation` 不是同一套规则，别为“统一”顺手改语言语义。
+  钉在 `tests/test_ir_interpreter.py::TestAnnotatedAssignmentContract`。
+
 - **ir2c 的赋值/删除语句（2026-12-13）**：`tuple_assign`/`multi_assign`/
   `delete` 必须同时进 `flow_stmt` 与 `collect_assigned_names`——否则条件
   绑定的名字漏进 `unsafe`，未走到的分支读到未初始化槽（静默垃圾）。
