@@ -1065,6 +1065,17 @@ MUST_REJECT = [
      "    x = b()\n    def b() -> int:\n        return 2\n"
      "    return x + b()\nprint(outer())\n",
      "is defined twice in the same function"),
+    # --- lambda expressions used as the callee: the interpreter answers
+    # (`(lambda x: x + 1)(2)` prints 3), the compiled planes cannot
+    # dispatch an expression. The refusal used to print the whole IR
+    # node (`call to unknown function '['lambda', ['x'], ...]'`), which
+    # names the shape in a vocabulary the user never wrote.
+    ("immediate_lambda_call",
+     "def g() -> int:\n    return (lambda x: x + 1)(2)\nprint(g())\n",
+     "a lambda called immediately is outside the compiled Silu subset"),
+    ("module_level_lambda_call",
+     "print((lambda x: x + 1)(2))\n",
+     "a module-level lambda is outside the compiled Silu subset"),
 ]
 
 

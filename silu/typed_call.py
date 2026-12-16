@@ -143,6 +143,35 @@ class TypedCallMixin:
             and func_node[1] in ("list", "dict", "set", "tuple")
         ):
             return self._call_container(func_node, args_node)
+        # a callee that is not a name or attribute: the IR spells it as
+        # the expression itself. Say which shape it is instead of
+        # printing its repr - `str(func_node)` used to leak the whole
+        # node (`call to unknown function '['lambda', ['x'], ...]'`),
+        # which tells the user nothing they can act on. A name node
+        # falls through: `_call_named` answers for it.
+        if (
+            isinstance(func_node, (list, tuple))
+            and func_node
+            and func_node[0] != "name"
+        ):
+            kind = func_node[0]
+            if kind == "funcref":
+                # `(lambda x: ...)(2)` inside a function: the hoist
+                # pass names the lambda and the call refers to it.
+                raise NotImplementedError(
+                    "a lambda called immediately is outside the "
+                    "compiled Silu subset; assign it to a local name "
+                    "first (f = lambda x: ...; f(2))")
+            if kind == "lambda":
+                # the same call at module level: nothing hoists there.
+                raise NotImplementedError(
+                    "a module-level lambda is outside the compiled "
+                    "Silu subset; define it inside a function")
+            # a call of a call, a subscript, any other expression: the
+            # callee is a value, not something to dispatch by name.
+            raise NotImplementedError(
+                "a call whose callee is not a name or attribute is "
+                "outside the compiled Silu subset")
         # unknown callee: fail at compile time. A silent null leaks into
         # containers and crashes far from its origin at runtime.
         callee_desc = (
