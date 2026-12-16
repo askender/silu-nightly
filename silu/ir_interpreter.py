@@ -1926,31 +1926,32 @@ class IRInterpreter:
 
     def _builtin_printf(self, format_str: str, *args) -> None:
         """Built-in printf function - C-style formatted printing."""
-        try:
-            # Convert arguments to appropriate types for formatting
-            converted_args = []
-            for arg in args:
-                if isinstance(arg, str):
-                    # Try to convert string numbers to appropriate types
-                    try:
-                        # Check if it looks like a float
-                        if "." in arg:
-                            converted_args.append(float(arg))
-                        else:
-                            converted_args.append(int(arg))
-                    except ValueError:
-                        # Keep as string if conversion fails
-                        converted_args.append(arg)
-                else:
+        # Convert numeric strings to numbers for the format (legacy
+        # hand-written IR spells arguments as bare text). A failed
+        # conversion keeps the string; the format decides.
+        converted_args = []
+        for arg in args:
+            if isinstance(arg, str):
+                try:
+                    # Check if it looks like a float
+                    if "." in arg:
+                        converted_args.append(float(arg))
+                    else:
+                        converted_args.append(int(arg))
+                except ValueError:
+                    # Keep as string if conversion fails
                     converted_args.append(arg)
+            else:
+                converted_args.append(arg)
 
-            # Use Python's % formatting which is similar to C printf
-            formatted = format_str % tuple(converted_args)
-            print(formatted, end="")
-        except (TypeError, ValueError):
-            # If formatting fails, fall back to simple concatenation
-            parts = [str(format_str)] + [str(arg) for arg in args]
-            print(" ".join(parts), end="")
+        # Use Python's % formatting which is similar to C printf. A bad
+        # format or a missing/incompatible argument is a TypeError /
+        # ValueError, not an invitation to print the arguments joined by
+        # spaces: that fallback answered a different program (a
+        # hand-written `printf("%d", "abc")` printed `%d abc`) and
+        # nothing could tell it from the requested output.
+        formatted = format_str % tuple(converted_args)
+        print(formatted, end="")
 
     def _builtin_type(self, obj: Any) -> type:
         """Built-in type function."""

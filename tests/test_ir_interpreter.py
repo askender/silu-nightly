@@ -365,6 +365,31 @@ class TestIRInterpreter:
         self.interpreter.execute_program(ir)
         assert self.interpreter._get_variable("z") == 3
 
+    def test_printf_formats_through_percent(self, capsys):
+        """printf is Python % formatting over hand-written IR; a numeric
+        string keeps its legacy coercion (a bare "42" feeds %d)."""
+        ir = ("module", (("call", "printf",
+                          (("const", "%d-%s\n"), ("const", 7),
+                           ("const", "x")), ()),))
+        self.interpreter.execute_program(ir)
+        assert capsys.readouterr().out == "7-x\n"
+
+        ir = ("module", (("call", "printf",
+                          (("const", "%d %d\n"), ("const", "42"),
+                           ("const", 7)), ()),))
+        self.interpreter.execute_program(ir)
+        assert capsys.readouterr().out == "42 7\n"
+
+    def test_printf_with_a_bad_format_raises(self, capsys):
+        """A bad format used to print the arguments joined by spaces
+        (`printf("%d", "abc")` printed `%d abc`), answering a different
+        program. It must be a loud TypeError with no output."""
+        ir = ("module", (("call", "printf",
+                          (("const", "%d\n"), ("const", "abc")), ()),))
+        with pytest.raises(TypeError):
+            self.interpreter.execute_program(ir)
+        assert capsys.readouterr().out == ""
+
     def test_error_handling(self):
         """Test error conditions."""
         # Test undefined variable in function call
