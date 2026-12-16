@@ -3,10 +3,10 @@
 > 交接快照：当前状态、未决事项、调查现场、关键教训。
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
-> **换客户端第一站 = §四 顶部（2026-12-13，夜间第 12–23 轮已收口）**：
+> **换客户端第一站 = §四 顶部（2026-12-13，夜间第 12–24 轮已收口）**：
 > 第 12–16 轮已推 `nightly main`（`63c6d94`、`1f393b1`、`3329184`、
 > `1425feb`、`bdf23c4`、`4d623b0`（第 14 轮文档）、`701e4a4`（第 15 轮）、
-> `b7ec43e`（第 16 轮）、`319df10`（第 17 轮）、`d62afbe`（第 18 轮）、`fa25e1c`（第 19 轮）、`e92a50a`（第 20 轮）、`7204232`（第 21 轮）、`11a136a`（第 22 轮）、`eb047dd`（第 23 轮））：
+> `b7ec43e`（第 16 轮）、`319df10`（第 17 轮）、`d62afbe`（第 18 轮）、`fa25e1c`（第 19 轮）、`e92a50a`（第 20 轮）、`7204232`（第 21 轮）、`11a136a`（第 22 轮）、`eb047dd`（第 23 轮）、`eb1002e`（第 24 轮））：
 > 第 12 轮 ir2c 的 typed list 切片与 list/dict 推导式（顺带修掉 str 切片
 > 默认上界把基座求值两次）、包版本单一来源（wheel 名 `pysilu-1.26.0`）、
 > 两条陈旧 TODO 关闭、CI 认知更正（push 只跑 fast；tag 的慢层在
@@ -21,7 +21,7 @@
 > 全部响亮（新门禁 `tests/test_irvm.py`，参照 = 真 CPython）；第 17 轮
 > 解包个数不符的文案 = CPython 带数目的两句（新运行时
 > `silu_unpack_mismatch`；前缀 571,370 B）；第 18 轮 typed 平面的 bytes
-> 字面量改为编译期拒绝（此前静默当 str）；转换器自身的字节用法并入 `_panic_string`；第 19 轮动态转换器未知 op 响亮拒绝 + 三处死代码与过时头注释清理；第 20 轮方法作值（另一个实例的方法、非全盒签名）改为编译期拒绝（修前两平面段错误）；第 21 轮 IR 解释器注解赋值转换失败不再静默绑定原值；第 22 轮裸注解声明不再绑定 None；第 23 轮旧手写 IR 的裸字符串注解保持原转换契约。平面与电池：
+> 字面量改为编译期拒绝（此前静默当 str）；转换器自身的字节用法并入 `_panic_string`；第 19 轮动态转换器未知 op 响亮拒绝 + 三处死代码与过时头注释清理；第 20 轮方法作值（另一个实例的方法、非全盒签名）改为编译期拒绝（修前两平面段错误）；第 21 轮 IR 解释器注解赋值转换失败不再静默绑定原值；第 22 轮裸注解声明不再绑定 None；第 23 轮旧手写 IR 的裸字符串注解保持原转换契约；第 24 轮立即调用 lambda 的拒绝文案改说程序形状。平面与电池：
 > `ir` 37/37×2、`ll` 36/36×2、前缀快照 `const_prefix.ll` 571,370 B /
 > `tagged_prefix.ll` 8,881 B、探针电池 473 探针 × 6 平面 = 2,838 格、
 > 0 findings（基线 469 → 510 格，+41 全是本轮新钉在 rust / ir2c /
@@ -5015,6 +5015,28 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   `tools/pytest_per_file.sh` **145 files / 0 red**（修复前在本机
   复现 3 failed / 12 passed）。`gates.sh` 的 CI 行读的是旧 HEAD 上
   第 21/22 轮的失败运行，不是本轮结果；推送后按新 HEAD 重核。
+
+- [x] **立即调用 lambda 的拒绝文案说出程序形状（2026-12-16 夜间第 24 轮）**：
+  探针两条——模块级 `print((lambda x: x + 1)(2))`（IR 的被调者是
+  `("lambda", ...)` 节点本身）与函数内 `return (lambda x: x + 1)(2)`
+  （提升 pass 把 lambda 命名为 `g__L1`，被调者是 `("funcref", "g__L1")`）。
+  两个编译平面都拒绝，但文案是
+  `call to unknown function '['lambda', ['x'], ['+', ...]]'`：整个 IR
+  节点被 `str(func_node)` 打出来，用户写的是程序，不是树。
+  **修法**：`_convert_call` 的兜底在 `str()` 之前按被调者形状分流——
+  `funcref`（函数内立即调用的 lambda，提升后）说「先赋给局部名字」、
+  `lambda`（模块级，无处提升）说「定义在函数里」、其余表达式被调者
+  （`f()(2)`、`xs[0](2)`）一句通用拒绝；`name` 节点落到原来的
+  `call to unknown function '<名>'` 不变（`_call_named` 先作答）。
+  接受面未动：同两个程序修前修后都拒绝，只换文案。两个钉在
+  `tests/test_semantics_vs_cpython.py` 的 MUST_REJECT，两平面同文案。
+  **验证**：`test_semantics_vs_cpython` + `test_wave7_alias_call` +
+  `test_wave9_names` + `test_call_arity` + `test_nested_defs` +
+  `test_nested_hoist` + `test_frontend_agreement` + `test_lint`
+  **1,846 passed**（15:18）；`tools/gates.sh --no-pytest` 全绿——
+  ruff、ir 37/37×2、ll 36/36×2（含 verifier）、前缀 571,370/8,881 B、
+  电池 **477×6=2,862 格 0 findings**（两个新钉自动进电池）。
+  `gates.sh` 的 CI 行当时读的是仍在跑的 1f96959 push run，见推送 HEAD。
 
 - [ ] **ir2c 能力缺口（响亮拒绝，2026-12-13 探针）**：①dict 解包
   （`a, b = {"x": 1, "y": 2}` → `cannot unpack a dict:S:int value`；

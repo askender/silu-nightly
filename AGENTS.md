@@ -1122,6 +1122,15 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   新增注解种类时两侧都要覆盖；判形状别只认 `["name", ...]`，
   也别把裸字符串一并收紧——那会让 15 个旧契约测试与 CI 分片红。
 
+- **表达式作被调者：拒绝文案说形状，不打印 IR 节点（2026-12-16）**：
+  `silu/typed_call.py::_convert_call` 在 `str(func_node)` 兜底之前按
+  节点种类分流——`funcref` = 函数内被提升的立即调用 lambda（先赋给
+  局部名字），`lambda` = 模块级 lambda（定义在函数里），其他 = 通用
+  表达式被调者；`name` 节点继续落到 `call to unknown function '<名>'`
+  （`_call_named` 先作答，测试钉着这条）。新增「不是名字/属性的被调者」
+  发射/拒绝路径时先在这里给名字，别让 `str()` 把节点打给用户——
+  报错文案是程序语言的一部分，不是调试输出。
+
 - **ir2c 的赋值/删除语句（2026-12-13）**：`tuple_assign`/`multi_assign`/
   `delete` 必须同时进 `flow_stmt` 与 `collect_assigned_names`——否则条件
   绑定的名字漏进 `unsafe`，未走到的分支读到未初始化槽（静默垃圾）。

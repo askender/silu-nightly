@@ -5,6 +5,21 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### v1.26.0 (2026-12-12)
+a lambda called immediately is refused with a message about the
+program, not about its IR. `print((lambda x: x + 1)(2))` at module level
+and `return (lambda x: x + 1)(2)` inside a function (where the hoist
+pass names the lambda) used to fail with the whole IR node -
+`call to unknown function '['lambda', ['x'], ['+', ...]]'` and
+`'['funcref', 'g__L1']'` - a vocabulary the user never wrote. Both
+compiled planes now name the shape: a module-level lambda, or an
+immediate lambda call whose hoisted target has to be assigned to a name
+first. The name-based refusal (`call to unknown function 'g'`) is
+unchanged: a name node still falls through to `_call_named`. Nothing
+moved across the accept/refuse boundary - the same programs were
+refused before and after. Two pins in
+`tests/test_semantics_vs_cpython.py`; 1,846 related tests pass and the
+planes stay byte-identical (probe battery 477 probes x 6 planes, 0
+findings).
 the IR interpreter keeps the legacy bare-annotation conversion contract.
 Round 21 made every annotated conversion strict, but hand-written IR
 spells the annotation as a bare string and has an older contract:
