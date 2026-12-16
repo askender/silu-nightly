@@ -1086,6 +1086,16 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   吞掉。有重复实现先找现成 helper（上轮 `_panic_string`；本轮删死代码），
   把大块分派拆小不是目标：保持清晰与本仓库自己的差分纪律。
 
+- **方法作值只有 `self.<method>` 且必须全盒（2026-12-13）**：funcref
+  盒（`pyobj_fnref`）只绑**当前** `self`，`_box` 的 func-kind 分支从
+  `self.variables["self"]` 取值；`_emit_field_read` 的方法值分支因此
+  只接受字面名字 `self` 的接收者，并要求目标在 `_fn_table`（全盒
+  ABI）里，否则两条 `NotImplementedError`。新增“方法作值”的发射路径
+  （别处读属性、把方法塞进容器、getattr）同守这两问；想让另一个
+  接收者的方法可用 = 实现方法闭包 = 新语言特性，先拿用户裁决。
+  钉在 `tests/test_semantics_vs_cpython.py` 的
+  `method_value_of_another_instance` / `typed_method_value`。
+
 - **ir2c 的赋值/删除语句（2026-12-13）**：`tuple_assign`/`multi_assign`/
   `delete` 必须同时进 `flow_stmt` 与 `collect_assigned_names`——否则条件
   绑定的名字漏进 `unsafe`，未走到的分支读到未初始化槽（静默垃圾）。

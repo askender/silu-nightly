@@ -5,6 +5,21 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### v1.26.0 (2026-12-12)
+a method taken as a value of another instance is refused at compile
+time instead of crashing. `f = c.twice; f(2)` segfaulted on both
+compiled planes (the interpreter answers 4): the funcref box binds the
+CURRENT `self`, so another instance's method rode a null self, and a
+method whose signature is not all-boxed (an int answer, say) is not in
+the funcref table at all - it was boxed as its address and the call
+read that as a cell pointer. `self.<method>` with a dynamic signature
+still works end to end (that is how the converter's own callbacks are
+passed); everything else is now
+`NotImplementedError("a method value of another instance is outside
+the compiled Silu subset (only self.<method> can be taken as a
+value)")` or the matching "signature is not all-boxed" refusal. Two
+new MUST_REJECT pins on both planes (540 passed); the ASan reacher
+program for the shape and its strict xfail are gone (a refusal never
+builds).
 a hygiene round: no silent gaps in the dynamic IR-to-LLVM converter,
 and no dead code in either converter. `silu/silu_ir_to_llvm.py`'s
 `_convert_node` now raises `NotImplementedError("unsupported IR node:

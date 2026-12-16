@@ -3,10 +3,10 @@
 > 交接快照：当前状态、未决事项、调查现场、关键教训。
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
-> **换客户端第一站 = §四 顶部（2026-12-13，夜间第 12–19 轮已收口）**：
+> **换客户端第一站 = §四 顶部（2026-12-13，夜间第 12–20 轮已收口）**：
 > 第 12–16 轮已推 `nightly main`（`63c6d94`、`1f393b1`、`3329184`、
 > `1425feb`、`bdf23c4`、`4d623b0`（第 14 轮文档）、`701e4a4`（第 15 轮）、
-> `b7ec43e`（第 16 轮）、`319df10`（第 17 轮）、`d62afbe`（第 18 轮）、`fa25e1c`（第 19 轮））：
+> `b7ec43e`（第 16 轮）、`319df10`（第 17 轮）、`d62afbe`（第 18 轮）、`fa25e1c`（第 19 轮）、`e92a50a`（第 20 轮））：
 > 第 12 轮 ir2c 的 typed list 切片与 list/dict 推导式（顺带修掉 str 切片
 > 默认上界把基座求值两次）、包版本单一来源（wheel 名 `pysilu-1.26.0`）、
 > 两条陈旧 TODO 关闭、CI 认知更正（push 只跑 fast；tag 的慢层在
@@ -21,7 +21,7 @@
 > 全部响亮（新门禁 `tests/test_irvm.py`，参照 = 真 CPython）；第 17 轮
 > 解包个数不符的文案 = CPython 带数目的两句（新运行时
 > `silu_unpack_mismatch`；前缀 571,370 B）；第 18 轮 typed 平面的 bytes
-> 字面量改为编译期拒绝（此前静默当 str）；转换器自身的字节用法并入 `_panic_string`；第 19 轮动态转换器未知 op 响亮拒绝 + 三处死代码与过时头注释清理。平面与电池：
+> 字面量改为编译期拒绝（此前静默当 str）；转换器自身的字节用法并入 `_panic_string`；第 19 轮动态转换器未知 op 响亮拒绝 + 三处死代码与过时头注释清理；第 20 轮方法作值（另一个实例的方法、非全盒签名）改为编译期拒绝（修前两平面段错误）。平面与电池：
 > `ir` 37/37×2、`ll` 36/36×2、前缀快照 `const_prefix.ll` 571,370 B /
 > `tagged_prefix.ll` 8,881 B、探针电池 473 探针 × 6 平面 = 2,838 格、
 > 0 findings（基线 469 → 510 格，+41 全是本轮新钉在 rust / ir2c /
@@ -4893,6 +4893,51 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   51 passed；`test_ir_interpreter`/`test_bytes_constants` 67 passed；
   `test_llvmlite_text`/`test_ir_invariants`/`test_repr_equivalence`
   250 passed；`test_asan_reachers` 67 passed / 2 xfailed。
+
+- [x] **方法作值：另一个实例的方法 = 编译期拒绝（2026-12-13 夜间第
+  20 轮；私有工作树 `silu-wt/w20-bound-method` → cherry-pick）**：
+  `class C: def twice(self, x): return x*2` / `c = C()` /
+  `f = c.twice` / `print(f(2))` 在两个编译平面上 **SIGSEGV**（rc=139；
+  解释器与 CPython 答 4）。根因两截：(a) funcref 盒
+  `pyobj_fnref(idx, self)` 在 `_box` 里只绑**当前** `self`（该形状正是
+  编译器自己传回调的用法：`self._int_floordiv_apply` 作为值参给
+  `_create_numeric_binary_function`），另一个实例的方法拿到 null
+  self；(b) 非全盒签名的方（`-> int` 之类）不在 funcref 表里，按
+  地址 `create_int(ptrtoint(fn))` 装箱，调用点把 payload 当 cell 指针读
+  ——`pyobj_fn_callN` 的 `pyobj_fn_self` 读 int 盒 → 段错误/无意义
+  panic。`self.<int 返回的方法>` 作值则是运行期
+  `TypeError: 'int' object is not callable`（解释器答方法）。
+  **修法**：`_emit_field_read` 的方法分支加两道门——接收者必须是
+  字面名字 `self`（且本作用域有 `self` 变量），且目标函数必须在
+  `self._fn_table`（全盒 ABI）里；否则
+  `NotImplementedError("a method value of another instance is outside
+  the compiled Silu subset (only self.<method> can be taken as a
+  value)")` / `"a method value whose signature is not all-boxed is
+  outside the compiled Silu subset ('<name>')"`。绑定另一个接收者
+  就是方法闭包（设计外），宁拒不出错字节。
+  **实证**：修前 pybuild 与 siluc1 都段错误（rc=139）；修后两平面
+  同一文案拒绝，解释器不变（参考平面继续答 4/42）；动态签名的
+  `self.<method>` 作值两平面照常答 42（自举链 `ensure_siluc()` 在
+  新门下重建成功——编译器自己的回调都是动态 ABI）。
+  **测试**：`test_semantics_vs_cpython.py` 新增两条 MUST_REJECT
+  （`method_value_of_another_instance`、`typed_method_value`，两平面
+  共 4 格，全套 **540 passed**）；`test_asan_reachers.py` 删掉
+  `BOUND_METHOD` 到达程序与其 strict xfail（拒绝态不会构建；
+  `pyobj_fn_self` 仍无门禁程序可达，`test_runtime_reachability` 不变）
+  ——**65 passed**；`test_runtime_reachability` + `test_wave7_args`
+  460 passed。
+  **仍开着**：绑定另一个接收者的方法闭包（要设计裁决，不是 bug 修复）；
+  动态盒接收者的方法属性读走 `_emit_dyn_attr_read`，按“无此字段”
+  响亮 panic。
+  **验证**：w20 私有树 `tools/gates.sh --no-pytest` 全绿（ruff；ir
+  37/37×2；ll 36/36×2 含 verifier；前缀 571,370/8,881 B；电池
+  **475×6=2,850 格 0 findings**，parity 122/90/32、panicmsg 75/68/7
+  均在基线）；`test_semantics_vs_cpython.py` 540 passed、
+  `test_asan_reachers.py` 65 passed、reachability+wave7 460 passed；
+  全量逐文件 `tools/pytest_per_file.sh` **145 files / 0 red**（含
+  `test_wave5_typed_slots`、`test_rust_return_types`、`test_ir2c_semantics`
+  145、`test_semantics_vs_cpython` 540、自举 M4 64、wave8_oracle_scope
+  1151）。主树 cherry-pick 后复跑门禁见推送 HEAD。
 
 - [ ] **ir2c 能力缺口（响亮拒绝，2026-12-13 探针）**：①dict 解包
   （`a, b = {"x": 1, "y": 2}` → `cannot unpack a dict:S:int value`；
