@@ -1113,6 +1113,15 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   为 NameError”与“显式 None 正常绑定”，钉在
   `tests/test_ir_interpreter.py::TestAnnotatedAssignmentContract`。
 
+- **旧手写 IR 的裸字符串注解有自己的转换契约（2026-12-16）**：
+  `silu/ir_interpreter.py::_execute_assign` 用
+  `legacy = isinstance(annotation, str)` 分流——生成 IR 的
+  `["name", T]` 形状享受严格规则（float 进 int、失败转换 →
+  TypeError），旧手写 IR 的裸字符串保持旧行为（数字 stringify、
+  失败保留原值，`tests/test_type_annotations_ir.py` 钉住）。
+  新增注解种类时两侧都要覆盖；判形状别只认 `["name", ...]`，
+  也别把裸字符串一并收紧——那会让 15 个旧契约测试与 CI 分片红。
+
 - **ir2c 的赋值/删除语句（2026-12-13）**：`tuple_assign`/`multi_assign`/
   `delete` 必须同时进 `flow_stmt` 与 `collect_assigned_names`——否则条件
   绑定的名字漏进 `unsafe`，未走到的分支读到未初始化槽（静默垃圾）。

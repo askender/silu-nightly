@@ -5,6 +5,17 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### v1.26.0 (2026-12-12)
+the IR interpreter keeps the legacy bare-annotation conversion contract.
+Round 21 made every annotated conversion strict, but hand-written IR
+spells the annotation as a bare string and has an older contract:
+numbers stringify (`x = 42` under `"str"` answers `"42"`) and a failed
+conversion keeps the original value. Three tests in
+`tests/test_type_annotations_ir.py` (and CI shard 2) caught the
+regression. The conversion arms now split on the annotation shape:
+generated name-node annotations get the strict failure behavior, while
+a bare-string annotation keeps the legacy behavior. 91 related tests
+and 472 ASan/structural tests pass, and the full per-file suite is
+145 files / 0 red.
 a bare annotated declaration no longer binds None in the IR
 interpreter. `x: int` followed by `print(x)` used to print None there,
 while CPython and the AST reference interpreter raise NameError. The
