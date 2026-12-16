@@ -5,6 +5,19 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### v1.26.0 (2026-12-12)
+the IR interpreter's `printf` refuses a bad format instead of printing
+its arguments. `_builtin_printf` caught the TypeError/ValueError from
+`format_str % args` and printed the format string and the arguments
+joined by spaces: a hand-written `printf("%d\n", "abc")` answered
+`%d\n abc`, a different program that nothing could tell from the
+requested output. The fallback is gone - the format decides, and an
+incompatible argument is the loud TypeError it always was for `%`
+(verified through `silu exec`: `%d format: a real number is required,
+not str`). The legacy numeric-string coercion stays and is pinned (a
+bare `"42"` feeds `%d`). `tests/test_ir_interpreter.py` has two new
+tests (good format prints, bad format raises with no output); 64 tests
+pass and the planes stay byte-identical (probe battery 477 probes x 6
+planes, 0 findings).
 the IR interpreter no longer guesses a string literal for an unbound
 bare identifier. A leaf string in hand-written IR used to be read as a
 variable and, when that read raised NameError, fall back to

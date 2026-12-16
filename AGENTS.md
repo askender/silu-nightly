@@ -1140,6 +1140,14 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   同样适用。钉在
   `tests/test_ir_interpreter.py::test_an_unbound_bare_identifier_is_not_a_string_literal`。
 
+- **格式化失败就是失败，不是"把实参拼出来"（2026-12-16）**：
+  `silu/ir_interpreter.py::_builtin_printf` 直接用 Python `%` 的语义，
+  坏格式/不兼容实参响亮 TypeError；旧实现吞掉 TypeError/ValueError
+  后把格式串与实参空格拼接，等于回答了另一个程序。数值字符串转数字
+  的便利保留（手写 IR 的裸 `"42"` 喂 `%d`）。新增内建格式化路径时
+  同一条：失败必须响亮，不得输出近似文本。钉在
+  `tests/test_ir_interpreter.py::test_printf_with_a_bad_format_raises`。
+
 - **ir2c 的赋值/删除语句（2026-12-13）**：`tuple_assign`/`multi_assign`/
   `delete` 必须同时进 `flow_stmt` 与 `collect_assigned_names`——否则条件
   绑定的名字漏进 `unsafe`，未走到的分支读到未初始化槽（静默垃圾）。
