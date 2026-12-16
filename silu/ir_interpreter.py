@@ -422,6 +422,11 @@ class IRInterpreter:
         self, target: Union[str, Tuple], value: Any, annotation: Any
     ) -> None:
         """Execute annotated assignment: target: type = value"""
+        if value is None:
+            # A bare annotation declares, it does not bind. This check
+            # belongs here, not in _execute_assign: an explicit None is
+            # represented by ("const", None) and must still bind None.
+            return None
         self._execute_assign(target, value, annotation)
 
     def _execute_assign(

@@ -1408,6 +1408,27 @@ class TestAnnotatedAssignmentContract:
         self.interpreter.execute_program(ir)
         assert self.interpreter._get_variable("b") is False
 
+    def test_bare_annotation_does_not_bind(self):
+        ir = (
+            "module",
+            (
+                ("ann_assign", "x", None, ("name", "int")),
+                ("assign", "y", ("const", 7), None),
+            ),
+        )
+        self.interpreter.execute_program(ir)
+        with pytest.raises(NameError):
+            self.interpreter._get_variable("x")
+        assert self.interpreter._get_variable("y") == 7
+
+    def test_explicit_none_still_binds(self):
+        ir = (
+            "module",
+            (("ann_assign", "x", ("const", None), ("name", "int")),),
+        )
+        self.interpreter.execute_program(ir)
+        assert self.interpreter._get_variable("x") is None
+
 
 class TestGenericEnumTypedef:
     """Tests for generic enum typedef handling in IR interpreter."""
