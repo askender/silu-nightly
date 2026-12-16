@@ -3,10 +3,10 @@
 > 交接快照：当前状态、未决事项、调查现场、关键教训。
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
-> **换客户端第一站 = §四 顶部（2026-12-13，夜间第 12–24 轮已收口）**：
+> **换客户端第一站 = §四 顶部（2026-12-13，夜间第 12–25 轮已收口）**：
 > 第 12–16 轮已推 `nightly main`（`63c6d94`、`1f393b1`、`3329184`、
 > `1425feb`、`bdf23c4`、`4d623b0`（第 14 轮文档）、`701e4a4`（第 15 轮）、
-> `b7ec43e`（第 16 轮）、`319df10`（第 17 轮）、`d62afbe`（第 18 轮）、`fa25e1c`（第 19 轮）、`e92a50a`（第 20 轮）、`7204232`（第 21 轮）、`11a136a`（第 22 轮）、`eb047dd`（第 23 轮）、`eb1002e`（第 24 轮））：
+> `b7ec43e`（第 16 轮）、`319df10`（第 17 轮）、`d62afbe`（第 18 轮）、`fa25e1c`（第 19 轮）、`e92a50a`（第 20 轮）、`7204232`（第 21 轮）、`11a136a`（第 22 轮）、`eb047dd`（第 23 轮）、`eb1002e`（第 24 轮）、`f67c844`（第 25 轮））：
 > 第 12 轮 ir2c 的 typed list 切片与 list/dict 推导式（顺带修掉 str 切片
 > 默认上界把基座求值两次）、包版本单一来源（wheel 名 `pysilu-1.26.0`）、
 > 两条陈旧 TODO 关闭、CI 认知更正（push 只跑 fast；tag 的慢层在
@@ -21,7 +21,7 @@
 > 全部响亮（新门禁 `tests/test_irvm.py`，参照 = 真 CPython）；第 17 轮
 > 解包个数不符的文案 = CPython 带数目的两句（新运行时
 > `silu_unpack_mismatch`；前缀 571,370 B）；第 18 轮 typed 平面的 bytes
-> 字面量改为编译期拒绝（此前静默当 str）；转换器自身的字节用法并入 `_panic_string`；第 19 轮动态转换器未知 op 响亮拒绝 + 三处死代码与过时头注释清理；第 20 轮方法作值（另一个实例的方法、非全盒签名）改为编译期拒绝（修前两平面段错误）；第 21 轮 IR 解释器注解赋值转换失败不再静默绑定原值；第 22 轮裸注解声明不再绑定 None；第 23 轮旧手写 IR 的裸字符串注解保持原转换契约；第 24 轮立即调用 lambda 的拒绝文案改说程序形状。平面与电池：
+> 字面量改为编译期拒绝（此前静默当 str）；转换器自身的字节用法并入 `_panic_string`；第 19 轮动态转换器未知 op 响亮拒绝 + 三处死代码与过时头注释清理；第 20 轮方法作值（另一个实例的方法、非全盒签名）改为编译期拒绝（修前两平面段错误）；第 21 轮 IR 解释器注解赋值转换失败不再静默绑定原值；第 22 轮裸注解声明不再绑定 None；第 23 轮旧手写 IR 的裸字符串注解保持原转换契约；第 24 轮立即调用 lambda 的拒绝文案改说程序形状；第 25 轮 IR 解释器不再按内容猜字符串字面量。平面与电池：
 > `ir` 37/37×2、`ll` 36/36×2、前缀快照 `const_prefix.ll` 571,370 B /
 > `tagged_prefix.ll` 8,881 B、探针电池 473 探针 × 6 平面 = 2,838 格、
 > 0 findings（基线 469 → 510 格，+41 全是本轮新钉在 rust / ir2c /
@@ -5037,6 +5037,31 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   ruff、ir 37/37×2、ll 36/36×2（含 verifier）、前缀 571,370/8,881 B、
   电池 **477×6=2,862 格 0 findings**（两个新钉自动进电池）。
   `gates.sh` 的 CI 行当时读的是仍在跑的 1f96959 push run，见推送 HEAD。
+
+- [x] **IR 解释器不再按内容猜字符串字面量（2026-12-16 夜间第 25 轮）**：
+  `silu/ir_interpreter.py::execute` 的叶子分支对字符串先做变量读，读
+  不到再问 `_looks_like_string_literal`——单个大写字母、大写开头、
+  或硬编码词表（`key`/`value`/`name`/…）里的词就当作字面量返回。
+  后果：手写 IR 里的拼写错误变量静默变成字符串，例如
+  `("assign", "x", "Value", None)` 绑定 `"Value"`，`("subscript", "d",
+  "key")` 读不到 `key` 时答 `"key"`。生成 IR 从不走这条：真实字面量
+  一律是 `("const", ...)`。
+  **差分先行**：给该函数加临时日志探针，跑全部 17 个使用
+  `IRInterpreter` 的测试文件，命中只有 4 次，全部来自
+  `tests/test_ir_interpreter.py::test_dictionary_operations`（`key`×2、
+  `value`、`num`）。
+  **修法**：删掉 `_looks_like_string_literal` 与 NameError 兜底，叶子
+  分支只做 `self._get_variable(...)`；`_is_identifier` 的注释同步。
+  旧测试的字典字面量与下标键改成 `("const", ...)`。新增
+  `test_an_unbound_bare_identifier_is_not_a_string_literal`：裸
+  `"Value"` 必须 `NameError: Name 'Value' is not defined` 且不绑定。
+  **验证**：17 个 IR 解释器相关文件 **415 passed**（113 + 302，1
+  skipped）；`tools/gates.sh --no-pytest` 全绿——ruff、ir 37/37×2、
+  ll 36/36×2（含 verifier）、前缀 571,370/8,881 B、电池
+  **477×6=2,862 格 0 findings**；全量逐文件 `tools/pytest_per_file.sh`
+  **145 files / 0 red**（解释器语义变化，按纪律跑全量）。
+  `silu exec` 实测：裸 `"Value"` 现在 `Error executing 'assign': Name
+  'Value' is not defined`，`("const", "Value")` 正常打印。
 
 - [ ] **ir2c 能力缺口（响亮拒绝，2026-12-13 探针）**：①dict 解包
   （`a, b = {"x": 1, "y": 2}` → `cannot unpack a dict:S:int value`；

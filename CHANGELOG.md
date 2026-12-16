@@ -5,6 +5,21 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### v1.26.0 (2026-12-12)
+the IR interpreter no longer guesses a string literal for an unbound
+bare identifier. A leaf string in hand-written IR used to be read as a
+variable and, when that read raised NameError, fall back to
+`_looks_like_string_literal` - a single uppercase letter, a
+capitalized word, or one of a hard-coded list (`key`, `value`, `name`,
+...) - and answer the name itself. A typo'd variable was therefore
+silently a string (`("assign", "x", "Value", None)` bound `"Value"`).
+The generator always wraps literals as `("const", ...)`; the guess
+existed for old hand-written IR. Instrumenting the hook showed the only
+dependent test was `test_dictionary_operations` (4 hits), which now
+writes `("const", "key")` pairs. The fallback is gone: an unbound bare
+identifier is `NameError: Name 'Value' is not defined`. One pin covers
+the loud failure; the batch of 17 IR-interpreter test files is 415
+passed, and the planes stay byte-identical (probe battery 477 probes x
+6 planes, 0 findings).
 a lambda called immediately is refused with a message about the
 program, not about its IR. `print((lambda x: x + 1)(2))` at module level
 and `return (lambda x: x + 1)(2)` inside a function (where the hoist

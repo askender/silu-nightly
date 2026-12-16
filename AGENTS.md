@@ -1131,6 +1131,15 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   发射/拒绝路径时先在这里给名字，别让 `str()` 把节点打给用户——
   报错文案是程序语言的一部分，不是调试输出。
 
+- **IR 里的裸字符串是名字，不是字面量（2026-12-16）**：
+  `silu/ir_interpreter.py::execute` 的叶子分支只做变量读；旧的
+  `_looks_like_string_literal` 猜测（单个大写字母、大写开头、硬编码
+  常用词表）已删除。手写 IR 的字面量必须写成 `("const", ...)`——
+  生成器一直如此——未绑定的裸标识符响亮 `NameError`。新增"叶子值"
+  路径时不要按字符串内容猜测语义；`silu exec` 文档里的手写 IR 示例
+  同样适用。钉在
+  `tests/test_ir_interpreter.py::test_an_unbound_bare_identifier_is_not_a_string_literal`。
+
 - **ir2c 的赋值/删除语句（2026-12-13）**：`tuple_assign`/`multi_assign`/
   `delete` 必须同时进 `flow_stmt` 与 `collect_assigned_names`——否则条件
   绑定的名字漏进 `unsafe`，未走到的分支读到未初始化槽（静默垃圾）。
