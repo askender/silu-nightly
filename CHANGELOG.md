@@ -5,6 +5,14 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### v1.26.0 (2026-12-12)
+a bare annotated declaration no longer binds None in the IR
+interpreter. `x: int` followed by `print(x)` used to print None there,
+while CPython and the AST reference interpreter raise NameError. The
+absent value node is now handled in `_execute_ann_assign`, before the
+legacy C-style defaults can run; an explicit `x: int = None` still
+binds None. Two pins cover the two forms. This is the declaration half
+of the annotation fix: generated name-node annotations must not turn a
+name with no value into a value.
 the IR interpreter no longer keeps the original value when an annotated
 assignment cannot convert it. Generated IR wraps an annotation in a
 name node, but the assignment conversion arms compared bare strings;

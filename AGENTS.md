@@ -1105,6 +1105,14 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   `_coerce_for_annotation` 不是同一套规则，别为“统一”顺手改语言语义。
   钉在 `tests/test_ir_interpreter.py::TestAnnotatedAssignmentContract`。
 
+- **裸注解声明不绑定，显式 None 是另一种节点（2026-12-16）**：
+  `silu/ir_interpreter.py::_execute_ann_assign` 先判 `value is None`
+  并直接返回；真实 IR 的显式 None 是 `("const", None)`，不能混为
+  裸声明。旧的 C 风格默认初始化只服务带值节点求得 None 的旧形状，
+  不得让 `x: int` 凭空绑定。新增注解赋值路径同时测“无右值后读取
+  为 NameError”与“显式 None 正常绑定”，钉在
+  `tests/test_ir_interpreter.py::TestAnnotatedAssignmentContract`。
+
 - **ir2c 的赋值/删除语句（2026-12-13）**：`tuple_assign`/`multi_assign`/
   `delete` 必须同时进 `flow_stmt` 与 `collect_assigned_names`——否则条件
   绑定的名字漏进 `unsafe`，未走到的分支读到未初始化槽（静默垃圾）。
