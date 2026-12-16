@@ -200,16 +200,32 @@ class TestIRInterpreter:
         """Test dictionary creation and access."""
         # d = {"key": "value", "num": 42}
         # x = d["key"]
+        # literals travel as ("const", ...): a bare "key" is a variable
+        # read now (it used to be guessed into a string literal).
         ir = (
             "module",
             (
-                ("assign", "d", ("dict", (("key", "value"), ("num", 42))), None),
-                ("assign", "x", ("subscript", "d", "key"), None),
+                ("assign", "d",
+                 ("dict", ((("const", "key"), ("const", "value")),
+                           (("const", "num"), 42))), None),
+                ("assign", "x", ("subscript", "d", ("const", "key")), None),
             ),
         )
         self.interpreter.execute_program(ir)
         assert self.interpreter._get_variable("d") == {"key": "value", "num": 42}
         assert self.interpreter._get_variable("x") == "value"
+
+    def test_an_unbound_bare_identifier_is_not_a_string_literal(self):
+        """Hand-written IR that skips the ("const", ...) wrapper used to
+        answer the name: `Value` (capitalized) and 'key' (one of a
+        hard-coded list) were swallowed by a "looks like a string
+        literal" guess. The generator always wraps literals, so an
+        unbound bare identifier is a NameError."""
+        ir = ("module", (("assign", "x", "Value", None),))
+        with pytest.raises(NameError, match="Name 'Value' is not defined"):
+            self.interpreter.execute_program(ir)
+        with pytest.raises(NameError):
+            self.interpreter._get_variable("x")
 
     def test_lambda_function(self):
         """Test lambda functions."""

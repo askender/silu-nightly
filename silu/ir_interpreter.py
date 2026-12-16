@@ -104,15 +104,15 @@ class IRInterpreter:
         ):
             # Leaf values (constants, variables)
             if isinstance(ir_node, str) and self._is_identifier(ir_node):
-                try:
-                    value = self._get_variable(ir_node)
-                    return value
-                except NameError:
-                    # Only treat as string literal if it looks like a common string
-                    if self._looks_like_string_literal(ir_node):
-                        return ir_node
-                    else:
-                        raise  # Re-raise the NameError for undefined variables
+                # A bare identifier is a variable read. An unbound one
+                # used to fall back to `_looks_like_string_literal` (a
+                # single uppercase letter, a capitalized word, or one of
+                # a hard-coded list) and answer the name as a string.
+                # That guessed for hand-written IR that skipped the
+                # ("const", ...) wrapper, at the price of answering for
+                # a typo'd variable - the generator always wraps
+                # literals, so refuse instead.
+                return self._get_variable(ir_node)
             return ir_node
 
         if not ir_node:
@@ -1901,43 +1901,9 @@ class IRInterpreter:
         if not value.isidentifier():
             return False
 
-        # Simplified approach: treat any valid identifier as a potential variable
-        # Let the execution-time fallback handle string literals vs undefined variables
+        # Any valid identifier is a variable read; an unbound one is a
+        # NameError, never a guessed string literal.
         return True
-
-    def _looks_like_string_literal(self, value: str) -> bool:
-        """Check if a string looks like it should be treated as a string literal."""
-        # Single uppercase letters (grades, codes)
-        if len(value) == 1 and value.isupper():
-            return True
-
-        # Proper nouns (capitalized words)
-        if value[0].isupper() and len(value) > 1:
-            return True
-
-        # Common dictionary keys and values
-        common_literals = {
-            "key",
-            "value",
-            "name",
-            "data",
-            "item",
-            "result",
-            "hello",
-            "world",
-            "num",
-            "text",
-            "str",
-            "message",
-            "error",
-            "success",
-            "yes",
-            "no",
-        }
-        if value.lower() in common_literals:
-            return True
-
-        return False
 
     # ================== Built-in Functions ==================
 
