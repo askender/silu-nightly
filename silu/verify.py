@@ -623,6 +623,12 @@ def _check_call_sites(
                 f"line {line} violates its require [{witness}]"
             )
             ok = False
+        elif res != z3.unsat:
+            report.append(
+                f"{name}: unknown (solver could not decide contract for "
+                f"{callee}() at line {line})"
+            )
+            ok = False
     return ok, report
 
 

@@ -9,6 +9,7 @@ evaluates on the linear path - branch-forked rebindings are v2).
 import subprocess
 import sys
 
+import z3
 
 from silu.verify import verify_source
 
@@ -200,6 +201,18 @@ class TestContracts:
         assert not ok
         text = "\n".join(rep)
         assert "CONTRACT VIOLATION" in text and "safe_div" in text
+
+    def test_unknown_solver_result_does_not_prove_call_contract(self, monkeypatch):
+        monkeypatch.setattr(z3.Solver, "check", lambda _solver, *args: z3.unknown)
+        ok, rep = verify_source(
+            "def positive(x: int) -> int:\n"
+            "    require(x > 0)\n"
+            "    return x\n"
+            "def caller(x: int) -> int:\n"
+            "    return positive(x)\n"
+        )
+        assert not ok
+        assert any("unknown" in line and "positive()" in line for line in rep)
 
     def test_spectral_with_contract_proves_clean(self):
         """the interprocedural story: spectral's a(i,j) genuinely
