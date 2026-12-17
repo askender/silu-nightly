@@ -1,7 +1,10 @@
-# Feature coverage matrix
+# Focused feature acceptance checklist
 
-Every new language feature must run on all surfaces before it is called
-done. This is the checklist for the two features landed after v0.14.0.
+This is a focused historical checklist of selected features and their
+cross-surface tests, not a complete or current language-support matrix.
+For the maintained user-facing support boundaries, see
+[Python differences](python_differences.md). New features should be tested
+on every target surface they claim to support before they are called done.
 
 ## Surfaces
 

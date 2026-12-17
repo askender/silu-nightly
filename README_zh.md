@@ -222,6 +222,7 @@ ir_generator_for_c.py    # C → Silu IR（基于 pycparser）
 - [CLI 使用指南](docs/cli_usage.md) — 完整的命令行参考
 - [语言特性](docs/language_features.md) — 语法与示例
 - [语义契约](docs/semantics.md) — Silu 与 Python 一致之处与有意分歧之处（i64、所有权、检查开关）
+- [Python 差异与后端支持边界](docs/python_differences.md) — 已知差异、响亮拒绝及各执行面的支持范围
 - [IR 设计](docs/simple_ir_design.md) — 中间表示格式
 - [符号执行](docs/symbolic_execution.md) — 程序分析能力
 - [LLVM IR 生成](docs/llvm_ir_generation.md) — 基于 LLVM 的原生编译

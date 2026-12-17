@@ -1,16 +1,19 @@
 # Silu 与 CPython 的差异清单
 
-本文档列 Silu 与 CPython 的**全部已知差异**，供从 Python 迁移的读者
-快速对照。每一条都有差分探针背书（CPython 现场对拍；语义门禁
-`tests/test_semantics_vs_cpython.py` 或 2026-11-27 的四平面电池）。
-语义细节与内存模型见 `docs/semantics.md`；本文只讲"哪里不一样"。
+本文是用户侧的 Silu 与 CPython 差异及支持边界入口。条目记录已知差异、响亮拒绝与经探针确认的行为；具体接受面随目标后端而异，不能把某一层“能解析/能解释”理解为所有后端都能编译。历史工作明细与未关闭事项见 `reference/STATUS.md` §四；语义和内存模型见 `docs/semantics.md`。
 
-**两个接受面要先分清**：
+**先区分执行面**：
 
-| 平面 | 定位 | 语法/内建接受面 |
+| 执行面 | 定位 | 支持边界 |
 |---|---|---|
-| `silu interpret`（参考解释器） | 参考语义 Oracle | 只被它自己跑不了的构造拒绝（执行第一条语句之前；被导入的模块一并检查）。它是参考平面：编译平面**翻译不了**的语法它按 CPython 运行——`for/else`、`x **= n`、多 `for` 推导式、单行块、带 `in`/`is` 的比较链、`...`、复数（2026-12-07 起；此前这些在解释器上也被拒绝）；内建与表达式更宽——lambda、生成器表达式、闭包、`sorted`、全部 str 方法、bigint |
-| 编译平面（`siluc` / 自举 `siluc1` → clang / C 后端 ir2c） | 产品编译器 | 严：本文标注"响亮拒绝"的构造在编译期直接报错，**绝不静默给错**；三个前端（Python、自举、Rust）拒绝同一批程序（`tests/test_frontend_agreement.py`） |
+| `silu interpret` | 参考解释器 / 语义 Oracle | 能解释的子集通常按 CPython 语义执行；不代表编译器接受。 |
+| Python 前端 → LLVM（`silu build`） | 主编译器 | Python AST 经 Silu IR 和 typed/dynamic LLVM codegen；不支持项应在编译期拒绝。 |
+| 自举前端 `siluc1` → LLVM | 自举主编译器 | 以 Silu lexer/parser 生成 IR，再用自举转换器发射 LLVM IR；与 Python 前端由 parity 门禁对拍。 |
+| `ir2c`（`selfhost/ir2c.si`） | C 后端 | IR 的另一消费者，支持范围不等同于 LLVM；未实现形状应响亮拒绝。 |
+| WASM 后端 | WebAssembly 目标 | 独立后端，支持范围和运行时边界另有差异；见 `docs/wasm_plan.md` 与本文件对应条目。 |
+| Rust reference | 独立校准 Oracle | 钉住 Silu 1.26.0 的独立参考实现，不是当前产品后端，也不承诺跟随主线。 |
+
+这里的“支持”指目标后端有定义行为并通过对应门禁；“拒绝”指编译期给出诊断；“差异”指文档化但不等同 CPython；运行期 trap、实例化失败或静默默认值不应视作正常支持。`silu check` 的一般前端兼容结论也不替代各目标后端的编译检查。
 
 任何平面都过不去的：`while/else`、分号、默认参数、`try`、
 `with`、`yield`、`async`、星号与双星解包。只被编译平面拒绝的，除了

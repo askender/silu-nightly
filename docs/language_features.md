@@ -483,16 +483,11 @@ result3 = calculate("divide", 10, 2)   # 5.0
 print("Results:", result1, result2, result3)
 ```
 
-## Language Limitations
+## Support boundaries
 
-Current implementation may not support:
-- Exception handling (try/except)
-- Classes and objects
-- Modules and imports
-- Advanced data structure methods
-- File I/O operations
-- Decorators
-- Generators
-- Context managers
-
-Check the current interpreter implementation for the most up-to-date feature support.
+Silu implements a documented subset of Python syntax. Parsing or interpretation
+alone does not guarantee that a program is supported by a native target; the
+LLVM, ir2c, and WASM backends have distinct acceptance boundaries. The former
+limitations list in this guide is obsolete. Use the maintained
+[Python differences and backend support guide](python_differences.md) for
+current behavior, explicit rejections, and documented semantic differences.

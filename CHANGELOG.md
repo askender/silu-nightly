@@ -5,6 +5,19 @@ All notable changes, organized by version tag.
 ## v1.x — Self-Hosting Campaign (2026-10-16 → present)
 
 ### v1.26.0 (2026-12-12)
+`silu prove` no longer treats an undecided contract call site as proved.
+`_check_call_sites` reported a violation only when the solver answered
+`sat`; an `unknown` result (timeout, incomplete theory) fell through and
+left the whole verdict green, so a caller whose `require()` could not be
+shown to hold looked verified. It now reports
+`unknown (solver could not decide contract for <callee>() at line N)`
+and fails the proof, matching the arithmetic/index obligations already
+handled this way in the same file. A regression forces `z3.unknown` and
+asserts the failure (25 proof tests pass). The support-boundary docs now
+name one entry point (`docs/python_differences.md`), the obsolete
+limitations list is gone, and `reference/STATUS.md` records the product
+position, dependency boundary, and the P0/P1/P2 plan (including the
+strict-static-mode evaluation).
 the IR interpreter's `printf` refuses a bad format instead of printing
 its arguments. `_builtin_printf` caught the TypeError/ValueError from
 `format_str % args` and printed the format string and the arguments

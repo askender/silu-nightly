@@ -1933,6 +1933,25 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ## 四、其余 TODO（优先级序）
 
+### 当前方向与近期计划（2026-12-17）
+
+**产品定位**：Silu 是采用 Python 风格语法的自举编译型语言，明确只实现文档化子集；目标是用可预测的静态表示获得原生编译和较低部署负担，不承诺完整 CPython 兼容。解析成功、参考解释器可执行、某一编译后端支持是三种不同结论。用户侧差异与支持边界以 `docs/python_differences.md` 为主；本文保留实现状态和待办。
+
+**依赖边界**：发布版 `siluc` 编译程序时无需 Python，但需要系统 `clang`；从源码 bootstrap / 开发构建仍需要 Python 与 clang。当前发行覆盖 macOS/Linux 四种架构，不等同 Windows、裸机或任意嵌入式平台支持。不要把“零 Python”表述为“零外部工具依赖”。
+
+**严格静态模式评估**：值得做一个 opt-in 的、显式类型约束的静态子集，以排除 PyObject 装箱并简化目标程序的运行时；不建议从零另写一套解析器、IR 和代码生成器。先复用现有 Python 前端、IR 与 `TypedCodegen`，增加源码/IR 层严格验证；现有 `--static`（`silu/static_gate.py`）只检查生成 LLVM IR 是否引用动态运行时符号，不保证所有源码显式注解，也不等价于“没有 PyObject 设计”。MVP 暂限 `int` / `float` / `bool` / `str` 标量、明确函数签名、局部绑定有注解、函数调用与基本控制流；拒绝动态 `object`、装箱回退、混合容器和未经验证的内建。只有原型证明有独立部署需求后，再评估接入自举 C/ir2c 链；若要求无 PyObject 代码路径，应以生成产物和符号门禁双重证明，而不是仅靠源码约定。
+
+**优先 TODO**：
+
+1. **P0 — 证明结果必须 fail-closed（本轮已落地）**：调用点契约检查中 Z3 `unknown` 不能当作通过；修复在 `silu/verify.py::_check_call_sites`（`res != unsat` 时报告 `unknown` 并置 `ok = False`），回归在 `tests/test_prove.py::TestContracts::test_unknown_solver_result_does_not_prove_call_contract`。**验证**：`tests/test_prove.py` 25 passed；`tools/gates.sh --no-pytest` 全绿（ir 37/37×2、ll 36/36×2、前缀 571,370/8,881 B、电池 477×6=2,862 格 0 findings）。**覆盖率**：定向运行 `test_prove.py + test_static_gate.py`（38 passed）下 `silu/verify.py` 行覆盖 79%；全量 `make cov` 因前序用例反复构建 ir2c，33 分钟仅到约 18%，本轮未完成，仓库旧 `.coverage`（2026-10-28）不代表当前状态——下次评估请用独立 `COVERAGE_FILE` 重跑并如实记录完成度。
+2. **P0 — 支持边界只有一个用户入口**：维护 `docs/python_differences.md` 的各执行面说明；语言指南、功能清单与双语 README 只链接，不复制另一套“完整矩阵”。旧文档声明必须与当前能力相符。
+3. **P1 — 发行依赖与平台验收**：把发布版使用、源码 bootstrap、开发环境所需依赖分开说明；在干净环境验证发布包冷启动、编译、链接、运行。平台范围按实际 CI 与发布矩阵描述。
+4. **P1 — 跨后端差异按用户价值收敛**：从本文仍开放的 ir2c/WASM 形状里逐项挑选高频需求；优先明确响亮拒绝或补齐一致支持，避免静默答案和运行期 trap。
+5. **P2 — 严格静态模式原型**：复用前端/IR/typed codegen，先写类型/语法白名单验证和拒绝钉；证明任何正例不触发 PyObject runtime。原型的实测收益（依赖、二进制体积、构建链或安全边界）未显著优于当前方案前，不另造自举编译器。
+6. **P2 — 量化“极简”目标**：分别记录源码规模、发布包体积、冷启动、编译依赖数与支持架构；先明确优化对象，再做结构性删减或平台移植。
+
+**当前实现状态说明**：以下长清单包含历史 `[x]` 记录和未关闭事项；条目日期是调查/实现时间，不自动代表 2026-12-17 的现状。选取任何旧 `[ ]` 前必须在当前 HEAD 复现并确认其仍开放。最近一轮交接锚点见本文开头；P0/P1/P2 上述摘要是计划入口，不取代逐条语义证据。
+
 - [x] **ir2c：tuple 赋值 / 链式赋值 / `del` / 推导式元组目标与 `.items()`
   （2026-12-13 夜间第 13 轮，主树；`selfhost/ir2c.si` +约 330 行；
   `tests/test_ir2c_semantics.py` +21 程序 +1 拒绝测试）**
