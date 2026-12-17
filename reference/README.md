@@ -17,7 +17,12 @@ language's behavior. It exists to answer three questions with data:
 
 ## Contract
 
-- **Pinned version**: silu 1.26.0 (the kept-copy scan follows the values
+- **Pinned version**: silu 1.27.0. The release re-pin is a formality for
+  this oracle: its corpus IR and .ll and the runtime prefix are
+  byte-identical to the 1.26.0 pin (37/37, 36/36, 571,370 B), because
+  1.27.0's fixes sit outside this oracle's planes (`silu prove`, ir2c,
+  the int-only VMs, the docs). The behavior set it implements is the
+  1.26.0 one: (the kept-copy scan follows the values
   the program builds around the copy - derived values, tuple targets, a
   keeper's own structural change told apart from a change through its
   elements; the C backend's answer is a view only when it may be a
