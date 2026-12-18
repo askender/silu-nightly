@@ -82,6 +82,7 @@ const EXAMPLES = {
   "aug_sub.si": "wasm/examples/aug_sub.si",
   "bool_ops.si": "wasm/examples/bool_ops.si",
   "callee_lexical.si": "wasm/examples/callee_lexical.si",
+  "cond_expr.si": "wasm/examples/cond_expr.si",
   "dict_shapes.si": "wasm/examples/dict_shapes.si",
   "dicts.si": "wasm/examples/dicts.si",
   "dicts_f.si": "wasm/examples/dicts_f.si",
@@ -312,6 +313,30 @@ print(len([1, 2, 3]), len("abc"))
 y = print(1)
 print(y)
 print(str(3) + 1, float(), len("abc"))`,
+  "cond_expr.si": `def pick(a: int, b: int, c: bool) -> int:
+    return a if c else b
+
+def log(x: int) -> int:
+    print("arg", x)
+    return x
+
+def truth(x: int) -> bool:
+    print("truth", x)
+    return x > 0
+
+c = True
+print(5 if c else 7)
+print(1.5 if c else 2.5)
+print("yes" if c else "no")
+print(True if c else False)
+print(pick(3, 4, False))
+print((10 if c else 20) + 1)
+print(log(1) if c else log(2))
+print(5 if truth(1) else 7)
+print(5 if truth(0) else 7)
+print("a" if truth(0) else "b")
+print([1 if c else 2, 3])
+print((-5) if truth(0) else (-7))`,
   "dict_shapes.si": `# the dict shapes from their literals; membership follows the key kind
 d = {1: 10, 2: 20}
 print(d[1], d[2], len(d), 1 in d, 3 in d, d.get(1), d.get(3, -1))

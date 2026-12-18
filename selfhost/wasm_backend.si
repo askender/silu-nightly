@@ -2474,6 +2474,15 @@ def expr_type(g: Gen, node: JValue) -> str:
         return "i"
     if t == "name":
         return g.get_type("$" + elem(node, 1).s)
+    if t == "if_expr":
+        # `a if c else b`: both arms must carry one machine kind (one
+        # slot cannot hold an int on one run and a str on another);
+        # "" tells every consumer to guard, and the emitter traps
+        t0: str = expr_type(g, elem(node, 2))
+        t1: str = expr_type(g, elem(node, 3))
+        if t0 == t1:
+            return t0
+        return ""
     if t == "/":
         return "f"
     if t == "+":
@@ -2904,6 +2913,36 @@ def emit_in(g: Gen, node: JValue) -> str:
     return "(call $ds_has " + cont + " " + lv + ")"
 
 
+def emit_if_expr(g: Gen, node: JValue) -> str:
+    # `a if c else b`: the condition runs, then exactly one arm. Each
+    # arm's own instruction text is captured into its branch, so any
+    # evaluation an arm needs (a call's arguments, a str truthiness
+    # local) stays inside the arm that runs. Arms of different kinds
+    # trap: one slot cannot hold both, and guessing a kind was the
+    # silent-wrong-answer class this backend removed.
+    ta: str = expr_type(g, elem(node, 2))
+    tb: str = expr_type(g, elem(node, 3))
+    if ta == "" or tb == "" or ta != tb:
+        # the condition still runs (CPython's side effects), then trap
+        emit_drop(g, elem(node, 1))
+        return "(unreachable)"
+    tyw: str = "i64"
+    if ta == "f":
+        tyw = "f64"
+    saved: str = g.out
+    g.out = ""
+    cval: str = emit_truth(g, elem(node, 1))
+    ccode: str = g.out
+    g.out = ""
+    aval: str = emit_expr(g, elem(node, 2))
+    acode: str = g.out
+    g.out = ""
+    bval: str = emit_expr(g, elem(node, 3))
+    bcode: str = g.out
+    g.out = saved
+    return "(if (result " + tyw + ") (block (result i32) " + ccode + " " + cval + ") (then " + acode + " " + aval + ") (else " + bcode + " " + bval + "))"
+
+
 def emit_expr(g: Gen, node: JValue) -> str:
     t: str = tag(node)
     if t == "const":
@@ -2918,6 +2957,8 @@ def emit_expr(g: Gen, node: JValue) -> str:
                 return "(i64.const 1)"
             return "(i64.const 0)"
         return "(i64.const " + str(elem(node, 1).n) + ")"
+    if t == "if_expr":
+        return emit_if_expr(g, node)
     if t == "name":
         nm: str = elem(node, 1).s
         if ("$" + nm) in g.names and ("$" + nm) not in BOUND:

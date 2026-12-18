@@ -67,7 +67,11 @@ const INTERP_LOUD = new Set(["wasm/examples/floats.si", "wasm/examples/lists.si"
   // exit 0). These are pinned against the reference interpreter, exit
   // code included, by the L2 backend gate (their .interp sidecars)
   "wasm/examples/main_entry.si", "wasm/examples/main_exit_code.si",
-  "wasm/examples/main_str_answer.si"]);
+  "wasm/examples/main_str_answer.si",
+  // if-expressions and min/max of two values: the int-only ir_interp has
+  // no lowering for either; the wasm backend answers them (the examples
+  // pin its answers against CPython in the L2 backend gate)
+  "wasm/examples/cond_expr.si"]);
 
 const argv = process.argv.slice(2);
 const files = argv.length

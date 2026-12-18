@@ -1950,7 +1950,7 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 1. **P0 — 证明结果必须 fail-closed（本轮已落地）**：调用点契约检查中 Z3 `unknown` 不能当作通过；修复在 `silu/verify.py::_check_call_sites`（`res != unsat` 时报告 `unknown` 并置 `ok = False`），回归在 `tests/test_prove.py::TestContracts::test_unknown_solver_result_does_not_prove_call_contract`。**验证**：`tests/test_prove.py` 25 passed；`tools/gates.sh --no-pytest` 全绿（ir 37/37×2、ll 36/36×2、前缀 571,370/8,881 B、电池 477×6=2,862 格 0 findings）。**覆盖率**：定向运行 `test_prove.py + test_static_gate.py`（38 passed）下 `silu/verify.py` 行覆盖 79%；全量 `make cov` 因前序用例反复构建 ir2c，33 分钟仅到约 18%，本轮未完成，仓库旧 `.coverage`（2026-10-28）不代表当前状态——下次评估请用独立 `COVERAGE_FILE` 重跑并如实记录完成度。
 2. **P0 — 支持边界只有一个用户入口**：维护 `docs/python_differences.md` 的各执行面说明；语言指南、功能清单与双语 README 只链接，不复制另一套“完整矩阵”。旧文档声明必须与当前能力相符。
 3. **P1 — 发行依赖与平台验收（2026-12-18 已完成 macOS 两架构实测）**：`README.md` / `README_zh.md` 已把「预编译发行包（无 Python）」与「源码安装（需 Python 3.11+）」分成两节，写明 clang 要求、`siluc` 与 `siluc1` 必须同目录、以及只支持四平台。**实测证据**：从公开 Release 下载 `v1.27.0` 四个归档，四个 `.sha256` 全部校验通过；macOS arm64 在 `env -i`（PATH 只含测试用假 `python3`/`python` 桩、`/usr/bin:/bin`，全新 `HOME` 冷启动）下编译运行示例程序，冷启动 0.59 s（含运行时对象构建），程序输出 `fib: [0, 1, 1, 2, 3, 5, 8, 13, 21, 34]` / `sum: 5` / `text: Silu native`、退出码 0，假 Python 桩从未被调用；`otool -L` 显示只链 `libSystem`。macOS x86_64 归档在 Rosetta 下 `arch -x86_64` 编译运行，输出逐字节相同。**残差**：Linux 两个归档只做了 SHA-256 与 `file` 架构校验（ELF 64-bit aarch64 / x86-64），本机 Docker daemon 未运行，未在 Linux 容器里实际跑；验收环境需有可写的 `TMPDIR`（指向不存在目录时 clang 的 LTO 链接步会报 `LLVM ERROR: IO failure on output stream`，这是 clang 的环境前提，不是 `siluc` 的缺陷）。
-4. **P1 — 跨后端差异按用户价值收敛（2026-12-18 第一轮：ir2c 注解族与 str 解包）**：本轮修掉 ir2c 把 `-> tuple` / `x: tuple` / `x: any` / `x: set` 注解当 `int` 的类型错映射（合法程序被拒），以及 str 元素列表上的推导式元组目标（按码点解包）。`print(str())` 重新归为编译子集边界（typed 平面同样拒绝），不是 ir2c 落后。仍开放：ir2c 没有动态 dict 盒子（dict 解包、混合调用点的 dict 形参）；WASM 的条件表达式与两参 `min/max`。继续按用户价值逐项收敛，优先响亮拒绝，避免静默答案和运行期 trap。
+4. **P1 — 跨后端差异按用户价值收敛（2026-12-18 第一轮：ir2c 注解族与 str 解包）**：本轮修掉 ir2c 把 `-> tuple` / `x: tuple` / `x: any` / `x: set` 注解当 `int` 的类型错映射（合法程序被拒），以及 str 元素列表上的推导式元组目标（按码点解包）。`print(str())` 重新归为编译子集边界（typed 平面同样拒绝），不是 ir2c 落后。第二轮落地 WASM 条件表达式（同类型两支；混合类型响亮 trap），`min/max` 改判为编译子集边界（typed 平面也不支持）。仍开放：ir2c 没有动态 dict 盒子（dict 解包、混合调用点的 dict 形参）。继续按用户价值逐项收敛，优先响亮拒绝，避免静默答案和运行期 trap。
 5. **P2 — 严格静态模式原型**：复用前端/IR/typed codegen，先写类型/语法白名单验证和拒绝钉；证明任何正例不触发 PyObject runtime。原型的实测收益（依赖、二进制体积、构建链或安全边界）未显著优于当前方案前，不另造自举编译器。
 6. **P2 — 量化“极简”目标**：分别记录源码规模、发布包体积、冷启动、编译依赖数与支持架构；先明确优化对象，再做结构性删减或平台移植。
 
@@ -5141,8 +5141,21 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   node: 'lambda'`，立即调用的 lambda 说
   `call to unknown function '['lambda', ['x'], ...]'`（IR 内部表示泄进
   用户文案）。
-- [ ] **wasm 后端能力缺口（trap 响亮，2026-12-13 探针）**：条件表达式
-  `x if c else y` 与两参 `min`/`max` 在实例化时 `unreachable`。
+- [x] **wasm 条件表达式落地（2026-12-18）**：`a if c else b` 过去实例化即
+  `unreachable`；现在两支同一机器种类时生成 `(if (result ...))`——条件先求值、
+  只跑一支，分支自己的指令（调用参数、字符串真值的局部量）被捕获进各自分支；
+  混合种类（`1 if c else "a"`）仍响亮 trap，且条件是调用时先跑（`emit_drop`）。
+  **min/max 改判**：不是 wasm 缺口——编译子集本身没有它们（typed 平面
+  `call to unknown function 'min'`，`docs/python_differences.md` §1 也记
+  "无（响亮拒绝）"）；wasm 的 trap 是正确边界，已加 LOUD 探针
+  `min_unsupported`。证据：新示例 `wasm/examples/cond_expr.si`（int/float/
+  str/bool 分支、分支内调用、条件为调用、嵌套与列表元素，与 CPython 对拍）；
+  L2 gate **37/37 match + 18/18 loud**；`wasm/test_run.mjs` 4/37 three-way +
+  33 loud（新示例进 `INTERP_LOUD`，int-only 解释器响亮 bail）；完整
+  `tools/wasm_gates.sh` 8/8 全绿。**一次间歇失败**：首次整脚本跑时
+  `dicts_f.si` 单例失败；失败后 8 次全量 backend gate 与再次整脚本全绿，未能复现；
+  已把 gate 的固定 `/tmp/l2_prog.*` 改为每次运行独立目录，`tools/wasm_gates.sh`
+  失败时先打印 `FAIL` 行再打印尾部——下次能留下原因。
 - [x] **类型化列表下标：全部访问路径双侧边界检查（2026-12-04）**：
   ①`silu/typed_codegen.py` 八处手写列表下标检查，三处双侧、五处只测
   `adj < len`（`rawlist_get`、`rawlist_set`、`rawlist_str_set`、内联元素

@@ -12,9 +12,19 @@
 // Prereqs: wasm/artifacts/{fe.wasm}, /tmp/wasm_backend_native (built
 // via `silu build selfhost/wasm_backend.si`), wat2wasm on PATH.
 
-import { readFileSync, readdirSync, writeFileSync, existsSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync, existsSync } from "node:fs";
 import { execFileSync, spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { runWasm } from "./shim/host.mjs";
+
+// Per-run scratch files: the program.wat/.wasm used to be fixed /tmp
+// names, so two overlapping runs (or a leftover process from a killed
+// run) could read each other's bytes. One run once failed one example
+// that way and never again; each run now owns its directory.
+const WORK = mkdtempSync(join(tmpdir(), "silu-l2-"));
+const WAT_PATH = join(WORK, "prog.wat");
+const WASM_PATH = join(WORK, "prog.wasm");
 
 // the native backend under test: WASM_BACKEND=<path> points the gate at
 // another build (a worktree's) without clobbering the shared binary
@@ -41,8 +51,8 @@ function interpreterRef(path, stdinBytes) {
 async function wasmRun(src, stdinBytes = new Uint8Array()) {
   const json = execFileSync(REPO + "silu_fe", { input: src, maxBuffer: 1 << 26 });
   const wat = execFileSync(BACKEND, { input: json, maxBuffer: 1 << 26 });
-  const watPath = "/tmp/l2_prog.wat";
-  const wasmPath = "/tmp/l2_prog.wasm";
+  const watPath = WAT_PATH;
+  const wasmPath = WASM_PATH;
   writeFileSync(watPath, wat);
   execFileSync("wat2wasm", [watPath, "-o", wasmPath]);
   const { done } = await runWasm({ wasmBytes: new Uint8Array(readFileSync(wasmPath)), stdin: stdinBytes });
@@ -71,8 +81,8 @@ for (const f of files) {
     // backend: IR JSON -> WAT
     const wat = execFileSync(BACKEND, { input: json, maxBuffer: 1 << 26 });
     // wat -> wasm (memory64 is on by default in wabt >= 1.0.38)
-    const watPath = "/tmp/l2_prog.wat";
-    const wasmPath = "/tmp/l2_prog.wasm";
+    const watPath = WAT_PATH;
+    const wasmPath = WASM_PATH;
     writeFileSync(watPath, wat);
     execFileSync("wat2wasm", [watPath, "-o", wasmPath]);
     // execute
@@ -238,6 +248,13 @@ const LOUD_TRAP_PROBES = [
   // a float needle among ints is compared by value in CPython (1.0 in
   // [1] is True); this backend has no comparison for it
   ["float_in_int_list", "print(1.0 in [1])\n"],
+  // a conditional expression whose arms carry different kinds: CPython
+  // answers one of them, a single i64/f64 slot cannot promise which
+  ["if_expr_mixed_kinds", 'c = 1\nprint(1 if c else "a")\n'],
+  // min/max are outside the compiled subset (the typed plane refuses
+  // them by name), so this backend traps rather than growing a feature
+  // the product compiler does not have
+  ["min_unsupported", "print(min(3, 4))\n"],
 ];
 
 // Must-match probes (bare CPython: exit status and stdout) for programs
@@ -276,8 +293,8 @@ for (const [name, src] of trapList) {
   try {
     const json = execFileSync(REPO + "silu_fe", { input: src, maxBuffer: 1 << 26 });
     const wat = execFileSync(BACKEND, { input: json, maxBuffer: 1 << 26 });
-    const watPath = "/tmp/l2_prog.wat";
-    const wasmPath = "/tmp/l2_prog.wasm";
+    const watPath = WAT_PATH;
+    const wasmPath = WASM_PATH;
     writeFileSync(watPath, wat);
     execFileSync("wat2wasm", [watPath, "-o", wasmPath]);
     const { done } = await runWasm({ wasmBytes: new Uint8Array(readFileSync(wasmPath)), stdin: new Uint8Array() });
@@ -381,8 +398,8 @@ for (const [name, src] of loudList) {
   try {
     const json = execFileSync(REPO + "silu_fe", { input: src, maxBuffer: 1 << 26 });
     const wat = execFileSync(BACKEND, { input: json, maxBuffer: 1 << 26 });
-    const watPath = "/tmp/l2_prog.wat";
-    const wasmPath = "/tmp/l2_prog.wasm";
+    const watPath = WAT_PATH;
+    const wasmPath = WASM_PATH;
     writeFileSync(watPath, wat);
     execFileSync("wat2wasm", [watPath, "-o", wasmPath]);
     const { done } = await runWasm({ wasmBytes: new Uint8Array(readFileSync(wasmPath)), stdin: new Uint8Array() });

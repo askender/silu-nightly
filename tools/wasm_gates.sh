@@ -57,6 +57,7 @@ step() {
             sleep 2
             kill -KILL "$pid" 2>/dev/null
             echo "TIMEOUT after ${STEP_TIMEOUT}s"
+            grep '^FAIL' "$out_file" | head -5
             tail -25 "$out_file"
             rm -f "$out_file"
             fail=1
@@ -74,6 +75,9 @@ step() {
         return 0
     fi
     echo "FAIL"
+    # a gate may print many PASS lines after a failing one; name the
+    # failures first so the tail cannot hide them
+    printf '%s\n' "$out" | grep '^FAIL' | head -5
     printf '%s\n' "$out" | tail -25
     fail=1
     return 1
