@@ -32,6 +32,29 @@ Rust 孪生整体为 0.9 倍——部分程序更快，部分更慢。后续工�
 
 ## 安装
 
+### 预编译发行包（不需要 Python）
+
+自举工具链 `siluc` 以带 SHA-256 校验的归档发布，覆盖 macOS
+（arm64、x86_64）与 Linux（aarch64、x86_64）。下面以 v1.27.0 的
+macOS arm64 为例；当前版本与其它平台见
+[Releases 页面](https://github.com/askender/silu-lang/releases)：
+
+```bash
+curl -sSLO https://github.com/askender/silu-lang/releases/download/v1.27.0/siluc-1.27.0-macos-arm64.tar.gz
+curl -sSLO https://github.com/askender/silu-lang/releases/download/v1.27.0/siluc-1.27.0-macos-arm64.tar.gz.sha256
+shasum -a 256 -c siluc-1.27.0-macos-arm64.tar.gz.sha256  # Linux: sha256sum -c
+tar -xzf siluc-1.27.0-macos-arm64.tar.gz
+cd siluc-1.27.0-macos-arm64
+./siluc program.si -o program
+```
+
+需要 PATH 上有 `clang`（macOS 用 Xcode Command Line Tools，
+Debian/Ubuntu 用 `apt install clang`）。`siluc` 本身不启动 Python；
+`siluc` 与 `siluc1` 必须放在同一目录。发布流程只构建这四个归档——
+Windows、裸机与 musl 目标不受支持。
+
+### 从源码安装（开发）
+
 要求 Python 3.11 及以上。
 
 ```bash
@@ -42,7 +65,8 @@ pip install -e .
 uv sync && uv pip install -e .
 ```
 
-运行时依赖：`llvmlite`、`pycparser`、`z3-solver`、`loguru`。
+运行时依赖：`llvmlite`、`pycparser`、`z3-solver`、`loguru`；
+从源码构建原生工具链还需要 `clang`。
 
 ## 快速开始
 

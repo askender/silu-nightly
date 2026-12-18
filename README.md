@@ -42,6 +42,31 @@ and methodology.
 
 ## Installation
 
+### Prebuilt compiler (no Python required)
+
+The self-hosted `siluc` toolchain ships as checksummed archives for
+macOS (arm64, x86_64) and Linux (aarch64, x86_64). The example below
+uses v1.27.0 on macOS arm64; see the
+[Releases page](https://github.com/askender/silu-lang/releases) for the
+current version and the other platforms:
+
+```bash
+curl -sSLO https://github.com/askender/silu-lang/releases/download/v1.27.0/siluc-1.27.0-macos-arm64.tar.gz
+curl -sSLO https://github.com/askender/silu-lang/releases/download/v1.27.0/siluc-1.27.0-macos-arm64.tar.gz.sha256
+shasum -a 256 -c siluc-1.27.0-macos-arm64.tar.gz.sha256  # Linux: sha256sum -c
+tar -xzf siluc-1.27.0-macos-arm64.tar.gz
+cd siluc-1.27.0-macos-arm64
+./siluc program.si -o program
+```
+
+`clang` must be on PATH (Xcode Command Line Tools on macOS,
+`apt install clang` on Debian/Ubuntu). `siluc` itself does not run
+Python; keep `siluc` and `siluc1` in the same directory. The release
+workflow builds these four archives only — Windows, bare-metal and
+musl targets are not supported.
+
+### From source (development)
+
 Requires Python 3.11+.
 
 ```bash
@@ -53,6 +78,7 @@ uv sync && uv pip install -e .
 ```
 
 Runtime dependencies: `llvmlite`, `pycparser`, `z3-solver`, `loguru`.
+Building the native toolchain from source additionally needs `clang`.
 
 ## Quick Start
 
