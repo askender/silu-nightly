@@ -36,23 +36,63 @@ if [ -n "$missing" ]; then
 fi
 
 fail=0
+# A step that waits on a terminal or on a stuck child must fail in
+# minutes, not hang for hours: one local run of this script once sat at
+# "wasm backend gate" with zero CPU for four hours. Every step now gets
+# a closed stdin and a wall-clock bound (WASM_STEP_TIMEOUT overrides the
+# 600 s default). The bound is polled rather than delegated to
+# coreutils' timeout, which macOS does not ship.
+STEP_TIMEOUT=${WASM_STEP_TIMEOUT:-600}
 step() {
     name=$1
     shift
     printf '%-26s' "$name"
-    if out=$("$@" 2>&1); then
+    out_file=$(mktemp)
+    "$@" </dev/null >"$out_file" 2>&1 &
+    pid=$!
+    waited=0
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$waited" -ge "$STEP_TIMEOUT" ]; then
+            kill -TERM "$pid" 2>/dev/null
+            sleep 2
+            kill -KILL "$pid" 2>/dev/null
+            echo "TIMEOUT after ${STEP_TIMEOUT}s"
+            tail -25 "$out_file"
+            rm -f "$out_file"
+            fail=1
+            return 1
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    wait "$pid"
+    rc=$?
+    out=$(cat "$out_file")
+    rm -f "$out_file"
+    if [ "$rc" -eq 0 ]; then
         echo "PASS  $(printf '%s' "$out" | tail -1 | cut -c1-90)"
-    else
-        echo "FAIL"
-        printf '%s\n' "$out" | tail -25
-        fail=1
+        return 0
     fi
+    echo "FAIL"
+    printf '%s\n' "$out" | tail -25
+    fail=1
+    return 1
 }
 
 # the playground build rewrites the committed size stamp; a gate must not
 # dirty the tree, so the stamp goes back afterwards
 stamp=wasm/web/BUILD_INFO.txt
 saved_stamp=
+restore_stamp() {
+    if [ -n "$saved_stamp" ]; then
+        cp "$saved_stamp" "$stamp"
+        rm -f "$saved_stamp"
+        saved_stamp=
+    fi
+}
+trap restore_stamp EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 if [ -f "$stamp" ]; then
     saved_stamp=$(mktemp)
     cp "$stamp" "$saved_stamp"
@@ -67,10 +107,7 @@ step "wasm corpus"           node wasm/test_corpus.mjs
 step "wasm wat2wasm"         node wasm/test_wat2wasm.mjs
 step "wasm compile"          node wasm/test_compile.mjs
 
-if [ -n "$saved_stamp" ]; then
-    cp "$saved_stamp" "$stamp"
-    rm -f "$saved_stamp"
-fi
+restore_stamp
 
 if [ "$fail" = 0 ]; then
     echo "wasm layer: all steps green"
