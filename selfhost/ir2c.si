@@ -378,8 +378,16 @@ def anno_type(anno: JValue) -> str:
             return "str"
         if nm == "bytes":
             return "bytes"
-        if nm == "object":
+        if nm == "object" or nm == "any" or nm == "set":
+            # a generic dynamic slot, as the typed plane stores an
+            # unknown or container-shaped annotation; `set` values are
+            # dynamic boxes here (there is no raw set representation)
             return "obj"
+        if nm == "tuple":
+            # a boxed value, the kind a tuple literal has. Before this
+            # it fell through to "int" and every use of the slot was
+            # refused ("cannot unpack a int value")
+            return "tuple"
         if nm == "list":
             return "obj"
         if nm == "dict":
@@ -2682,6 +2690,13 @@ class Gen:
                 while kt1 < len(names):
                     ttypes.append("obj")
                     kt1 += 1
+            elif is_list_ty(it.ty) and list_elem_ty(it.ty) == "str":
+                # a list of strings unpacks each element by codepoint,
+                # like `a, b = s` (CPython: ['a' + 'b' for a, b in ["ab"]])
+                kt1 = 0
+                while kt1 < len(names):
+                    ttypes.append("str")
+                    kt1 += 1
             elif is_obj_ty(it.ty):
                 kt1 = 0
                 while kt1 < len(names):
@@ -2818,6 +2833,17 @@ class Gen:
             loop_head = "for (int64_t " + ix + " = 0; " + ix + " < " + itn + "->len; " + ix + "++) {"
             if len(names) == 1:
                 bind_parts.append(cty(ttypes[0]) + " " + cvs[0] + " = " + self.expect_ty(self.list_elem_read(it_ty, itn + "->items[" + ix + "]"), ttypes[0], "a comprehension target") + ";")
+            elif list_elem_ty(it_ty) == "str":
+                # each element is a str unpacked by codepoint: the same
+                # shape as `a, b = s`, and CPython's answer for
+                # [a + b for a, b in ["ab"]]
+                evs: str = self.uniq("us")
+                bind_parts.append("Str* " + evs + " = " + self.list_elem_read(it_ty, itn + "->items[" + ix + "]").text + ";")
+                bind_parts.append(unpack_count_c(evs + "->cp", len(names)))
+                kt4: int = 0
+                while kt4 < len(names):
+                    bind_parts.append("Str* " + cvs[kt4] + " = str_at(" + evs + ", " + self.show_int(kt4) + ");")
+                    kt4 += 1
             else:
                 ev0: str = self.uniq("ue")
                 bind_parts.append("PObj* " + ev0 + " = " + self.expect_ty(self.list_elem_read(it_ty, itn + "->items[" + ix + "]"), "obj", "a comprehension target") + ";")

@@ -1950,7 +1950,7 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 1. **P0 — 证明结果必须 fail-closed（本轮已落地）**：调用点契约检查中 Z3 `unknown` 不能当作通过；修复在 `silu/verify.py::_check_call_sites`（`res != unsat` 时报告 `unknown` 并置 `ok = False`），回归在 `tests/test_prove.py::TestContracts::test_unknown_solver_result_does_not_prove_call_contract`。**验证**：`tests/test_prove.py` 25 passed；`tools/gates.sh --no-pytest` 全绿（ir 37/37×2、ll 36/36×2、前缀 571,370/8,881 B、电池 477×6=2,862 格 0 findings）。**覆盖率**：定向运行 `test_prove.py + test_static_gate.py`（38 passed）下 `silu/verify.py` 行覆盖 79%；全量 `make cov` 因前序用例反复构建 ir2c，33 分钟仅到约 18%，本轮未完成，仓库旧 `.coverage`（2026-10-28）不代表当前状态——下次评估请用独立 `COVERAGE_FILE` 重跑并如实记录完成度。
 2. **P0 — 支持边界只有一个用户入口**：维护 `docs/python_differences.md` 的各执行面说明；语言指南、功能清单与双语 README 只链接，不复制另一套“完整矩阵”。旧文档声明必须与当前能力相符。
 3. **P1 — 发行依赖与平台验收（2026-12-18 已完成 macOS 两架构实测）**：`README.md` / `README_zh.md` 已把「预编译发行包（无 Python）」与「源码安装（需 Python 3.11+）」分成两节，写明 clang 要求、`siluc` 与 `siluc1` 必须同目录、以及只支持四平台。**实测证据**：从公开 Release 下载 `v1.27.0` 四个归档，四个 `.sha256` 全部校验通过；macOS arm64 在 `env -i`（PATH 只含测试用假 `python3`/`python` 桩、`/usr/bin:/bin`，全新 `HOME` 冷启动）下编译运行示例程序，冷启动 0.59 s（含运行时对象构建），程序输出 `fib: [0, 1, 1, 2, 3, 5, 8, 13, 21, 34]` / `sum: 5` / `text: Silu native`、退出码 0，假 Python 桩从未被调用；`otool -L` 显示只链 `libSystem`。macOS x86_64 归档在 Rosetta 下 `arch -x86_64` 编译运行，输出逐字节相同。**残差**：Linux 两个归档只做了 SHA-256 与 `file` 架构校验（ELF 64-bit aarch64 / x86-64），本机 Docker daemon 未运行，未在 Linux 容器里实际跑；验收环境需有可写的 `TMPDIR`（指向不存在目录时 clang 的 LTO 链接步会报 `LLVM ERROR: IO failure on output stream`，这是 clang 的环境前提，不是 `siluc` 的缺陷）。
-4. **P1 — 跨后端差异按用户价值收敛**：从本文仍开放的 ir2c/WASM 形状里逐项挑选高频需求；优先明确响亮拒绝或补齐一致支持，避免静默答案和运行期 trap。
+4. **P1 — 跨后端差异按用户价值收敛（2026-12-18 第一轮：ir2c 注解族与 str 解包）**：本轮修掉 ir2c 把 `-> tuple` / `x: tuple` / `x: any` / `x: set` 注解当 `int` 的类型错映射（合法程序被拒），以及 str 元素列表上的推导式元组目标（按码点解包）。`print(str())` 重新归为编译子集边界（typed 平面同样拒绝），不是 ir2c 落后。仍开放：ir2c 没有动态 dict 盒子（dict 解包、混合调用点的 dict 形参）；WASM 的条件表达式与两参 `min/max`。继续按用户价值逐项收敛，优先响亮拒绝，避免静默答案和运行期 trap。
 5. **P2 — 严格静态模式原型**：复用前端/IR/typed codegen，先写类型/语法白名单验证和拒绝钉；证明任何正例不触发 PyObject runtime。原型的实测收益（依赖、二进制体积、构建链或安全边界）未显著优于当前方案前，不另造自举编译器。
 6. **P2 — 量化“极简”目标**：分别记录源码规模、发布包体积、冷启动、编译依赖数与支持架构；先明确优化对象，再做结构性删减或平台移植。
 
@@ -5102,15 +5102,32 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   电池 **477×6=2,862 格 0 findings**。只改 IR 解释器的 printf 内建
   （无测试/文档依赖旧拼接），不碰编译平面，不另开全量逐文件。
 
-- [ ] **ir2c 能力缺口（响亮拒绝，2026-12-13 探针）**：①dict 解包
-  （`a, b = {"x": 1, "y": 2}` → `cannot unpack a dict:S:int value`；
-  for / 推导式的 dict 元素 → `no dynamic form for a dict:S:int value`）；
-  ②typed dict 传给无注解形参（`def f(xs): return len(xs)`;
-  `f({1: 2})` → `no dynamic form for a dict:S:int value`）——ir2c 没有
-  动态 dict 盒子；③`def f() -> tuple: return (1, 2); a, b = f()` →
-  `cannot unpack a int value`（把答案当成了 int）；④`print(str())` →
-  `str() takes 1 argument`（CPython 合法，答空串）；⑤str 元素的推导式
-  元组目标（`[a + b for a, b in ["ab"]]` → `needs pairs`）。
+- [ ] **ir2c 能力缺口（2026-12-18 重新核对；③⑤ 已修，④ 改判为子集边界）**：
+  ①dict 解包仍响亮拒绝（`a, b = {"x": 1, "y": 2}` →
+  `cannot unpack a dict:S:int value`；for / 推导式的 dict 元素 →
+  `no dynamic form for a dict:S:int value`）——C 运行时没有动态 dict
+  盒子（tag 5 是 list、6 是 tuple、7 是实例），补齐要新增整族运行时函数，
+  暂不做；拒绝钉在 `tests/test_ir2c_semantics.py::
+  test_ir2c_refuses_shapes_with_no_dynamic_value_form`。
+  ②type dict 传给无注解形参：**同一种 dict 的调用点已工作**
+  （`f({1: 2})`、`def f(xs): return len(xs)` 答 1；`d = {1: 2}; f(d)`
+  同）——原条目的探针在当前 HEAD 已不成立；只有**混合调用点**（同一个
+  无注解形参既收 `dict[int,int]` 又收 `dict[str,int]`，推断成 `obj`）仍
+  拒绝，属①的动态 dict 盒子问题，一并钉在同一个拒绝测试里。
+  ③**已修（2026-12-18）**：`def f() -> tuple: return (1, 2); a, b = f()`
+  过去 `cannot unpack a int value`——`anno_type` 的 name 臂没有 `tuple`，
+  落到未知名的 `return "int"`；现在 `tuple` → `"tuple"`（盒值），
+  `any` / `set` → `"obj"`（与 typed 平面把容器形状注解存成 PyObject 一致）。
+  钉：`tuple_return_annotation` / `tuple_annotation_local_and_param` /
+  `any_annotation`（`tests/test_ir2c_semantics.py`，152 passed）。
+  ④`print(str())` **不是 ir2c 缺口**：typed 平面同样拒绝
+  （`int() takes at least 1 argument (0 given)`），零参 `str()/int()/
+  float()/bool()` 是整个编译子集的边界，不是某个后端落后；维持拒绝。
+  ⑤**已修（2026-12-18）**：str 元素的推导式元组目标
+  （`[a + b for a, b in ["ab"]]` 答 `['ab']`）——按码点解包，与
+  `a, b = s` 同形；长度不符走同一份 `unpack_count_c` 文案。钉
+  `comp_tuple_target_over_str_elements` /
+  `comp_tuple_target_over_str_too_long`。
 - [ ] **错误文案与 CPython 的出入（类别都对、都响亮；2026-12-13 探针）**：
   ①解包个数不符（见第 14 轮条目"仍开着"）；②实参个数——解释器
   `f() takes 1 arguments but 2 were given` /

@@ -1646,6 +1646,50 @@ PROGRAMS = [
         print(a, b)
 """),
                  id="for_tuple_target_scalar_element"),
+    # a bare `tuple` annotation is the boxed kind a tuple literal has.
+    # It fell through anno_type's unknown-name arm to "int", so every
+    # use of the slot was refused ("cannot unpack a int value")
+    pytest.param(textwrap.dedent("""\
+    def f() -> tuple:
+        return (1, 2)
+    a, b = f()
+    print(a + b)
+"""),
+                 id="tuple_return_annotation"),
+    pytest.param(textwrap.dedent("""\
+    def f(t: tuple) -> int:
+        a, b = t
+        return a + b
+    x: tuple = (1, 2)
+    print(f(x), x[0], x[-1])
+"""),
+                 id="tuple_annotation_local_and_param"),
+    # `any` is a dynamic slot in the typed plane; the same string value
+    # used to meet an int slot here
+    pytest.param(textwrap.dedent("""\
+    x: any = "s"
+    print(x)
+"""),
+                 id="any_annotation"),
+    # a list of str unpacks each element by codepoint, like `a, b = s`
+    pytest.param(textwrap.dedent("""\
+    print([a + b for a, b in ["ab"]])
+    print([a for a, b in ["ab", "cd"]])
+"""),
+                 id="comp_tuple_target_over_str_elements"),
+    pytest.param(textwrap.dedent("""\
+    print([a for a, b in ["abc"]])
+"""),
+                 id="comp_tuple_target_over_str_too_long"),
+    # a typed dict handed to an unannotated parameter takes the caller's
+    # type: ir2c used to have no dynamic dict box and refused by name
+    pytest.param(textwrap.dedent("""\
+    def f(xs):
+        return len(xs)
+    d = {1: 2}
+    print(f(d), f({3: 4}))
+"""),
+                 id="dict_argument_to_unannotated_param"),
 ]
 
 
@@ -1801,6 +1845,28 @@ def test_ir2c_refuses_match_as_subpattern(ir2c_bin, tmp_path):
                           capture_output=True, text=True, timeout=120)
     assert to_c.returncode != 0
     assert "match_as with sub-pattern" in (to_c.stdout + to_c.stderr)
+
+
+def test_ir2c_refuses_shapes_with_no_dynamic_value_form(ir2c_bin, tmp_path):
+    """Correct Python the C runtime has no representation for: a typed
+    dict where a dynamic value is needed (there is no dynamic dict box -
+    tag 5 is a list, tag 6 a tuple) and unpacking a dict (its keys, in
+    insertion order). The backend refuses by name instead of emitting
+    approximate bytes. Adding a dynamic dict turns these red on purpose,
+    so the assertions can be rewritten with the new answer."""
+    cases = [
+        ('def f(xs):\n    return len(xs)\n'
+         'print(f({1: 2}), f({"x": 1, "y": 2}))\n',
+         "no dynamic form for a dict:I:int value"),
+        ('a, b = {"x": 1, "y": 2}\nprint(a, b)\n',
+         "cannot unpack a dict:S:int value"),
+    ]
+    for program, words in cases:
+        si = tmp_path / "p.si"
+        si.write_text(textwrap.dedent(program))
+        rc, text = _ir2c_verdict(ir2c_bin, si, tmp_path)
+        assert rc != 0, program
+        assert words in text, (program, text[-400:])
 
 
 # A dynamic list handed to a typed list parameter is unboxed into a copy,
