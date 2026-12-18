@@ -74,6 +74,12 @@ jobs:
           pip install -e . build
       - name: Bootstrap the toolchain
         run: python -c 'from tools.selfhost_build import ensure_siluc; ensure_siluc()'
+      - name: Strip the binaries
+        # Debug symbols are ~32% of `siluc1` and no consumer reads them
+        # (reference/STATUS.md P2-6: 7.71 MB -> 5.25 MB on macOS arm64).
+        # The smoke below runs this stripped pair, so the archive carries
+        # the bytes that were actually executed.
+        run: strip siluc siluc1
       - name: Smoke (compile + run fib)
         run: |
           ./siluc benchmarks/fib.si -o /tmp/fib && /tmp/fib
