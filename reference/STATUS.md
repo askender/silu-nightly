@@ -1939,6 +1939,8 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 **依赖边界**：发布版 `siluc` 编译程序时无需 Python，但需要系统 `clang`；从源码 bootstrap / 开发构建仍需要 Python 与 clang。当前发行覆盖 macOS/Linux 四种架构，不等同 Windows、裸机或任意嵌入式平台支持。不要把“零 Python”表述为“零外部工具依赖”。
 
+**发布（2026-12-18）**：`v1.27.0` 已发布——tag `v1.27.0` 指向 `93b3e23`（`nightly main`），release run `50133580579` 的 `gates` 与四平台 `binaries` 全 success，`tools/promote_release.sh v1.27.0 50133580579` 已把四平台归档与 SHA-256 发布到 `https://github.com/askender/silu-lang/releases/tag/v1.27.0`。发布前证据：全量逐文件 `145 files / 0 red`（在代码相同的 `a30b828` 上）、`tools/gates.sh --no-pytest` 全绿（电池 477×6=2,862 格 0 findings）、`test_packaging_version` + `test_prove` 28 passed。**已知基础设施噪声**：tag 触发的 `ci` wasm 作业两次在 `Build the wasm64 artifacts` 阶段被 runner shutdown 取消（run `50133581114`，无断言失败）；release 的 `gates` 也曾两次因 macOS runner 未分配被取消，第三次重跑 success。本地 `tools/wasm_gates.sh` 复跑时 backend native / web build / shim（252/252）/ run（4+32）四项 PASS，但 `wasm backend gate`（`node wasm/test_backend.mjs`）挂住 4 小时以上、零 CPU，已终止：wasm 层本轮没有通过证据，也不影响本发布产物（release 只打包原生编译器）。代码侧没有红。
+
 **严格静态模式评估**：值得做一个 opt-in 的、显式类型约束的静态子集，以排除 PyObject 装箱并简化目标程序的运行时；不建议从零另写一套解析器、IR 和代码生成器。先复用现有 Python 前端、IR 与 `TypedCodegen`，增加源码/IR 层严格验证；现有 `--static`（`silu/static_gate.py`）只检查生成 LLVM IR 是否引用动态运行时符号，不保证所有源码显式注解，也不等价于“没有 PyObject 设计”。MVP 暂限 `int` / `float` / `bool` / `str` 标量、明确函数签名、局部绑定有注解、函数调用与基本控制流；拒绝动态 `object`、装箱回退、混合容器和未经验证的内建。只有原型证明有独立部署需求后，再评估接入自举 C/ir2c 链；若要求无 PyObject 代码路径，应以生成产物和符号门禁双重证明，而不是仅靠源码约定。
 
 **优先 TODO**：
