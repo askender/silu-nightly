@@ -137,6 +137,8 @@ xpy/
 xrs/
 xsh/
 xsi/
+# external clone with its own .git (anthropics/rattle), reference reading only
+rattle/
 
 # Generated IR and binary files
 *.ir.json
