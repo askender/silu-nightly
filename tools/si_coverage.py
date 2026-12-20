@@ -774,16 +774,18 @@ def report(workdir, listing):
                       if total >= LEAST_LINES and got < total]
     total = sum(r[1] for r in rows)
     covered = sum(r[2] for r in rows)
+    killed = _sum(stats, " killed")
     print(f"self-hosted .si line coverage - workload: {stats['programs']} programs, "
           f"{_sum(stats, ' runs')} tool runs ({stats['seconds']} s)")
     print(f"runs ending in a refusal or a panic (counted all the same): "
-          f"{_sum(stats, ' nonzero exit')}; no profile: {_sum(stats, ' no profile')}; "
-          f"killed for time or memory: {_sum(stats, ' killed')}")
+          f"{_sum(stats, ' nonzero exit')}; killed for time or memory: {killed}; "
+          f"no profile otherwise: {_sum(stats, ' no profile') - killed}")
     if stats["check"]:
         print(f"equivalence with the uninstrumented tools: "
               f"{stats.get('compared', 0)} runs compared, "
               f"{stats.get('differ', 0)} differ, "
-              f"{stats.get('not compared', 0)} not compared (a run timed out)")
+              f"{stats.get('not compared', 0)} not compared "
+              f"(a run on one of the two sides was killed)")
     print()
     print(f"{'module':36s} {'exec lines':>10s} {'hit':>7s} {'cover':>7s} "
           f"{'undecided':>10s} {'repeated':>9s}")
