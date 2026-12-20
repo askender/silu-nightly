@@ -70,6 +70,10 @@ tools/gates.sh --no-pytest --wasm            # 再加 wasm 层（约 2 分钟）
 tools/pytest_per_file.sh > /tmp/pytest-each.txt     # 全量 pytest，每个测试文件一个进程（约 2 小时；
                                                    #   新增编译期拒绝的提交落地前必跑），末行列红文件
 python3 tools/regen_rust_prefix.py            # 改运行时发射器后重生成 rs 前缀快照（--check 只校验）
+python3 tools/si_coverage.py                  # 自举 .si 行覆盖率：源码级探针 + atexit 计数器（约 13 分钟；
+                                             #   report / uncovered 子命令重看上次结果，产物在 /tmp/silu-si-cov）
+tools/rust_coverage.sh                        # Rust 神谕行覆盖率：cargo 原位插桩构建，退出时还原并核对
+                                             #   sha（约半小时；期间别在这棵树跑门禁——神谕是插桩版）
 export PATH="$HOME/.cargo/bin:$PATH"        # cargo 常不在默认 PATH
 $PY312 reference/diff_harness.py ir fe rustfe    # 前端 IR 平面，36/36
 $PY312 reference/diff_harness.py ir fe pyir      # 自举前端 vs Python 前端，36/36

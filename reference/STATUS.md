@@ -1947,7 +1947,7 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 **优先 TODO**：
 
-1. **P0 — 证明结果必须 fail-closed（本轮已落地）**：调用点契约检查中 Z3 `unknown` 不能当作通过；修复在 `silu/verify.py::_check_call_sites`（`res != unsat` 时报告 `unknown` 并置 `ok = False`），回归在 `tests/test_prove.py::TestContracts::test_unknown_solver_result_does_not_prove_call_contract`。**验证**：`tests/test_prove.py` 25 passed；`tools/gates.sh --no-pytest` 全绿（ir 37/37×2、ll 36/36×2、前缀 571,370/8,881 B、电池 477×6=2,862 格 0 findings）。**覆盖率（2026-12-18 全量完成）**：`COVERAGE_FILE=/tmp/silu-cov/.coverage python -m pytest tests/ -q --tb=short --cov=silu --cov-report=term-missing`——**12,332 passed / 250 skipped / 11 xfailed，0 failed，1:57:33；TOTAL 89%（32,103 stmts，3,674 未覆盖）**。扣除可选的符号执行层后，编译器主体 90.2%；`silu/symbolic/` 子包 38.1%。关键模块：`typed_codegen.py` 94%、`pyobj_runtime.py` 99%、`typed_expr.py` 93%、`typed_match.py` 89%、`silu_ir_to_llvm.py` 88%、`interpreter.py` 88%、`ir_generator.py` 89%、`typed_helpers.py` 86%、`verify.py` 79%、`static_gate.py` 100%、`cli.py` 62%（交互/serve/异常路径）。最低的几处集中在符号层（`symbolic/exceptions.py` 0%、`condition_utils.py` 23%、`builtin_utils.py` 36%、`symbolic_executor.py` 46%、`z3_utils.py` 50%）。口径：只统计 `silu/` Python 包（子进程 shard 经仓库根 `sitecustomize.py` 合并）；自举 `.si` 与 Rust 神谕没有行覆盖率工具，见 P2 条目。
+1. **P0 — 证明结果必须 fail-closed（本轮已落地）**：调用点契约检查中 Z3 `unknown` 不能当作通过；修复在 `silu/verify.py::_check_call_sites`（`res != unsat` 时报告 `unknown` 并置 `ok = False`），回归在 `tests/test_prove.py::TestContracts::test_unknown_solver_result_does_not_prove_call_contract`。**验证**：`tests/test_prove.py` 25 passed；`tools/gates.sh --no-pytest` 全绿（ir 37/37×2、ll 36/36×2、前缀 571,370/8,881 B、电池 477×6=2,862 格 0 findings）。**覆盖率（2026-12-18 全量完成）**：`COVERAGE_FILE=/tmp/silu-cov/.coverage python -m pytest tests/ -q --tb=short --cov=silu --cov-report=term-missing`——**12,332 passed / 250 skipped / 11 xfailed，0 failed，1:57:33；TOTAL 89%（32,103 stmts，3,674 未覆盖）**。扣除可选的符号执行层后，编译器主体 90.2%；`silu/symbolic/` 子包 38.1%。关键模块：`typed_codegen.py` 94%、`pyobj_runtime.py` 99%、`typed_expr.py` 93%、`typed_match.py` 89%、`silu_ir_to_llvm.py` 88%、`interpreter.py` 88%、`ir_generator.py` 89%、`typed_helpers.py` 86%、`verify.py` 79%、`static_gate.py` 100%、`cli.py` 62%（交互/serve/异常路径）。最低的几处集中在符号层（`symbolic/exceptions.py` 0%、`condition_utils.py` 23%、`builtin_utils.py` 36%、`symbolic_executor.py` 46%、`z3_utils.py` 50%）。口径：只统计 `silu/` Python 包（子进程 shard 经仓库根 `sitecustomize.py` 合并）；Rust 神谕与自举 `.si` 的行覆盖见紧随的两段。**Rust 神谕（2026-12-20，`tools/rust_coverage.sh`）**：行覆盖 **88.15%**（19,414 行、2,301 未覆盖；区域 86.4%；函数 88.8%，2,134 个里 240 个从未执行）——`src/bin/silu-conv.rs` 87.4%、`src/main.rs`（silu-fe）92.4%。负载 = 仓库里执行神谕的全部三条路：差分门禁的两个平面（ir 37/37、ll 36/36）、实际执行神谕的 23 个测试文件（全部通过）、探针电池的 rust 平面（477 格、0 findings；它的 pytest 包装只钉工具、不跑各平面，所以要在这里单独跑），6,541 个 profile，约半小时。**电池只比前两条多覆盖 6 行、没有多执行任何函数**——负载对现有程序形状已经饱和，剩下的 12% 要靠新的形状，不是把同样的形状再多跑几遍。方法：cargo **原位**以 `RUSTFLAGS=-Cinstrument-coverage` 构建——测试按固定路径找二进制、其中若干自己跑 `cargo build`，从别的 target 目录拷过去的插桩版在第一次这样的调用时就被换回（实测 sha 复原、零 profile）；`llvm-profdata`/`llvm-cov` 用 rustup 的 `llvm-tools`（rustc 1.100 的 LLVM 23 写 raw profile 格式 11，Homebrew 的 LLVM 21 只认 10）；退出时普通构建还原并核对 sha；插桩构建可复现（多次运行 sha 相同）。**踩过的坑**：一次 `llvm-profdata merge` 的命令行装不下全部 profile，`xargs` 把它拆成 4,999 + 586 两次调用，后一次的 `-o` 覆盖前一次——三轮分别报出 62.2% / 60.0% / 78.6%，没有任何报错，其实都只是"最后 586 个文件"的覆盖率；现在每个测试目录先合成一个分片（`llvm-profdata` 可直接读目录），再合并分片。（当时曾归因于 pid 回绕，逐测试核对 profile 数后排除。）**未覆盖集中处**：`eval_expr` 1,817 行里 225 行、`conv_assign` 146/699、`conv_block` 121/821、`answer_check` 69/213；silu-fe 侧 `unescape` 21/68、`string_literal` 19/30、`fe_hoist_nested` 18/79。从未执行的 240 个函数合计只有约 500 行，大半是别名扫描器里处理 `match`/元组解包/推导式的闭包与保守兜底（`match_`、`pattern`、`unpack`、`comp`、`unknown_node`、`unknown_call`）、`raise_`、`none_key_branch` 等——都有调用点，只是负载没走到那些路径。**读数注意**：行覆盖只说明测试有没有走到，不是对错；没走到的行不可能被差分门禁比对，这份清单就是差分门禁的盲区索引。**自举 `.si`（2026-12-20，`tools/si_coverage.py`）**：行覆盖 **85.5%**（40,022 可执行行、34,214 命中；约 1,450 个函数里 137 个从未执行、508 个部分覆盖）：`silu_fe.si` 83.1%（2,610 行）、`typed_codegen_flat.si` 84.9%（22,938）、`llvmlite.si` 86.8%、`ir2c.si` 83.4%（6,411）、`wasm_backend.si` 89.2%、`wat2wasm.si` 97.2%、`ir_interp.si` 85.6%、`ir_vm.si` 87.3%。coverage.py 看不见 `.si`，所以由程序自己数：暂存副本里每个语句起始行前插一条 `cov_hits_<模块>[i] += 1`，工具的 `.ll` 末尾追加 `atexit` 钩子把计数写进 `$SILU_SI_COV_OUT`——所有结束方式都经 libc `exit()`，响亮拒绝（`raise`）的分支同样计数；七个工具用常规 Python 平面构建（`wat2wasm` 额外链接 `wasm/shim/dec_bits.c`，它此前只有 wasm 构建），负载 = 仓库全部 579 个程序（`selfhost/`、`examples/`、`benchmarks/`、`wasm/examples/`、`tools/irvm/probes/`、探针电池 477 个）各走完整链路，4,127 次运行（1,795 次以拒绝/panic 结束，照常计入），约 13 分钟。**插桩不改变答案**：每次运行都与同源未插桩构建比退出码与 stdout，panic 文案里工具自身的行号经探针映射后逐一相等（引用输入程序行号的数字两边相同）——4,122 次比较 0 差异；另 5 次是自编译运行（转换器、wasm 后端处理各自的源码），在 6 GB 处被看门狗终止，不计入、不比较（未插桩的转换器编译自己的源码同样超过 6 GB——已知的 codegen 临时值泄漏；wasm 后端在自己的源码上一分钟内超过 14 GB，未插桩也要 17 分钟）。**口径**：可执行行 = 语句起始行（含 `if`/`elif`/`for`/`def`/`class` 头），不含 docstring、import、类体字段与枚举成员、续行、lambda 体、`else:`/`case:` 头；`elif` 头与方法 `def` 行由证据派生（无证据者计入 undecided，本轮 0）；`typed_codegen_flat.si` 有 38 行与前文逐节点相同的重复定义，共用探针、不重复计数。**读数注意**：负载是语料 + 电池，不含 pytest 各文件里的内联程序——Python 平面靠它们到 94%，所以这里的未覆盖主要是只有定向测试才到达的分析臂（`_alias_own_*`、`_detach_unbox_copy`、`_contains_obj_int` 等）；最大的一块是 **`_base_convert_node` 的 497 行**：动态转换器的节点分派器被压平器并进 typed 转换器（`tools/flatten_codegen.py` 的改名表），全仓库没有调用点——自举转换器里约 2% 的死代码，可评估让压平器不带上它（未动手）。逐函数清单：`python3 tools/si_coverage.py report`；`uncovered selfhost/<文件>.si [--function 名]`。
 2. **P0 — 支持边界只有一个用户入口**：维护 `docs/python_differences.md` 的各执行面说明；语言指南、功能清单与双语 README 只链接，不复制另一套“完整矩阵”。旧文档声明必须与当前能力相符。
 3. **P1 — 发行依赖与平台验收（2026-12-18 已完成 macOS 两架构实测）**：`README.md` / `README_zh.md` 已把「预编译发行包（无 Python）」与「源码安装（需 Python 3.11+）」分成两节，写明 clang 要求、`siluc` 与 `siluc1` 必须同目录、以及只支持四平台。**实测证据**：从公开 Release 下载 `v1.27.0` 四个归档，四个 `.sha256` 全部校验通过；macOS arm64 在 `env -i`（PATH 只含测试用假 `python3`/`python` 桩、`/usr/bin:/bin`，全新 `HOME` 冷启动）下编译运行示例程序，冷启动 0.59 s（含运行时对象构建），程序输出 `fib: [0, 1, 1, 2, 3, 5, 8, 13, 21, 34]` / `sum: 5` / `text: Silu native`、退出码 0，假 Python 桩从未被调用；`otool -L` 显示只链 `libSystem`。macOS x86_64 归档在 Rosetta 下 `arch -x86_64` 编译运行，输出逐字节相同。**残差**：Linux 两个归档只做了 SHA-256 与 `file` 架构校验（ELF 64-bit aarch64 / x86-64），本机 Docker daemon 未运行，未在 Linux 容器里实际跑；验收环境需有可写的 `TMPDIR`（指向不存在目录时 clang 的 LTO 链接步会报 `LLVM ERROR: IO failure on output stream`，这是 clang 的环境前提，不是 `siluc` 的缺陷）。
 4. **P1 — 跨后端差异按用户价值收敛（2026-12-18 第一轮：ir2c 注解族与 str 解包）**：本轮修掉 ir2c 把 `-> tuple` / `x: tuple` / `x: any` / `x: set` 注解当 `int` 的类型错映射（合法程序被拒），以及 str 元素列表上的推导式元组目标（按码点解包）。`print(str())` 重新归为编译子集边界（typed 平面同样拒绝），不是 ir2c 落后。第二轮落地 WASM 条件表达式（同类型两支；混合类型响亮 trap），`min/max` 改判为编译子集边界（typed 平面也不支持）。仍开放：ir2c 没有动态 dict 盒子（dict 解包、混合调用点的 dict 形参）。继续按用户价值逐项收敛，优先响亮拒绝，避免静默答案和运行期 trap。
@@ -1976,6 +1976,42 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
      fib/hello 正常、桩未被调用；工作流把 strip 放在 smoke 之前，所以打进的
      就是被跑过的那对二进制。运行时前缀 571 KB 只存在于生成的 `.ll` 文本，
      发布二进制不受影响，暂不做结构性删减。
+7. **P2 — 测试强度：对照 rattle 之后的建议（2026-12-20，只分析未动手，待裁决）**：
+   `rattle/` 是 `anthropics/rattle` 的只读克隆（Anthropic 的研究预览：Rust
+   风格依赖类型语言 + AnTT 证明助手 + x86 形式模型；Apache-2.0；已加入
+   `.gitignore`，不进本仓库）。它与 Silu 同为自举编译器，自举同样要求末两级
+   逐字节相同（`rattle/bootstrap/README.md`）——Silu 的不动点门禁已是同一
+   做法。值得参考的是它的**测试方法与文档诚实度**，不是语言。按价值/成本：
+   ①**拒绝用例的"诚实孪生"**（`antt/fixtures/README.md`）：每个拒绝 fixture
+   首行写 `-- expect: reject [Kind] <定义名>`——因别的原因被拒等于什么都没
+   测——并配一个只差一处、必须被接受的孪生程序成对评审。Silu 的 51 条
+   `MUST_REJECT` 里，按文本相似度能找到已接受对照的只有 7 条，刻意成对的
+   更少（`range_zero_step_literal` ↔ `range_zero_step_runtime`、
+   `tuple_unpack_arity` ↔ `tuple_unpack_arity_runtime`）；而"拒绝过宽"是反复
+   出现的缺陷类。可做：一条门禁，要求每条拒绝钉有孪生或写明豁免理由。
+   ②**随机差分测试**（`rattle/tests/random/README.md`）：名字取自很小的池以
+   制造撞名、每个函数打印自己的编号、把被拒的行逐行删到程序能跑、期望日志
+   绝不用被测编译器重新生成。Silu 程序就是 Python 程序，CPython 直接当参照；
+   撞名正对 Silu 的已知缺陷类（提升名相撞、`import collision`、模块级同名
+   def）。③**用植入故障度量门禁强度**（`rattle/docs/THREAT_MODEL_DETAILS.md`、
+   `antt/docs/soundness-record.md`：AnTT 内核"植入 7,081 个故障、测试抓到
+   4,710 个"；变异检查"对照 24 个全部触发"才算网有效）。对神谕/转换器植入
+   算子与常量变异，数差分门禁能杀掉多少——回答行覆盖回答不了的问题：行
+   覆盖只说一行有没有被执行（神谕 88%，见第 1 条），植入故障说的才是差
+   分门禁能不能发现执行错了。④**"结论依赖什么 / 如何被测试过 / 已知
+   漏洞"三节**（`rattle/docs/THREAT_MODEL.md`；`antt/docs/overview.md` 的
+   *What a verdict rests on* 表按行数量化可信基；`x86-model/x86/docs/CLAIM.md`
+   的 Main limits 第一条即"Tested, not proved"）。Silu 的这些信息散在 STATUS
+   与 AGENTS 里，没有面向用户的版本。⑤**按症状索引的报错表**
+   （`skills/rattle/references/errors.md`：看到什么 → 原因 → 该怎么写，
+   最常见的排前面）。Silu 的拒绝文案是语言契约的一部分，但用户与代理只能
+   全文搜。⑥**生成的、门禁校验的拒绝目录**（`antt/docs/elaborator/codes/`：
+   由源码声明生成，`devloop.sh` 发现文档与源码不一致即红）；Silu 的两张
+   拒绝表（`_refusal` / `_front_end_refusal`）可以直接生成文档。
+   **不必借鉴**：形式化验证本身（AnTT 与证明后端是另一种产品）、Bazel
+   构建规模、x86 模型验证。**属于语言面、需用户裁决**：带列号与源码片段的
+   诊断、一次编译报多个错（rattle 的 `.stderr` 快照是 rustc 风格）——改的是
+   报错文案契约。
 
 **当前实现状态说明**：以下长清单包含历史 `[x]` 记录和未关闭事项；条目日期是调查/实现时间，不自动代表 2026-12-17 的现状。选取任何旧 `[ ]` 前必须在当前 HEAD 复现并确认其仍开放。最近一轮交接锚点见本文开头；P0/P1/P2 上述摘要是计划入口，不取代逐条语义证据。
 
