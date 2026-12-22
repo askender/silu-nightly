@@ -1049,6 +1049,27 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   放语句"的站点要同步维护平行标志（弹出/放回 line 标志时两边同动）。
   改的是接受面 → 落地前跑全量逐文件，并用矩阵对拍新旧两棵树。
 
+- **两个手写前端有嵌套上限，与 CPython 同处同文案（2026-12-23）**：`silu_fe.si`
+  与 Rust `main.rs` 在**消耗 token 时**数括号（`fe_token_taken`，由 `nxt()`
+  调，`accept()` 也走 `nxt()`——别再直接 `self.pos += 1`）：同时打开的 `(` `[`
+  `{` 超过 200 → `too many nested parentheses`；块（`parse_block` 入口）超过
+  99 层 → `too many levels of indentation`（在块的首个语句处报，行号与 CPython
+  的缩进错误一致）；不带括号也不带缩进的嵌套（一元 `-`/`+`、`**`、`not`、三元、
+  `elif` 链、lambda 体）按解析器帧计数（`fe_expr_enter` / `fe_expr_leave`，
+  lambda 体计 24 帧），超过 12,000 帧 → `too deeply nested: ...`。此前两个前端
+  来者不拒、栈溢出即崩（实测：自举前端 2,371 层 lambda、56,234 个一元运算符；
+  神谕前端 3,000 层括号、5,000 层块、12,000 项链、1,333 层 lambda）。Rust 前端
+  的 `compile` 跑在 512 MB 栈的线程上。**新增递归下降的递归点**（新的不带括号
+  的嵌套）两个前端同加一对 enter/leave，每层权重相同——两个前端对"接受 / 拒绝"
+  必须一致；带括号的嵌套由括号计数兜底。**神谕前端的 `Val::List` 是
+  `Rc<Vec<Val>>`**：
+  `get` / `body_list` 返回的都是克隆，以前每读一个子树就深拷贝它下面的一切
+  （时间与内存都是深度的二次方：12,000 层三元 27 s / 23 GB，10,000 条 `elif`
+  20 GB 后被系统杀掉）；现在克隆只复制指针，改一个已包装的列表走
+  `Rc::make_mut`。门禁 `tests/test_deep_nesting.py`（CPython 的上限按运行时的
+  CPython 二分；12,000 与 500 是 Silu 自己的数，写死）。**边界**：嵌套 lambda
+  第 501 层到约 3,000 层 CPython 接受、自举编译器响亮拒绝（自举前端的栈撑不到
+  CPython 的上限）。
 - **名字 `fmt` 归编译器，规则住在解析期（2026-12-23）**：f-string 被前端
   降级成一次 `fmt(…)` 调用，到了 IR 层它与程序自己写的 `fmt(…)` 调用是
   同一个节点——**只有解析器分得开**（Python 前端是 AST 的 `JoinedStr`）。

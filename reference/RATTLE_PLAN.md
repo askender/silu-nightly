@@ -288,3 +288,30 @@ B10 是 A5 的探针顺带量到的（2026-12-22 复核，未钉测试）：
   `tools/rust_coverage.sh` 的负载清单。**接受面缩小**，已写进
   `docs/python_differences.md`；全量逐文件 pytest 等 B 组各面变化项都落地后
   一起跑。
+- 2026-12-23 **B1 完成**：两个手写前端加嵌套上限。先量后写——CPython 3.12.11
+  的上限：括号 200、缩进 99 是规则；一元 / 三元 / `not` / `elif` 约 5,966 层、
+  嵌套 lambda 2,983 层是解析器栈溢出的 `MemoryError`（随机器变化）。两个手写
+  前端此前来者不拒：自举前端 2,053 层 lambda 过、2,371 崩，42,170 个一元运算符
+  过、56,234 崩（约 50,000 个解析器帧，8 MB 栈）；神谕前端（debug 构建）1,155
+  层 lambda 过、1,333 崩。**规则**（两个前端同形）：括号在**消耗 token 时**
+  数（`fe_token_taken`，`accept()` 也走 `nxt()`），同时打开超过 200 →
+  `too many nested parentheses`；块超过 99 层 → `too many levels of indentation`
+  （在块的首个语句处报，行号与 CPython 的缩进错误相同）；不带括号也不带缩进
+  的嵌套（一元 `-`/`+`、`**`、`not`、三元、`elif` 链、lambda 体）按解析器帧计，
+  超过 12,000 帧（溢出点的四分之一；lambda 体计 24 帧）→ `too deeply nested:
+  ...`；Rust 前端的 `compile` 跑在 512 MB 栈的线程上。**验证**：上限处三个
+  平面一致、文案与行号同 CPython（括号 / 方括号 / 调用 / 嵌套 `if` 四个形状
+  按运行时的 CPython 二分）；12,000 层的四个形状与 500 层 lambda 上 `siluc`
+  全链路照常答对（各 ≤5 s）；远超上限（括号与调用 10 万、缩进 2,000、一元
+  100 万、三元与 `not` 20 万、`elif` 与 lambda 10 万）五个平面全部响亮拒绝、
+  无一以信号退出（≤2.4 s）。**顺带修掉神谕前端的二次方遍历**（99308b6：
+  `Val::List` 改 `Rc<Vec<Val>>`，克隆不再复制子树）——此前它在自己接受的深度
+  上 12,000 层三元 27 s / 23 GB，10,000 条 `elif` 121 s / 20 GB 后被系统杀掉；
+  现在 0.04 s / 17 MB、0.05 s / 25 MB。`tests/test_deep_nesting.py` 重写：
+  38 passed / 6 xfailed（原 18 / 6），62 秒。`gates.sh --no-pytest --wasm` 全绿（ruff、ir 37/37 ×2、ll 36/36 ×2、前缀快照
+  current、电池 477×6=2,862 格 0 发现、wasm 层全绿）。**接受面缩小**
+  （手写前端不再接受 Python 平面拒绝的程序），已写进
+  `docs/python_differences.md`；全量逐文件 pytest 等 B 组各面变化项都落地后
+  一起跑。**留下的边界**：嵌套 lambda 第 501–2,983 层 CPython 接受、自举
+  编译器响亮拒绝——自举前端每层 lambda 要 24 个帧，8 MB 的栈到不了 CPython
+  的上限；Python 平面的 `elif` 链在约 250 条处先撞递归上限（B6）。

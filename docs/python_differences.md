@@ -599,6 +599,9 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
 | `input()` | 有 | 一致 | 一致 |
 | 文档字符串 / pass / 三引号 | 有 | 一致 | 一致 |
 | 单行块 `if x: print(1)` | 有 | 按 CPython 运行 | 响亮拒绝（三个前端一致，`one-line suites are not part of Silu`；2026-12-07 起 Python 前端也拒绝） |
+| 括号嵌套：同时打开的 `(` `[` `{`（调用、字面量、下标、推导式都算） | 200 层；第 201 层 `SyntaxError: too many nested parentheses` | 一致（CPython 的解析器） | 一致（2026-12-23 起三个前端同文案、同行号；此前两个手写前端不限深度——神谕前端 3,000 层栈溢出崩溃，自举前端照单全收） |
+| 缩进层级：嵌套块 | 99 层；第 100 层 `IndentationError: too many levels of indentation` | 一致 | 一致（2026-12-23 起；此前手写前端不限——神谕前端 5,000 层栈溢出崩溃） |
+| 不带括号也不带缩进的嵌套：一元 `-` `+`、`**`、`not`、三元表达式、`elif` 链、lambda 体 | CPython 的解析器在约 6,000 层报 `MemoryError`（嵌套 lambda 约 3,000 层；数字随机器的栈变化，是资源上限不是语言规则） | 同 CPython | 两个手写前端按解析器帧计数，超过 12,000 帧响亮拒绝（lambda 体计 24 帧，即嵌套 lambda 500 层）：`too deeply nested: more than 12000 levels of unary operators, 'not', conditional expressions, 'elif' arms and lambda bodies ...`（2026-12-23 起；此前栈溢出崩溃）。所以约 6,000–12,000 层之间只有自举编译器编译；嵌套 lambda 第 501 层起 CPython 编译而自举编译器拒绝 |
 | 模块级控制流里的 `def`（if/elif/else/while/for/match 的体内，含嵌套与 `@export`） | 有（执行到才绑定） | 按 CPython 运行（参考平面） | 响亮拒绝（三个前端一致，2026-12-10 起：`a def inside a control-flow statement at module level is not compiled: define it on the module's top level`；此前编译平面把两支的 def 都收下，答后一支的） |
 | 模块级同名的 `def` / `class` 定义两次（两次定义不同） | 有（后一个覆盖前一个） | 按 CPython 运行 | 响亮拒绝（`a function 'f' is defined twice at module level`、`a class 'C' is ...`，def 与 class 同名同理；此前调用点一律答后一个定义）。**逐节点相同的重复定义不拒**（压平器生成的转换器自己重复了五个 `_builtin_` 辅助函数），编译时取后一个 |
 | 模块层在 `def` 之前读函数名（调用或作值；含模块级 if/for 体内的语句与推导式） | 运行到时 `NameError` | 按 CPython 运行 | 响亮拒绝（`'g' is used at module level before its def statement: CPython raises NameError there`；入口文件与被导入的文件同一规则；此前编译平面照常运行该函数）。只管模块层的直接读：函数体里读后定义的名字不在其内 |

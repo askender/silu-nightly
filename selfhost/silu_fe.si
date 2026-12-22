@@ -832,6 +832,69 @@ def fe_items_node(items: object) -> object:
     return ["call", ["name", "fmt"], parts, []]
 
 
+# ---------- nesting limits ----------
+# CPython's tokenizer stops at 200 brackets open at once and at 100
+# levels of indentation (the module's own level counted), and the Python
+# front end parses with it. These parsers used to take anything and to
+# die on a stack overflow at some thousands of levels - a crash where
+# every other plane refuses. The same two limits, in CPython's words, at
+# the same token: a bracket is counted as it is consumed (fe_token_taken,
+# as CPython's tokenizer counts), a block as its first statement is seen.
+# And one of their own for what nests with neither a bracket nor an
+# indent - unary operators, `not`, conditional expressions, `elif` arms,
+# lambda bodies (fe_expr_enter) - counted in parser frames: this parser
+# overflows near 50,000 of them (measured: 2,053 nested lambdas pass and
+# 2,371 die, 42,170 unary operators pass and 56,234 die; a lambda body
+# restarts the whole chain of precedence, so it counts 24). The limit
+# sits at a quarter of that, and past every CPython limit but lambda's
+# (2,983): what CPython refuses, this refuses too, and never by dying.
+FE_MAX_BRACKETS: int = 200
+FE_MAX_BLOCKS: int = 99
+FE_MAX_FRAMES: int = 12000
+FE_LAMBDA_FRAMES: int = 24
+FE_BRACKETS: list[int] = [0]
+FE_BLOCKS: list[int] = [0]
+FE_FRAMES: list[int] = [0]
+
+
+def fe_parser_error(msg: str, tok: Token) -> None:
+    # Parser.error, for the helpers below
+    print("M4 error line", tok.line, ":", msg)
+    raise SystemExit(1)
+
+
+def fe_token_taken(tok: Token) -> None:
+    # every token passes here as it is consumed (a token this function
+    # is handed must come through Parser.cur, never straight out of the
+    # token list: on the Rust converter's plane that one is an int)
+    if tok.kind != TokKind.OP:
+        return
+    if tok.text == "(" or tok.text == "[" or tok.text == "{":
+        FE_BRACKETS[0] = FE_BRACKETS[0] + 1
+        if FE_BRACKETS[0] > FE_MAX_BRACKETS:
+            fe_parser_error("too many nested parentheses", tok)
+    elif tok.text == ")" or tok.text == "]" or tok.text == "}":
+        FE_BRACKETS[0] = FE_BRACKETS[0] - 1
+
+
+def fe_expr_enter(tok: Token, frames: int) -> None:
+    # nesting the token count and the block count miss, in parser frames.
+    # The leave is on the way out; an error exits the process
+    FE_FRAMES[0] = FE_FRAMES[0] + frames
+    if FE_FRAMES[0] > FE_MAX_FRAMES:
+        fe_parser_error("too deeply nested: more than 12000 levels of unary operators, 'not', conditional expressions, 'elif' arms and lambda bodies (a lambda body counts 24: it restarts the whole chain of precedence); CPython's own parser stops near 6000 levels", tok)
+
+
+def fe_expr_leave(frames: int) -> None:
+    FE_FRAMES[0] = FE_FRAMES[0] - frames
+
+
+def fe_limits_reset() -> None:
+    FE_BRACKETS[0] = 0
+    FE_BLOCKS[0] = 0
+    FE_FRAMES[0] = 0
+
+
 class Parser:
     toks: list[Token]
     pos: int
@@ -840,14 +903,15 @@ class Parser:
         return self.toks[self.pos]
 
     def nxt(self) -> Token:
-        t: Token = self.toks[self.pos]
+        t: Token = self.cur()
         self.pos += 1
+        fe_token_taken(t)
         return t
 
     def accept(self, text: str) -> bool:
         t: Token = self.cur()
         if (t.kind == TokKind.OP or t.kind == TokKind.KW) and t.text == text:
-            self.pos += 1
+            self.nxt()
             return True
         return False
 
@@ -873,14 +937,14 @@ class Parser:
         return t.kind == TokKind.OP and t.text == text
 
     def error(self, msg: str, tok: Token) -> None:
-        print("M4 error line", tok.line, ":", msg)
-        raise SystemExit(1)
+        fe_parser_error(msg, tok)
 
     def at_end(self) -> bool:
         return self.cur().kind == TokKind.END
 
     def parse_module(self) -> object:
         fe_fmt_reset()
+        fe_limits_reset()
         stmts = []
         while not self.at_end():
             t = self.cur()
@@ -1185,6 +1249,7 @@ class Parser:
         #    column >= the first used to merge mis-indented lines into
         #    the block, or let a dedent to no open block's column start
         #    a new statement one level out.
+        FE_BLOCKS[0] = FE_BLOCKS[0] + 1
         ot: Token = self.cur()
         if ot.kind != TokKind.NL and ot.kind != TokKind.END:
             # `if x: pass`, `def f(): return 1`, `else: ...`: CPython
@@ -1202,6 +1267,9 @@ class Parser:
             if base_col is None:
                 if t.col <= head_col:
                     self.error("expected an indented block", t)
+                if FE_BLOCKS[0] > FE_MAX_BLOCKS:
+                    # the indentation level CPython's tokenizer refuses
+                    self.error("too many levels of indentation", t)
                 base_col = t.col
             if t.col < base_col:
                 break
@@ -1217,6 +1285,7 @@ class Parser:
         if base_col is None:
             # the source ends right after the header: no statement at all
             self.error("expected an indented block", self.cur())
+        FE_BLOCKS[0] = FE_BLOCKS[0] - 1
         return stmts
 
     def parse_if(self) -> object:
@@ -1233,7 +1302,9 @@ class Parser:
         if t.kind == TokKind.KW and t.text == "elif" and t.col == if_col:
             arm_line = t.line
             self.nxt()
+            fe_expr_enter(t, 1)
             inner = self.parse_if_tail(if_col)
+            fe_expr_leave(1)
             orelse = [["line", arm_line], inner]
         elif t.kind == TokKind.KW and t.text == "else" and t.col == if_col:
             self.nxt()
@@ -1252,7 +1323,10 @@ class Parser:
         if t.kind == TokKind.KW and t.text == "elif" and t.col == if_col:
             arm_line = t.line
             self.nxt()
-            orelse = [["line", arm_line], self.parse_if_tail(if_col)]
+            fe_expr_enter(t, 1)
+            tail = self.parse_if_tail(if_col)
+            fe_expr_leave(1)
+            orelse = [["line", arm_line], tail]
         elif t.kind == TokKind.KW and t.text == "else" and t.col == if_col:
             self.nxt()
             self.expect(":")
@@ -1764,7 +1838,9 @@ class Parser:
             if not (t2.kind == TokKind.KW and t2.text == "else"):
                 self.error("expected 'else' in conditional expression", t2)
             self.nxt()
+            fe_expr_enter(t2, 1)
             else_val = self.parse_expr_nt()
+            fe_expr_leave(1)
             return ["if_expr", cond, value, else_val]
         return value
 
@@ -1789,7 +1865,10 @@ class Parser:
 
     def parse_not(self) -> object:
         if self.accept("not"):
-            return ["not", self.parse_not()]
+            fe_expr_enter(self.cur(), 1)
+            not_operand = self.parse_not()
+            fe_expr_leave(1)
+            return ["not", not_operand]
         return self.parse_compare()
 
     def parse_compare(self) -> object:
@@ -1883,7 +1962,10 @@ class Parser:
         # the pow BASE, which parsed -2 ** 2 as (-2) ** 2 = 4.
         base = self.parse_postfix()
         if self.accept("**"):
-            return ["**", base, self.parse_unary()]
+            fe_expr_enter(self.cur(), 1)
+            pow_operand = self.parse_unary()
+            fe_expr_leave(1)
+            return ["**", base, pow_operand]
         return base
 
     def parse_unary(self) -> object:
@@ -1901,10 +1983,16 @@ class Parser:
                 self.nxt()
                 return ["const", -9223372036854775807 - 1]
             self.nxt()
-            return ["-", self.parse_unary()]
+            fe_expr_enter(self.cur(), 1)
+            neg_operand = self.parse_unary()
+            fe_expr_leave(1)
+            return ["-", neg_operand]
         if t.kind == TokKind.OP and t.text == "+":
             self.nxt()
-            return ["+", self.parse_unary()]
+            fe_expr_enter(self.cur(), 1)
+            pos_operand = self.parse_unary()
+            fe_expr_leave(1)
+            return ["+", pos_operand]
         if t.kind == TokKind.OP and t.text == "~":
             # no backend has `~`: the IR node used to parse and die in
             # the converter ("unsupported IR node: '~'"); the reference
@@ -2044,7 +2132,9 @@ class Parser:
                         lparams.append(self.expect_kind(TokKind.NAME).text)
                 self.reject_param_default()
                 self.expect(":")
+                fe_expr_enter(t, FE_LAMBDA_FRAMES)
                 lbody = self.parse_expr_nt()
+                fe_expr_leave(FE_LAMBDA_FRAMES)
                 return ["lambda", lparams, lbody]
             if t.text == "None":
                 self.nxt()

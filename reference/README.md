@@ -84,13 +84,23 @@ language's behavior. It exists to answer three questions with data:
   `silu-conv: unsupported in R2 milestone: ...` and exits 3. Many
   converter messages name the construct only by its IR node in Rust's
   notation (`eval expr: List([Str("&"), ...`).
-- **Known crash: deep nesting overflows the stack.** The process dies
-  with SIGABRT where it should refuse. Measured 2026-12-22 on macOS
-  arm64 (the depth depends on the stack size): 2,000 nested parentheses
-  are taken and 3,000 kill it, 4,000 nested `if`s are taken and 5,000
-  kill it, an 8,000-term chain `a + a + ...` is taken and 12,000 kills
-  it. `tests/test_deep_nesting.py` requires 1,000 of each to work and
-  does not pin the crash.
+- **It has CPython's nesting limits (2026-12-23).** Brackets open at
+  once stop at 200 (`too many nested parentheses`) and indentation at
+  99 levels (`too many levels of indentation`) - CPython's words, on
+  CPython's line. What nests with neither a bracket nor an indent
+  (unary operators, `not`, conditional expressions, `elif` arms,
+  lambda bodies) is counted in parser frames and stops at 12,000
+  (`too deeply nested: ...`; a lambda body counts 24, so 500 nested
+  lambdas). Before that it took anything and died with SIGABRT on a
+  stack overflow (measured 2026-12-22 on macOS arm64: 3,000 nested
+  parentheses, 5,000 nested `if`s, 12,000 terms of a chain killed
+  it), and its passes copied the whole subtree below every node they
+  read: a 10,000-arm `elif` chain reached 20 GB and was killed by the
+  system. The parser now runs on a thread with a large stack and
+  lists share their items, so it takes the same nesting as the
+  self-hosted front end, in linear time (a 10,000-term chain in
+  0.01 s). `tests/test_deep_nesting.py` requires each limit to hold
+  exactly and nothing to die past them.
 - **Known difference inside what it accepts:** `print(s[i])` (Contract).
 
 ## Alphabet gaps (measured 2026-12-22)

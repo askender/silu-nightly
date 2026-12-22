@@ -897,6 +897,72 @@ fn fe_error(msg: &str, tok: &Token) -> ! {
     std::process::exit(1);
 }
 
+// ---------- nesting limits ----------
+// CPython's tokenizer stops at 200 brackets open at once and at 100
+// levels of indentation (the module's own level counted), and the Python
+// front end parses with it. This parser used to take anything and to
+// die on a stack overflow at some thousands of levels - a crash where
+// every other plane refuses. The same two limits, in CPython's words, at
+// the same token: a bracket is counted as it is consumed (fe_token_taken,
+// as CPython's tokenizer counts), a block as its first statement is seen.
+// And one of its own for what nests with neither a bracket nor an
+// indent - unary operators, `not`, conditional expressions, `elif` arms,
+// lambda bodies (fe_expr_enter) - counted in parser frames, the same
+// numbers as silu_fe.si (FE_MAX_*): that parser overflows near 50,000 of
+// them; this one runs on a thread with a large stack (main), and stops
+// at the same limit so the two front ends refuse the same programs
+// whatever build this is.
+
+#[derive(Default)]
+struct Limits {
+    brackets: i64,
+    blocks: i64,
+    frames: i64,
+}
+
+const FE_MAX_BRACKETS: i64 = 200;
+const FE_MAX_BLOCKS: i64 = 99;
+const FE_MAX_FRAMES: i64 = 12000;
+const FE_LAMBDA_FRAMES: i64 = 24;
+
+thread_local! {
+    static LIMITS: RefCell<Limits> = RefCell::new(Limits::default());
+}
+
+fn fe_token_taken(tok: &Token) {
+    // every token passes here as it is consumed
+    if tok.kind != TokKind::Op { return; }
+    if tok.text == "(" || tok.text == "[" || tok.text == "{" {
+        let depth = LIMITS.with(|s| {
+            let mut s = s.borrow_mut();
+            s.brackets += 1;
+            s.brackets
+        });
+        if depth > FE_MAX_BRACKETS {
+            fe_error("too many nested parentheses", tok);
+        }
+    } else if tok.text == ")" || tok.text == "]" || tok.text == "}" {
+        LIMITS.with(|s| s.borrow_mut().brackets -= 1);
+    }
+}
+
+fn fe_expr_enter(tok: &Token, frames: i64) {
+    // nesting the token count and the block count miss, in parser frames.
+    // The leave is on the way out; an error exits the process
+    let depth = LIMITS.with(|s| {
+        let mut s = s.borrow_mut();
+        s.frames += frames;
+        s.frames
+    });
+    if depth > FE_MAX_FRAMES {
+        fe_error("too deeply nested: more than 12000 levels of unary operators, 'not', conditional expressions, 'elif' arms and lambda bodies (a lambda body counts 24: it restarts the whole chain of precedence); CPython's own parser stops near 6000 levels", tok);
+    }
+}
+
+fn fe_expr_leave(frames: i64) {
+    LIMITS.with(|s| s.borrow_mut().frames -= frames);
+}
+
 // ---------- parser ----------
 
 struct Parser { toks: Vec<Token>, pos: usize }
@@ -906,12 +972,13 @@ impl Parser {
     fn nxt(&mut self) -> Token {
         let t = self.toks[self.pos].clone();
         self.pos += 1;
+        fe_token_taken(&t);
         t
     }
     fn accept(&mut self, text: &str) -> bool {
         let t = self.cur();
         if (t.kind == TokKind::Op || t.kind == TokKind::Kw) && t.text == text {
-            self.pos += 1;
+            self.nxt();
             return true;
         }
         false
@@ -943,6 +1010,7 @@ impl Parser {
 
     fn parse_module(&mut self) -> Val {
         fmt_reset();
+        LIMITS.with(|s| *s.borrow_mut() = Limits::default());
         let mut stmts: Vec<Val> = Vec::new();
         while !self.at_end() {
             let t = self.cur();
@@ -1295,6 +1363,7 @@ impl Parser {
     //    dedent to no open block's column start a new statement one
     //    level out.
     fn parse_block(&mut self, head_col: i64) -> Val {
+        LIMITS.with(|s| s.borrow_mut().blocks += 1);
         let ot = self.cur();
         if ot.kind != TokKind::Nl && ot.kind != TokKind::End {
             // `if x: pass`, `def f(): return 1`, `else: ...`: CPython
@@ -1314,6 +1383,10 @@ impl Parser {
             if base_col.is_none() {
                 if t.col <= head_col {
                     fe_error("expected an indented block", &t);
+                }
+                // the indentation level CPython's tokenizer refuses
+                if LIMITS.with(|s| s.borrow().blocks) > FE_MAX_BLOCKS {
+                    fe_error("too many levels of indentation", &t);
                 }
                 base_col = Some(t.col);
             }
@@ -1337,6 +1410,7 @@ impl Parser {
             let t = self.cur();
             fe_error("expected an indented block", &t);
         }
+        LIMITS.with(|s| s.borrow_mut().blocks -= 1);
         lst(stmts)
     }
 
@@ -1351,7 +1425,9 @@ impl Parser {
         if t.kind == TokKind::Kw && t.text == "elif" && t.col == if_col {
             let arm_line = t.line;
             self.nxt();
+            fe_expr_enter(&t, 1);
             let inner = self.parse_if_tail(if_col);
+            fe_expr_leave(1);
             orelse = lst(vec![ns2("line", Val::i(arm_line)), inner]);
         } else if t.kind == TokKind::Kw && t.text == "else" && t.col == if_col {
             self.nxt();
@@ -1370,7 +1446,9 @@ impl Parser {
         if t.kind == TokKind::Kw && t.text == "elif" && t.col == if_col {
             let arm_line = t.line;
             self.nxt();
+            fe_expr_enter(&t, 1);
             let inner = self.parse_if_tail(if_col);
+            fe_expr_leave(1);
             orelse = lst(vec![ns2("line", Val::i(arm_line)), inner]);
         } else if t.kind == TokKind::Kw && t.text == "else" && t.col == if_col {
             self.nxt();
@@ -1912,7 +1990,9 @@ impl Parser {
                 fe_error("expected 'else' in conditional expression", &t2);
             }
             self.nxt();
+            fe_expr_enter(&t2, 1);
             let else_val = self.parse_expr_nt();
+            fe_expr_leave(1);
             return Val::node("if_expr", vec![cond, value, else_val]);
         }
         value
@@ -1944,7 +2024,10 @@ impl Parser {
 
     fn parse_not(&mut self) -> Val {
         if self.accept("not") {
-            return ns2("not", self.parse_not());
+            fe_expr_enter(&self.cur(), 1);
+            let operand = self.parse_not();
+            fe_expr_leave(1);
+            return ns2("not", operand);
         }
         self.parse_compare()
     }
@@ -2061,7 +2144,10 @@ impl Parser {
     fn parse_pow(&mut self) -> Val {
         let base = self.parse_postfix();
         if self.accept("**") {
-            return Val::node("**", vec![base, self.parse_unary()]);
+            fe_expr_enter(&self.cur(), 1);
+            let exponent = self.parse_unary();
+            fe_expr_leave(1);
+            return Val::node("**", vec![base, exponent]);
         }
         base
     }
@@ -2077,11 +2163,17 @@ impl Parser {
                 return ns2("const", Val::i(i64::MIN));
             }
             self.nxt();
-            return ns2("-", self.parse_unary());
+            fe_expr_enter(&self.cur(), 1);
+            let operand = self.parse_unary();
+            fe_expr_leave(1);
+            return ns2("-", operand);
         }
         if t.kind == TokKind::Op && t.text == "+" {
             self.nxt();
-            return ns2("+", self.parse_unary());
+            fe_expr_enter(&self.cur(), 1);
+            let operand = self.parse_unary();
+            fe_expr_leave(1);
+            return ns2("+", operand);
         }
         if t.kind == TokKind::Op && t.text == "~" {
             // no backend has `~`: the IR node used to parse and die in
@@ -2247,7 +2339,9 @@ impl Parser {
                     }
                     self.reject_param_default();
                     self.expect(":");
+                    fe_expr_enter(&t, FE_LAMBDA_FRAMES);
                     let lbody = self.parse_expr_nt();
+                    fe_expr_leave(FE_LAMBDA_FRAMES);
                     return Val::node("lambda", vec![lst(lparams), lbody]);
                 }
                 "None" => {
@@ -2415,7 +2509,30 @@ fn main() {
     if let Some(parent) = Path::new(path).parent() {
         let _ = env::set_current_dir(parent);
     }
-    let json = compile(&src);
+    // The parser and the passes over its tree recurse once per level of
+    // nesting, and this is a debug build with frames to match: its stack
+    // ran out at 1,300 nested lambdas (a crash where every other plane
+    // refuses; silu_fe.si has the same shape and 2,300). A thread of its
+    // own with a large stack; fe_expr_enter still refuses what nests
+    // past FE_MAX_FRAMES, so the two front ends refuse the same programs
+    // whatever build this is.
+    let src = std::sync::Arc::new(src);
+    let json = match std::thread::Builder::new()
+        .stack_size(512 * 1024 * 1024)
+        .spawn({
+            let src = std::sync::Arc::clone(&src);
+            move || compile(&src)
+        }) {
+        // no thread to be had: the main thread's stack, as before
+        Err(_) => compile(&src),
+        Ok(handle) => match handle.join() {
+            Ok(json) => json,
+            Err(_) => {
+                eprintln!("silu-fe: the parser panicked");
+                std::process::exit(1);
+            }
+        },
+    };
     let stdout = std::io::stdout();
     let mut lock = stdout.lock();
     let _ = lock.write_all(json.as_bytes());
