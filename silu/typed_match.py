@@ -12,7 +12,7 @@ from typing import Any, Tuple
 
 from silu.ir_iface import ir
 from silu.typed_helpers import (
-    F64, I1, I64, OBJ, RAWSTR, INSTANCE, LLVM_KIND_TYPES,
+    F64, I1, I64, OBJ, RAWSTR, INSTANCE, LLVM_KIND_TYPES, _at,
 )
 
 
@@ -22,7 +22,7 @@ class TypedMatchMixin:
         """(condition_or_None, capture_name_or_None). A None condition
         means the pattern always matches (capture/wildcard)."""
         if not isinstance(pattern, (list, tuple)) or not pattern:
-            raise NotImplementedError("unsupported match pattern")
+            raise NotImplementedError(_at("unsupported match pattern"))
         kind_tag = pattern[0]
         if kind_tag == "match_value":
             return self._match_value_condition(pattern[1], subject_kind, subject_tv), None
@@ -31,10 +31,10 @@ class TypedMatchMixin:
             for alt in pattern[1]:
                 alt_cond, capture = self._match_pattern_parts(alt, subject_kind, subject_tv)
                 if capture is not None:
-                    raise NotImplementedError(
+                    raise NotImplementedError(_at(
                         "capture inside an or-pattern is not supported "
                         "in compiled code"
-                    )
+                    ))
                 cond = (
                     alt_cond
                     if cond is None
@@ -46,22 +46,22 @@ class TypedMatchMixin:
             # singletons by identity (`is`), not equality (`1 is True` is False)
             value = pattern[1]
             if not isinstance(value, bool):
-                raise NotImplementedError(
+                raise NotImplementedError(_at(
                     "compiled match does not support None patterns"
-                )
+                ))
             return self._is_bool_singleton(subject_tv, value), None
         if kind_tag == "match_as":
             nested, capture = pattern[1], pattern[2]
             if nested is not None:
-                raise NotImplementedError(
+                raise NotImplementedError(_at(
                     "compiled match does not support nested capture "
                     "patterns"
-                )
+                ))
             return None, capture  # capture may be None (wildcard)
-        raise NotImplementedError(
+        raise NotImplementedError(_at(
             f"compiled match does not support '{kind_tag}' patterns "
             "(value / or / capture / wildcard / guard only)"
-        )
+        ))
 
 
     def _match_class_head(self, pattern, subject_tv) -> Tuple:
@@ -74,10 +74,10 @@ class TypedMatchMixin:
             or cls_node[0] != "name"
             or cls_node[1] not in self._class_layouts
         ):
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 "class patterns need a known class name, got "
                 + str(cls_node)
-            )
+            ))
         cls = cls_node[1]
         fields = self._class_layouts[cls]["fields"]
         field_index = {}
@@ -101,30 +101,30 @@ class TypedMatchMixin:
         for index, sub in enumerate(pattern[2] or ()):
             name = check_sub(sub)
             if name is None:
-                raise NotImplementedError(
+                raise NotImplementedError(_at(
                     "class patterns support simple captures "
                     "(case C(x) / C(k=x))"
-                )
+                ))
             if index >= len(fields):
-                raise TypeError(
+                raise TypeError(_at(
                     f"class pattern for '{cls}' binds more captures "
                     f"than the class has fields"
-                )
+                ))
             bindings.append((name, index, fields[index]))
         kwd_attrs = pattern[3] if len(pattern) > 3 else []
         kwd_pats = pattern[4] if len(pattern) > 4 else []
         for attr, sub in zip(kwd_attrs, kwd_pats):
             if attr not in field_index:
-                raise TypeError(
+                raise TypeError(_at(
                     f"class pattern for '{cls}' references unknown "
                     f"field '{attr}'"
-                )
+                ))
             kname = check_sub(sub)
             if kname is None:
-                raise NotImplementedError(
+                raise NotImplementedError(_at(
                     "class patterns support simple captures "
                     "(case C(x) / C(k=x))"
-                )
+                ))
             bindings.append((kname, field_index[attr],
                              fields[field_index[attr]]))
         cid = self.current_builder.call(
@@ -346,10 +346,10 @@ class TypedMatchMixin:
         subject_tv = self._convert_node(node[1])
         subject_kind = subject_tv[0]
         if subject_kind not in (I64, I1, F64, RAWSTR, OBJ):
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 "compiled match needs a statically typed subject "
                 "(annotate it: x: int / float / bool / str)"
-            )
+            ))
         if subject_kind == I64:
             sw_arms = self._match_switch_arms(node)
             if sw_arms is not None:
@@ -404,11 +404,11 @@ class TypedMatchMixin:
                 continue
 
             if subject_kind == OBJ and not self._obj_match_pattern_ok(pattern):
-                raise NotImplementedError(
+                raise NotImplementedError(_at(
                     "a dynamic (untyped) match subject supports class "
                     "patterns and captures/wildcards only - annotate "
                     "the subject to match values against it"
-                )
+                ))
             cond, capture = self._match_pattern_parts(pattern, subject_kind, subject_tv)
             if capture is not None:
                 # bind before the guard (guard may reference it)

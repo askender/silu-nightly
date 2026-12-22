@@ -46,6 +46,7 @@ sys.path.insert(0, os.path.join(REPO, "reference"))
 sys.path.insert(0, REPO)
 
 import diff_harness as dh  # noqa: E402
+from tests import refusal_words  # noqa: E402
 from tests import test_semantics_vs_cpython as sem  # noqa: E402
 
 PLANES = ["python", "selfhosted"]
@@ -219,7 +220,7 @@ REFUSED = [
 
 def _words(message):
     message = re.sub(r"^Error building \S+: ", "", message)
-    return re.sub(r"^[A-Za-z]+Error: ", "", message)
+    return refusal_words(re.sub(r"^[A-Za-z]+Error: ", "", message))
 
 
 def _py_ll(src):

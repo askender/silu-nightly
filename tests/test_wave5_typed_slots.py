@@ -137,13 +137,16 @@ _PYBUILD_FRAMING = re.compile(r"^Error building \S+\.si: ")
 _CLASS_FRAMING = re.compile(r"^[A-Za-z]+Error: ")
 
 
+from tests import refusal_words  # noqa: E402
+
+
 def _refusal_text(msg: str, plane: str) -> str:
     """The converter's message without the plane's framing: pybuild
     prefixes ``Error building <path>: ``, the self-hosted plane the
     Python exception class (``TypeError: ``)."""
     if plane == "pybuild":
-        return _PYBUILD_FRAMING.sub("", msg)
-    return _CLASS_FRAMING.sub("", msg)
+        return refusal_words(_PYBUILD_FRAMING.sub("", msg))
+    return refusal_words(_CLASS_FRAMING.sub("", msg))
 
 
 def _no_signal(rc, plane):

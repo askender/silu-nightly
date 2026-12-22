@@ -50,9 +50,12 @@ _ERR_CLASS = re.compile(r"^[A-Za-z]+Error: ")
 _LINE_SUFFIX = re.compile(r" \(line \d+\)$")
 
 
+from tests import refusal_words  # noqa: E402
+
+
 def _norm_refusal(msg: str) -> str:
     s = _PATH_PREFIX.sub("", (msg or "").strip())
-    return _ERR_CLASS.sub("", s).strip()
+    return refusal_words(_ERR_CLASS.sub("", s).strip())
 
 
 def _cpython_full(src: str):

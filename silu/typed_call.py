@@ -15,7 +15,7 @@ from silu.typed_helpers import (
     _RANGE_AS_VALUE, _is_range_call, _range_const_span, _range_len,
     _range_values, _STR_REJECTED_METHODS, _NONE_RESULT_METHODS, _kind_cls,
     _BUILTIN_ARITY, _METHOD_ARITY, _SCALAR_NAMES, _check_arity,
-    _fnref_arity, _source_name,
+    _fnref_arity, _source_name, _at,
 )
 
 
@@ -49,19 +49,19 @@ class TypedCallMixin:
             if start_tv is not None and start_tv[0] in (
                 RAWSTR, RAWCHAR_VIEW, BUF
             ):
-                raise TypeError(
-                    "sum() can't sum strings [use ''.join(seq) instead]")
-            raise TypeError(
-                "unsupported operand type(s) for +: 'int' and 'str'")
+                raise TypeError(_at(
+                    "sum() can't sum strings [use ''.join(seq) instead]"))
+            raise TypeError(_at(
+                "unsupported operand type(s) for +: 'int' and 'str'"))
         if kind in RAWDICT_KINDS:
-            raise TypeError(
-                "sum() over a dict is not supported in compiled code")
+            raise TypeError(_at(
+                "sum() over a dict is not supported in compiled code"))
         if kind == JSON:
-            raise TypeError(
-                "sum() over a Json value is not supported in compiled code")
-        raise TypeError(
+            raise TypeError(_at(
+                "sum() over a Json value is not supported in compiled code"))
+        raise TypeError(_at(
             f"'{self._builtin_arg_name(arg_node, arg_tv)}' object "
-            "is not iterable")
+            "is not iterable"))
 
     def _refuse_sum_str_start(self, start_box) -> None:
         """A dynamic START of sum: CPython refuses a str start before
@@ -108,9 +108,9 @@ class TypedCallMixin:
         ):
             if len(node) > 3 and node[3]:
                 # l.index(1, start=0) used to drop `start` on the floor
-                raise NotImplementedError(
+                raise NotImplementedError(_at(
                     "keyword arguments are not supported for method "
-                    f"calls ('.{func_node[2]}')")
+                    f"calls ('.{func_node[2]}')"))
             _r = self._call_method(func_node, args_node)
             if _r is not None:
                 return _r
@@ -158,20 +158,20 @@ class TypedCallMixin:
             if kind == "funcref":
                 # `(lambda x: ...)(2)` inside a function: the hoist
                 # pass names the lambda and the call refers to it.
-                raise NotImplementedError(
+                raise NotImplementedError(_at(
                     "a lambda called immediately is outside the "
                     "compiled Silu subset; assign it to a local name "
-                    "first (f = lambda x: ...; f(2))")
+                    "first (f = lambda x: ...; f(2))"))
             if kind == "lambda":
                 # the same call at module level: nothing hoists there.
-                raise NotImplementedError(
+                raise NotImplementedError(_at(
                     "a module-level lambda is outside the compiled "
-                    "Silu subset; define it inside a function")
+                    "Silu subset; define it inside a function"))
             # a call of a call, a subscript, any other expression: the
             # callee is a value, not something to dispatch by name.
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 "a call whose callee is not a name or attribute is "
-                "outside the compiled Silu subset")
+                "outside the compiled Silu subset"))
         # unknown callee: fail at compile time. A silent null leaks into
         # containers and crashes far from its origin at runtime.
         callee_desc = (
@@ -181,7 +181,7 @@ class TypedCallMixin:
             and func_node[0] == "name"
             else str(func_node)
         )
-        raise NotImplementedError(f"call to unknown function '{callee_desc}'")
+        raise NotImplementedError(_at(f"call to unknown function '{callee_desc}'"))
 
     def _bind_keyword_args(self, func_name, args_node, kwargs):
         """Keyword arguments of a call to a function with a known
@@ -201,13 +201,13 @@ class TypedCallMixin:
         ) or func_name in self._class_layouts:
             return (args_node, None)
         if func_name not in self.function_defs:
-            raise NotImplementedError(
-                f"keyword arguments are not supported for '{func_name}'")
+            raise NotImplementedError(_at(
+                f"keyword arguments are not supported for '{func_name}'"))
         params = list(self.function_defs[func_name][2])
         if len(args_node) > len(params):
-            raise TypeError(
+            raise TypeError(_at(
                 f"{func_name}() takes {len(params)} arguments "
-                f"({len(args_node)} given)")
+                f"({len(args_node)} given)"))
         slots = list(args_node)
         filled = []
         eval_order = []
@@ -219,14 +219,14 @@ class TypedCallMixin:
             filled.append(False)
         for kw_name, kw_node in kwargs:
             if kw_name not in params:
-                raise TypeError(
+                raise TypeError(_at(
                     f"{func_name}() got an unexpected keyword argument "
-                    f"'{kw_name}'")
+                    f"'{kw_name}'"))
             index = params.index(kw_name)
             if filled[index]:
-                raise TypeError(
+                raise TypeError(_at(
                     f"{func_name}() got multiple values for argument "
-                    f"'{kw_name}'")
+                    f"'{kw_name}'"))
             slots[index] = kw_node
             filled[index] = True
             eval_order.append((index, kw_node))
@@ -235,9 +235,9 @@ class TypedCallMixin:
             if not ok:
                 missing.append(params[index])
         if missing:
-            raise TypeError(
+            raise TypeError(_at(
                 f"{func_name}() missing {len(missing)} required "
-                "argument(s): " + ", ".join(missing))
+                "argument(s): " + ", ".join(missing)))
         return (slots, eval_order)
 
     def _call_method(self, func_node, args_node):
@@ -265,14 +265,14 @@ class TypedCallMixin:
                 )
             cls = _kind_cls(raw_kind) or self._class_of_node(func_node[1])
             if cls is None:
-                raise AttributeError(
+                raise AttributeError(_at(
                     f"method '{method_name}' on non-instance receiver"
-                )
+                ))
             mangled = self._class_layouts[cls]["methods"].get(method_name)
             if mangled is None:
-                raise AttributeError(
+                raise AttributeError(_at(
                     f"'{cls}' object has no attribute '{method_name}'"
-                )
+                ))
             return self._emit_class_method(
                 cls, mangled, method_name, raw_obj_tv, args_node
             )
@@ -432,9 +432,9 @@ class TypedCallMixin:
                 # the program says list[Class], so does the refusal (the
                 # raw kind names an int list - which is how an unchecked
                 # element of one used to end in it)
-                raise NotImplementedError(
+                raise NotImplementedError(_at(
                     f"method '{method_name}' is not supported on "
-                    f"list[{elem_class}]")
+                    f"list[{elem_class}]"))
             return self._unsupported_raw_method(raw_kind, method_name)
         if raw_kind in RAWDICT_KINDS:
             value_kind = RAWDICT_KINDS[raw_kind]
@@ -497,10 +497,10 @@ class TypedCallMixin:
                         key_ptr = self._coerce(key_tv, I64)[1]
                         key_temp = None
                     if value_kind == RAWSTR:
-                        raise NotImplementedError(
+                        raise NotImplementedError(_at(
                             "dict[str, str].get() requires an explicit "
                             "default argument (e.g. d.get(k, ''))"
-                        )
+                        ))
                     present = self.current_builder.call(
                         _rawdict_call_fn(
                             raw_kind, self.rawdict_has,
@@ -589,9 +589,9 @@ class TypedCallMixin:
                 s_ptr, s_temp = self._rawstr_operand(raw_obj_tv)
                 parts_tv = self._convert_node(args_node[0])
                 if parts_tv[0] == RAWSTR:
-                    raise NotImplementedError(
+                    raise NotImplementedError(_at(
                         "str.join() of a str is not supported (join a list "
-                        "of str)")
+                        "of str)"))
                 if parts_tv[0] == RAWLIST_S:
                     joined = self.current_builder.call(
                         self.rawlist_str_join, [parts_tv[1], s_ptr]
@@ -619,8 +619,8 @@ class TypedCallMixin:
             # fail closed: the boxed map below dispatches by name only,
             # and a container operation would run on a string box
             if method_name in _STR_REJECTED_METHODS:
-                raise NotImplementedError(
-                    f"method '{method_name}' is not supported on str")
+                raise NotImplementedError(_at(
+                    f"method '{method_name}' is not supported on str"))
         if (
             raw_kind == OBJ
             and method_name in (
@@ -649,12 +649,12 @@ class TypedCallMixin:
         # dynamic receiver that turns out wrong at run time is stopped
         # by the shims' own receiver gate (pyobj_require_tag).
         if raw_kind in (I64, F64, I1):
-            raise AttributeError(
+            raise AttributeError(_at(
                 f"'{_SCALAR_NAMES[raw_kind]}' object has no attribute "
-                f"'{method_name}'")
+                f"'{method_name}'"))
         if isinstance(obj, ir.Constant):
-            raise AttributeError(
-                f"'NoneType' object has no attribute '{method_name}'")
+            raise AttributeError(_at(
+                f"'NoneType' object has no attribute '{method_name}'"))
         user_method = self._dyn_member_classes(method_name, True)
         if (
             method_name == "__getitem__"
@@ -744,9 +744,9 @@ class TypedCallMixin:
                 raw_obj_tv, method_name, args_node,
                 (entry, obj) if entry else None,
             )
-        raise NotImplementedError(
+        raise NotImplementedError(_at(
             f"method '{method_name}' is not supported on dynamic values"
-        )
+        ))
 
     def _box_method_args(self, args_node: list, arg_count: int) -> list:
         """The PObj* arguments of a builtin method behind the method
@@ -821,7 +821,7 @@ class TypedCallMixin:
         seen = set()
         for kw_name, _kw_node in node[3] if len(node) > 3 else []:
             if kw_name in seen:
-                raise SyntaxError(f"keyword argument repeated: {kw_name}")
+                raise SyntaxError(_at(f"keyword argument repeated: {kw_name}"))
             seen.add(kw_name)
 
         args_node, eval_order = self._bind_keyword_args(
@@ -859,7 +859,7 @@ class TypedCallMixin:
                     return self._convert_node(
                         ["list", [["const", v] for v in values]]
                     )
-                raise NotImplementedError(_RANGE_AS_VALUE)
+                raise NotImplementedError(_at(_RANGE_AS_VALUE))
 
 
         if func_name in self._c_externs:
@@ -874,9 +874,9 @@ class TypedCallMixin:
             static = self.static_funcs.get(mangled)
             fn = static[2] if static is not None else self.functions.get(mangled)
             if fn is None:
-                raise NameError(
+                raise NameError(_at(
                     f"funcref to unknown function '{mangled}'"
-                )
+                ))
             if static is not None:
                 param_kinds, ret_kind = static[0], static[1]
             else:
@@ -887,9 +887,9 @@ class TypedCallMixin:
                 # the target is resolved here, so its parameter count is
                 # a compile-time fact like for any named call (the extra
                 # arguments used to be boxed and passed along)
-                raise NotImplementedError(
+                raise NotImplementedError(_at(
                     f"call to '{func_name}' with {len(args_node)} args "
-                    f"(expected {want})")
+                    f"(expected {want})"))
             raw_args = []
             syncs = []
             arg_kinds = []
@@ -952,12 +952,12 @@ class TypedCallMixin:
                     and isinstance(kw_value_node[1], str)
                 )
                 if kw_name not in ("end", "sep"):
-                    raise NotImplementedError(
+                    raise NotImplementedError(_at(
                         f"print() does not support the keyword argument "
-                        f"'{kw_name}'")
+                        f"'{kw_name}'"))
                 if not literal:
-                    raise NotImplementedError(
-                        f"print({kw_name}=...) takes a string literal")
+                    raise NotImplementedError(_at(
+                        f"print({kw_name}=...) takes a string literal"))
                 if kw_name == "end":
                     end_str = kw_value_node[1]
                 else:
@@ -1091,17 +1091,17 @@ class TypedCallMixin:
             # (an element of a list[Class]) is named by its class
             word_cls = self._word_value_class(arg_tv)
             if word_cls is not None:
-                raise TypeError(
+                raise TypeError(_at(
                     "ord() expected string of length 1, but "
-                    f"'{word_cls}' found")
+                    f"'{word_cls}' found"))
             if arg_tv[0] not in (RAWSTR, BUF, OBJ):
-                raise TypeError(
+                raise TypeError(_at(
                     "ord() expected string of length 1, but "
-                    f"{self._builtin_arg_name(arg_node, arg_tv)} found")
+                    f"{self._builtin_arg_name(arg_node, arg_tv)} found"))
             if arg_tv[0] == OBJ and self._is_none_node(arg_node):
-                raise TypeError(
+                raise TypeError(_at(
                     "ord() expected string of length 1, but NoneType "
-                    "found")
+                    "found"))
             # a dynamic value rides the str coercion's own checked
             # unbox: loud TypeError, no crash (its text is the plane
             # boundary; the mirrored emission is what keeps the Rust
@@ -1124,17 +1124,17 @@ class TypedCallMixin:
             if word_cls is not None:
                 # an instance word (an element of a list[Class]) is no
                 # code point: this arm answered chr() of its address
-                raise TypeError(
+                raise TypeError(_at(
                     f"'{word_cls}' object cannot be interpreted as an "
-                    "integer")
+                    "integer"))
             if arg_tv[0] not in (I64, I1, OBJ):
-                raise TypeError(
+                raise TypeError(_at(
                     f"'{self._builtin_arg_name(arg_node, arg_tv)}' object "
-                    "cannot be interpreted as an integer")
+                    "cannot be interpreted as an integer"))
             if arg_tv[0] == OBJ and self._is_none_node(arg_node):
-                raise TypeError(
+                raise TypeError(_at(
                     "'NoneType' object cannot be interpreted as an "
-                    "integer")
+                    "integer"))
             # a dynamic value rides the checked int unbox (loud,
             # no crash); see the ord arm on the Rust mirror
             cp = self._coerce(arg_tv, I64)[1]
@@ -1293,9 +1293,9 @@ class TypedCallMixin:
                 return (F64, self._coerce(arg_tv, F64)[1])
             if arg_tv[0] == OBJ:
                 if self._is_none_node(args_node[0]):
-                    raise TypeError(
+                    raise TypeError(_at(
                         "float() argument must be a string or a real "
-                        "number, not 'NoneType'")
+                        "number, not 'NoneType'"))
                 # a dynamic value rides the boxed conversion's own
                 # checked unbox (loud, no crash); see the ord arm on
                 # the Rust mirror
@@ -1309,10 +1309,10 @@ class TypedCallMixin:
                 tname = "dict"
             else:
                 tname = _kind_cls(arg_tv[0]) or arg_tv[0]
-            raise TypeError(
+            raise TypeError(_at(
                 "float() argument must be a string or a real number, "
                 f"not '{tname}'"
-            )
+            ))
 
         if func_name == "int" and len(args_node) == 1:
             # int(x): floats truncate like Python's int(); the
@@ -1323,10 +1323,10 @@ class TypedCallMixin:
             if word_cls is not None:
                 # an instance word (an element of a list[Class]) is no
                 # real number: this arm answered its address
-                raise TypeError(
+                raise TypeError(_at(
                     "int() argument must be a string, a bytes-like object "
                     f"or a real number, not '{word_cls}'"
-                )
+                ))
             if arg_tv[0] == I64:
                 return (I64, arg_tv[1])
             if arg_tv[0] == I1:
@@ -1337,9 +1337,9 @@ class TypedCallMixin:
                 return (I64, self._float_to_int_checked(arg_tv[1]))
             if arg_tv[0] == OBJ:
                 if self._is_none_node(args_node[0]):
-                    raise TypeError(
+                    raise TypeError(_at(
                         "int() argument must be a string, a bytes-like "
-                        "object or a real number, not 'NoneType'")
+                        "object or a real number, not 'NoneType'"))
                 # a dynamic value rides the boxed conversion's own
                 # checked unbox (loud, no crash); see the ord arm on
                 # the Rust mirror
@@ -1354,10 +1354,10 @@ class TypedCallMixin:
                 tname = "dict"
             else:
                 tname = _kind_cls(arg_tv[0]) or arg_tv[0]
-            raise TypeError(
+            raise TypeError(_at(
                 "int() argument must be a string, a bytes-like object "
                 f"or a real number, not '{tname}'"
-            )
+            ))
 
         if func_name == "int" and len(args_node) == 2:
             # int(text, base): the same grammar, radix included
@@ -1367,8 +1367,8 @@ class TypedCallMixin:
                 # the static type is known not to be a string (it used
                 # to die on "cannot coerce i64 to rawstr"); a dynamic
                 # value is checked by the str coercion at run time
-                raise TypeError(
-                    "int() can't convert non-string with explicit base")
+                raise TypeError(_at(
+                    "int() can't convert non-string with explicit base"))
             base_tv = self._coerce(self._convert_node(args_node[1]), I64)
             raw_ptr, temp = self._rawstr_operand(arg_tv)
             return (I64, self._rawstr_int_value(raw_ptr, temp, base_tv[1]))
@@ -1447,8 +1447,8 @@ class TypedCallMixin:
                     or _kind_cls(arg_tv[0])
                     or _SCALAR_NAMES[arg_tv[0]]
                 )
-                raise TypeError(
-                    f"object of type '{type_name}' has no len()")
+                raise TypeError(_at(
+                    f"object of type '{type_name}' has no len()"))
             boxed = self._box(arg_tv)
             # RAW result: len() feeds loop bounds and subscripts -
             # the boxed form allocated an int box per call and
@@ -1458,7 +1458,7 @@ class TypedCallMixin:
             # segfaulted on a variable; pyobj_len_raw refuses every
             # other value without a length at run time.
             if isinstance(boxed, ir.Constant):
-                raise TypeError("object of type 'NoneType' has no len()")
+                raise TypeError(_at("object of type 'NoneType' has no len()"))
             return (
                 I64,
                 self.current_builder.call(self.pyobj_len_raw, [boxed]),
@@ -1520,9 +1520,9 @@ class TypedCallMixin:
                 return self._convert_node(
                     ["call", ["name", shim], list(args_node), []]
                 )
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 f"builtin '{func_name}' is not supported in compiled code"
-            )
+            ))
         if func_name == "sum":
             if args_node:
                 arg_node = args_node[0]
@@ -1547,12 +1547,12 @@ class TypedCallMixin:
                     # the None literal boxed to a null constant: the
                     # generic iteration would read the tag word of a
                     # null pointer - CPython's own TypeError instead
-                    raise TypeError("'NoneType' object is not iterable")
+                    raise TypeError(_at("'NoneType' object is not iterable"))
                 if start_tv is not None:
                     if start_tv[0] in (RAWSTR, RAWCHAR_VIEW, BUF):
-                        raise TypeError(
+                        raise TypeError(_at(
                             "sum() can't sum strings "
-                            "[use ''.join(seq) instead]")
+                            "[use ''.join(seq) instead]"))
                     start = self._box(start_tv)
                     if start_tv[0] == OBJ and not isinstance(
                         start, ir.Constant
@@ -1583,9 +1583,9 @@ class TypedCallMixin:
                 if arg_tv[0] != OBJ and arg_tv[0] not in RAWLIST_KINDS \
                         and arg_tv[0] not in RAWDICT_KINDS \
                         and arg_tv[0] not in (RAWSTR, RAWCHAR_VIEW, BUF):
-                    raise TypeError(
+                    raise TypeError(_at(
                         f"'{self._builtin_arg_name(arg_node, arg_tv)}' "
-                        "object is not iterable")
+                        "object is not iterable"))
                 boxed = self._box(arg_tv)
                 if boxed is not None:
                     # the source is validated inside dict_update: a
@@ -1604,7 +1604,7 @@ class TypedCallMixin:
             # The two exact value forms never reach here; the literal
             # walker runs first so arity and step errors read the same.
             _range_const_span(node)
-            raise NotImplementedError(_RANGE_AS_VALUE)
+            raise NotImplementedError(_at(_RANGE_AS_VALUE))
 
     def _callee_is_bound(self, name: str) -> bool:
         """Is the called name the program's own, in the scope the call is
@@ -1679,10 +1679,10 @@ class TypedCallMixin:
             if func_name not in self.variables:
                 # assigned later in the body: local throughout the
                 # function (Python raises UnboundLocalError)
-                raise NameError(self._unbound_local_message(func_name))
+                raise NameError(_at(self._unbound_local_message(func_name)))
             if self.var_kinds.get(func_name) != OBJ:
                 # a slot of a kind that holds no function
-                raise TypeError(self._not_callable_text(func_name, True))
+                raise TypeError(_at(self._not_callable_text(func_name, True)))
             return None
         if func_name in self.static_funcs:
             # the argument count of the MODULE's function is a fact
@@ -1690,9 +1690,9 @@ class TypedCallMixin:
             # function called with one used to die on the parameter
             # list of the coercion below)
             if len(args_node) != len(self.static_funcs[func_name][0]):
-                raise NotImplementedError(
+                raise NotImplementedError(_at(
                     f"call to '{func_name}' with {len(args_node)} args "
-                    f"(expected {len(self.static_funcs[func_name][0])})")
+                    f"(expected {len(self.static_funcs[func_name][0])})"))
         if func_name not in self.static_funcs and func_name not in self.functions:
             # a module-level variable (no def under the name): through
             # its value when it is dynamic; a slot of a kind that holds
@@ -1701,7 +1701,7 @@ class TypedCallMixin:
                 func_name not in self.variables
                 or self.var_kinds.get(func_name, OBJ) != OBJ
             ):
-                raise TypeError(self._not_callable_text(func_name, False))
+                raise TypeError(_at(self._not_callable_text(func_name, False)))
             return None
 
         if func_name in self.static_funcs:
@@ -1758,9 +1758,9 @@ class TypedCallMixin:
                 return self._note_classed_list(node, (ret_kind, call))
             # a wrong number of arguments used to yield a CONSTANT of
             # the return type: f() on a one-parameter function printed 0
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 f"call to '{func_name}' with {len(args_node)} args "
-                f"(expected {len(param_kinds)})")
+                f"(expected {len(param_kinds)})"))
 
         if func_name in self.functions:
             func = self.functions[func_name]
@@ -1806,9 +1806,9 @@ class TypedCallMixin:
                     elif arg_tv[0] == expected:
                         boxed_args.append(arg_tv[1])
                     elif arg_tv[0] in RAWLIST_KINDS:
-                        raise TypeError(
+                        raise TypeError(_at(
                             f"expected {expected}, got {arg_tv[0]}"
-                        )
+                        ))
                     else:
                         # the unbox picks its converter by kind: through
                         # the int one a str list handed the callee each
@@ -1859,10 +1859,10 @@ class TypedCallMixin:
                 for plan in syncs:
                     self._alias_sync(plan, arg_kinds, args_node)
                 return (OBJ, result)
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 f"call to '{func_name}' with {len(args_node)} args "
                 f"(expected {len(func.args)})"
-            )
+            ))
 
     def _rawlist_elem_call(self, raw_kind, list_ptr, item_node, bits_fn, str_fn):
         """One typed-list scan (count / index) with the element prepared
@@ -1931,14 +1931,14 @@ class TypedCallMixin:
             if arg_tv[0] != OBJ and arg_tv[0] not in RAWLIST_KINDS \
                     and arg_tv[0] not in RAWDICT_KINDS \
                     and arg_tv[0] not in (RAWSTR, RAWCHAR_VIEW, BUF):
-                raise TypeError(
+                raise TypeError(_at(
                     f"'{self._builtin_arg_name(args_node[0], arg_tv)}' "
-                    "object is not iterable")
+                    "object is not iterable"))
             src = self._box(arg_tv)
             if isinstance(src, ir.Constant):
                 # the None literal: the generic iteration would read
                 # the tag word of a null pointer
-                raise TypeError("'NoneType' object is not iterable")
+                raise TypeError(_at("'NoneType' object is not iterable"))
             is_set_ctor = func_node[1] == "set"
             is_tuple_ctor = func_node[1] == "tuple"
             # a tuple gets its own tag-9 box: it used to be built as a

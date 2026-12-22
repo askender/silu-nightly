@@ -54,6 +54,7 @@ sys.path.insert(0, os.path.join(REPO, "tests"))
 import asan_run  # noqa: E402
 import runtime_reach as rr  # noqa: E402
 from tests import asan_programs as ap  # noqa: E402
+from tests import refusal_words  # noqa: E402
 from tests import test_semantics_vs_cpython as sem  # noqa: E402
 
 PY = sys.executable
@@ -128,7 +129,7 @@ def _why(run):
     """What a refusal says about the program: the plane's prefix
     (Error building <path>:, the exception class) stripped."""
     msg = re.sub(r"^Error building .*/p\.si: ", "", run.msg)
-    return re.sub(r"^[A-Za-z]+Error: ", "", msg)
+    return refusal_words(re.sub(r"^[A-Za-z]+Error: ", "", msg))
 
 
 # ---------------------------------------------------------------- programs

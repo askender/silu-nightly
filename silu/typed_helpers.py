@@ -98,6 +98,13 @@ __all__ = [
     "_check_arity",
     "_fnref_arity",
     "_SCALAR_NAMES",
+    "_at",
+    "_lines_reset",
+    "_line_enter",
+    "_line_leave",
+    "_lines_close",
+    "_REFUSE_LINE",
+    "_LINE_DEPTH",
 ]
 
 
@@ -130,7 +137,7 @@ def _dict_loop_names(target_node: Any, mode: str) -> Tuple[Any, Any, Any]:
     elif isinstance(target_node, str):
         name = target_node
     else:
-        raise ValueError("unsupported for-loop target")
+        raise ValueError(_at("unsupported for-loop target"))
     if mode == "items":
         return "pair", name, None
     if mode == "values":
@@ -420,10 +427,10 @@ def _range_const_span(call_node: Any):
         stop = vals[1]
         step = vals[2]
     else:
-        raise NotImplementedError(
-            "range() takes 1 to 3 arguments, got " + str(len(vals)))
+        raise NotImplementedError(_at(
+            "range() takes 1 to 3 arguments, got " + str(len(vals))))
     if step == 0:
-        raise ValueError("range() arg 3 must not be zero")
+        raise ValueError(_at("range() arg 3 must not be zero"))
     return [start, stop, step]
 
 
@@ -550,7 +557,7 @@ def _check_arity(table: dict, name: str, given: int) -> None:
     here (the emitter that serves it refuses what it cannot do)."""
     span = _arity_span(table, name)
     if span is not None and not (span[0] <= given <= span[1]):
-        raise TypeError(_arity_error(span[2], span[0], span[1], given))
+        raise TypeError(_at(_arity_error(span[2], span[0], span[1], given)))
 
 
 def _fnref_arity(target_args) -> int:
@@ -937,3 +944,88 @@ def _twin_utf8_len(s):
         else:
             n += 4
     return n
+
+
+# ---- the source line of the statement being converted -------------------
+# A refusal raised while a statement is converted names its line: every
+# raise in the converter goes through _at, and
+# TypedCodegen._convert_statement_scoped - the one funnel a statement
+# goes through - keeps the line in _REFUSE_LINE. Outside statement
+# conversion (a pass over the whole module, before or after the
+# statements) it is 0: a refusal names no line rather than a stale one.
+#
+# IR marks a statement with a `line` node in front of it. The funnel
+# sees both as statements: a marker announces "the next statement
+# converted at this depth is mine" and remembers the line around it
+# (_LINE_ENCLOSING); when that statement is done, the line around it is
+# back in effect - so a later statement of the same enclosing one is
+# not reported at the inner line, and a top-level statement leaves 0.
+# A marker whose statement is not converted at that depth (a nested
+# def, skipped in the pass that collects them) leaves the flag
+# standing; the next marker of the same list finds it and keeps the
+# line around, which is the same. The tables end where the statement
+# being converted ends: nothing deeper is in effect, and a longer table
+# would cost every later statement a walk over its length.
+_REFUSE_LINE: list[int] = [0]
+_LINE_DEPTH: list[int] = [0]
+_LINE_ENCLOSING: list[int] = [0]
+_LINE_MARKED: list[int] = [0]
+
+
+def _at(msg: str) -> str:
+    """A refusal's message, with the line of the statement being
+    converted when there is one."""
+    if _REFUSE_LINE[0] > 0:
+        return msg + " (line " + str(_REFUSE_LINE[0]) + ")"
+    return msg
+
+
+def _lines_reset() -> None:
+    """A conversion starts: no statement is being converted."""
+    _REFUSE_LINE[0] = 0
+    _LINE_DEPTH[0] = 0
+    while len(_LINE_ENCLOSING) > 1:
+        _LINE_ENCLOSING.pop()
+        _LINE_MARKED.pop()
+    _LINE_ENCLOSING[0] = 0
+    _LINE_MARKED[0] = 0
+
+
+def _line_enter(stmt: Any) -> int:
+    """A statement enters conversion. The depth whose line the caller
+    puts back when the statement is done, or -1 when it changes nothing
+    (a marker, or a statement no marker announced)."""
+    depth: int = _LINE_DEPTH[0]
+    _LINE_DEPTH[0] = depth + 1
+    while len(_LINE_ENCLOSING) <= depth:
+        _LINE_ENCLOSING.append(0)
+        _LINE_MARKED.append(0)
+    if isinstance(stmt, (list, tuple)) and len(stmt) >= 1 and stmt[0] == "line":
+        if _LINE_MARKED[depth] == 0:
+            _LINE_ENCLOSING[depth] = _REFUSE_LINE[0]
+        _LINE_MARKED[depth] = 1
+        return -1
+    if _LINE_MARKED[depth] == 0:
+        return -1
+    _LINE_MARKED[depth] = 0
+    return depth
+
+
+def _line_leave(depth: int) -> None:
+    """The statement _line_enter answered `depth` for is done: the line
+    around it is back in effect, and nothing of it is in effect one
+    level deeper."""
+    _LINE_DEPTH[0] = depth
+    _REFUSE_LINE[0] = _LINE_ENCLOSING[depth]
+    _lines_close(depth)
+
+
+def _lines_close(depth: int) -> None:
+    """No statement is being converted deeper than `depth`: the tables
+    end there. A flag left deeper belongs to a block that is over (the
+    marker of a nested def the collecting pass skips); kept, it would
+    be taken for the next statement converted at that depth, which
+    would then put back a line that is no longer around."""
+    while len(_LINE_MARKED) > depth + 1:
+        _LINE_MARKED.pop()
+        _LINE_ENCLOSING.pop()

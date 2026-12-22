@@ -40,6 +40,7 @@ import pytest
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "tools"))
 
+from tests import refusal_words  # noqa: E402
 from tests import test_semantics_vs_cpython as sem  # noqa: E402
 
 PLANES = ["python", "selfhosted"]
@@ -219,7 +220,7 @@ RECORD_CASES = []
 
 def _words(message):
     message = re.sub(r"^Error building \S+: ", "", message)
-    return re.sub(r"^[A-Za-z]+Error: ", "", message)
+    return refusal_words(re.sub(r"^[A-Za-z]+Error: ", "", message))
 
 
 @pytest.fixture(scope="module")

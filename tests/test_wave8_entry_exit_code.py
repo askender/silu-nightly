@@ -89,6 +89,7 @@ sys.path.insert(0, os.path.join(REPO, "tools"))
 
 from tests import asan_programs as ap  # noqa: E402
 from tests import test_rust_oracle_ir_validity as roa  # noqa: E402
+from tests import refusal_words  # noqa: E402
 from tests import test_semantics_vs_cpython as sem  # noqa: E402
 
 asan_run = ap.asan_run
@@ -326,7 +327,8 @@ _LINE_SUFFIX = re.compile(r" \(line \d+\)$")
 def _norm_refusal(message):
     """A refusal without its plane's wrapper (`Error building <path>: `
     on the Python plane, the `TypeError: ` of the twin's printer)."""
-    return _ERR_CLASS.sub("", _PATH_PREFIX.sub("", (message or "").strip())).strip()
+    return refusal_words(
+        _ERR_CLASS.sub("", _PATH_PREFIX.sub("", (message or "").strip())).strip())
 
 
 def _split_runtime_panic(out):

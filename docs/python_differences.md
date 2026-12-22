@@ -636,6 +636,17 @@ NameError（编译平面编译期拒绝，解释器运行期抛出；此前别�
 
 **没有 `.si` 的 import**（2026-12-23）：Silu 没有 Python 标准库。`import m` 找的是导入方文件旁边的 `m.si`，找不到就不是 Silu 的模块——三个前端在 import 处拒绝，文案点名那个模块并指出行号（`import of 'm': there is no m.si next to the importing file, and Silu has no module of that name`），函数体内的 import 同样（它被提升到模块级）。已知的不用文件的 import 只有`from c import ...` 与 `from __future__ import ...`。参考解释器照 CPython：执行到那一行才抛。
 
+**拒绝带行号**（2026-12-23）：编译平面的拒绝报出出错的那一行。三个前端的拒绝
+（语法错误、子集外的构造）本来就带行号；转换器的拒绝——翻译一条语句时才判得出
+的那一类：`len() takes exactly one argument (2 given)`、`None cannot be used as
+str`、`'int' object has no attribute 'upper'`、`call to 'f' with 3 args (expected
+2)`——现在也带：`Error building p.si: TypeError: len() takes exactly one argument
+(2 given) (line 3)`，`siluc` 报同一句（`siluc1 failed on the input: TypeError:
+... (line 3)`）。行号取被拒语句的**首行**（跨多行的语句、换行写的关键字实参都是）。
+不带行号的只有整模块的预检在转换任何语句之前作出的拒绝（例如程序定义了与生成
+代码同名的函数：`... is a name the generated code already uses`）——宁可不报行号，
+也不报一个靠不住的。
+
 **裸名共享**：被导入文件的模块级名字（函数、类、变量）并入导入方的
 模块——`import silu_fe` 之后可以直接裸名调用 `fe_compile(...)`（`siluc.si`、
 `silu_fe_main.si`、`silu_conv_main.si` 就是这个写法）。所以主文件里裸名读到

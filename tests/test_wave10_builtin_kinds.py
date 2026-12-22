@@ -60,6 +60,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from tests import asan_programs as ap
+from tests import refusal_words  # noqa: E402
 from tests import test_semantics_vs_cpython as sem
 
 REPO = sem.REPO
@@ -374,7 +375,7 @@ def _refusal_line(got):
     line = got.strip().splitlines()[-1]
     line = re.sub(r"^Error building \S+: ", "", line)
     line = re.sub(r"^(?:\w+Error|NotImplementedError|SyntaxError): ", "", line)
-    return line
+    return refusal_words(line)
 
 
 def _assert_compile_refusal(res, cid, plane, c_err):

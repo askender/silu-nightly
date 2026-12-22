@@ -118,6 +118,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "tools"))
 
 from tests import asan_programs as ap  # noqa: E402
+from tests import refusal_words  # noqa: E402
 from tests import test_semantics_vs_cpython as sem  # noqa: E402
 
 asan_run = ap.asan_run
@@ -853,7 +854,8 @@ def _norm_refusal(msg):
     """Strip the plane-specific wrappers (`Error building <path>: ` on
     the Python plane, the `TypeError: ` of the twin's top-level printer)
     so both planes' refusal bodies compare directly."""
-    return _ERR_CLASS.sub("", _PATH_PREFIX.sub("", (msg or "").strip())).strip()
+    return refusal_words(
+        _ERR_CLASS.sub("", _PATH_PREFIX.sub("", (msg or "").strip())).strip())
 
 
 def _assert_cpythons_error(res, cid, exc):

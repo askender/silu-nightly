@@ -20,7 +20,7 @@ from silu.typed_helpers import (
     RAWDICT_KINDS, RAWLIST_KINDS,
     _SCALAR_NAMES,
     _extract_i64_const,
-    _is_inst, _kind_cls,
+    _is_inst, _kind_cls, _at,
 )
 
 
@@ -115,11 +115,11 @@ class TypedExprMixin:
             what = "** or pow()"
         else:
             what = op
-        raise TypeError(
+        raise TypeError(_at(
             "unsupported operand type(s) for " + what + ": '"
             + self._operand_type_name(left, left_node) + "' and '"
             + self._operand_type_name(right, right_node) + "'"
-        )
+        ))
 
     def _refuse_instance_binop(
         self,
@@ -143,11 +143,11 @@ class TypedExprMixin:
         if self._operand_is_instance(left, left_node) or self._operand_is_instance(
             right, right_node
         ):
-            raise TypeError(
+            raise TypeError(_at(
                 "unsupported operand type(s) for " + op + ": '"
                 + self._operand_type_name(left, left_node) + "' and '"
                 + self._operand_type_name(right, right_node) + "'"
-            )
+            ))
 
     def _typed_binop(
         self,
@@ -204,9 +204,9 @@ class TypedExprMixin:
                 elif right[0] in (RAWSTR, RAWCHAR_VIEW) and left[0] in (I64, I1):
                     str_op, cnt_op = right, left
                 else:
-                    raise NotImplementedError(
+                    raise NotImplementedError(_at(
                         "can't multiply str by non-int"
-                    )
+                    ))
                 s_ptr, s_temp = self._rawstr_operand(str_op)
                 cnt_val = self._coerce(cnt_op, I64)[1]
                 result = self.current_builder.call(
@@ -244,10 +244,10 @@ class TypedExprMixin:
             if op in ("|", "&", "^", "<<", ">>"):
                 l_name = _SCALAR_NAMES.get(left[0], left[0])
                 r_name = _SCALAR_NAMES.get(right[0], right[0])
-                raise TypeError(
+                raise TypeError(_at(
                     f"unsupported operand type(s) for {op}: "
                     f"'{l_name}' and '{r_name}'"
-                )
+                ))
             __ptup = self._promote_pair(left, right, F64)
             l_kind, l_val = __ptup[0]
             r_kind, r_val = __ptup[1]
@@ -374,7 +374,7 @@ class TypedExprMixin:
                 "ZeroDivisionError: division by zero",
             )
             return (I64, self._py_mod_inline(l_val, r_val))
-        raise NotImplementedError(f"typed binop {op}")
+        raise NotImplementedError(_at(f"typed binop {op}"))
 
     def _typed_pow(
         self,
@@ -858,11 +858,11 @@ class TypedExprMixin:
             or self._operand_is_instance(left, left_node)
             or self._operand_is_instance(right, right_node)
         ):
-            raise TypeError(
+            raise TypeError(_at(
                 "'" + op + "' not supported between instances of '"
                 + self._operand_type_name(left, left_node) + "' and '"
                 + self._operand_type_name(right, right_node) + "'"
-            )
+            ))
         if op in ("==", "!=") and self._instance_vs_other_kind(
             left, right, left_node, right_node
         ):

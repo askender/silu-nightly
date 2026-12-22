@@ -1078,6 +1078,23 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   同一个 `rc=1`，文案是 `siluc1 failed on the input: `，冒号后面是空的。新增
   子进程步骤照此报；测试用 SIGKILL 的替身（`tests/test_siluc_driver_memory.py`；
   abort / SIGSEGV 每跑一次 macOS 写一份崩溃报告）。
+- **转换器的拒绝带行号（2026-12-23）**：typed 转换器五个文件
+  （`typed_codegen/call/match/expr/helpers.py`）里的每条拒绝都是
+  `raise X(_at(msg))`；自举孪生由同一份源码生成，`pybuild` 与 `siluc` 报同一句
+  （`... (line N)`，N 是被拒语句的首行）。行号住在 `typed_helpers.py` 的模块级
+  状态里（`_REFUSE_LINE`、`_LINE_DEPTH`、`_LINE_ENCLOSING`、`_LINE_MARKED`），由
+  `TypedCodegen._convert_statement_scoped`——语句经过的唯一漏斗——维护：IR 在
+  每条语句前放一个 `["line", n]`；漏斗见到标记就记下"这一深度上被宣告的下一条
+  语句"和它外层的行（已标记则不覆盖：收集嵌套 def 的那一遍跳过 def 本身，连续
+  的标记属于同一个语句表）；语句转换完，把外层的行放回去，并把更深的表项弹出
+  （留着的话，下一条语句会被报成内层的行；按表长清零则先深后宽的程序付二次方
+  的代价）。整模块的预检在转换任何语句之前拒绝 → 行号是 0，**不带行号也不编
+  一个**。**新增 raise 一律套 `_at`**；`ruff` 不查这个，靠
+  `tests/test_refusal_lines.py` 的形状钉住（顶层、函数体在模块语句之后、嵌套 def
+  之后的语句、match 的第二个 case、多行语句报首行、关键字实参、预检无行号）。
+  逐字钉拒绝文案的测试用 `tests.refusal_words` 去掉行号再比（各文件自己的
+  `_norm_refusal` / `_words` / `_refusal_text` 都过它；新增这类测试照此）。Rust
+  神谕转换器的拒绝不带行号（`silu-conv: unsupported ...`），不镜像。
 - **名字 `fmt` 归编译器，规则住在解析期（2026-12-23）**：f-string 被前端
   降级成一次 `fmt(…)` 调用，到了 IR 层它与程序自己写的 `fmt(…)` 调用是
   同一个节点——**只有解析器分得开**（Python 前端是 AST 的 `JoinedStr`）。

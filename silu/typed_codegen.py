@@ -1166,6 +1166,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
 
     def __init__(self):
         super().__init__()
+        _lines_reset()
         # OBJ kind's LLVM type is per-module (the PyObject struct
         # pointer); register it once the runtime layout exists
         LLVM_KIND_TYPES[OBJ] = ir.PointerType(self.pyobj.pyobj_type)
@@ -9927,10 +9928,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 # dynamic values do not cross: extern is the static
                 # world's door
                 if tv[0] not in (I64, I1, F64, RAWSTR):
-                    raise NotImplementedError(
+                    raise NotImplementedError(_at(
                         "extern C calls accept int/float/bool/str "
                         "arguments only, got kind " + str(tv[0])
-                    )
+                    ))
                 param_types.append(ir.IntType(64))
                 key_parts.append("i")
         ret_kind = F64 if "d" in key_parts else I64
@@ -13326,17 +13327,17 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         the copy, of what, and what the program does that the copy would
         not follow"""
         if rec.get("answer") is not None:
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 self._detach_answer_refusal(rec, why)
-            )
+            ))
         if rec.get("unbox") is not None:
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 self._detach_unbox_refusal(rec, why, name)
-            )
+            ))
         if rec.get("of") is not None:
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 self._detach_derived_refusal(rec, why, name)
-            )
+            ))
         noun = rec["noun"]
         through = ""
         if (
@@ -13358,14 +13359,14 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     "the program changes " + rec["what"] + " in place and "
                     "then reads that copy" + through
                 )
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 "cannot compile the keeping of " + rec["what"] + " (a typed "
                 + noun + ") through " + kept + ": it would hold a detached "
                 "COPY of the " + noun + " - " + deed + ", and they would not "
                 "be one object. Keep the " + noun + " in names of its typed "
                 "kind (they share the " + noun + "), or change it through "
                 "one name only"
-            )
+            ))
         if why == "changed-read":
             # the copy was changed; the source is read through `name`
             # (None: something this walk cannot place)
@@ -13381,7 +13382,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 "the program changes " + rec["what"] + " in place and "
                 "then reads '" + rec["who"] + "'" + through
             )
-        raise NotImplementedError(
+        raise NotImplementedError(_at(
             "cannot compile the assignment of " + rec["what"] + " (a typed "
             + noun + ") to the name '" + rec["who"] + "': '" + rec["who"]
             + "' is assigned a value of another kind as well, so it is of "
@@ -13390,7 +13391,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             "be one object. Give '" + rec["who"] + "' one kind (a name of "
             "the typed kind shares the " + noun + "), or change the "
             + noun + " through one name only"
-        )
+        ))
 
     def _detach_derived_refusal(
         self, rec: Dict[str, Any], why: str, name: Any
@@ -13536,7 +13537,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 and self._detach_is_container(st["table"].get(name))
             ):
                 for rec in self._detach_held_answers(st, name):
-                    raise NotImplementedError(
+                    raise NotImplementedError(_at(
                         "cannot compile the storing of the answer of '"
                         + rec["answer"] + "' in the field '" + field
                         + "' of an instance: the answer is a detached COPY of "
@@ -13548,7 +13549,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                         + "function answering a typed " + rec["noun"] + " "
                         + "shares the " + rec["noun"] + "), or keep the "
                         + "answer in a dynamic name"
-                    )
+                    ))
                 return
         if name is None:
             # a typed container FIELD of an instance, stored in a dynamic
@@ -13657,7 +13658,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             where = "in the dynamic name '" + holder[0] + "'"
         else:
             where = "in an instance it makes"
-        raise NotImplementedError(
+        raise NotImplementedError(_at(
             "cannot compile the function '" + st["fname"] + "': it keeps "
             + whose + " (a typed " + noun + ") " + where + " - what keeps "
             "it would hold a detached COPY of the " + noun + ", which "
@@ -13665,7 +13666,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             "holds, and a change made to one would not reach the other. "
             "Keep the " + noun + " in names of its typed kind (they share "
             "the " + noun + ")"
-        )
+        ))
 
     def _detach_return(self, st: Dict[str, Any], note: list, fname: Any) -> None:
         """`return value` in a function. One of the dynamic ABI answers
@@ -13690,7 +13691,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 rec = st["byname"].get(name)
                 if rec is not None and not rec["dead"]:
                     if typed_abi and self._detach_copy_is_seen(st, rec):
-                        raise NotImplementedError(
+                        raise NotImplementedError(_at(
                             "cannot compile the return of '" + name + "' from "
                             "the function '" + fname + "': '" + name + "' holds "
                             "a detached COPY of the " + rec["noun"] + " "
@@ -13698,7 +13699,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                             "not the " + rec["noun"] + " the program says it "
                             "gets. Give '" + name + "' one kind (a name of the "
                             "typed kind shares the " + rec["noun"] + ")"
-                        )
+                        ))
                     self._detach_return_copy(st, rec, name, fname)
                 return
             if typed_abi:
@@ -13712,7 +13713,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                         and not rec["dead"]
                         and self._detach_copy_is_seen(st, rec)
                     ):
-                        raise NotImplementedError(
+                        raise NotImplementedError(_at(
                             "cannot compile the return of '" + name + "' from "
                             "the function '" + fname + "': '" + name + "' holds "
                             "a detached COPY of the " + rec["noun"] + " "
@@ -13724,14 +13725,14 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                             + "' a typed return annotation (a function "
                             "answering a typed " + rec["noun"] + " shares the "
                             + rec["noun"] + ")"
-                        )
+                        ))
                     if (
                         rec.get("unbox") is not None
                         and rec.get("answer") is None
                         and not rec["dead"]
                         and self._detach_copy_is_seen(st, rec)
                     ):
-                        raise NotImplementedError(
+                        raise NotImplementedError(_at(
                             "cannot compile the return of '" + name + "' from "
                             "the function '" + fname + "': '" + name + "' holds "
                             "a detached COPY of the " + rec["noun"] + " "
@@ -13742,7 +13743,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                             + " the same typed kind (names of the typed kind "
                             "share the " + rec["noun"] + "), or change the "
                             + rec["noun"] + " through one name only"
-                        )
+                        ))
             return
         if self._detach_is_container(kind):
             # a typed container field of an instance: as it is for the
@@ -13771,7 +13772,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                         callee = rec["answer"]
                     if rec.get("typedabi") is not None:
                         callee = rec["answer"]
-                        raise NotImplementedError(
+                        raise NotImplementedError(_at(
                             "cannot compile the return of the answer of '"
                             + callee + "' from the function '" + fname
                             + "': that answer is a detached COPY of "
@@ -13783,8 +13784,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                             "container. Keep and answer the container in "
                             "names of one kind, or change it through one "
                             "name only"
-                        )
-                    raise NotImplementedError(
+                        ))
+                    raise NotImplementedError(_at(
                         "cannot compile the return of the answer of '" + callee
                         + "' from the function '" + fname + "': that answer is a "
                         "detached COPY of a typed container, and '" + fname
@@ -13793,7 +13794,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                         + "container. Give '" + callee + "' a typed return "
                         + "annotation (a function answering a typed container "
                         + "shares the container)"
-                    )
+                    ))
 
     def _detach_copy_is_seen(self, st: Dict[str, Any], rec: Dict[str, Any]) -> bool:
         """would the callers of a function of the typed ABI see the copy
@@ -13844,7 +13845,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         holding a detached copy whose content is not what the program
         says the caller gets"""
         if rec["stale"]:
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 "cannot compile the return of '" + name + "' from the "
                 "function '" + fname + "': '" + name + "' holds a detached "
                 "COPY of the " + rec["noun"] + " " + rec["what"] + " whose "
@@ -13853,9 +13854,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 + rec["noun"] + " the program says it gets. Give '" + name
                 + "' one kind (a name of the typed kind shares the "
                 + rec["noun"] + ")"
-            )
+            ))
         if rec["changed"] and self._detach_source_lives(st, rec):
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 "cannot compile the return of '" + name + "' from the "
                 "function '" + fname + "': '" + name + "' holds a detached "
                 "COPY of the " + rec["noun"] + " " + rec["what"] + " that the "
@@ -13864,7 +13865,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 "and they would not be one object. Give '" + name + "' one "
                 "kind (a name of the typed kind shares the " + rec["noun"]
                 + "), or change the " + rec["noun"] + " through one name only"
-            )
+            ))
 
     def _detach_source_lives(self, st: Dict[str, Any], rec: Dict[str, Any]) -> bool:
         """does the source of the copy live on after the function
@@ -13905,14 +13906,14 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 kept = "the dynamic name '" + rec["holder"][0] + "'"
             else:
                 kept = "a callee, or a container this walk cannot place"
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 "cannot compile the return of '" + name + "' from the "
                 "function '" + fname + "': '" + fname + "' answers the "
                 + rec["noun"] + " itself, and " + kept + " keeps a "
                 "detached COPY of " + rec["what"] + " - they would not be "
                 "one object after the call. Keep the " + rec["noun"] + " in "
                 "names of its typed kind (they share the " + rec["noun"] + ")"
-            )
+            ))
 
     def _detach_field_store(self, tags: Any, holder: Any) -> None:
         """a typed container FIELD of an instance is stored in a dynamic
@@ -13923,14 +13924,14 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             where = "in the dynamic name '" + holder[0] + "'"
         else:
             where = "in an instance it makes"
-        raise NotImplementedError(
+        raise NotImplementedError(_at(
             "cannot compile the storing of the field '" + tags[1] + "' of '"
             + tags[0] + "' (a typed " + noun + ") " + where + ": it would "
             "hold a detached COPY of the " + noun + " - beside the one the "
             "instance holds, and a change made to one would not reach the "
             "other. Keep the " + noun + " in names of its typed kind (they "
             "share the " + noun + ")"
-        )
+        ))
 
     def _detach_supersede(
         self, st: Dict[str, Any], name: str, rec: Dict[str, Any], held: List[Any]
@@ -15884,7 +15885,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     rec.get("answer") is not None and rec["changed"]
                     and not rec["dead"] and self._detach_source_lives(st, rec)
                 ):
-                    raise NotImplementedError(
+                    raise NotImplementedError(_at(
                         "cannot compile the function '" + fname + "': it "
                         "changes in place a detached COPY of " + rec["what"]
                         + " (a typed " + rec["noun"] + ") - the answer of "
@@ -15894,7 +15895,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                         "Give '" + rec["answer"] + "' a typed return "
                         "annotation (a function answering a typed "
                         + rec["noun"] + " shares the " + rec["noun"] + ")"
-                    )
+                    ))
             # ... and so did a copy of that copy (a dynamic name bound to
             # the typed name, what a dynamic container of this scope
             # keeps of it)
@@ -15903,9 +15904,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     rec.get("of") is not None and rec["changed"]
                     and not rec["dead"] and self._detach_source_lives(st, rec)
                 ):
-                    raise NotImplementedError(
+                    raise NotImplementedError(_at(
                         self._detach_derived_refusal(rec, "end", None)
-                    )
+                    ))
             # ... and so did an UNBOX copy (a typed name bound from a
             # dynamic value): the change stays in the copy, what it is a
             # copy of - a parameter's, a module-level name's, a keeper's
@@ -15938,7 +15939,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                             "typed kind share the " + noun + "), or change the "
                             + noun + " through one name only"
                         )
-                    raise NotImplementedError(kept)
+                    raise NotImplementedError(_at(kept))
             # ... and so did a copy a dynamic name holds of a MODULE-LEVEL
             # typed container (no copy-back after the call puts the change
             # where the program made it, as a parameter's copy has):
@@ -15969,13 +15970,13 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                         "typed kind shares the " + noun + "), or change the "
                         + noun + " through one name only"
                     )
-                raise NotImplementedError(
+                raise NotImplementedError(_at(
                     "cannot compile the function '" + fname + "': it "
                     "changes in place a detached COPY of the " + noun + " "
                     + rec["what"] + " - " + kept + " holds it - and gives "
                     "the change to nobody: " + rec["what"] + " would stay "
                     "as it was, and they would not be one object. " + advice
-                )
+                ))
         if fname is None:
             self._detach_module_end(st)
 
@@ -16059,7 +16060,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         what = rec["what"]
         if rec.get("answer") is not None:
             changed = name if name is not None else rec["who"]
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 "cannot compile the function '" + fname + "': it "
                 "changes '" + changed + "' in place while " + kept2
                 + " holds a detached COPY of the " + noun + " " + what
@@ -16070,9 +16071,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 + "typed return annotation (a function answering a typed "
                 + noun + " shares the " + noun + "), or change the "
                 + noun + " through one name only"
-            )
+            ))
         if name is not None and name in rec["srcn"]:
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 "cannot compile the change of '" + name + "' in the "
                 "function '" + fname + "': " + kept + " holds a detached "
                 "COPY of the " + noun + " " + what + " - a change made to "
@@ -16080,8 +16081,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 "object afterwards. Keep the " + noun + " in names of its "
                 "typed kind (they share the " + noun + "), or change it "
                 "through one name only"
-            )
-        raise NotImplementedError(
+            ))
+        raise NotImplementedError(_at(
             "cannot compile the change of '" + rec["who"] + "' in the "
             "function '" + fname + "': " + kept + " holds a detached COPY "
             "of the " + noun + " " + what + " - a change made to the copy "
@@ -16089,7 +16090,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             "object afterwards. Keep the " + noun + " in names of its "
             "typed kind (they share the " + noun + "), or change it "
             "through one name only"
-        )
+        ))
 
     def _detach_live_anything(self, st: Dict[str, Any], fname: Any) -> None:
         """something this walk cannot look into runs in a function while
@@ -16099,7 +16100,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             return
         rec = st["live"][0]
         kept = self._detach_kept_text(rec)
-        raise NotImplementedError(
+        raise NotImplementedError(_at(
             "cannot compile the function '" + fname + "': something in it "
             "may change any object it reaches, and " + kept + " holds a "
             "detached COPY of the " + rec["noun"] + " " + rec["what"]
@@ -16107,7 +16108,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             "Keep the " + rec["noun"] + " in names of its typed kind "
             "(they share the " + rec["noun"] + "), or change it through "
             "one name only"
-        )
+        ))
 
     # ---- the call sites: does this argument need the copy-back? ----
 
@@ -16198,13 +16199,13 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             arg_desc = "'" + arg_node[1] + "'"
         else:
             arg_desc = "this " + noun
-        raise NotImplementedError(
+        raise NotImplementedError(_at(
             "cannot pass " + arg_desc + " (a typed " + noun + ") to the "
             "function value '" + callee_name + "': the callee is not "
             "known here and would receive a copy of the " + noun
             + " - a change it makes would not reach the original. Call "
             "the function by its name"
-        )
+        ))
 
     def _alias_arg_is_fresh(self, node: Any) -> bool:
         """an argument expression that builds its own container: a
@@ -16904,17 +16905,17 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         if index in rec["esc"] and not self._alias_answer_only(
             callee, index, kind, plan[6], rec
         ):
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 head + "the function gives that copy out of the call - it "
                 "is returned or stored - and a copy that outlives the "
                 "call would detach from the original"
-            )
+            ))
         if rec["unk"]:
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 head + "the function has a construct this analysis cannot "
                 "read (a nested function, a call through a function "
                 "value), and that may reach the same " + noun
-            )
+            ))
         for other in self._alias_changed_params(rec, index, arg_kinds):
             if not self._alias_may_alias(arg_kinds[other], kind):
                 continue
@@ -16927,30 +16928,30 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 params[other] if other < len(params)
                 else "number " + str(other + 1)
             )
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 head + "the function changes its parameter '"
                 + other_name + "' in place as well, and that may "
                 "be the same " + noun
-            )
+            ))
         tag = self._alias_pick_module(rec["fg"], None, arg_node, own, kind)
         if tag is not None:
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 head + "the function changes the module-level name '"
                 + tag[1] + "' in place, and that may be the same " + noun
-            )
+            ))
         tag = self._alias_pick_field(rec["fg"], None, own, kind)
         if tag is not None:
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 head + "the function changes an instance field of "
                 "kind '" + tag[1] + "' in place, and that may be the "
                 "same " + noun
-            )
+            ))
         if rec["fu"] and not own:
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 head + "the function changes in place a container this "
                 "analysis cannot place (a call result, an element, a "
                 "field of unknown type), and that may be the same " + noun
-            )
+            ))
         # the ordered hazards: what the function touches after changing
         # its copy of this parameter
         for other in self._alias_read_params(rec, index, arg_kinds):
@@ -16965,32 +16966,32 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 params[other] if other < len(params)
                 else "number " + str(other + 1)
             )
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 head + "the function reads its parameter '"
                 + other_name + "' after changing its copy, and "
                 + "that may be the same " + noun
-            )
+            ))
         tag = self._alias_pick_module(rec["hz"], index, arg_node, own, kind)
         if tag is not None:
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 head + "the function reads the module-level name '"
                 + tag[1] + "' after changing its copy, and that "
                 + "may be the same " + noun
-            )
+            ))
         tag = self._alias_pick_field(rec["hz"], index, own, kind)
         if tag is not None:
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 head + "the function reads an instance field of "
                 "kind '" + tag[1] + "' after changing its copy, "
                 + "and that may be the same " + noun
-            )
+            ))
         if not own and (index, ("u", None)) in rec["hz"]:
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 head + "the function reads a container this analysis "
                 "cannot place (a call result, an element, a field of "
                 "unknown type) after changing its copy, and that may "
                 + "be the same " + noun
-            )
+            ))
         if index not in rec["mut"]:
             # the callee changed nothing: the copy it gave back in its
             # answer is what the caller's object already holds, and the
@@ -17010,10 +17011,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             elif expected == RAWLIST_S:
                 b.call(self.pylist_replace_from_rawlist_str, [source, copy])
             else:
-                raise NotImplementedError(
+                raise NotImplementedError(_at(
                     head + "a " + str(expected)
                     + " parameter has no copy-back yet"
-                )
+                ))
         elif kind == RAWLIST_I:
             # a list of instances takes instances only: the elements'
             # class id and the text of the refusal go with the call
@@ -17047,9 +17048,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 }[kind]),
             ])
         else:
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 head + "a " + kind + " argument has no copy-back yet"
-            )
+            ))
 
     def _alias_answer_only(
         self, callee: str, index: int, kind: Any, expected: Any,
@@ -17122,8 +17123,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             if tag is None:
                 # a family with no boundary converter (dict[str, Json]):
                 # this used to be a bare KeyError('rawdict_sj')
-                raise NotImplementedError(
-                    f"cannot box a {kind} into a dynamic value")
+                raise NotImplementedError(_at(
+                    f"cannot box a {kind} into a dynamic value"))
             converter = self.rawdict_to_pydict[tag]
             return self.current_builder.call(converter, [value])
         if kind == RAWSTR:
@@ -17193,7 +17194,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 )
             addr = self.current_builder.ptrtoint(fn, ir.IntType(64))
             return self.current_builder.call(self.create_int, [addr])
-        raise ValueError(f"unknown kind {kind}")
+        raise ValueError(_at(f"unknown kind {kind}"))
 
     def _unbox_instance_of_class(self) -> Any:
         """i8* pyobj_unwrap_instance_of(PObj* o, i64 cid, i8* msg),
@@ -17338,7 +17339,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             return res
         # no checked unboxer exists for this kind: refused at compile
         # time, never an unchecked read of the payload
-        raise TypeError(f"cannot unbox into {kind}")
+        raise TypeError(_at(f"cannot unbox into {kind}"))
 
     def _coerce(self, tv: Tuple[str, Any], target: str) -> Tuple[str, Any]:
         """Convert a TypedValue to the target kind."""
@@ -17366,9 +17367,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             # an instance word is the instance, not the int its
             # representation is: into another raw kind it would be read
             # as the pointer's bits (`x: float = t`, a Json scalar)
-            raise TypeError(
+            raise TypeError(_at(
                 f"cannot coerce instance:{word_cls} to {target}"
-            )
+            ))
         if target == JSON:
             # construction: wrap the value in a tagged block. The str
             # path takes its own copy (payload owns; the source slot
@@ -17467,7 +17468,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 return (RAWSTR, _fresh)
             if target == I64:
                 return (I64, self.current_builder.extract_value(value, 1))
-            raise ValueError(f"cannot coerce {kind} to {target}")
+            raise ValueError(_at(f"cannot coerce {kind} to {target}"))
         if kind == OBJ:
             if target == RAWSTR and isinstance(value, ir.Constant) \
                     and value.constant is None:
@@ -17476,7 +17477,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 # time. A None that only appears at run time (a
                 # `d.get(k)` miss, an object argument) takes the unbox
                 # below and panics there instead of answering "".
-                raise TypeError("None cannot be used as str")
+                raise TypeError(_at("None cannot be used as str"))
             return (target, self._unbox(value, target))
         if kind == I1 and target == I64:
             return (I64, self.current_builder.zext(value, ir.IntType(64)))
@@ -17485,7 +17486,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             # A constant never is one: `t = 5` on an instance slot made
             # an address of the literal (a fault on the first field read)
             if isinstance(value, ir.Constant):
-                raise TypeError(f"cannot coerce {kind} to {target}")
+                raise TypeError(_at(f"cannot coerce {kind} to {target}"))
             return (
                 INSTANCE,
                 self.current_builder.inttoptr(
@@ -17500,7 +17501,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             # explicit about it (_instance_elem_word, the for-target and
             # method receivers). TypeError, like every other kind
             # mismatch.
-            raise TypeError(f"cannot coerce {kind} to {target}")
+            raise TypeError(_at(f"cannot coerce {kind} to {target}"))
         if kind == I64 and target == F64:
             return (F64, self.current_builder.sitofp(value, ir.DoubleType()))
         if kind == I1 and target == F64:
@@ -17533,7 +17534,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         # another statically known kind is refused here, at compile time
         # (a dynamic one takes the checked unbox above). TypeError, like
         # every other kind mismatch the converter reports
-        raise TypeError(f"cannot coerce {kind} to {target}")
+        raise TypeError(_at(f"cannot coerce {kind} to {target}"))
 
     def _panic_if(self, condition: Any, message: str):
         """Abort with message when condition holds - in the function
@@ -17659,14 +17660,14 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         True). Dynamic values are checked at run time (pystr_to_rawstr,
         pyobj_str_arg): a dynamic None still crosses as ""."""
         if tv[0] in _SCALAR_NAMES:
-            raise TypeError("must be str, not " + _SCALAR_NAMES[tv[0]])
+            raise TypeError(_at("must be str, not " + _SCALAR_NAMES[tv[0]]))
         if tv[0] in RAWLIST_KINDS or tv[0] in RAWDICT_KINDS:
-            raise TypeError(
+            raise TypeError(_at(
                 "must be str, not "
-                + ("dict" if tv[0] in RAWDICT_KINDS else "list"))
+                + ("dict" if tv[0] in RAWDICT_KINDS else "list")))
         if tv[0] == OBJ and isinstance(tv[1], ir.Constant) \
                 and tv[1].constant is None:
-            raise TypeError("must be str, not NoneType")
+            raise TypeError(_at("must be str, not NoneType"))
 
     def _rawstr_append_operand(self, rhs_node: Any) -> Tuple[Any, Any, Any]:
         """(data_ptr, byte_len, temp) for rawstr_append.
@@ -18048,15 +18049,15 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 ):
                     names.append(element[1])
                 else:
-                    raise TypeError(
+                    raise TypeError(_at(
                         "isinstance() argument 2 must be a type, a tuple "
                         "of types, or a union"
-                    )
+                    ))
         else:
-            raise TypeError(
+            raise TypeError(_at(
                 "isinstance() argument 2 must be a type, a tuple of "
                 "types, or a union"
-            )
+            ))
         tags: set = set()
         class_names = []
         for name in names:
@@ -18064,17 +18065,17 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 name not in self._ISINSTANCE_TAGS
                 and name not in self._class_layouts
             ):
-                raise NotImplementedError(
+                raise NotImplementedError(_at(
                     "isinstance type must be builtin or class names, got "
                     + str(name)
-                )
+                ))
             tags.update(self._ISINSTANCE_TAGS.get(name, ()))
             if name in self._class_layouts:
                 class_names.append(name)
         if not tags and not class_names:
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 "isinstance type must be builtin names, got " + str(names)
-            )
+            ))
 
         kind = self._convert_node(value_node)
         word_cls = self._word_value_class(kind)
@@ -18217,10 +18218,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 # `a: int = 1; a: list = [2]` printed a pointer. The
                 # annotation is the name's contract for the whole scope -
                 # `a: str = "x"; a = 1` was already refused
-                raise TypeError(
+                raise TypeError(_at(
                     f"name '{name}' already holds a value of kind "
                     f"{current_kind} and cannot be redeclared as {kind}"
-                )
+                ))
         if self.current_function is not None and self.current_function.name == "main":
             # module scope: names are true globals so functions can see
             # them (Silu has no declarations; top-level assignments are
@@ -18318,9 +18319,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             return
         methods = self._class_layouts[cls]["methods"]
         if method_name not in methods:
-            raise AttributeError(
+            raise AttributeError(_at(
                 f"'{cls}' object has no attribute '{method_name}'"
-            )
+            ))
 
     def _unbound_local_message(self, name: str) -> str:
         # a function-local slot is created at its FIRST assignment; a
@@ -18358,7 +18359,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         # writers, see _declare_var)
         if name in self.var_kinds and not self._is_comp_retired(name):
             if name not in self.variables:
-                raise NameError(self._unbound_local_message(name))
+                raise NameError(_at(self._unbound_local_message(name)))
             return (
                 self.var_kinds[name],
                 self.current_builder.load(self.variables[name]),
@@ -18366,7 +18367,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         if name in self.variables:
             return (OBJ, self.current_builder.load(self.variables[name]))
         if name in self._scope_rebound:
-            raise NameError(self._unbound_local_message(name))
+            raise NameError(_at(self._unbound_local_message(name)))
         if (
             name in self.functions
             or name in self.function_defs
@@ -18383,11 +18384,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 thunk = self._static_thunks.get(name)
                 if thunk is not None:
                     return ("func:" + name, thunk)
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 f"'{name}' used as a value (call it or access a member)"
-            )
+            ))
         # a silent null here becomes a far-away runtime crash; fail now
-        raise NameError(f"name '{name}' is not defined")
+        raise NameError(_at(f"name '{name}' is not defined"))
 
     def _cursor_slot(self, name: str):
         """The i64 slot backing a promoted scalar cursor (created once
@@ -18608,6 +18609,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         # consuming assignment or the drop below happens in the same one
         self._borrowed_str_results.clear()
         self._char_alias_invalidate_before(stmt)
+        # a refusal raised below names the line of this statement: the
+        # marker in front of it set it, and _line_enter says whether
+        # this statement puts the line around it back when it is done
+        outer_depth: int = _LINE_DEPTH[0]
+        restore_depth: int = _line_enter(stmt)
         result = self._convert_node_scoped(stmt, skip_func_defs)
         if (
             isinstance(result, tuple)
@@ -18619,6 +18625,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             and result[1].name not in self._borrowed_str_results
         ):
             self.current_builder.call(self.rawstr_free, [result[1]])
+        if restore_depth >= 0:
+            _line_leave(restore_depth)
+        else:
+            _LINE_DEPTH[0] = outer_depth
+            _lines_close(outer_depth)
         return result
 
     def _mark_borrowed_str(self, tv: Tuple[str, Any]) -> Tuple[str, Any]:
@@ -18642,8 +18653,8 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         emitted a run-time AttributeError - the program compiled, then
         died on the first execution of the statement. The receiver's
         static kind is known here, so the answer is known too."""
-        raise NotImplementedError(
-            f"method '{method_name}' is not supported on {raw_kind}")
+        raise NotImplementedError(_at(
+            f"method '{method_name}' is not supported on {raw_kind}"))
 
     def _rawstr_method_call(
         self, obj_tv: Tuple[str, Any], method_name: str, args_node: list
@@ -18685,11 +18696,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     RAWSTR,
                     self.current_builder.call(self.rawstr_copy, [s_ptr]),
                 )
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 f"strbuf has no method '{method_name}' "
                 "(push/to_str only; convert with to_str() for str "
                 "operations)"
-            )
+            ))
         s_ptr, temp = self._rawstr_operand(obj_tv)
 
         if method_name == "strip" and not args_node:
@@ -18803,9 +18814,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             # whose `count` is list_count - on a str receiver it read the
             # rawstr header as a list and segfaulted.
             if len(args_node) != 1:
-                raise NotImplementedError(
+                raise NotImplementedError(_at(
                     "str.count() takes exactly one argument "
-                    f"({len(args_node)} given)")
+                    f"({len(args_node)} given)"))
             data, length, arg_temp = self._rawstr_append_operand(args_node[0])
             result = self.current_builder.call(
                 self.rawstr_count, [s_ptr, data, length]
@@ -18819,9 +18830,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             if parts_tv[0] == RAWSTR:
                 # CPython joins the characters of a str; the compiled
                 # planes read it as a list (SIGSEGV) - refuse instead
-                raise NotImplementedError(
+                raise NotImplementedError(_at(
                     "str.join() of a str is not supported (join a list "
-                    "of str)")
+                    "of str)"))
             if parts_tv[0] == RAWLIST_S:
                 joined = self.current_builder.call(
                     self.rawlist_str_join, [parts_tv[1], s_ptr]
@@ -18872,9 +18883,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         const_str = self._is_str_const_node(node)
         if const_str or tv[0] in (RAWSTR, RAWCHAR_VIEW, BUF, F64) \
                 or tv[0] in RAWLIST_KINDS or tv[0] in RAWDICT_KINDS:
-            raise TypeError(
+            raise TypeError(_at(
                 "slice indices must be integers or None or have an "
-                "__index__ method")
+                "__index__ method"))
 
     def _step_is_one(self, step_node: Any) -> bool:
         """True iff a slice's step is the step 1 by its node alone:
@@ -19269,7 +19280,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
 
     def _refuse_none_node(self, node: Any, message: str) -> None:
         if self._is_none_node(node):
-            raise TypeError(message)
+            raise TypeError(_at(message))
 
     def _refuse_float_key(self, obj_tv: Tuple[str, Any], key_tv: Tuple[str, Any]) -> None:
         """A float is never an index: CPython raises for xs[1.0] even
@@ -19280,11 +19291,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         if key_tv[0] != F64:
             return
         if obj_tv[0] == RAWSTR:
-            raise TypeError("string indices must be integers, not 'float'")
+            raise TypeError(_at("string indices must be integers, not 'float'"))
         if obj_tv[0] in RAWLIST_KINDS:
-            raise TypeError(
+            raise TypeError(_at(
                 "list indices must be integers or slices, not float"
-            )
+            ))
 
     def _refuse_none_str_key(self, kind: Any, key_node: Any) -> None:
         """The None literal for a str-keyed typed dict: a str key is a
@@ -19293,7 +19304,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         if kind not in RAWDICT_STR_KINDS:
             return
         if self._is_none_node(key_node):
-            raise TypeError("None cannot be used as str")
+            raise TypeError(_at("None cannot be used as str"))
 
     def _unhashable_literal(self, node: Any) -> Optional[str]:
         """'list' / 'dict' / 'set' when the IR node is a literal or a
@@ -19335,7 +19346,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         if name is None and item_tv[0] in RAWDICT_KINDS:
             name = "dict"
         if name is not None:
-            raise TypeError("unhashable type: '" + name + "'")
+            raise TypeError(_at("unhashable type: '" + name + "'"))
 
     def _typed_contains(self, op: str, item_node: Any, container_node: Any):
         """item in container: native scans for raw containers, boxed
@@ -19377,9 +19388,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         # string constant (a str box by construction)
         hashable = not self._is_str_const_node(item_node)
         if view is not None and container_tv[0] not in RAWDICT_STR_KINDS:
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 "slice key on kind '" + str(container_tv[0]) + "'"
-            )
+            ))
         if view is not None:
             result = self.current_builder.call(
                 self.rawdict_str_has, [container_tv[1], view]
@@ -20471,10 +20482,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             else:
                 value = _const_int_of(value_node)
                 if value is None:
-                    raise NotImplementedError(
+                    raise NotImplementedError(_at(
                         f"enum '{name}': member '{member_name}' must be an "
                         "integer constant"
-                    )
+                    ))
             table[member_name] = value
             next_value = value + 1
         self._enums[name] = table
@@ -20487,9 +20498,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         machinery types them like any other function."""
         name, bases, body = node[1], node[2], node[3]
         if bases:
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 f"class '{name}': inheritance is not supported"
-            )
+            ))
         fields = []  # [(field_name, kind, default_node_or_None)]
         methods = {}
         seen_default = False
@@ -20510,10 +20521,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     in ("object", "dict", "list", "tuple", "set")
                 )
                 if kind is None and not is_generic:
-                    raise NotImplementedError(
+                    raise NotImplementedError(_at(
                         f"class '{name}': unsupported field type for "
                         f"'{field_name}'"
-                    )
+                    ))
                 # instance fields (a class as the annotation) are pointer
                 # slots with reference semantics, like containers
                 field_class = None
@@ -20526,10 +20537,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                         else None
                     )
                     if default_node is not None:
-                        raise NotImplementedError(
+                        raise NotImplementedError(_at(
                             f"class '{name}': instance field '{field_name}' "
                             "cannot have a default (pass it explicitly)"
-                        )
+                        ))
                 # container fields keep their element class so
                 # `holder.arr[0].s` (field -> subscript -> attribute)
                 # resolves through _class_of_node
@@ -20546,10 +20557,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                         self._field_elem_class[(name, field_name)] = elem_name
                 has_default = default_node is not None
                 if seen_default and not has_default:
-                    raise TypeError(
+                    raise TypeError(_at(
                         f"class '{name}': field '{field_name}' without default "
                         "follows a field with a default"
-                    )
+                    ))
                 seen_default = seen_default or has_default
                 if field_class is not None:
                     self._field_class[(name, field_name)] = field_class
@@ -20558,14 +20569,14 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 method_name = stmt[1]
                 params, mbody = stmt[2], stmt[3]
                 if method_name == "__init__":
-                    raise TypeError(
+                    raise TypeError(_at(
                         f"class '{name}': __init__ is not supported; "
                         "construction assigns fields in declaration order"
-                    )
+                    ))
                 if not params:
-                    raise TypeError(
+                    raise TypeError(_at(
                         f"class '{name}': method '{method_name}' must take 'self'"
-                    )
+                    ))
                 mangled = f"{name}__{method_name}"
                 param_annotations = stmt[4] if len(stmt) > 4 else ()
                 # self carries the class name as its annotation, which
@@ -20581,16 +20592,16 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 self._method_class[mangled] = name
                 methods[method_name] = mangled
             elif op == "assign":
-                raise TypeError(
+                raise TypeError(_at(
                     f"class '{name}': fields must be annotated "
                     "(class variables are not supported)"
-                )
+                ))
             elif op == "pass":
                 pass
             else:
-                raise TypeError(
+                raise TypeError(_at(
                     f"class '{name}': unsupported statement '{op}' in class body"
-                )
+                ))
         self._class_layouts[name] = {"fields": fields, "methods": methods}
         if name not in self._class_ids:
             self._class_ids[name] = len(self._class_ids) + 1
@@ -21644,10 +21655,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 and "self" in self.variables
             )
             if not is_self:
-                raise NotImplementedError(
+                raise NotImplementedError(_at(
                     "a method value of another instance is outside the "
                     "compiled Silu subset (only self.<method> can be "
-                    "taken as a value)")
+                    "taken as a value)"))
             fn = self.functions.get(mangled) or self.static_funcs.get(
                 mangled, (None, None, None)
             )[2]
@@ -21658,12 +21669,12 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     # be boxed as its address and the call would panic
                     # "'int' object is not callable" (the interpreter
                     # answers the method). Refuse instead.
-                    raise NotImplementedError(
+                    raise NotImplementedError(_at(
                         "a method value whose signature is not all-boxed "
                         "is outside the compiled Silu subset ('" + attr
-                        + "')")
+                        + "')"))
                 return ("func:" + mangled, fn)
-        raise AttributeError(f"'{cls}' object has no attribute '{attr}'")
+        raise AttributeError(_at(f"'{cls}' object has no attribute '{attr}'"))
 
     def _emit_field_write(self, obj_node: Any, attr: str, value_tv: Tuple[str, Any]):
         """obj.attr = value: coerce to the field kind and store. str
@@ -21689,7 +21700,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     self.current_builder.call(self.rawstr_free, [old])
                 self.current_builder.store(value_tv[1], slot)
                 return
-        raise AttributeError(f"'{cls}' object has no field '{attr}'")
+        raise AttributeError(_at(f"'{cls}' object has no field '{attr}'"))
 
     def _emit_field_read_tv(
         self, cls: str, inst_tv: Tuple[str, Any], attr: str
@@ -21716,7 +21727,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 if kind == INSTANCE and _fclass:
                     return (_inst_kind(_fclass), value)
                 return (kind, value)
-        raise AttributeError(f"'{cls}' object has no attribute '{attr}'")
+        raise AttributeError(_at(f"'{cls}' object has no attribute '{attr}'"))
 
     def _emit_field_write_tv(
         self, cls: str, inst_tv: Tuple[str, Any], attr: str,
@@ -21742,7 +21753,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     self.current_builder.call(self.rawstr_free, [old])
                 self.current_builder.store(value_tv[1], slot)
                 return
-        raise AttributeError(f"'{cls}' object has no field '{attr}'")
+        raise AttributeError(_at(f"'{cls}' object has no field '{attr}'"))
 
     def _node_contains_call(self, node: Any) -> bool:
         if not isinstance(node, (list, tuple)):
@@ -21794,10 +21805,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         positional in declaration order, keywords by name, defaults)."""
         fields = self._class_layouts[class_name]["fields"]
         if len(args_node) > len(fields):
-            raise TypeError(
+            raise TypeError(_at(
                 f"{class_name}() takes at most {len(fields)} arguments "
                 f"but {len(args_node)} given"
-            )
+            ))
         bound: Dict[str, Any] = {}
         for __ftup, arg_node in zip(fields, args_node):
             field_name, _kind, _d, _fc = __ftup
@@ -21807,15 +21818,15 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             for f in fields:
                 field_names.add(f[0])
             if kw_name not in field_names:
-                raise TypeError(
+                raise TypeError(_at(
                     f"{class_name}() got an unexpected keyword argument "
                     f"'{kw_name}'"
-                )
+                ))
             if kw_name in bound:
-                raise TypeError(
+                raise TypeError(_at(
                     f"{class_name}() got multiple values for argument "
                     f"'{kw_name}'"
-                )
+                ))
             bound[kw_name] = kw_value_node
 
         if kwargs_node:
@@ -21824,10 +21835,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 field_name, _kind, default_node, _fc = __ftup
                 field_idx_map[field_name] = index
                 if field_name not in bound and default_node is None:
-                    raise TypeError(
+                    raise TypeError(_at(
                         f"{class_name}() missing required argument: "
                         f"'{field_name}'"
-                    )
+                    ))
             eval_order = []
             for index, arg_node in enumerate(args_node):
                 eval_order.append((index, arg_node))
@@ -21865,9 +21876,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             field_name, kind, default_node, _fc = __ftup
             value_node = bound.get(field_name, default_node)
             if value_node is None:
-                raise TypeError(
+                raise TypeError(_at(
                     f"{class_name}() missing required argument: '{field_name}'"
-                )
+                ))
             value_tv = self._convert_field_value(
                 kind, value_node, False,
                 self._field_elem_class.get((class_name, field_name)),
@@ -21884,7 +21895,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         for field_name, kind, _default, _fc in self._class_layouts[cls]["fields"]:
             if field_name == attr:
                 return kind
-        raise AttributeError(f"'{cls}' object has no field '{attr}'")
+        raise AttributeError(_at(f"'{cls}' object has no field '{attr}'"))
 
     def _is_container_literal(self, node: Any) -> bool:
         """A list or dict literal node ([...] / {...}): the one node
@@ -21965,11 +21976,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         if kind == JSON and self._is_container_literal(node):
             # the one way here: a store into a container whose element
             # kind only its evaluation told (`c.xs[0] = [...]`, a field)
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 "storing a list or dict literal here would evaluate its"
                 " parts twice: the container's element kind is known only"
                 " after the container itself is evaluated - bind the"
-                " literal to a variable first")
+                " literal to a variable first"))
         if (
             kind == JSON
             and isinstance(node, list)
@@ -22089,14 +22100,14 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 return self._emit_dyn_method_call(
                     recv_tv_probe, method_name, args_node, None
                 )
-            raise AttributeError(
+            raise AttributeError(_at(
                 f"method '{method_name}' on non-instance receiver"
-            )
+            ))
         mangled = self._class_layouts[cls]["methods"].get(method_name)
         if mangled is None:
-            raise AttributeError(
+            raise AttributeError(_at(
                 f"'{cls}' object has no attribute '{method_name}'"
-            )
+            ))
         return self._emit_class_method(
             cls, mangled, method_name, self._convert_node(obj_node),
             args_node)
@@ -22136,11 +22147,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     inst_tv[1], LLVM_KIND_TYPES[INSTANCE]
                 ))
             if len(args_node) != len(param_kinds) - 1:
-                raise TypeError(
+                raise TypeError(_at(
                     f"{cls}.{method_name}() takes "
                     f"{len(param_kinds) - 1} arguments but "
                     f"{len(args_node)} given"
-                )
+                ))
             raw_args = [inst_tv[1]]
             syncs = []
             # position 0 is the receiver, for the alias check of the rest
@@ -22186,10 +22197,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 inst_tv[1], LLVM_KIND_TYPES[INSTANCE]
             ))
         if len(args_node) != len(callee_kinds) - 1:
-            raise TypeError(
+            raise TypeError(_at(
                 f"{cls}.{method_name}() takes {len(callee_kinds) - 1} "
                 f"arguments but {len(args_node)} given"
-            )
+            ))
         call_args = [inst_tv[1]]
         writebacks = []
         syncs = []
@@ -22530,13 +22541,13 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 # kind's zero: "" for str, 0 for int, a null pointer
                 # for instances and containers (a crash at the first use).
                 if not _definitely_returns(body):
-                    raise TypeError(
+                    raise TypeError(_at(
                         f"function '{_source_name(func_def[1] if len(func_def) > 1 else name)}'"
                         f" can fall off the end without returning, but its"
                         f" '-> {_annotation_text(func_def[5] if len(func_def) > 5 else None)}'"
                         " result cannot be None - return on every path or "
                         "annotate '-> object'"
-                    )
+                    ))
             if ret_kind is None:
                 param_env = _non_obj_param_env(params, param_kinds, False)
                 body_annotations: Dict[str, str] = {}
@@ -23221,9 +23232,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 if self.current_builder.block.is_terminated:
                     break
         except NotImplementedError as _e:
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 f"in function '{func_def[1]}': {_e}"
-            ) from None
+            )) from None
 
         if not self.current_builder.block.is_terminated:
             self._emit_local_rawstr_drops()
@@ -23270,7 +23281,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
 
         if op == "line":
             # statement-position marker: remember the source line so a
-            # runtime panic further down can name it
+            # runtime panic further down can name it - and so a
+            # compile-time refusal can (_at)
+            _REFUSE_LINE[0] = node[1]
             self.current_builder.store(
                 ir.const_(ir.IntType(64), node[1]), self.line_global
             )
@@ -23329,11 +23342,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 fn = self._static_thunks.get(mangled)
             if fn is None:
                 if mangled in self.static_funcs:
-                    raise NotImplementedError(
+                    raise NotImplementedError(_at(
                         f"'{mangled}' used as a value (call it or access "
                         "a member)"
-                    )
-                raise NameError(f"funcref to unknown function '{mangled}'")
+                    ))
+                raise NameError(_at(f"funcref to unknown function '{mangled}'"))
             return ("func:" + mangled, fn)
 
         if op == "const_b":
@@ -23341,9 +23354,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             # compiled planes: there is no bytes box (and sharing str's
             # made b"hi" print hi, b"ab"[0] == 97 answer False).
             # Refused at compile time, like the Rust oracle's bail.
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 "bytes literals are outside the compiled Silu subset "
-                "(the interpreters run them)")
+                "(the interpreters run them)"))
 
         if op == "const":
             value = node[1]
@@ -23378,9 +23391,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 # this on the interpreter side). Bounds as literals -
                 # 2**63 would itself overflow i64 on the native plane
                 if value < -9223372036854775808 or value > 9223372036854775807:
-                    raise ValueError(
+                    raise ValueError(_at(
                         f"integer literal out of i64 range: {value}"
-                    )
+                    ))
                 return (I64, ir.const_(ir.IntType(64), value))
             if kind == F64:
                 return (F64, ir.const_(ir.DoubleType(), value))
@@ -23421,9 +23434,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 table = self._enums[node[1][1]]
                 if node[2] in table:
                     return (I64, ir.const_(ir.IntType(64), table[node[2]]))
-                raise AttributeError(
+                raise AttributeError(_at(
                     f"'{node[1][1]}' has no member '{node[2]}'"
-                )
+                ))
             # a chained receiver (x.m().f) never reaches the method-call
             # emitter, which is where missing methods are caught - check
             # the receiver's methods here too
@@ -23440,14 +23453,14 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 # attribute: CPython's text (`t = xs[0]; t = 7; t.x` used
                 # to be "attribute '.x' is not supported on i64" - and
                 # with the stale class record, a read of the address)
-                raise AttributeError(
+                raise AttributeError(_at(
                     f"'{_SCALAR_NAMES.get(recv_tv[0], 'str')}' object has "
                     f"no attribute '{node[2]}'"
-                )
-            raise NotImplementedError(
+                ))
+            raise NotImplementedError(_at(
                 "attribute '." + str(node[2]) + "' is not supported on "
                 + str(recv_tv[0])
-            )
+            ))
 
         if op == "attribute_aug_assign" and len(node) >= 5:
             op_str = node[3]
@@ -23491,10 +23504,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             else:
                 recv_tv = self._convert_node(node[1])
                 if recv_tv[0] != OBJ:
-                    raise NotImplementedError(
+                    raise NotImplementedError(_at(
                         "augmented attribute assignment is only supported "
                         "on class instances"
-                    )
+                    ))
                 current = self._emit_dyn_attr_read(recv_tv, node[2])
                 rhs = self._convert_node(node[4])
                 result = self._typed_binop(op_str, current, rhs, None, node[4])
@@ -23538,10 +23551,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 # overloading): the i64 coercion below negated its heap
                 # ADDRESS. A field read (`-c.x`) is an int and never
                 # gets here; a dynamic operand takes the boxed path.
-                raise TypeError(
+                raise TypeError(_at(
                     "bad operand type for unary -: '"
                     + self._operand_type_name(operand, node[1]) + "'"
-                )
+                ))
             if operand[0] == OBJ:
                 boxed = self._box(operand)
                 return (OBJ, self._create_unary_minus(boxed))
@@ -23720,9 +23733,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 # stable meaning on an unboxed representation)
                 result = self.current_builder.icmp_signed("==", left[1], right[1])
             else:
-                raise NotImplementedError(
+                raise NotImplementedError(_at(
                     "'is' is supported for None checks and instance identity"
-                )
+                ))
             if op == "is not":
                 result = self.current_builder.not_(result)
             return (I1, result)
@@ -23918,10 +23931,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 )
                 self.current_builder.unreachable()
                 return (OBJ, null_obj)
-            raise NotImplementedError(
+            raise NotImplementedError(_at(
                 "only 'raise SystemExit(code)' and 'raise X(msg)' "
                 "are supported"
-            )
+            ))
 
         if op == "for":
             if len(node) >= 4:
@@ -23962,11 +23975,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                             # class of the result is on record): a list of
                             # ints returned here made their first field
                             # read fault
-                            raise TypeError(
+                            raise TypeError(_at(
                                 f"cannot return a list whose elements are not "
                                 f"known to be {ret_cls} from a function "
                                 f"annotated -> list[{ret_cls}]"
-                            )
+                            ))
                         # a dynamic list: every element is an instance of
                         # the class or a run-time TypeError
                         value = (RAWLIST_I, self._pylist_instance_words(
@@ -24055,7 +24068,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             # goes through the dynamic dict_pop (KeyError when missing,
             # matching Python's del). del name is rejected loudly.
             if len(node) < 3:
-                raise NotImplementedError("Delete of Name not supported")
+                raise NotImplementedError(_at("Delete of Name not supported"))
             obj_tv = self._convert_node(node[1])
             if obj_tv[0] in RAWDICT_KINDS:
                 self._refuse_none_str_key(obj_tv[0], node[2])
@@ -24109,12 +24122,12 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                         # CPython's words: the compile-time refusal
                         # carries both counts too
                         if len(elements) < len(targets):
-                            raise ValueError(
+                            raise ValueError(_at(
                                 "not enough values to unpack (expected "
-                                f"{len(targets)}, got {len(elements)})")
-                        raise ValueError(
+                                f"{len(targets)}, got {len(elements)})"))
+                        raise ValueError(_at(
                             "too many values to unpack (expected "
-                            f"{len(targets)})")
+                            f"{len(targets)})"))
                     evaluated = []
                     owned_copies = set()
                     for index, e in enumerate(elements):
@@ -24534,10 +24547,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         # root of the multi_assign/chained_compare/comprehension bug
         # family - unhandled IR nodes compiled to wrong semantics
         # instead of stopping the build
-        raise NotImplementedError(
+        raise NotImplementedError(_at(
             "unsupported IR node: '" + str(op) + "' "
             "(the IR generator emits nodes every backend must handle)"
-        )
+        ))
 
     def _conv_assign(self, node, op, null_obj):
         target = node[1]
@@ -24558,10 +24571,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                         recv_tv, target[2], value_tv
                     )
                     return (OBJ, null_obj)
-                raise NotImplementedError(
+                raise NotImplementedError(_at(
                     "attribute assignment is only supported on class "
                     "instances"
-                )
+                ))
             field_kind = self._field_kind_of(target[1], target[2])
             self._emit_field_write(
                 target[1],
@@ -24588,9 +24601,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     mangled not in self.functions
                     and mangled not in self.static_funcs
                 ):
-                    raise NameError(
+                    raise NameError(_at(
                         f"funcref to unknown function '{mangled}'"
-                    )
+                    ))
                 self._declare_var(target, OBJ)
                 self._funcref_var[target] = mangled
                 return (OBJ, null_obj)
@@ -24648,10 +24661,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                         and ann[1] in self._class_layouts
                         and ann[1] != ctor_class
                     ):
-                        raise TypeError(
+                        raise TypeError(_at(
                             f"cannot assign {ctor_class}() to "
                             f"'{ann[1]}' variable '{target}'"
-                        )
+                        ))
                 inst = self._emit_construct(
                     ctor_class,
                     value_node[2] if len(value_node) > 2 else [],
@@ -25418,7 +25431,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         # plain variable target
         target_name = target_node[1]
         if target_name not in self.var_kinds and target_name not in self.variables:
-            raise NameError("name '" + target_name + "' is not defined")
+            raise NameError(_at("name '" + target_name + "' is not defined"))
         if bin_op == "+":
             self._refuse_aug_into_instance_list(
                 self._elem_class_of_node(target_node), rhs_node
@@ -25483,9 +25496,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     )
                 self._store_rawstr(target_name, coerced[1])
                 return coerced
-            raise TypeError(
+            raise TypeError(_at(
                 "unsupported operand type(s) for " + bin_op + "=: 'str'"
-            )
+            ))
         current = self._load_var(target_name)
         self._refuse_none_binop(
             bin_op + "=", current, right_tv, None, rhs_node
@@ -25608,10 +25621,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                         ),
                     )
                 if obj_tv[0] != RAWSTR:
-                    raise NotImplementedError(
+                    raise NotImplementedError(_at(
                         "slice on kind '" + str(obj_tv[0])
                         + "' is not supported"
-                    )
+                    ))
                 # RAWSTR: fall through, the dedicated slice path
                 # below reads node[2] itself
                 key_tv = (I64, ir.const_(ir.IntType(64), 0))
@@ -26302,11 +26315,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         wrong tag - `[x for x in strs]` after `x = 5` answered [1, 1]."""
         for entry in saved:
             if entry[0] == name and entry[1] != OBJ:
-                raise ValueError(
+                raise ValueError(_at(
                     "comprehension target '" + name + "' shadows a "
                     + entry[1] + " variable and the elements are not of "
                     "that kind - rename the target"
-                )
+                ))
 
     def _bind_typed_comprehension_element(self, name: str, kind: str, elem: Any):
         """Bind one boxed comprehension element into a shadowed TYPED
@@ -26440,9 +26453,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     self._declare_var(part[1], OBJ)
                     b.store(field, self.variables[part[1]])
                 else:
-                    raise ValueError("unsupported comprehension target")
+                    raise ValueError(_at("unsupported comprehension target"))
             return
-        raise ValueError("unsupported comprehension target")
+        raise ValueError(_at("unsupported comprehension target"))
 
     def _static_kind_of(self, node: Any) -> str:
         """Best-effort static kind of an expression node (no inference:
@@ -26505,7 +26518,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             return
         if shape == "list" and target in RAWLIST_KINDS:
             return
-        raise TypeError(f"cannot coerce {shape} to {target}")
+        raise TypeError(_at(f"cannot coerce {shape} to {target}"))
 
     def _is_instance_word(self, node: Any) -> bool:
         """True when the int this node evaluates to is an instance WORD:
@@ -26544,7 +26557,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             return
         if self._is_instance_word(node):
             return
-        raise TypeError(f"cannot coerce {I64} to {target}")
+        raise TypeError(_at(f"cannot coerce {I64} to {target}"))
 
     def _refuse_non_instance_elem(
         self, elem_class: str, value_node: Any, value_tv: Tuple[str, Any]
@@ -26564,9 +26577,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 # dynamic in the converter's eyes, but known here: a
                 # string literal, a container literal (`xs.append("s")`
                 # waited for the run-time check)
-                raise TypeError(
+                raise TypeError(_at(
                     f"cannot coerce {shape} to instance:{elem_class}"
-                )
+                ))
             return
         if _is_inst(value_tv[0]):
             cls = _kind_cls(value_tv[0])
@@ -26581,9 +26594,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             # an instance WORD: an element of another list of this
             # class, a name bound from one
             return
-        raise TypeError(
+        raise TypeError(_at(
             f"cannot coerce {value_tv[0]} to instance:{elem_class}"
-        )
+        ))
 
     def _refuse_instance_list_slice(self, base_node: Any) -> None:
         """xs[a:b] on a list[Class] is refused here, by name. The slice
@@ -26596,11 +26609,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         elem_class = self._elem_class_of_node(base_node)
         if elem_class is None:
             return
-        raise TypeError(
+        raise TypeError(_at(
             f"slicing a list[{elem_class}] is not supported (a slice "
             f"would hold its instances as ints) - copy the elements in "
             f"a loop"
-        )
+        ))
 
     def _bind_class_record(
         self, target: str, value_node: Any, value_tv: Tuple[str, Any]
@@ -26717,10 +26730,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             # a typed raw int-list with no element class on record is
             # a list[int]; (a typed list of another kind is the
             # caller's own "expected ..., got ..." error)
-            raise TypeError(
+            raise TypeError(_at(
                 f"cannot pass a list[{arg_class or 'int'}] to a "
                 f"list[{elem_class}] parameter"
-            )
+            ))
         if arg_tv[0] != OBJ:
             # a typed list of another element kind: not this function's
             return None
@@ -26741,10 +26754,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 ):
                     # an instance of another class, None, or a value of
                     # another kind - known without evaluating it
-                    raise TypeError(
+                    raise TypeError(_at(
                         f"cannot pass a list holding a value that is not "
                         f"a {elem_class} to a list[{elem_class}] parameter"
-                    )
+                    ))
                 unknown = True
             if not unknown:
                 # every element is statically an instance of the class
@@ -26836,7 +26849,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         by it)."""
         cls = self._instance_word_class(node, tv)
         if cls is not None:
-            raise TypeError(f"cannot coerce instance:{cls} to {I64}")
+            raise TypeError(_at(f"cannot coerce instance:{cls} to {I64}"))
 
     def _int_operand(self, node: Any) -> Any:
         """`self._coerce(self._convert_node(node), I64)` for a value that
@@ -26890,7 +26903,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         ):
             # a typed list name with no element class on record IS a
             # list[int]
-            raise TypeError(f"cannot coerce list[int] to list[{held}]")
+            raise TypeError(_at(f"cannot coerce list[int] to list[{held}]"))
         self._list_elem_class.pop(target, None)
 
     def _drop_word_class_records(self, target_node: Any) -> None:
@@ -26958,11 +26971,11 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         elif self._elem_class_of_node(rhs_node) == elem_class:
             ok = True
         if not ok:
-            raise TypeError(
+            raise TypeError(_at(
                 f"'+=' on a list[{elem_class}] takes a list literal of "
                 f"{elem_class} instances or another list[{elem_class}] "
                 f"- append each element"
-            )
+            ))
 
     def _convert_for(self, node: list) -> Tuple[str, Any]:
         target_node, iter_node, body_stmts = node[1], node[2], node[3]
@@ -26992,10 +27005,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             idx_name, val_name = target_node[1]
             existing_idx = self.var_kinds.get(idx_name)
             if existing_idx is not None and existing_idx not in (OBJ, I64):
-                raise TypeError(
+                raise TypeError(_at(
                     f"for-loop target '{idx_name}' has type {existing_idx}; "
                     f"cannot assign {I64}"
-                )
+                ))
             counter_name = "__enum_ctr_" + str(self._enum_ctr_seq)
             self._enum_ctr_seq += 1
             seq_node = iter_node[2][0]
@@ -27070,10 +27083,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 boxed = self.current_builder.call(self.create_int, [counter])
                 self.current_builder.store(boxed, self.variables[var_name])
             elif existing is not None and existing != I64:
-                raise TypeError(
+                raise TypeError(_at(
                     f"for-loop target '{var_name}' has type {existing}; "
                     f"cannot assign {I64}"
-                )
+                ))
             else:
                 self._declare_var(var_name, I64)
                 self.current_builder.store(counter, self.variables[var_name])
@@ -27088,7 +27101,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             )
             self._emit_panic(self.current_builder, msg)
         else:
-            raise ValueError("unsupported for-loop target")
+            raise ValueError(_at("unsupported for-loop target"))
 
         if not self.current_builder.block.is_terminated:
             for stmt in body_stmts:
@@ -27129,12 +27142,12 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             step = self._int_operand(args_node[2])[1]
             step_const = _extract_i64_const(step)
             if step_const == 0:
-                raise ValueError("range() arg 3 must not be zero")
+                raise ValueError(_at("range() arg 3 must not be zero"))
             if step_const == 1:
                 step = None
         else:
-            raise NotImplementedError(
-                f"range() takes 1 to 3 arguments, got {len(args_node)}")
+            raise NotImplementedError(_at(
+                f"range() takes 1 to 3 arguments, got {len(args_node)}"))
         return start, stop, step
 
     def _range_runtime_step(self, step):
@@ -27266,10 +27279,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     boxed = self._box((RAWSTR, raw_elem))
                     self.current_builder.store(boxed, self.variables[var_name])
                 elif existing is not None and existing != RAWSTR:
-                    raise TypeError(
+                    raise TypeError(_at(
                         f"for-loop target '{var_name}' has type {existing}; "
                         f"cannot assign {RAWSTR}"
-                    )
+                    ))
                 else:
                     copy = self.current_builder.call(
                         self.rawstr_copy,
@@ -27294,10 +27307,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     boxed = self._box((inst_k, inst_ptr))
                     self.current_builder.store(boxed, self.variables[var_name])
                 elif existing is not None and not _is_inst(existing):
-                    raise TypeError(
+                    raise TypeError(_at(
                         f"for-loop target '{var_name}' has type {existing}; "
                         f"cannot assign {INSTANCE}"
-                    )
+                    ))
                 else:
                     if elem_cls:
                         self._var_class[var_name] = elem_cls
@@ -27307,10 +27320,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     )
             else:
                 if existing is not None and existing not in (OBJ, elem_kind):
-                    raise TypeError(
+                    raise TypeError(_at(
                         f"for-loop target '{var_name}' has type {existing}; "
                         f"cannot assign {elem_kind}"
-                    )
+                    ))
                 if elem_kind == F64:
                     element = self.current_builder.bitcast(
                         element, ir.DoubleType()
@@ -27362,7 +27375,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 )
                 self._emit_panic(self.current_builder, msg)
         else:
-            raise ValueError("unsupported for-loop target")
+            raise ValueError(_at("unsupported for-loop target"))
 
         if not self.current_builder.block.is_terminated:
             for stmt in body_stmts:
@@ -27470,10 +27483,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             var_name = target_node[1]
             existing = self.var_kinds.get(var_name)
             if existing is not None and existing not in (OBJ, RAWSTR):
-                raise TypeError(
+                raise TypeError(_at(
                     f"for-loop target '{var_name}' has type {existing}; "
                     f"cannot assign {RAWSTR}"
-                )
+                ))
             char_struct = self._alloc_one_cp_rawstr(data, offset, seq)
             if existing == OBJ:
                 char_ptr = self.current_builder.bitcast(
@@ -27500,10 +27513,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 var_name = names[0]
                 existing = self.var_kinds.get(var_name)
                 if existing is not None and existing not in (OBJ, RAWSTR):
-                    raise TypeError(
+                    raise TypeError(_at(
                         f"for-loop target '{var_name}' has type {existing}; "
                         f"cannot assign {RAWSTR}"
-                    )
+                    ))
                 char_struct = self._alloc_one_cp_rawstr(data, offset, seq)
                 char_ptr = self.current_builder.bitcast(
                     char_struct, ir.PointerType(ir.IntType(8))
@@ -27522,7 +27535,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     ir.const_(ir.IntType(64), 1),
                 )
         else:
-            raise ValueError("unsupported for-loop target")
+            raise ValueError(_at("unsupported for-loop target"))
 
         if not self.current_builder.block.is_terminated:
             for stmt in body_stmts:
@@ -27799,7 +27812,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         if iter_attr is not None:
             mode = iter_attr[2]
             if len(iter_node) > 3 and iter_node[3]:
-                raise TypeError(f"dict.{mode}() takes no keyword arguments")
+                raise TypeError(_at(f"dict.{mode}() takes no keyword arguments"))
             _check_arity(_METHOD_ARITY, mode, len(iter_node[2]))
             return self._convert_dict_for_loop(
                 target_node, iter_attr[1], mode, body_stmts
@@ -27907,7 +27920,7 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             )
             self._unpack_boxed_into_targets(item, target_node[1])
         else:
-            raise ValueError("unsupported for-loop target")
+            raise ValueError(_at("unsupported for-loop target"))
 
         if not self.current_builder.block.is_terminated:
             for stmt in body_stmts:
@@ -27951,10 +27964,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 or target_kind in RAWLIST_KINDS
                 or target_kind in RAWDICT_KINDS
             ):
-                raise TypeError(
+                raise TypeError(_at(
                     f"for-loop target '{name}' has type {target_kind}; "
                     f"cannot assign {tv[0]}"
-                )
+                ))
             coerced = self._coerce(tv, target_kind)
             if target_kind == RAWSTR:
                 if coerced[1].name in self._owned_str_fresh:
@@ -28013,10 +28026,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                 continue
             existing = self.var_kinds.get(t_name)
             if existing is not None and existing not in (OBJ, RAWSTR):
-                raise TypeError(
+                raise TypeError(_at(
                     f"for-loop target '{t_name}' has type {existing}; "
                     f"cannot assign {RAWSTR}"
-                )
+                ))
             ch_ptr = b.call(
                 self.rawstr_slice,
                 [raw_ptr, ir.const_(i64, t_idx), ir.const_(i64, t_idx + 1)],
@@ -28071,25 +28084,25 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         if kind in (I64, F64, I1):
             cls = self._class_of_node(recv_node)
             if kind == I64 and cls is not None:
-                raise AttributeError(f"'{cls}' object has no attribute '{mode}'")
-            raise AttributeError(
+                raise AttributeError(_at(f"'{cls}' object has no attribute '{mode}'"))
+            raise AttributeError(_at(
                 f"'{_SCALAR_NAMES[kind]}' object has no attribute '{mode}'"
-            )
+            ))
         if kind == RAWSTR or kind == RAWCHAR_VIEW:
-            raise AttributeError(f"'str' object has no attribute '{mode}'")
+            raise AttributeError(_at(f"'str' object has no attribute '{mode}'"))
         if kind == BUF:
-            raise AttributeError(f"'strbuf' object has no attribute '{mode}'")
+            raise AttributeError(_at(f"'strbuf' object has no attribute '{mode}'"))
         if kind in RAWLIST_KINDS:
-            raise AttributeError(f"'list' object has no attribute '{mode}'")
+            raise AttributeError(_at(f"'list' object has no attribute '{mode}'"))
         if kind == JSON:
-            raise AttributeError(f"'Json' object has no attribute '{mode}'")
+            raise AttributeError(_at(f"'Json' object has no attribute '{mode}'"))
         if _is_inst(kind):
             cls = _kind_cls(kind) or self._class_of_node(recv_node) or "object"
-            raise AttributeError(f"'{cls}' object has no attribute '{mode}'")
+            raise AttributeError(_at(f"'{cls}' object has no attribute '{mode}'"))
         if kind == OBJ and isinstance(recv_tv[1], ir.Constant):
-            raise AttributeError(f"'NoneType' object has no attribute '{mode}'")
+            raise AttributeError(_at(f"'NoneType' object has no attribute '{mode}'"))
         if kind is not None and kind.startswith("func:"):
-            raise AttributeError(f"'function' object has no attribute '{mode}'")
+            raise AttributeError(_at(f"'function' object has no attribute '{mode}'"))
         return self._convert_boxed_dict_for_loop(
             target_node, recv_tv, mode, body_stmts
         )
@@ -28217,9 +28230,9 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         elif t_shape == "pair":
             value_kind = RAWDICT_KINDS[kind]
             if value_kind == JSON:
-                raise NotImplementedError(
+                raise NotImplementedError(_at(
                     "cannot box a json value into an items() pair"
-                )
+                ))
             if str_keys:
                 key_box = self._box((
                     RAWSTR,
@@ -28304,10 +28317,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
             self._declare_var(name, RAWSTR)
             self._store_rawstr(name, copy)
             return
-        raise TypeError(
+        raise TypeError(_at(
             f"loop variable '{name}' holds {target}; "
             f"the {what} of this dict is str"
-        )
+        ))
 
     def _bind_rawdict_loop_value(self, name: str, value_kind: str, val_bits: Any):
         """Bind the value side of a typed dict loop."""

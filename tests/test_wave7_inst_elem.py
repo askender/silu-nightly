@@ -876,6 +876,9 @@ def test_that_keeps_working(results, name, body):
 # --- the refusal is a TypeError of the Python plane, and says what the
 #     CLI said
 
+from tests import refusal_words  # noqa: E402
+
+
 @pytest.mark.parametrize("name,body,expected", STORE_REFUSED,
                          ids=[p[0] for p in STORE_REFUSED])
 def test_python_plane_store_refusal_text(name, body, expected):
@@ -885,7 +888,7 @@ def test_python_plane_store_refusal_text(name, body, expected):
     ir_tree = SiluIRGenerator().visit(ast.parse(src))
     with pytest.raises((TypeError, NotImplementedError)) as excinfo:
         TypedCodegen().convert(json.dumps(ir_tree))
-    assert str(excinfo.value) == expected
+    assert refusal_words(str(excinfo.value)) == expected
 
 
 def test_rawlist_new_is_given_an_element_size():

@@ -99,6 +99,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "tools"))
 
 from tests import asan_programs as ap  # noqa: E402
+from tests import refusal_words  # noqa: E402
 from tests import test_semantics_vs_cpython as sem  # noqa: E402
 
 asan_run = ap.asan_run
@@ -1255,7 +1256,7 @@ def test_the_oracle_refuses_the_same_calls_in_the_same_words(
             f"add it to ORACLE_CANNOT_REACH_THE_CALL")
         return
     python = plain_results[("refused", cid)]["python"][1]
-    python = re.sub(r"^Error building \S+: ", "", python)
+    python = refusal_words(re.sub(r"^Error building \S+: ", "", python))
     python = re.sub(r"^in function '[^']*': ", "", python)
     assert words == python, (words, python)
 

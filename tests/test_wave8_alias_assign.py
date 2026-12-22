@@ -83,6 +83,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "tools"))
 
 from tests import asan_programs as ap  # noqa: E402
+from tests import refusal_words  # noqa: E402
 from tests import test_semantics_vs_cpython as sem  # noqa: E402
 
 asan_run = ap.asan_run
@@ -1022,7 +1023,7 @@ def _words(message):
     """A plane's refusal without its lead (`Error building <path>: `,
     the exception class the self-hosted plane prints)."""
     message = re.sub(r"^Error building \S+: ", "", message)
-    return re.sub(r"^[A-Za-z]+Error: ", "", message)
+    return refusal_words(re.sub(r"^[A-Za-z]+Error: ", "", message))
 
 
 @pytest.fixture(scope="module")

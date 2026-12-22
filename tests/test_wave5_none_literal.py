@@ -41,12 +41,15 @@ _PATH_PREFIX = re.compile(r"^Error building \S+?: ")
 _ERR_CLASS = re.compile(r"^[A-Za-z]+Error: ")
 
 
+from tests import refusal_words  # noqa: E402
+
+
 def _norm_refusal(msg: str) -> str:
     """Strip plane-specific wrappers (`Error building <path>: ` on pybuild,
     `TypeError: ` from the twin's top-level exception printer) so the message
     body can be compared directly across planes and against CPython."""
     s = _PATH_PREFIX.sub("", (msg or "").strip())
-    return _ERR_CLASS.sub("", s).strip()
+    return refusal_words(_ERR_CLASS.sub("", s).strip())
 
 
 def _cpython_full(src: str):

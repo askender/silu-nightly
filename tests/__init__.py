@@ -3,10 +3,19 @@ Test package for Silu programming language.
 """
 
 import os
+import re
 import subprocess
 import sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def refusal_words(message: str) -> str:
+    """A refusal without the line the compiled planes name after its
+    words (`... (line N)`: the front ends always did, the typed
+    converter since 2026-12-23, RATTLE_PLAN B3). A test pins the words;
+    the line is pinned once, in tests/test_refusal_lines.py."""
+    return re.sub(r" \(line \d+\)$", "", (message or "").strip())
 
 
 def ensure_fe_binary() -> str:

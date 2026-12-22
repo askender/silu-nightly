@@ -141,12 +141,15 @@ def _cpython_twin(src: str) -> str:
     return _RECORD_CLASS.sub(with_init, src)
 
 
+from tests import refusal_words  # noqa: E402
+
+
 def _norm_refusal(msg: str) -> str:
     """The message body without the plane's framing (`Error building
     <path>: ` on pybuild, `TypeError: ` from the twin's top-level
     exception printer)."""
     s = _PATH_PREFIX.sub("", (msg or "").strip())
-    return _ERR_CLASS.sub("", s).strip()
+    return refusal_words(_ERR_CLASS.sub("", s).strip())
 
 
 _HUNG = ("TIMEOUT", "the program did not exit within the plane's limit")
@@ -729,7 +732,8 @@ def test_python_plane_raises_type_error(results, key, body):
     ir_tree = SiluIRGenerator().visit(ast.parse(src))
     with pytest.raises(TypeError) as excinfo:
         TypedCodegen().convert(json.dumps(ir_tree))
-    assert str(excinfo.value) == _norm_refusal(results[key]["python"][1])
+    assert refusal_words(str(excinfo.value)) == \
+        _norm_refusal(results[key]["python"][1])
 
 
 @pytest.mark.parametrize("name,body", RUNTIME_TYPE_ERROR,

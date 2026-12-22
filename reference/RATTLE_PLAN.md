@@ -329,3 +329,22 @@ B10 是 A5 的探针顺带量到的（2026-12-22 复核，未钉测试）：
   `tests/test_siluc_driver_memory.py` +2（用 SIGKILL 的替身编译器与替身 clang；
   旧驱动上两条都红），驱动相关四个测试文件 36 passed。顺手删了 `run_compile` 里
   一个未用的 `struct stat st`。
+- 2026-12-23 **B3（下半）完成**：转换器的拒绝带行号。此前探针电池 477 个探针里被转换器
+  拒绝的 111 条，`pybuild` 与 `siluc` 的文案都不带行号（`Error building p.si: method
+  'zfill' is not supported on dynamic values`、`siluc1 failed on the input: TypeError:
+  ...`），而三个前端的拒绝都带。现在 typed 转换器五个文件里的 241 条拒绝一律
+  `raise X(_at(msg))`（typed_codegen 161、typed_call 58、typed_match 12、typed_expr 6、
+  typed_helpers 4），行号由语句漏斗 `TypedCodegen._convert_statement_scoped` 维护（规则见
+  AGENTS.md「转换器的拒绝带行号」），自举孪生由同一份源码生成。电池实测（行号表改成
+  随语句结束弹回之后重测，数字相同）：103 条带正确的行号、两个平面逐字相同，0 条残留
+  的错行；8 条在别的阶段被拒（前端 65 条带行号不计；嵌套提升 4 条、类形状的预检 4 条
+  不带行号），也不编一个。语料 .ll 逐字节不变（ir 37/37 ×2、ll 36/36 ×2）。行号表随
+  语句结束弹回（表长 = 当前深度）——初版按表长清零，先深后宽的程序每条语句都要扫
+  一遍表长。新钉 `tests/test_refusal_lines.py` 14 项（13 个形状 + 接受的程序两个平面
+  输出不变）。**代价**：逐字钉转换器拒绝文案的旧测试（各文件自带的 `_norm_refusal` /
+  `_words` / `_refusal_text` 去掉平面的包装后与文案全等）有 817 项变红——去掉包装之后
+  还要去掉行号：共用的 `tests.refusal_words`，各去包装函数都过它（文案仍由这些测试钉，
+  行号由新文件钉）。自举孪生只有异常消息这一个通道（Silu 没有 try/except），`siluc`
+  的拒绝要带行号，所以行号必须在消息里、两个平面同形——没有走"Python 平面进程内
+  不带、CLI 再拼上"的路。Rust 神谕转换器的拒绝不带行号
+  （`silu-conv: unsupported in R2 milestone: ...`；它不是产品编译器，不镜像）。
