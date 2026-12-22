@@ -1070,6 +1070,14 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   CPython 二分；12,000 与 500 是 Silu 自己的数，写死）。**边界**：嵌套 lambda
   第 501 层到约 3,000 层 CPython 接受、自举编译器响亮拒绝（自举前端的栈撑不到
   CPython 的上限）。
+- **驱动的子进程死于信号要说信号（2026-12-23）**：`tools/siluc_main.c` 的
+  `run_capture` / `run_quiet` 一律经 `child_exit_status`（没退出就记
+  `g_child_signal`），报 `siluc1 was killed by signal 9 (Killed)`、
+  `clang step was killed by signal …`。此前是 `WIFEXITED(status) ?
+  WEXITSTATUS(status) : 1`——编译器自己崩了（栈溢出、被 OOM 杀）与程序被拒
+  同一个 `rc=1`，文案是 `siluc1 failed on the input: `，冒号后面是空的。新增
+  子进程步骤照此报；测试用 SIGKILL 的替身（`tests/test_siluc_driver_memory.py`；
+  abort / SIGSEGV 每跑一次 macOS 写一份崩溃报告）。
 - **名字 `fmt` 归编译器，规则住在解析期（2026-12-23）**：f-string 被前端
   降级成一次 `fmt(…)` 调用，到了 IR 层它与程序自己写的 `fmt(…)` 调用是
   同一个节点——**只有解析器分得开**（Python 前端是 AST 的 `JoinedStr`）。

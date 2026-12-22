@@ -120,6 +120,34 @@ sys.stderr.write(%r * %d)
 sys.exit(r.returncode)
 """
 
+# a compiler that dies on a signal instead of refusing. SIGKILL is the
+# OOM killer's signal, and one macOS writes no crash report for (an
+# abort or a segmentation fault would leave one per run)
+KILLED_STUB = """\
+import os
+import signal
+import sys
+sys.stdin.read()
+os.kill(os.getpid(), signal.SIGKILL)
+"""
+
+TALKATIVE_KILLED_STUB = """\
+import os
+import signal
+import sys
+sys.stdin.read()
+print("TypeError: boom")
+sys.stdout.flush()
+os.kill(os.getpid(), signal.SIGKILL)
+"""
+
+# answers the version probe, dies on every real invocation
+KILLED_CLANG = """\
+#!/bin/sh
+case "$1" in --version) echo "Apple clang (a stand-in)"; exit 0;; esac
+kill -9 $$
+"""
+
 # siluc's own daemon loop (main -> serve_mode) under a caught signal.
 # exit 42: alive after the interrupt and still serving; the client's
 # verdict reaches the loop through a non-blocking pipe.
@@ -626,6 +654,54 @@ def test_daemon_reply_without_a_verdict_fails_loudly(toolchain, tmp_path):
     assert "silucd: some diagnostic" in r.stderr
     assert "without a verdict" in r.stderr, r.stderr
     assert not os.path.exists(out)
+
+
+def test_a_compiler_that_dies_on_a_signal_is_reported_with_the_signal(
+        toolchain, tmp_path):
+    """run_capture answered 1 for a child that did not exit, and the
+    message came out as "siluc1 failed on the input: " with nothing
+    after the colon: a compiler that was killed looked like a compile
+    that was refused. It says the signal now, and the first line of
+    what the compiler printed when it printed anything."""
+    src = tmp_path / "t.si"
+    src.write_text("print(1)\n")
+    silent = _stub_toolchain(toolchain, "killed-silent", KILLED_STUB)
+    out = str(tmp_path / "p1")
+    r = _drive(silent, src, out, silent.cache)
+    assert r.returncode != 0
+    assert r.stderr.strip().endswith(
+        "siluc: siluc1 was killed by signal 9 (Killed)"), r.stderr
+    assert not os.path.exists(out)
+
+    talkative = _stub_toolchain(toolchain, "killed-talkative",
+                                TALKATIVE_KILLED_STUB)
+    out = str(tmp_path / "p2")
+    r = _drive(talkative, src, out, talkative.cache)
+    assert r.returncode != 0
+    assert ("siluc: siluc1 was killed by signal 9 (Killed); first line of "
+            "its output: TypeError: boom") in r.stderr, r.stderr
+    assert not os.path.exists(out)
+
+
+def test_a_clang_step_that_dies_on_a_signal_is_reported_with_the_signal(
+        toolchain, tmp_path):
+    """run_quiet printed "clang step failed (rc=1)" for a clang that was
+    killed - the words of a step that refused."""
+    fake_bin = os.path.join(toolchain.root, "killed-clang")
+    os.mkdir(fake_bin)
+    with open(os.path.join(fake_bin, "clang"), "w", encoding="utf-8") as h:
+        h.write(KILLED_CLANG)
+    os.chmod(os.path.join(fake_bin, "clang"), 0o755)
+    src = tmp_path / "t.si"
+    src.write_text("print(1)\n")
+    # a cold cache: the runtime object is the first thing clang builds
+    cache = os.path.join(toolchain.root, "killed-clang-cache")
+    r = _drive(toolchain, src, str(tmp_path / "p"), cache,
+               PATH=fake_bin + os.pathsep + os.environ["PATH"])
+    assert r.returncode != 0
+    assert "siluc: clang step was killed by signal 9 (Killed): " in r.stderr, \
+        r.stderr
+    assert "siluc: clang failed on the runtime" in r.stderr, r.stderr
 
 
 def _slots(cache):

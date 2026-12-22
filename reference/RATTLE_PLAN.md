@@ -320,3 +320,12 @@ B10 是 A5 的探针顺带量到的（2026-12-22 复核，未钉测试）：
   编码错误、没有 `.si` 的 import，一律打印 `bad: …` 却退出 0，脚本把它当成通过。
   `tests/test_cli.py` +10（进程内九个形状 + 端到端一个；在旧代码上 9 红 1 绿）；README
   两个语言版本的命令表注明退出码。只动 CLI 的退出码，不动语言。
+- 2026-12-23 **B3（上半）完成**：驱动在被调进程死于信号时报出信号。`run_capture` /
+  `run_quiet` 原来是 `WIFEXITED(status) ? WEXITSTATUS(status) : 1`：编译器自己崩了
+  （栈溢出、被 OOM 杀）与程序被拒同一个 `rc=1`，文案 `siluc1 failed on the input: `
+  冒号后面是空的；clang 步骤被杀报 `clang step failed (rc=1)`。现在报
+  `siluc1 was killed by signal 9 (Killed)`（它打印过东西时附输出的首行）、
+  `clang step was killed by signal 9 (Killed): <参数>`；运行时前缀探测同。
+  `tests/test_siluc_driver_memory.py` +2（用 SIGKILL 的替身编译器与替身 clang；
+  旧驱动上两条都红），驱动相关四个测试文件 36 passed。顺手删了 `run_compile` 里
+  一个未用的 `struct stat st`。

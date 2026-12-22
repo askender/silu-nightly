@@ -120,6 +120,29 @@ static char *read_all(const char *path, long *out_len) {
     return buf;
 }
 
+/* The signal that killed the child of the last run_capture / run_quiet
+   that did not exit (0 when none did). A compiler that died on a
+   signal was reported as "failed (rc=1)" - the same words as a step
+   that refused - and the first line of its message was empty. */
+static int g_child_signal = 0;
+
+static int child_exit_status(int status) {
+    g_child_signal = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+
+/* "was killed by signal 9 (Killed)" - for the step that just ended.
+   macOS names the signal "Killed: 9": the number is already said */
+static void killed_by_signal(char *buf, size_t cap) {
+    char name[96];
+    snprintf(name, sizeof name, "%s", strsignal(g_child_signal));
+    char *colon = strchr(name, ':');
+    if (colon) *colon = 0;
+    for (char *end = name + strlen(name); end > name && end[-1] == ' '; end--)
+        end[-1] = 0;
+    snprintf(buf, cap, "was killed by signal %d (%s)", g_child_signal, name);
+}
+
 static int run_capture(const char *argv[], const char *stdin_path,
                        char **out, long *out_len) {
     int in_pipe[2], out_pipe[2];
@@ -161,7 +184,7 @@ static int run_capture(const char *argv[], const char *stdin_path,
     buf[len] = 0;
     *out = buf;
     if (out_len) *out_len = len;
-    return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    return child_exit_status(status);
 }
 
 static const char *g_last_fail_cmd = NULL;
@@ -180,10 +203,18 @@ static int run_quiet(const char *argv[]) {
     }
     int status;
     waitpid(pid, &status, 0);
-    int rc = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    int rc = child_exit_status(status);
     if (rc != 0) {
         g_last_fail_cmd = argv[0];
-        fprintf(stderr, "siluc: %s step failed (rc=%d):", argv[0], rc);
+        /* a step that died says so: "failed (rc=1)" is what a step
+           that refused looks like, and the signal is the finding */
+        if (g_child_signal) {
+            char how[96];
+            killed_by_signal(how, sizeof how);
+            fprintf(stderr, "siluc: %s step %s:", argv[0], how);
+        } else {
+            fprintf(stderr, "siluc: %s step failed (rc=%d):", argv[0], rc);
+        }
         for (const char **a = argv + 1; *a; a++)
             fprintf(stderr, " %s", *a);
         fprintf(stderr, "\n");
@@ -500,7 +531,6 @@ static int run_compile(int argc, char **argv) {
              g_no_lto ? "rt-nolto.o" : "rt.o");
     snprintf(rt_syms_path, sizeof rt_syms_path, "%s/rt.syms", g_slot_dir);
 
-    struct stat st;
     /* rt.o must PAIR with rt.ll: a --no-lto run refreshes rt.ll
        without touching rt.o. (The clang identity is in the slot's
        name, so bitcode from another clang never sits in this slot.) */
@@ -539,9 +569,22 @@ static int run_compile(int argc, char **argv) {
             k++;
         }
         head[k] = 0;
-        char msg[640];
-        snprintf(msg, sizeof msg, "siluc1 failed on the input: %.480s",
-                 head);
+        char msg[768];
+        if (g_child_signal) {
+            /* the compiler itself died (a stack overflow, the OOM
+               killer): its message used to come out as "failed on the
+               input: " with nothing after the colon */
+            char how[96];
+            killed_by_signal(how, sizeof how);
+            if (head[0])
+                snprintf(msg, sizeof msg, "siluc1 %s; first line of its output: %.400s",
+                         how, head);
+            else
+                snprintf(msg, sizeof msg, "siluc1 %s", how);
+        } else {
+            snprintf(msg, sizeof msg, "siluc1 failed on the input: %.480s",
+                     head);
+        }
         die(msg);
     }
 
@@ -560,7 +603,16 @@ static int run_compile(int argc, char **argv) {
         const char *probe_argv[] = { siluc1, NULL };
         int prc = run_capture(probe_argv, pass_path, &rt_ll, NULL);
         unlink(pass_path);
-        if (prc != 0) die("probing the runtime prefix failed");
+        if (prc != 0) {
+            if (g_child_signal) {
+                char how[96];
+                killed_by_signal(how, sizeof how);
+                char msg[160];
+                snprintf(msg, sizeof msg, "probing the runtime prefix failed: siluc1 %s", how);
+                die(msg);
+            }
+            die("probing the runtime prefix failed");
+        }
         /* the probe program contributes an empty main() after the
            runtime - cut it, the prefix ends at the last runtime
            function's closing brace */
