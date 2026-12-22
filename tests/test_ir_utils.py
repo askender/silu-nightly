@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from silu.ir_utils import (
     # Parsing functions
     json_to_tuples,
+    ir_to_json,
     tuples_to_json_compatible,
     parse_ir_from_json_string,
     parse_ir_from_file,
@@ -58,6 +59,65 @@ class TestJSONConversion:
         expected = ("module", (("const", 1), ("const", 2)))
         result = json_to_tuples(input_data)
         assert result == expected
+
+    @pytest.fixture(autouse=True)
+    def room_for_the_deep_tests(self):
+        """The codec written in Python recurses in Python: it needs the
+        room the CLI gives the planes (cli.main), which this test
+        process does not have by default."""
+        import sys
+        own = sys.getrecursionlimit()
+        sys.setrecursionlimit(max(own, 100000))
+        try:
+            yield
+        finally:
+            sys.setrecursionlimit(own)
+
+    def test_deep_nesting_does_not_go_through_c(self):
+        """An IR nests as deep as its source - an elif chain CPython's
+        parser takes nests two levels per arm - and the IR goes through
+        JSON text. json's C codec, and a conversion written as a
+        generator expression, stop near 10,000 and 5,000 levels whatever
+        sys.setrecursionlimit says (2026-12-23, RATTLE_PLAN B6: an elif
+        chain past 2,500 arms could not be built on the Python plane)."""
+        depth = 12000
+        # lists and dicts all the way down (comparing two such trees
+        # recurses through C as well: the walk back down is written out)
+        node = 1
+        kinds = []
+        for i in range(depth):
+            if i % 2:
+                node = {"k": node}
+                kinds.append("dict")
+            else:
+                node = [node]
+                kinds.append("list")
+        converted = json_to_tuples(node)
+        back = parse_ir_from_json_string(ir_to_json(node))
+        for kind in reversed(kinds):
+            if kind == "dict":
+                assert type(converted) is dict and type(back) is dict
+                assert list(back) == ["k"]
+                converted, back = converted["k"], back["k"]
+            else:
+                assert type(converted) is tuple and type(back) is tuple
+                assert len(converted) == len(back) == 1
+                converted, back = converted[0], back[0]
+        assert converted == 1 and back == 1
+        # a node with three elements at the bottom of the pile
+        text = "[" * (depth - 3) + '[1, "module", ["const", 1]]' + "]" * (depth - 3)
+        bottom = parse_ir_from_json_string(text)
+        for _ in range(depth - 3):
+            assert type(bottom) is tuple and len(bottom) == 1
+            bottom = bottom[0]
+        assert bottom == (1, "module", ("const", 1))
+
+    def test_deep_text_that_is_not_json_is_a_parse_error(self):
+        """The deep scanner reports a malformed text the same way."""
+        with pytest.raises(IRParseError):
+            parse_ir_from_json_string("[" * 12000 + "x")
+        with pytest.raises(IRParseError):
+            parse_ir_from_json_string("[" * 20 + "x")
 
     def test_json_to_tuples_with_dict(self):
         """Test converting structure with dictionary."""

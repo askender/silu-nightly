@@ -370,3 +370,32 @@ B10 是 A5 的探针顺带量到的（2026-12-22 复核，未钉测试）：
   48 字节）。编译期：参考平面的运算符链在 493（解释器）/487–489（`silu build`）项、
   `elif` 链在 329/245 支处先撞 Python 的递归上限。嵌套上限（括号 200、缩进 99、不带
   括号的嵌套）B1 已写。B6 落地后这两处再改。
+- 2026-12-23 **B6 完成**：Python 平面拿得下 CPython 解析器的深度。此前 `silu interpret`
+  与 `silu build` 是递归程序、跑在 Python 默认的递归上限（1,000 帧）下：约 490 项链
+  （解释器 493、`silu build` 487–489）、245 支 `elif`（解释器 329）就报 `maximum
+  recursion depth exceeded`。把上限调高还不够：IR 的 JSON 往返经过 C 递归——
+  `json.dumps` 的 C 编码器与 `json.loads` 的 C 扫描器在 10,000 层处停下，
+  `json_to_tuples` 的生成器表达式在 5,000 层处停下，都与 `sys.setrecursionlimit`
+  无关；而 `elif` 链每支嵌两层 IR，CPython 接受的 5,963 支是 11,926 层。现在三件事：
+  ① `cli.main` 在命令期间把递归上限提到 1,000,000（3.11 起 Python 帧在堆上，实测
+  百万帧 272 MB / 0.27 秒；命令结束还原——只属于命令，进程内直接 import 的调用者
+  不受影响）；② `json_to_tuples` 改迭代（22 MB 的转换器 IR 上 0.23 秒，原来 0.30），
+  `parse_ir_from_json_string` / `ir_to_json` 在 C 编解码器停下之后换 Python 写的
+  那一份；③ 两个解释器自己给 Silu 递归设上限：`SILU_RECURSION_LIMIT = 1000`
+  （CPython 的默认值，模块自身算第 1 帧），AST 解释器在函数/lambda 调用进出（帧数
+  按线程记），IR 解释器在 `_push_local_env`——上限调高之后没有它，失控的递归只剩
+  内存来拦（IR 解释器还会把每层的报错文案套起来，二次方）。**实测**：参考平面在
+  CPython 的每个上限处都答对（一元/三元/`not` 5,960 层、9,990 项链、5,960 支
+  `elif`、99 层缩进、200 层括号；远超上限的八个形状照旧 1 秒内响亮拒绝）；两个
+  解释器与 CPython 同在 `f(998)` 可运行、`f(999)` 报（函数、调用后做加法的函数、
+  lambda、方法；作回调的函数解释器同）；方法那格 CPython 不是参照（记录类不带
+  `__init__`），对齐函数那格的数。六枚 xfail 钉转正；新钉 `tests/test_deep_nesting.py`
+  §6（六个形状 × 两个平面，CPython 自己编不了就跳过；`elif` 5,200 支那格 pybuild
+  16 秒）、§7（四个递归形状对 CPython 二分、帧数按线程计），`tests/test_ir_utils.py`
+  +2（12,000 层），`tests/test_ir_interpreter.py::TestRecursionLimit`，
+  `tests/test_cli.py` +1（命令有递归余地且还原上限）。MODERATE 的链 300 → 600、
+  `elif` 100 → 300。`tests/test_deep_nesting.py` + 另三个文件 195 passed（99 秒）；
+  在一棵 HEAD+本项的临时工作树上 `gates.sh --no-pytest --wasm` 全绿（ruff、ir
+  37/37 ×2、ll 36/36 ×2、前缀快照、电池 477×6=2,862 格 0 发现、wasm 层）。
+  **留心**：测试里比较两棵上万层的树不要用 `==`（`list`/`tuple` 的比较递归经过 C，
+  同样在约 10,000 层处 RecursionError），逐层走下去比。

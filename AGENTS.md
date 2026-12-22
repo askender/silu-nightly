@@ -1103,6 +1103,23 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   逐字钉拒绝文案的测试用 `tests.refusal_words` 去掉行号再比（各文件自己的
   `_norm_refusal` / `_words` / `_refusal_text` 都过它；新增这类测试照此）。Rust
   神谕转换器的拒绝不带行号（`silu-conv: unsupported ...`），不镜像。
+- **Python 平面的递归上限（2026-12-23）**：`silu interpret` / `silu build` 的
+  前端、IR 生成器、转换器是递归程序，`cli.main` 在命令期间把 Python 递归上限提到
+  1,000,000（3.11 起 Python 帧在堆上，百万帧约 270 MB；命令结束还原——**只在命令
+  里**，进程内直接 import 的调用者不受影响，跑深度程序要自己留余地）。IR 的 JSON
+  往返不靠 C 递归：`json_to_tuples` 迭代；`json.loads` / `json.dumps` 的 C 编解码
+  器在约 10,000 层处停下（与 `sys.setrecursionlimit` 无关），
+  `parse_ir_from_json_string` / `ir_to_json` 在那之后换 Python 写的那一份。**解释器
+  自己给 Silu 递归设上限**：`interpreter.SILU_RECURSION_LIMIT = 1000`（CPython 的
+  默认值；模块自身算第 1 帧，第 1,001 帧抛 `RecursionError("maximum recursion
+  depth exceeded")`），AST 解释器在 `Function.__call__` / `LambdaFunction.__call__`
+  进出（帧数记在 `threading.local` 里，是线程自己的），IR 解释器在
+  `_push_local_env`——实测两个解释器与 CPython 同在 `f(998)` 可、
+  `f(999)` 报。**新增"执行 Silu 函数体"的路径要过这两个入口**，否则那条路径的递归
+  没有上限。**测试里别用 `==` 比两棵上万层的树**（`list`/`tuple` 的比较递归经过
+  C，同样在约 10,000 层处 RecursionError），逐层走下去比。钉在
+  `tests/test_deep_nesting.py` §6–§7、`tests/test_ir_utils.py`、
+  `tests/test_ir_interpreter.py::TestRecursionLimit`。
 - **名字 `fmt` 归编译器，规则住在解析期（2026-12-23）**：f-string 被前端
   降级成一次 `fmt(…)` 调用，到了 IR 层它与程序自己写的 `fmt(…)` 调用是
   同一个节点——**只有解析器分得开**（Python 前端是 AST 的 `JoinedStr`）。

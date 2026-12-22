@@ -2,6 +2,8 @@
 Tests for the IR interpreter module.
 """
 
+import sys
+
 import pytest
 from silu.ir_interpreter import IRInterpreter, execute_ir_from_string
 
@@ -1519,3 +1521,46 @@ class TestGenericEnumTypedef:
         # Future enhancement could automatically define:
         # Status_PENDING = 0, Status_RUNNING = 1, Status_COMPLETED = 2
         # when constants list is provided in the IR format
+
+
+class TestRecursionLimit:
+    """A Silu program recurses as deep here as in CPython and no deeper,
+    with CPython's error (2026-12-23, RATTLE_PLAN B6). The IR
+    interpreter used to inherit Python's own recursion limit, and once
+    the CLI gave the planes room for their own recursion a runaway
+    recursion would have had nothing stopping it."""
+
+    @pytest.fixture(autouse=True)
+    def room_for_this_interpreter(self):
+        """A Silu frame is a few Python frames: in this process the
+        plane needs the room the CLI gives it (cli.main)."""
+        own = sys.getrecursionlimit()
+        sys.setrecursionlimit(max(own, 20000))
+        try:
+            yield
+        finally:
+            sys.setrecursionlimit(own)
+
+    @staticmethod
+    def _runs(n):
+        from silu.importer import parse_with_imports
+        from silu.ir_generator import SiluIRGenerator
+
+        src = ("def f(n):\n    if n == 0:\n        return 0\n"
+               "    return f(n - 1)\n\nprint(f(%d))\n" % n)
+        interpreter = IRInterpreter()
+        try:
+            interpreter.execute_program(
+                SiluIRGenerator().visit(parse_with_imports(src)))
+        except RecursionError as e:
+            assert "maximum recursion depth exceeded" in str(e), str(e)[-120:]
+            return False
+        return True
+
+    def test_the_1001st_frame_is_refused_with_cpythons_error(self):
+        """The module's own frame is the first; 999 calls fit under it
+        (998 on top of the first call), as in CPython 3.12."""
+        assert self._runs(998)
+        assert not self._runs(999)
+        assert not self._runs(5000)
+

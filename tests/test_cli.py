@@ -144,6 +144,31 @@ def test_check_exits_one_on_a_bad_file(tmp_path, capsys, content, words):
     assert words in out
 
 
+def test_a_command_has_room_for_the_planes_recursion_and_gives_it_back(
+        tmp_path, capsys):
+    """The planes are recursive programs over trees that nest as deep as
+    CPython's parser takes. Under Python's default recursion limit of
+    1,000 frames the interpreter stopped near 490 unary operators, where
+    CPython's parser takes about 6,000; a command now runs with a
+    million frames and puts the limit back when it is done, whether it
+    ends in a return or in a refusal: the room is the command's own, not
+    the process's (2026-12-23, RATTLE_PLAN B6)."""
+    own = sys.getrecursionlimit()
+    path = tmp_path / "deep.si"
+    path.write_text("x = " + "-" * 1500 + "1\nprint(x)\n")
+    with patch.object(sys, "argv", ["silu", "interpret", str(path)]):
+        main()
+    # 1,500 negations: an even number
+    assert capsys.readouterr().out == "1\n"
+    assert sys.getrecursionlimit() == own
+
+    path.write_text("x = " + "-" * 1500 + "y\n")
+    with patch.object(sys, "argv", ["silu", "interpret", str(path)]):
+        with pytest.raises(SystemExit):
+            main()
+    assert sys.getrecursionlimit() == own
+
+
 def test_check_exits_one_on_a_missing_file(tmp_path, capsys):
     with patch.object(sys, "argv",
                       ["silu", "check", str(tmp_path / "nosuch.si")]):

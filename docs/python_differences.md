@@ -601,21 +601,20 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
 | 单行块 `if x: print(1)` | 有 | 按 CPython 运行 | 响亮拒绝（三个前端一致，`one-line suites are not part of Silu`；2026-12-07 起 Python 前端也拒绝） |
 | 括号嵌套：同时打开的 `(` `[` `{`（调用、字面量、下标、推导式都算） | 200 层；第 201 层 `SyntaxError: too many nested parentheses` | 一致（CPython 的解析器） | 一致（2026-12-23 起三个前端同文案、同行号；此前两个手写前端不限深度——神谕前端 3,000 层栈溢出崩溃，自举前端照单全收） |
 | 缩进层级：嵌套块 | 99 层；第 100 层 `IndentationError: too many levels of indentation` | 一致 | 一致（2026-12-23 起；此前手写前端不限——神谕前端 5,000 层栈溢出崩溃） |
-| 不带括号也不带缩进的嵌套：一元 `-` `+`、`**`、`not`、三元表达式、`elif` 链、lambda 体 | CPython 的解析器在约 6,000 层报 `MemoryError`（嵌套 lambda 约 3,000 层；数字随机器的栈变化，是资源上限不是语言规则） | 同 CPython | 两个手写前端按解析器帧计数，超过 12,000 帧响亮拒绝（lambda 体计 24 帧，即嵌套 lambda 500 层）：`too deeply nested: more than 12000 levels of unary operators, 'not', conditional expressions, 'elif' arms and lambda bodies ...`（2026-12-23 起；此前栈溢出崩溃）。所以约 6,000–12,000 层之间只有自举编译器编译；嵌套 lambda 第 501 层起 CPython 编译而自举编译器拒绝 |
-| 递归深度（运行期） | 默认上限 1,000 帧：更深抛 `RecursionError: maximum recursion depth exceeded`（3.12 实测：模块层调用的函数递归 998 层可运行，999 层抛；差一两帧随版本） | **受 Python 自身的递归上限所限**：最简单的递归函数约 139 层就报 `Runtime Error: maximum recursion depth exceeded`——每个 Silu 调用约占 7 个 Python 帧，层数随函数体的形状变 | **不检查**。尾调用编译成循环，任意深度照跑（一千万层实测约 1 秒）；非尾递归每帧约占 48 字节栈，8 MB 的主线程栈上约 17.4 万层可运行（实测 173,827 层可、175,585 层崩），再深是段错误（SIGSEGV，shell 里退出码 139）而不是 `RecursionError`。帧的大小随局部变量变，这个数字不是语言规则 |
+| 不带括号也不带缩进的嵌套：一元 `-` `+`、`**`、`not`、三元表达式、`elif` 链、lambda 体 | CPython 的解析器在约 6,000 层报 `MemoryError`（嵌套 lambda 约 3,000 层；数字随机器的栈变化，是资源上限不是语言规则） | 同 CPython | 两个手写前端按解析器帧计数，超过 12,000 帧响亮拒绝（lambda 体计 24 帧，即嵌套 lambda 500 层）：`too deeply nested: more than 12000 levels of unary operators, 'not', conditional expressions, 'elif' arms and lambda bodies ...`（2026-12-23 起；此前栈溢出崩溃）。所以约 6,000–12,000 层之间只有自举编译器编译；嵌套 lambda 第 501 层起 CPython 编译而自举编译器拒绝。Python 平面的编译器（`silu build`）与参考解释器同深（见下文"编译期的嵌套深度"） |
+| 递归深度（运行期） | 默认上限 1,000 帧：更深抛 `RecursionError: maximum recursion depth exceeded`（3.12 实测：模块层调用的函数递归 998 层可运行，999 层抛；差一两帧随版本） | **1,000 帧，同 CPython**：第 1,001 帧抛 `Runtime Error: maximum recursion depth exceeded`，与 CPython 同处（实测同为 `f(998)` 可运行、`f(999)` 报；函数、lambda、方法、作回调的函数都算）。2026-12-23 起如此；此前受 Python 自身的递归上限所限，约 139 层就报 | **不检查**。尾调用编译成循环，任意深度照跑（一千万层实测约 1 秒）；非尾递归每帧约占 48 字节栈，8 MB 的主线程栈上约 17.4 万层可运行（实测 173,827 层可、175,585 层崩），再深是段错误（SIGSEGV，shell 里退出码 139）而不是 `RecursionError`。帧的大小随局部变量变，这个数字不是语言规则 |
 | 模块级控制流里的 `def`（if/elif/else/while/for/match 的体内，含嵌套与 `@export`） | 有（执行到才绑定） | 按 CPython 运行（参考平面） | 响亮拒绝（三个前端一致，2026-12-10 起：`a def inside a control-flow statement at module level is not compiled: define it on the module's top level`；此前编译平面把两支的 def 都收下，答后一支的） |
 | 模块级同名的 `def` / `class` 定义两次（两次定义不同） | 有（后一个覆盖前一个） | 按 CPython 运行 | 响亮拒绝（`a function 'f' is defined twice at module level`、`a class 'C' is ...`，def 与 class 同名同理；此前调用点一律答后一个定义）。**逐节点相同的重复定义不拒**（压平器生成的转换器自己重复了五个 `_builtin_` 辅助函数），编译时取后一个 |
 | 模块层在 `def` 之前读函数名（调用或作值；含模块级 if/for 体内的语句与推导式） | 运行到时 `NameError` | 按 CPython 运行 | 响亮拒绝（`'g' is used at module level before its def statement: CPython raises NameError there`；入口文件与被导入的文件同一规则；此前编译平面照常运行该函数）。只管模块层的直接读：函数体里读后定义的名字不在其内 |
 | `import m as a` | 有 | 支持 | 支持 |
 | `from m import x as y` | 有 | 响亮拒绝 | 响亮拒绝（内联导入无法绑定别名；`from c import fn as f` 这一种受支持） |
 
-**编译期的嵌套深度**（2026-12-23 现状）：`silu interpret` 与 `silu build` 的
-前端、IR 生成器、转换器都是 Python 里的递归程序，受 Python 进程递归上限（默认
-1,000 帧）的限制。上表"同 CPython"对它们只在前端的解析这一步成立：一条约 490 项
-的运算符链（解释器 493、`silu build` 487–489）、约 250–330 支 `elif` 链（`silu
-build` 245、解释器 329）之后就报 `maximum recursion depth exceeded` 并以 1 退出，
-比 CPython 的解析器早得多；自举编译器 `siluc` 不受此限。这是参考平面的缺陷
-（`reference/RATTLE_PLAN.md` B6），不是语言规则。
+**编译期的嵌套深度**：`silu interpret` 与 `silu build` 的前端、IR 生成器、转换器
+都是 Python 里的递归程序，与 CPython 的解析器同深——CPython 编得了的程序，参考
+平面就编译得了（实测 5,000 层一元运算符 / 三元表达式 / `not`、9,000 项链、5,200 支
+`elif`；更深处由 CPython 的解析器先拒）。2026-12-23 起如此：此前它们受 Python
+默认的递归上限（1,000 帧）所限，约 490 项链、245 支 `elif` 就报 `maximum
+recursion depth exceeded`。
 
 **源码文本**（三个前端一致，2026-12-05 起）：缩进按 CPython 的规则
 校验——块的第一条语句必须在该块表头的右侧并确定这一块的列，其余语句

@@ -263,10 +263,11 @@ def _compile_to_binary(source_file: str, out_path: str,
     same way the step-by-step pipeline does. With static_only, the
     dynamic (pyobj) runtime must go unreferenced - a silent fallback
     to PyObject storage becomes a loud error. Raises on any failure."""
-    import json
     import shutil
     import subprocess
     import tempfile
+
+    from silu.ir_utils import ir_to_json
 
     if not LLVM_AVAILABLE:
         raise RuntimeError("llvmlite is not installed")
@@ -282,7 +283,7 @@ def _compile_to_binary(source_file: str, out_path: str,
         source_code, os.path.dirname(os.path.abspath(source_file))
     )
     ir_result = SiluIRGenerator().visit(tree)
-    ir_json = json.dumps(ir_result)
+    ir_json = ir_to_json(ir_result)
 
     codegen_mode = os.environ.get("SILU_CODEGEN", "typed")
     if codegen_mode == "dynamic":
@@ -864,6 +865,29 @@ def handle_legacy_usage(args) -> bool:
 
 def main() -> None:
     """Main entry point for the Silu CLI."""
+    # The planes are recursive programs over trees that nest as deep as
+    # CPython's parser takes (about 10,000 levels). At Python's default
+    # limit of 1,000 frames the interpreter and the Python-plane
+    # compiler stopped near 490 terms of an operator chain, where
+    # CPython compiles 9,990. Since 3.11 a Python frame lives on the
+    # heap, not on the C stack: a million of them take about 270 MB and
+    # a quarter of a second. (Before 3.11 every frame is a C frame, and
+    # the limit stays.) Recursion in the Silu program itself is the
+    # interpreters' own to bound (interpreter.SILU_RECURSION_LIMIT); a
+    # runaway recursion in a plane ends in RecursionError, which every
+    # command reports as a refusal. The limit is this command's only.
+    if sys.version_info >= (3, 11):
+        own = sys.getrecursionlimit()
+        sys.setrecursionlimit(max(own, 1_000_000))
+        try:
+            _main()
+        finally:
+            sys.setrecursionlimit(own)
+    else:
+        _main()
+
+
+def _main() -> None:
     # Handle legacy usage first (backward compatibility)
     if handle_legacy_usage(sys.argv):
         return

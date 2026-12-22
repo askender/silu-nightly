@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Tuple, Union, Optional
 import sys
 import math
 from .ir_utils import parse_ir_from_file, parse_ir_from_json_string, IRParseError
+from .interpreter import SILU_RECURSION_LIMIT
 
 
 class IRInterpreter:
@@ -1839,7 +1840,14 @@ class IRInterpreter:
             self._pop_local_env()
 
     def _push_local_env(self) -> None:
-        """Push a new local environment onto the stack."""
+        """Push a new local environment onto the stack: the frame of a
+        Silu function, lambda or closure being called (the module's own
+        frame is under all of them, outside this stack). The call that
+        would pass SILU_RECURSION_LIMIT frames is refused with CPython's
+        error, as the AST interpreter refuses it."""
+        # + 2: the module's frame and the one being pushed
+        if len(self.local_env_stack) + 2 > SILU_RECURSION_LIMIT:
+            raise RecursionError("maximum recursion depth exceeded")
         self.local_env_stack.append({})
 
     def _pop_local_env(self) -> None:

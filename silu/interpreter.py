@@ -8,6 +8,7 @@ import ast
 import operator
 import os
 import sys
+import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 from .ast_processor import BaseASTProcessor
@@ -69,6 +70,34 @@ def _bind_call_arguments(name: str, params: List[str], args: tuple,
     return bound
 
 
+# Silu frames on the interpreters' stacks. The limit is CPython's
+# default: 1,000 frames, the module's own frame counted, and the call
+# that would be the 1,001st is refused with CPython's error - where
+# CPython refuses, on a function that recurses one frame per call.
+# The interpreter used to inherit Python's limit instead: a Silu call
+# is about seven Python frames, so a recursive function stopped near
+# 140 calls. The CLI now runs the planes with room for their own
+# recursion (cli.main), and a Silu program's recursion is bounded here.
+# The IR interpreter works with the same number.
+SILU_RECURSION_LIMIT = 1000
+# the frames of each thread running an interpreter (Python's own limit
+# is the thread's too); depth 1 is the module's own frame
+_frames = threading.local()
+
+
+def _enter_call() -> None:
+    """A Silu function is called: the next frame, or CPython's error
+    when the stack is full. _leave_call when its body is done."""
+    depth = getattr(_frames, "depth", 1)
+    if depth >= SILU_RECURSION_LIMIT:
+        raise RecursionError("maximum recursion depth exceeded")
+    _frames.depth = depth + 1
+
+
+def _leave_call() -> None:
+    _frames.depth -= 1
+
+
 class LambdaFunction:
     """Represents a lambda function."""
 
@@ -78,16 +107,20 @@ class LambdaFunction:
         self.env = env
 
     def __call__(self, *args, **kwargs):
-        bound = _bind_call_arguments("", self.params, args, kwargs)
+        _enter_call()
+        try:
+            bound = _bind_call_arguments("", self.params, args, kwargs)
 
-        # Create lambda environment with parameter bindings
-        lambda_env = Environment(parent=self.env)
-        for param in self.params:
-            lambda_env.set(param, bound[param])
+            # Create lambda environment with parameter bindings
+            lambda_env = Environment(parent=self.env)
+            for param in self.params:
+                lambda_env.set(param, bound[param])
 
-        # Evaluate lambda body
-        interpreter = SiluInterpreter(env=lambda_env)
-        return interpreter.visit(self.body_node)
+            # Evaluate lambda body
+            interpreter = SiluInterpreter(env=lambda_env)
+            return interpreter.visit(self.body_node)
+        finally:
+            _leave_call()
 
 
 class Function:
@@ -102,20 +135,24 @@ class Function:
         self.bound_names = _scope_bound_names(body)
 
     def __call__(self, *args, **kwargs):
-        # Create function environment with argument bindings
-        bound = _bind_call_arguments(self.name, self.args, args, kwargs)
-        func_env = Environment(parent=self.env, local_names=self.bound_names)
-        for name in self.args:
-            func_env.set(name, bound[name])
-
-        # Execute function body
-        interpreter = SiluInterpreter(env=func_env)
+        _enter_call()
         try:
-            for stmt in self.body:
-                interpreter.visit(stmt)
-        except ReturnException as ret:
-            return ret.value
-        return None
+            # Create function environment with argument bindings
+            bound = _bind_call_arguments(self.name, self.args, args, kwargs)
+            func_env = Environment(parent=self.env, local_names=self.bound_names)
+            for name in self.args:
+                func_env.set(name, bound[name])
+
+            # Execute function body
+            interpreter = SiluInterpreter(env=func_env)
+            try:
+                for stmt in self.body:
+                    interpreter.visit(stmt)
+            except ReturnException as ret:
+                return ret.value
+            return None
+        finally:
+            _leave_call()
 
 
 def _coerce_field_value(annotation: Any, value: Any) -> Any:

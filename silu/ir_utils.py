@@ -15,6 +15,7 @@ Contains common functionality for:
 
 import json
 import ast
+from json.scanner import py_make_scanner
 from typing import Any, Union, Tuple, List, Dict, Optional
 from pathlib import Path
 
@@ -32,15 +33,62 @@ class IRValidationError(Exception):
 
 
 # ============ JSON and Format Conversion ============
+#
+# The IR goes through JSON text between a front end and a converter.
+# json's C codec - the encoder json.dumps uses, the scanner json.loads
+# uses - recurses through C and stops near 10,000 levels of nesting,
+# whatever sys.setrecursionlimit says. An IR nests as deep as its
+# source: an elif chain nests two levels per arm, and CPython's parser
+# takes about 6,000 arms. Past the C codec's depth the codec written in
+# Python is used - slower, and bounded only by the recursion limit
+# (cli.main gives the planes room).
+
+
+class _DeepDecoder(json.JSONDecoder):
+    """json's scanner as written in Python: the one json falls back to
+    where the C scanner is not built."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.scan_once = py_make_scanner(self)
+
+
+def _loads_deep(text: str) -> Any:
+    """json.loads, past the C scanner's depth too."""
+    try:
+        return json.loads(text)
+    except RecursionError:
+        return _DeepDecoder().decode(text)
+
+
+def ir_to_json(ir_data: Any) -> str:
+    """IR data as the JSON text the converters take."""
+    try:
+        return json.dumps(ir_data)
+    except RecursionError:
+        # any indent selects the encoder written in Python
+        return json.dumps(ir_data, indent=0)
+
+
+def _items(container: Any) -> list:
+    """What a list or a dict holds, in order: the dict's (key, value)
+    pairs, the list's elements."""
+    if isinstance(container, dict):
+        return list(container.items())
+    return container
 
 
 def json_to_tuples(obj: Any) -> Any:
     """
-    Recursively convert JSON lists to tuples for IR processing.
+    Convert JSON lists to tuples for IR processing, without recursing.
 
     This is needed because IR nodes are expected to be tuples, but JSON
     only supports lists. This function preserves the nested structure
     while converting all lists to tuples.
+
+    The walk keeps its own stack instead of recursing: an IR nests as
+    deep as its source (above), and a recursive version went through a
+    generator expression, which stops near 5,000 levels.
 
     Args:
         obj: JSON object (can be list, dict, or primitive)
@@ -48,12 +96,36 @@ def json_to_tuples(obj: Any) -> Any:
     Returns:
         Object with all lists converted to tuples
     """
-    if isinstance(obj, list):
-        return tuple(json_to_tuples(item) for item in obj)
-    elif isinstance(obj, dict):
-        return {key: json_to_tuples(value) for key, value in obj.items()}
-    else:
+    if not isinstance(obj, (list, dict)):
         return obj
+    # one frame per open container: [is a dict, its items, how many of
+    # them are done, the converted ones, the key of the child in hand]
+    stack = [[isinstance(obj, dict), _items(obj), 0, [], None]]
+    while True:
+        is_dict, items, done, out, _ = frame = stack[-1]
+        if done == len(items):
+            stack.pop()
+            value = dict(out) if is_dict else tuple(out)
+            if not stack:
+                return value
+            parent = stack[-1]
+            if parent[0]:
+                parent[3].append((parent[4], value))
+            else:
+                parent[3].append(value)
+            continue
+        item = items[done]
+        frame[2] = done + 1
+        if is_dict:
+            frame[4], child = item
+        else:
+            child = item
+        if isinstance(child, (list, dict)):
+            stack.append([isinstance(child, dict), _items(child), 0, [], None])
+        elif is_dict:
+            out.append(item)
+        else:
+            out.append(child)
 
 
 def tuples_to_json_compatible(obj: Any) -> Any:
@@ -102,8 +174,7 @@ def parse_ir_from_json_string(json_string: str) -> Union[Tuple, List]:
 
     # Try JSON parsing first
     try:
-        ir_data = json.loads(json_string)
-        return json_to_tuples(ir_data)
+        return json_to_tuples(_loads_deep(json_string))
     except json.JSONDecodeError:
         pass
 

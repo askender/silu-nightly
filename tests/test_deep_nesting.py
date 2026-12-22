@@ -26,8 +26,13 @@ What this file pins:
   in both, past every CPython limit but lambda's;
 * past every limit nothing dies: every plane refuses, none exits on a
   signal, however deep the source goes;
-* the known defect of the reference planes, as strict xfails that go
-  red when it is fixed (RATTLE_PLAN B6).
+* the reference planes take nesting as deep as CPython's parser (until
+  2026-12-23, RATTLE_PLAN B6, they stopped near 490 terms of an operator
+  chain: they are recursive Python programs and ran under Python's
+  default recursion limit of 1,000 frames), and recursion as deep as
+  CPython: the 1,001st frame is refused with CPython's error, where
+  CPython refuses it. The compiled planes do not check recursion
+  (docs/python_differences.md).
 
 No limit of CPython's is written below as a number: each is bisected
 at run time. The regression floor and the far-past depths are far
@@ -108,11 +113,11 @@ SHAPES = {"parens": _parens, "brackets": _brackets, "calls": _calls,
           "lambdas": _lambdas}
 
 # well inside every floor: CPython 200 / 98 / 5,900, the hand-written
-# front ends 500 lambdas - and the Python planes' recursion limit, which
-# stops a chain of `elif` arms near 250 (RATTLE_PLAN B6)
-MODERATE = {"parens": 150, "brackets": 150, "calls": 150, "left": 300,
-            "strcat": 300, "unary": 300, "ifs": 50, "ternary": 300,
-            "not": 300, "elifs": 100, "lambdas": 100}
+# front ends 500 lambdas. (The chains and the elif arms sit past where
+# the reference planes stopped before 2026-12-23: 490 terms, 250 arms.)
+MODERATE = {"parens": 150, "brackets": 150, "calls": 150, "left": 600,
+            "strcat": 600, "unary": 600, "ifs": 50, "ternary": 300,
+            "not": 300, "elifs": 300, "lambdas": 100}
 
 # CPython's own limits, each found by bisecting the Python that runs
 # this file: brackets open at once, and indentation levels. Each shape
@@ -346,24 +351,154 @@ def test_far_past_every_limit_every_plane_refuses_and_none_dies(
         assert got[1].strip(), f"{plane} on {shape} {n}: refused without a word"
 
 
-# --- 6. the reference planes' known defect -------------------------------
+# --- 6. the reference planes take what CPython's parser takes -----------
 
-@pytest.mark.xfail(strict=True, reason="the Python recursion limit: the "
-                   "reference planes stop near 490 terms of an operator "
-                   "chain (RATTLE_PLAN B6)")
+# Until 2026-12-23 (RATTLE_PLAN B6) the reference planes stopped near
+# 490 terms of an operator chain and 250 elif arms. They are recursive
+# Python programs - the interpreter, the IR generator, the converter -
+# and ran under Python's default recursion limit of 1,000 frames; and
+# past that limit the IR's JSON round trip went through C, which stops
+# near 10,000 levels. These depths are past all three (an elif chain
+# nests two IR levels per arm) and inside what CPython's parser takes:
+# about 6,000 of these levels, 9,995 terms of a chain. CPython's own
+# numbers move with the machine, so a depth it does not take is skipped.
+PARSER_DEPTHS = {"left": 9000, "strcat": 9000, "unary": 5000, "ternary": 5000,
+                 "not": 5000, "elifs": 5200}
+
+
 @pytest.mark.parametrize("plane", ["interp", "pybuild"])
-@pytest.mark.parametrize("shape", ["left", "strcat", "unary"])
-def test_reference_plane_runs_a_thousand_term_chain_like_cpython(
-        plane, shape, workdir, selfhosted):
-    """CPython compiles and runs 1,000 terms of a chain; a reference
-    plane that cannot is weaker than the language it is the reference
-    for, and the shipped compiler (10,000 terms, above) disagrees with
-    it on programs nobody can check."""
-    program, expected = _program(shape, 1000, workdir)
+@pytest.mark.parametrize("shape", sorted(PARSER_DEPTHS))
+def test_reference_plane_takes_nesting_as_deep_as_cpythons_parser(
+        shape, plane, workdir, selfhosted):
+    """What CPython compiles, the reference planes run: they are the
+    reference for it. A 1,000-term chain was the shape they refused
+    while the shipped compiler answered."""
+    n = PARSER_DEPTHS[shape]
+    program, expected = _program(shape, n, workdir)
     reference = program("cpython")
     if reference[0] != "ok":
-        pytest.skip(f"CPython {sys.version.split()[0]} itself does not "
-                    f"compile a 1,000-term {shape} chain on this machine")
+        pytest.skip(f"CPython {sys.version.split()[0]} on this machine does "
+                    f"not compile {shape} {n}")
     assert reference == ("ok", expected), reference
-    got = program(plane)
-    assert got == ("ok", expected), f"{plane} on {shape} 1000: {got}"
+    got = program(plane, timeout=300)
+    assert got == ("ok", expected), f"{plane} on {shape} {n}: {got}"
+
+
+# --- 7. recursion at run time ---------------------------------------------
+
+# Each shape recurses one frame per call. What the program prints is
+# 0 (the lambda and the plain function), n (the one adding after the
+# call) or 7 (the method). CPython is the reference for three of them;
+# a Silu record class is built without __init__, which CPython's class
+# does not take, so the method is held to the function's number.
+NO_CPYTHON_REFERENCE = {"a method"}
+RECURSION = {
+    "a function": ("def f(n):\n    if n == 0:\n        return 0\n"
+                   "    return f(n - 1)\n\n", "print(f({}))\n", lambda n: "0\n"),
+    "a function adding after the call": (
+        "def f(n):\n    if n == 0:\n        return 0\n"
+        "    return 1 + f(n - 1)\n\n", "print(f({}))\n", lambda n: f"{n}\n"),
+    "a lambda": ("g = lambda n: 0 if n == 0 else g(n - 1)\n",
+                 "print(g({}))\n", lambda n: "0\n"),
+    "a method": ("class C:\n    k: int\n\n    def down(self, n):\n"
+                 "        if n == 0:\n            return self.k\n"
+                 "        return self.down(n - 1)\n\n",
+                 "print(C(7).down({}))\n", lambda n: "7\n"),
+}
+
+
+def _recursion(shape, n, workdir):
+    head, call, answer = RECURSION[shape]
+    program = Program(head + call.format(n), workdir, name=f"recursion_{n}")
+    return program, answer(n)
+
+
+def _deepest(runs, past):
+    """The largest n for which runs(n) holds, knowing that runs(past)
+    does not: the limit is this machine's, found by bisection."""
+    lo, hi = 0, past
+    assert runs(lo), "a call 0 deep must run"
+    assert not runs(past), f"a call {past} deep must not run"
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if runs(mid):
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+@pytest.mark.parametrize("shape", sorted(RECURSION))
+def test_the_interpreter_refuses_recursion_where_cpython_does(
+        shape, workdir, selfhosted):
+    """A Silu program recurses as deep in `silu interpret` as in CPython
+    - 1,000 frames by default - and no deeper, with CPython's error. The
+    interpreter used to inherit Python's own limit instead: a Silu call
+    is about seven Python frames, so a function stopped near 140 calls.
+    Once the planes got room for their own recursion, nothing but memory
+    would have stopped a runaway one."""
+    reference_shape = "a function" if shape in NO_CPYTHON_REFERENCE else shape
+
+    def runs(plane, shape, n):
+        return _recursion(shape, n, workdir)[0](plane)[0] == "ok"
+
+    deepest = _deepest(lambda n: runs("cpython", reference_shape, n), 3000)
+    mine = _deepest(lambda n: runs("interp", shape, n), 3000)
+    # CPython counts a few frames of its own under the module's, and how
+    # many moved between its versions (998 on 3.12)
+    assert abs(mine - deepest) <= 4, (deepest, mine)
+    program, answer = _recursion(shape, deepest, workdir)
+    assert program("interp") == ("ok", answer)
+
+    # past it: the same error in the same words (the interpreter prints
+    # a runtime error's message; CPython its traceback's last line)
+    program, _ = _recursion(shape, deepest + 50, workdir)
+    if shape not in NO_CPYTHON_REFERENCE:
+        assert program("cpython") == (
+            "refused", "RecursionError: maximum recursion depth exceeded")
+    assert program("interp") == (
+        "refused", "Runtime Error: maximum recursion depth exceeded")
+
+
+def test_the_frames_are_each_threads_own():
+    """The depth the interpreter counts is its thread's, as Python's own
+    limit is the thread's: two interpreters in two threads do not add
+    up, and each thread starts with the module's frame."""
+    import threading
+
+    from silu import interpreter
+
+    limit = interpreter.SILU_RECURSION_LIMIT
+    for _ in range(limit - 1):
+        interpreter._enter_call()
+    try:
+        answer = []
+
+        def other_thread():
+            try:
+                for _ in range(limit - 1):
+                    interpreter._enter_call()
+                answer.append("the whole stack")
+            except RecursionError as e:
+                answer.append(e)
+                return
+            try:
+                interpreter._enter_call()
+            except RecursionError:
+                answer.append("then CPython's error")
+            finally:
+                for _ in range(limit - 1):
+                    interpreter._leave_call()
+
+        thread = threading.Thread(target=other_thread)
+        thread.start()
+        thread.join()
+        # this thread's stack is full; the other one had all of it
+        assert answer == ["the whole stack", "then CPython's error"]
+        with pytest.raises(RecursionError):
+            interpreter._enter_call()
+    finally:
+        for _ in range(limit - 1):
+            interpreter._leave_call()
+    interpreter._enter_call()
+    interpreter._leave_call()
