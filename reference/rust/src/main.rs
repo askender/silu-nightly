@@ -23,7 +23,13 @@ pub enum Val {
     Int(i64),
     Float(f64),
     Str(String),
-    List(Vec<Val>),
+    // a list shares its items: a clone copies the pointer. The passes
+    // over the tree read children through copies (get, body_list); with
+    // a Vec here each read copied the whole subtree below it - time and
+    // memory quadratic in the nesting depth (20 GB, then killed by the
+    // system, at 10,000 elif arms). Changing a list that is wrapped
+    // already goes through Rc::make_mut (a copy when it is shared)
+    List(Rc<Vec<Val>>),
 }
 
 impl Val {
@@ -34,7 +40,7 @@ impl Val {
         let mut v = Vec::with_capacity(rest.len() + 1);
         v.push(Val::s(head));
         v.extend(rest);
-        Val::List(v)
+        lst(v)
     }
     fn is_node(&self) -> bool {
         match self {
@@ -63,6 +69,7 @@ impl Val {
     }
 }
 
+fn lst(v: Vec<Val>) -> Val { Val::List(Rc::new(v)) }
 fn n0(head: &str) -> Val { Val::node(head, vec![]) }
 fn ns2(a: &str, b: Val) -> Val { Val::node(a, vec![b]) }
 fn ns3(a: &str, b: Val, c: Val) -> Val { Val::node(a, vec![b, c]) }
@@ -718,7 +725,7 @@ fn flush_text(out: &mut Vec<Val>, lit: &mut Vec<Val>, tag: &str, line: i64, is_r
         if !is_raw {
             text = unescape(&text, line);
         }
-        out.push(Val::List(vec![Val::s(tag), Val::s(&text)]));
+        out.push(lst(vec![Val::s(tag), Val::s(&text)]));
         lit.clear();
     }
 }
@@ -861,7 +868,7 @@ fn items_node(items: &[Val]) -> Val {
         return ns2("const", Val::s(""));
     }
     fmt_saw_fstring();
-    Val::node("call", vec![ns2("name", Val::s("fmt")), Val::List(parts), Val::List(vec![])])
+    Val::node("call", vec![ns2("name", Val::s("fmt")), lst(parts), lst(vec![])])
 }
 
 fn fe_const_str(tok: &Token) -> Val {
@@ -962,7 +969,7 @@ impl Parser {
                 stmts.push(st);
             }
         }
-        let stmts = Val::List(stmts);
+        let stmts = lst(stmts);
         fe_check_layout(&stmts);
         ns2("module", stmts)
     }
@@ -1062,7 +1069,7 @@ impl Parser {
                     if self.accept("as") {
                         ca = self.expect_kind(TokKind::Name).text;
                     }
-                    pairs_c.push(Val::List(vec![Val::s(&cn), Val::s(&ca)]));
+                    pairs_c.push(lst(vec![Val::s(&cn), Val::s(&ca)]));
                     if !self.accept(",") { break; }
                     if c_paren && self.at(")") { break; }
                 }
@@ -1070,7 +1077,7 @@ impl Parser {
                     self.expect(")");
                 }
                 self.expect_nl();
-                return ns2("c_extern", Val::List(pairs_c));
+                return ns2("c_extern", lst(pairs_c));
             }
             self.expect("import");
             // the names may sit in parentheses (with a trailing comma,
@@ -1101,7 +1108,7 @@ impl Parser {
                     let t = self.cur();
                     fe_error("'from ... import ... as ...' is not part of Silu", &t);
                 }
-                pairs.push(Val::List(vec![Val::s(&nm), Val::Null]));
+                pairs.push(lst(vec![Val::s(&nm), Val::Null]));
                 if !self.accept(",") { break; }
                 if names_paren && self.at(")") { break; }
             }
@@ -1111,10 +1118,10 @@ impl Parser {
             self.expect_nl();
             if has_module {
                 return Val::node("from_import",
-                                 vec![Val::s(&mod_text), Val::List(pairs), Val::i(level)]);
+                                 vec![Val::s(&mod_text), lst(pairs), Val::i(level)]);
             }
             return Val::node("from_import",
-                             vec![Val::Null, Val::List(pairs), Val::i(level)]);
+                             vec![Val::Null, lst(pairs), Val::i(level)]);
         }
         self.expect("import");
         let mut pairs: Vec<Val> = Vec::new();
@@ -1128,11 +1135,11 @@ impl Parser {
             } else {
                 Val::Null
             };
-            pairs.push(Val::List(vec![Val::s(&nm), asn]));
+            pairs.push(lst(vec![Val::s(&nm), asn]));
             if !self.accept(",") { break; }
         }
         self.expect_nl();
-        ns2("import", Val::List(pairs))
+        ns2("import", lst(pairs))
     }
 
     fn parse_func_def(&mut self, exported: bool) -> Val {
@@ -1176,13 +1183,13 @@ impl Parser {
             });
         }
         let body = self.parse_block(head.col);
-        fmt_check_function(&Val::List(params.clone()), &body);
+        fmt_check_function(&lst(params.clone()), &body);
         if exported {
-            return Val::node("func_def", vec![Val::s(&name), Val::List(params), body,
-                                              Val::List(annos), ret_anno, Val::s("export")]);
+            return Val::node("func_def", vec![Val::s(&name), lst(params), body,
+                                              lst(annos), ret_anno, Val::s("export")]);
         }
-        Val::node("func_def", vec![Val::s(&name), Val::List(params), body,
-                                   Val::List(annos), ret_anno])
+        Val::node("func_def", vec![Val::s(&name), lst(params), body,
+                                   lst(annos), ret_anno])
     }
 
     fn reject_param_default(&mut self) {
@@ -1220,7 +1227,7 @@ impl Parser {
             let inner_val = if inner.len() == 1 {
                 inner.pop().unwrap()
             } else {
-                ns2("tuple", Val::List(inner))
+                ns2("tuple", lst(inner))
             };
             return Val::node("subscript", vec![ns2("name", Val::s(&name)), inner_val]);
         }
@@ -1261,18 +1268,18 @@ impl Parser {
                     continue;
                 }
                 if stmt.head() == "assign" && stmt.get(1).str_or().is_some() {
-                    members.push(Val::List(vec![stmt.get(1), stmt.get(2)]));
+                    members.push(lst(vec![stmt.get(1), stmt.get(2)]));
                 } else if stmt.head() == "name" {
-                    members.push(Val::List(vec![stmt.get(1), Val::Null]));
+                    members.push(lst(vec![stmt.get(1), Val::Null]));
                 }
             }
-            return Val::node("enum_def", vec![Val::s(&name), Val::List(members)]);
+            return Val::node("enum_def", vec![Val::s(&name), lst(members)]);
         }
         if !bases.is_empty() {
             let t = self.cur();
             fe_error("inheritance not supported", &t);
         }
-        Val::node("class_def", vec![Val::s(&name), Val::List(vec![]), body])
+        Val::node("class_def", vec![Val::s(&name), lst(vec![]), body])
     }
 
     // the statements of a block, up to the dedent. This lexer has no
@@ -1330,7 +1337,7 @@ impl Parser {
             let t = self.cur();
             fe_error("expected an indented block", &t);
         }
-        Val::List(stmts)
+        lst(stmts)
     }
 
     fn parse_if(&mut self) -> Val {
@@ -1339,13 +1346,13 @@ impl Parser {
         let test = self.parse_expr_nt();
         self.expect(":");
         let body = self.parse_block(if_col);
-        let mut orelse = Val::List(vec![]);
+        let mut orelse = lst(vec![]);
         let t = self.cur();
         if t.kind == TokKind::Kw && t.text == "elif" && t.col == if_col {
             let arm_line = t.line;
             self.nxt();
             let inner = self.parse_if_tail(if_col);
-            orelse = Val::List(vec![ns2("line", Val::i(arm_line)), inner]);
+            orelse = lst(vec![ns2("line", Val::i(arm_line)), inner]);
         } else if t.kind == TokKind::Kw && t.text == "else" && t.col == if_col {
             self.nxt();
             self.expect(":");
@@ -1358,13 +1365,13 @@ impl Parser {
         let test = self.parse_expr_nt();
         self.expect(":");
         let body = self.parse_block(if_col);
-        let mut orelse = Val::List(vec![]);
+        let mut orelse = lst(vec![]);
         let t = self.cur();
         if t.kind == TokKind::Kw && t.text == "elif" && t.col == if_col {
             let arm_line = t.line;
             self.nxt();
             let inner = self.parse_if_tail(if_col);
-            orelse = Val::List(vec![ns2("line", Val::i(arm_line)), inner]);
+            orelse = lst(vec![ns2("line", Val::i(arm_line)), inner]);
         } else if t.kind == TokKind::Kw && t.text == "else" && t.col == if_col {
             self.nxt();
             self.expect(":");
@@ -1435,7 +1442,7 @@ impl Parser {
         if single && names.len() == 1 {
             return ns2("name", names.remove(0));
         }
-        ns2("tuple_unpack", Val::List(names))
+        ns2("tuple_unpack", lst(names))
     }
 
     fn parse_for(&mut self) -> Val {
@@ -1458,7 +1465,7 @@ impl Parser {
         self.expect(":");
         let body = self.parse_block(head_f.col);
         self.reject_loop_else(&head_f, "for");
-        Val::node("for", vec![target, iter_expr, body, Val::List(vec![])])
+        Val::node("for", vec![target, iter_expr, body, lst(vec![])])
     }
 
     // comprehension target: one name, or `a, b` / `(a, b)` - the two-name
@@ -1474,7 +1481,7 @@ impl Parser {
             names.push(ns2("name", Val::s(&self.expect_kind(TokKind::Name).text)));
         }
         if paren { self.expect(")"); }
-        if names.len() == 1 { names.remove(0) } else { ns2("tuple", Val::List(names)) }
+        if names.len() == 1 { names.remove(0) } else { ns2("tuple", lst(names)) }
     }
 
     fn stmt_ends_with_colon(&self) -> bool {
@@ -1539,7 +1546,7 @@ impl Parser {
             let t = self.cur();
             fe_error("expected at least one 'case' block", &t);
         }
-        Val::node("match", vec![subject, Val::List(cases)])
+        Val::node("match", vec![subject, lst(cases)])
     }
 
     fn fstring_items(&mut self, raw: &str, tok: &Token, is_raw: bool) -> Vec<Val> {
@@ -1598,7 +1605,7 @@ impl Parser {
                 }
                 let mut sub_parser = Parser::new(sub_toks);
                 FMT.with(|s| s.borrow_mut().fstring_line = tok.line);
-                items.push(Val::List(vec![Val::s("expr"), sub_parser.parse_expr()]));
+                items.push(lst(vec![Val::s("expr"), sub_parser.parse_expr()]));
                 FMT.with(|s| s.borrow_mut().fstring_line = 0);
                 if sub_parser.cur().kind != TokKind::End {
                     // f"{x=}" lexes as Name '=' - silently dropped once
@@ -1654,7 +1661,7 @@ impl Parser {
                 let sub = self.fstring_items(&tk.text, tk, tk.kind == TokKind::RawFStr);
                 items.extend(sub);
             } else {
-                items.push(Val::List(vec![Val::s("text"), Val::s(&str_value(tk))]));
+                items.push(lst(vec![Val::s("text"), Val::s(&str_value(tk))]));
             }
         }
         items_node(&items)
@@ -1704,8 +1711,8 @@ impl Parser {
                 }
                 self.expect(")");
                 return Val::node("match_class",
-                                 vec![ns2("name", Val::s(&t.text)), Val::List(pats),
-                                      Val::List(kattrs), Val::List(kpats)]);
+                                 vec![ns2("name", Val::s(&t.text)), lst(pats),
+                                      lst(kattrs), lst(kpats)]);
             }
             return Val::node("match_as", vec![Val::Null, Val::s(&t.text)]);
         }
@@ -1804,7 +1811,7 @@ impl Parser {
                     .map(|ct| self.assign_to(ct, &value, &t))
                     .collect();
                 self.expect_nl();
-                return ns2("multi_assign", Val::List(stmts));
+                return ns2("multi_assign", lst(stmts));
             }
             self.expect_nl();
             if t.text == "=" {
@@ -1865,7 +1872,7 @@ impl Parser {
                         fe_error("Only simple names are supported in tuple unpacking", t);
                     }
                 }
-                return Val::node("tuple_assign", vec![Val::List(names), value.clone()]);
+                return Val::node("tuple_assign", vec![lst(names), value.clone()]);
             }
             if head == "list" {
                 fe_error("Assignment to List not supported", t);
@@ -1889,7 +1896,7 @@ impl Parser {
                 }
                 items.push(self.parse_expr_nt());
             }
-            return ns2("tuple", Val::List(items));
+            return ns2("tuple", lst(items));
         }
         value
     }
@@ -1951,19 +1958,19 @@ impl Parser {
             let mut right = self.parse_bitor();
             let t2 = self.cur();
             if t2.kind == TokKind::Op && cmp_ops.contains(&t2.text.as_str()) {
-                let mut pairs = vec![Val::List(vec![Val::s(&t.text), left.clone(), right.clone()])];
+                let mut pairs = vec![lst(vec![Val::s(&t.text), left.clone(), right.clone()])];
                 loop {
                     let t3 = self.cur();
                     if t3.kind == TokKind::Op && cmp_ops.contains(&t3.text.as_str()) {
                         self.nxt();
                         let nxt2 = self.parse_bitor();
-                        pairs.push(Val::List(vec![Val::s(&t3.text), right.clone(), nxt2.clone()]));
+                        pairs.push(lst(vec![Val::s(&t3.text), right.clone(), nxt2.clone()]));
                         right = nxt2;
                     } else {
                         break;
                     }
                 }
-                return ns2("chained_compare", Val::List(pairs));
+                return ns2("chained_compare", lst(pairs));
             }
             return Val::node(&t.text, vec![left, right]);
         }
@@ -2110,7 +2117,7 @@ impl Parser {
                             }
                         }
                         self.expect("=");
-                        kwargs.push(Val::List(vec![Val::s(&k), self.parse_expr_nt()]));
+                        kwargs.push(lst(vec![Val::s(&k), self.parse_expr_nt()]));
                     } else {
                         if !kwargs.is_empty() {
                             let t = self.cur();
@@ -2124,7 +2131,7 @@ impl Parser {
                 if node.is_node() && node.head() == "name" && node.get(1).as_str() == "fmt" {
                     fmt_note_call(open_tok.line);
                 }
-                node = Val::node("call", vec![node, Val::List(args), Val::List(kwargs)]);
+                node = Val::node("call", vec![node, lst(args), lst(kwargs)]);
             } else if self.accept("[") {
                 if self.accept(":") {
                     let lo = Val::Null;
@@ -2146,7 +2153,7 @@ impl Parser {
                             if self.at("]") { break; }
                             kitems.push(self.parse_expr_nt());
                         }
-                        index = ns2("tuple", Val::List(kitems));
+                        index = ns2("tuple", lst(kitems));
                     }
                     if self.accept(":") {
                         let lo2 = index;
@@ -2191,7 +2198,7 @@ impl Parser {
             kitems.push(self.parse_expr_nt());
         }
         self.expect("]");
-        ns2("tuple", Val::List(kitems))
+        ns2("tuple", lst(kitems))
     }
 
     fn parse_atom(&mut self) -> Val {
@@ -2241,7 +2248,7 @@ impl Parser {
                     self.reject_param_default();
                     self.expect(":");
                     let lbody = self.parse_expr_nt();
-                    return Val::node("lambda", vec![Val::List(lparams), lbody]);
+                    return Val::node("lambda", vec![lst(lparams), lbody]);
                 }
                 "None" => {
                     self.nxt();
@@ -2260,7 +2267,7 @@ impl Parser {
         }
         if self.accept("(") {
             if self.accept(")") {
-                return ns2("tuple", Val::List(vec![]));
+                return ns2("tuple", lst(vec![]));
             }
             let first = self.parse_expr_nt();
             if self.accept(",") {
@@ -2271,7 +2278,7 @@ impl Parser {
                     if !self.accept(",") { break; }
                 }
                 self.expect(")");
-                return ns2("tuple", Val::List(items));
+                return ns2("tuple", lst(items));
             }
             self.expect(")");
             return first;
@@ -2297,8 +2304,8 @@ impl Parser {
                     self.expect("]");
                     return Val::node("list_comp", vec![
                         items[0].clone(),
-                        Val::List(vec![Val::List(vec![
-                            target, iter_expr, Val::List(conds),
+                        lst(vec![lst(vec![
+                            target, iter_expr, lst(conds),
                         ])]),
                     ]);
                 }
@@ -2308,12 +2315,12 @@ impl Parser {
                 }
             }
             self.expect("]");
-            return ns2("list", Val::List(items));
+            return ns2("list", lst(items));
         }
         if self.accept("{") {
             if self.at("}") {
                 self.nxt();
-                return ns2("dict", Val::List(vec![]));
+                return ns2("dict", lst(vec![]));
             }
             let k = self.parse_expr_nt();
             if self.cur().kind == TokKind::Op && self.cur().text == ":" {
@@ -2334,22 +2341,22 @@ impl Parser {
                     }
                     self.expect("}");
                     return Val::node("dict_comp", vec![
-                        Val::List(vec![k, v]),
-                        Val::List(vec![Val::List(vec![
-                            target, iter_expr, Val::List(conds),
+                        lst(vec![k, v]),
+                        lst(vec![lst(vec![
+                            target, iter_expr, lst(conds),
                         ])]),
                     ]);
                 }
-                let mut items = vec![Val::List(vec![k, v])];
+                let mut items = vec![lst(vec![k, v])];
                 while self.accept(",") {
                     if self.at("}") { break; }
                     let k2 = self.parse_expr_nt();
                     self.expect(":");
                     let v2 = self.parse_expr_nt();
-                    items.push(Val::List(vec![k2, v2]));
+                    items.push(lst(vec![k2, v2]));
                 }
                 self.expect("}");
-                return ns2("dict", Val::List(items));
+                return ns2("dict", lst(items));
             }
             if self.cur().kind == TokKind::Kw && self.cur().text == "for" {
                 self.nxt();
@@ -2367,8 +2374,8 @@ impl Parser {
                 self.expect("}");
                 return Val::node("set_comp", vec![
                     k,
-                    Val::List(vec![Val::List(vec![
-                        target, iter_expr, Val::List(conds),
+                    lst(vec![lst(vec![
+                        target, iter_expr, lst(conds),
                     ])]),
                 ]);
             }
@@ -2378,7 +2385,7 @@ impl Parser {
                 items.push(self.parse_expr_nt());
             }
             self.expect("}");
-            return ns2("set", Val::List(items));
+            return ns2("set", lst(items));
         }
         fe_error(&format!("unexpected token '{}'", t.text), &t)
     }
@@ -2390,7 +2397,7 @@ impl Parser {
 
 // helper: children of a plain list value
 fn body_list(v: &Val) -> Vec<Val> {
-    match v { Val::List(items) => items.clone(), _ => vec![] }
+    match v { Val::List(items) => items.as_ref().clone(), _ => vec![] }
 }
 
 fn main() {
@@ -2737,7 +2744,7 @@ fn fe_expand_imports(modv: Val, seen: &mut Vec<String>, stack: &mut Vec<String>,
             is_own.push(true);
         }
     }
-    let (mod2, own_flags) = fe_hoist_nested(ns2("module", Val::List(out)), seen, stack,
+    let (mod2, own_flags) = fe_hoist_nested(ns2("module", lst(out)), seen, stack,
                                             alias_names, alias_exports, bound, &own,
                                             &mut visible, &is_own);
     if visible.is_empty() {
@@ -2758,7 +2765,7 @@ fn fe_expand_imports(modv: Val, seen: &mut Vec<String>, stack: &mut Vec<String>,
             body2.push(st2.clone());
         }
     }
-    ns2("module", Val::List(body2))
+    ns2("module", lst(body2))
 }
 
 fn fe_load_splice(path: &str, nm: &str, seen: &mut Vec<String>, stack: &mut [String],
@@ -2806,7 +2813,7 @@ fn fe_collect_imports_list(stmts: &[Val], found: &mut Vec<Val>) {
             if op == "line" {
                 if let Val::Int(n) = st.get(1) { line = n; }
             } else if op == "import" || op == "from_import" {
-                found.push(Val::List(vec![st.clone(), Val::Int(line)]));
+                found.push(lst(vec![st.clone(), Val::Int(line)]));
             } else {
                 fe_collect_imports_into(st, found);
             }
@@ -2945,7 +2952,7 @@ fn fe_subst_pass_stmt(st: &Val, consumed: &[Val]) -> Val {
         return st.clone();
     }
     if op == "func_def" {
-        let new_body = Val::List(fe_subst_pass_list(&body_list(&st.get(3)), consumed));
+        let new_body = lst(fe_subst_pass_list(&body_list(&st.get(3)), consumed));
         if st.len() > 6 {
             return Val::node("func_def", vec![st.get(1), st.get(2), new_body,
                                               st.get(4), st.get(5), st.get(6)]);
@@ -2955,29 +2962,29 @@ fn fe_subst_pass_stmt(st: &Val, consumed: &[Val]) -> Val {
     }
     if op == "class_def" {
         return Val::node("class_def", vec![st.get(1), st.get(2),
-                                           Val::List(fe_subst_pass_list(&body_list(&st.get(3)), consumed))]);
+                                           lst(fe_subst_pass_list(&body_list(&st.get(3)), consumed))]);
     }
     if op == "if" {
         return Val::node("if", vec![st.get(1),
-                                    Val::List(fe_subst_pass_list(&body_list(&st.get(2)), consumed)),
-                                    Val::List(fe_subst_pass_list(&body_list(&st.get(3)), consumed))]);
+                                    lst(fe_subst_pass_list(&body_list(&st.get(2)), consumed)),
+                                    lst(fe_subst_pass_list(&body_list(&st.get(3)), consumed))]);
     }
     if op == "while" {
         return Val::node("while", vec![st.get(1),
-                                       Val::List(fe_subst_pass_list(&body_list(&st.get(2)), consumed))]);
+                                       lst(fe_subst_pass_list(&body_list(&st.get(2)), consumed))]);
     }
     if op == "for" {
         return Val::node("for", vec![st.get(1), st.get(2),
-                                     Val::List(fe_subst_pass_list(&body_list(&st.get(3)), consumed)),
+                                     lst(fe_subst_pass_list(&body_list(&st.get(3)), consumed)),
                                      st.get(4)]);
     }
     if op == "match" {
         let mut ncases: Vec<Val> = Vec::new();
         for cs in body_list(&st.get(2)) {
             ncases.push(Val::node("match_case", vec![cs.get(1), cs.get(2),
-                                                     Val::List(fe_subst_pass_list(&body_list(&cs.get(3)), consumed))]));
+                                                     lst(fe_subst_pass_list(&body_list(&cs.get(3)), consumed))]));
         }
-        return Val::node("match", vec![st.get(1), Val::List(ncases)]);
+        return Val::node("match", vec![st.get(1), lst(ncases)]);
     }
     st.clone()
 }
@@ -3088,7 +3095,7 @@ fn fe_hoist_nested(modv: Val, seen: &mut Vec<String>, stack: &mut [String],
         }
         out_own.push(is_own[i]);
     }
-    (ns2("module", Val::List(out)), out_own)
+    (ns2("module", lst(out)), out_own)
 }
 
 /// the name an `import` pair binds: its alias, else the module's own
@@ -3192,12 +3199,12 @@ fn fe_rewrite_scope(node: &Val, alias_names: &[String], alias_exports: &Exports,
                     out.push(fe_rewrite_scope(&c, alias_names, alias_exports, shadowed));
                 }
             }
-            return Val::List(out);
+            return lst(out);
         }
         if op == "lambda" && node.len() >= 3 {
             let inner = fe_alias_scope(shadowed,
                 &fe_alias_shadowed(alias_names, &fe_param_names(&node.get(1))));
-            return Val::List(vec![
+            return lst(vec![
                 Val::s("lambda"),
                 fe_rewrite_scope(&node.get(1), alias_names, alias_exports, shadowed),
                 fe_rewrite_scope(&node.get(2), alias_names, alias_exports, &inner),
@@ -3214,30 +3221,30 @@ fn fe_rewrite_scope(node: &Val, alias_names: &[String], alias_exports: &Exports,
                 for c in body_list(&g.get(2)) {
                     nconds.push(fe_rewrite_scope(&c, alias_names, alias_exports, &inner));
                 }
-                ngens.push(Val::List(vec![
+                ngens.push(lst(vec![
                     g.get(0),
                     fe_rewrite_scope(&g.get(1), alias_names, alias_exports, shadowed),
-                    Val::List(nconds),
+                    lst(nconds),
                 ]));
             }
-            return Val::List(vec![
+            return lst(vec![
                 Val::s(op),
                 fe_rewrite_scope(&node.get(1), alias_names, alias_exports, &inner),
-                Val::List(ngens),
+                lst(ngens),
             ]);
         }
         let mut out = vec![Val::s(op)];
         for c in body_list(node).into_iter().skip(1) {
             out.push(fe_rewrite_scope(&c, alias_names, alias_exports, shadowed));
         }
-        return Val::List(out);
+        return lst(out);
     }
     // plain list
     let mut out2: Vec<Val> = Vec::new();
     for c in body_list(node) {
         out2.push(fe_rewrite_scope(&c, alias_names, alias_exports, shadowed));
     }
-    Val::List(out2)
+    lst(out2)
 }
 
 fn fe_rewrite_aliases(node: &Val, alias_names: &[String], alias_exports: &Exports) -> Val {
@@ -3441,10 +3448,10 @@ fn fe_layout_walk(stmts: &[Val], bound: &[String], defs: &[String],
                 fe_layout_flag_uses(&value, line, &known, defs);
                 if op == "multi_assign" {
                     for sub in body_list(&st.get(1)) {
-                        hoist_collect_bound(&Val::List(vec![sub]), &mut binds);
+                        hoist_collect_bound(&lst(vec![sub]), &mut binds);
                     }
                 } else {
-                    hoist_collect_bound(&Val::List(vec![st.clone()]), &mut binds);
+                    hoist_collect_bound(&lst(vec![st.clone()]), &mut binds);
                 }
             }
             fe_layout_no_fmt(&binds, line);
@@ -3690,7 +3697,7 @@ fn hoist_rec(node: &Val, scopes: &Vec<HScope>, comp: &[String], hoisted: &mut Ve
         let mut chain = scopes.clone();
         chain.push(inner.clone());
         let body = hoist_rec(&node.get(3), &chain, &[], hoisted, outers, taken,
-                             global_names, counter).unwrap_or(Val::List(vec![]));
+                             global_names, counter).unwrap_or(lst(vec![]));
         let exp_flag = if node.len() > 6 { node.get(6) } else { Val::Null };
         if !matches!(exp_flag, Val::Null) {
             hoisted.push(Val::node("func_def", vec![Val::s(&mangled), node.get(2),
@@ -3711,7 +3718,7 @@ fn hoist_rec(node: &Val, scopes: &Vec<HScope>, comp: &[String], hoisted: &mut Ve
         }
         let inner = HScope {
             mangled: mangled2.clone(),
-            bound: hoist_bound_names(&node.get(1), &Val::List(vec![])),
+            bound: hoist_bound_names(&node.get(1), &lst(vec![])),
             outer: hs_enclosing(&cur, comp),
             ren_src: Vec::new(),
             ren_dst: Vec::new(),
@@ -3723,8 +3730,8 @@ fn hoist_rec(node: &Val, scopes: &Vec<HScope>, comp: &[String], hoisted: &mut Ve
         let params = node.get(1);
         let annos: Vec<Val> = body_list(&params).iter().map(|_| Val::Null).collect();
         hoisted.push(Val::node("func_def", vec![Val::s(&mangled2), params,
-                                                Val::List(vec![ns2("return", lbody)]),
-                                                Val::List(annos), Val::Null]));
+                                                lst(vec![ns2("return", lbody)]),
+                                                lst(annos), Val::Null]));
         outers.push(inner.outer);
         return Some(ns2("funcref", Val::s(&mangled2)));
     }
@@ -3744,12 +3751,12 @@ fn hoist_rec(node: &Val, scopes: &Vec<HScope>, comp: &[String], hoisted: &mut Ve
                 ifs.push(hoist_rec(&c, scopes, &names, hoisted, outers, taken,
                                    global_names, counter).unwrap_or(Val::Null));
             }
-            gens.push(Val::List(vec![gen.get(0), iterv, Val::List(ifs)]));
+            gens.push(lst(vec![gen.get(0), iterv, lst(ifs)]));
             seen = names;
         }
         let elt = hoist_rec(&node.get(1), scopes, &seen, hoisted, outers, taken,
                             global_names, counter).unwrap_or(Val::Null);
-        return Some(Val::node(op, vec![elt, Val::List(gens)]));
+        return Some(Val::node(op, vec![elt, lst(gens)]));
     }
     if op == "call" {
         let callee = node.get(1);
@@ -3769,7 +3776,7 @@ fn hoist_rec(node: &Val, scopes: &Vec<HScope>, comp: &[String], hoisted: &mut Ve
                                              global_names, counter).unwrap_or(Val::Null));
                 }
                 return Some(Val::node("call", vec![ns2("name", Val::s(&m2)),
-                                                   Val::List(new_args2), node.get(3)]));
+                                                   lst(new_args2), node.get(3)]));
             }
         }
     }
@@ -3795,7 +3802,7 @@ fn hoist_rec(node: &Val, scopes: &Vec<HScope>, comp: &[String], hoisted: &mut Ve
             out3.push(hoist_rec(&c, scopes, comp, hoisted, outers, taken,
                                 global_names, counter).unwrap_or(Val::Null));
         }
-        return Some(Val::List(out3));
+        return Some(lst(out3));
     }
     let mut out4: Vec<Val> = Vec::new();
     for c in body_list(node) {
@@ -3804,7 +3811,7 @@ fn hoist_rec(node: &Val, scopes: &Vec<HScope>, comp: &[String], hoisted: &mut Ve
             out4.push(r2);
         }
     }
-    Some(Val::List(out4))
+    Some(lst(out4))
 }
 
 fn hoist_def(func_def: &Val, cls_name: &str, is_method: bool,
@@ -3827,7 +3834,7 @@ fn hoist_def(func_def: &Val, cls_name: &str, is_method: bool,
     let mut counter = 0i64;
     let new_body = hoist_rec(&func_def.get(3), &scopes, &[], &mut hoisted, &mut outers,
                              taken, global_names, &mut counter)
-        .unwrap_or(Val::List(vec![]));
+        .unwrap_or(lst(vec![]));
 
     let mut needing: Vec<String> = Vec::new();
     for h in &hoisted {
@@ -3870,8 +3877,8 @@ fn hoist_def(func_def: &Val, cls_name: &str, is_method: bool,
             for av in body_list(&annos2) {
                 new_annos.push(av);
             }
-            h3v = Val::node("func_def", vec![Val::s(&mangled2), Val::List(new_params),
-                                             body2, Val::List(new_annos), h3.get(5)]);
+            h3v = Val::node("func_def", vec![Val::s(&mangled2), lst(new_params),
+                                             body2, lst(new_annos), h3.get(5)]);
         }
         let mut free: Vec<String> = Vec::new();
         hoist_free_names(&h3v.get(3), &mut free);
@@ -3961,7 +3968,7 @@ fn hoist_insert_self(body: &Val, needing: &[String]) -> Val {
                 for a in body_list(&body.get(2)) {
                     new_args.push(hoist_insert_self(&a, needing));
                 }
-                return Val::node("call", vec![callee, Val::List(new_args), body.get(3)]);
+                return Val::node("call", vec![callee, lst(new_args), body.get(3)]);
             }
     }
     if body.is_node() {
@@ -3969,13 +3976,13 @@ fn hoist_insert_self(body: &Val, needing: &[String]) -> Val {
         for c in body_list(body).into_iter().skip(1) {
             out2.push(hoist_insert_self(&c, needing));
         }
-        return Val::List(out2);
+        return lst(out2);
     }
     let mut out: Vec<Val> = Vec::new();
     for c in body_list(body) {
         out.push(hoist_insert_self(&c, needing));
     }
-    Val::List(out)
+    lst(out)
 }
 
 const BUILTIN_GLOBALS: &[&str] = &[
@@ -4031,7 +4038,7 @@ fn hoist_module(modv: &Val) -> Val {
                 }
             }
             out.push(Val::node("class_def", vec![st.get(1), st.get(2),
-                                                 Val::List(new_members)]));
+                                                 lst(new_members)]));
             for e2 in extra2 {
                 out.push(e2);
             }
@@ -4039,7 +4046,7 @@ fn hoist_module(modv: &Val) -> Val {
             out.push(st.clone());
         }
     }
-    ns2("module", Val::List(out))
+    ns2("module", lst(out))
 }
 
 // ---------- JSON emission ----------
