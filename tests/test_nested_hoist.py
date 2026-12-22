@@ -14,6 +14,11 @@ wrong silently:
     to a module-level function of the same name
   * a capture was excused whenever a module global carried the same
     name - the lifted function then read the global instead
+  * a call of a name was rewritten to the nested def of that name even
+    where a read of the name gave a variable: the parameter of the same
+    name (`x(x)` printed 2 where CPython raises TypeError), a local of a
+    function in between (which also slipped past the capture check), a
+    comprehension target
 """
 
 import ast
@@ -225,38 +230,87 @@ def test_a_functions_own_comprehension_target_is_not_a_capture():
     assert "outer__inner" in _funcs(ir)
 
 
-def test_a_comprehension_or_loop_target_named_like_a_nested_def_stays_a_target():
+def test_a_comprehension_target_named_like_a_nested_def_is_the_element():
+    # `[y for y in xs]`: the element is the comprehension's own `y`, and
+    # a call inside the comprehension would be of it too - never a
+    # funcref of the nested def, never a call of that
     ir, err = _ir(
         "def outer(xs) -> int:\n"
         "    def y(v: int) -> int:\n"
         "        return v + 1\n"
         "    t = [y for y in xs]\n"
-        "    n = 0\n"
-        "    for y in xs:\n"
-        "        n += y\n"
-        "    return len(t) + n + y(1)\n"
+        "    return len(t) + y(1)\n"
     )
     assert ir is not None, err
     outer = _funcs(ir)["outer"]
-    targets = [n[1] for n in _nodes(outer, "list_comp")] + [
-        n[1] for n in _nodes(outer, "for")]
-    assert targets == [["name", "y"], ["name", "y"]]
+    (comp,) = _nodes(outer, "list_comp")
+    assert comp[1] == ["name", "y"]
     assert _nodes(outer, "funcref") == []
     assert _calls(outer) == ["len", "outer__y"]
 
 
-def test_a_local_that_shadows_a_nested_def_reads_the_local_slot():
+@pytest.mark.parametrize("source", [
+    # a loop target: CPython's `y` is the last element when `y(1)` runs
+    "def outer(xs) -> int:\n"
+    "    def y(v: int) -> int:\n        return v + 1\n"
+    "    n = 0\n"
+    "    for y in xs:\n        n += y\n"
+    "    return n + y(1)\n",
+    # a parameter: after the nested def CPython's `x` is the function,
+    # and a function is not something an int is added to
+    "def outer(x: int) -> int:\n"
+    "    def x(k: int) -> int:\n        return k + 1\n\n"
+    "    return x(x)\n",
+    "def outer(x: int) -> int:\n"
+    "    def x(k: int) -> int:\n        return k + 1\n\n"
+    "    return x(1) + x\n",
+    # a local: CPython runs this one (5). The pass cannot tell a call of
+    # the name from a read of the local apart, so it refuses the name
+    "def outer() -> int:\n"
+    "    def b() -> int:\n        return 1\n"
+    "    b = 5\n"
+    "    return b\n",
+], ids=["loop-target", "parameter-call", "parameter-read", "local"])
+def test_a_nested_def_named_like_a_variable_of_its_function_is_refused(source):
+    # A call of the name reached the nested function and a read of it the
+    # variable - two meanings for one name (the two parameter programs
+    # printed 2 and 6 where CPython raises TypeError).
+    ir, err = _ir(source)
+    assert ir is None
+    assert "shares its name with a parameter or a variable" in err
+
+
+def test_a_name_a_nearer_function_binds_is_never_the_nested_def():
+    # `a` is a nested def of outer and a local of b. In b it is b's local:
+    # a read gives it, and a call of it is a call of the local (the
+    # converter refuses it in CPython's words - 'int' object is not
+    # callable). Further in, in c, it is a capture of b's local - refused
+    # as one. Before, both were rewritten to a call of outer's nested `a`.
     ir, err = _ir(
         "def outer() -> int:\n"
-        "    def b() -> int:\n"
+        "    def a() -> int:\n"
         "        return 1\n"
-        "    b = 5\n"
-        "    return b\n"
+        "    def b() -> int:\n"
+        "        a = 5\n"
+        "        return a\n"
+        "    return a() + b()\n"
     )
     assert ir is not None, err
-    outer = _funcs(ir)["outer"]
-    assert _nodes(outer, "funcref") == []
-    assert _nodes(outer, "name") == [["name", "b"]]
+    assert _nodes(_funcs(ir)["outer__b"], "name") == [["name", "a"]]
+    assert _calls(_funcs(ir)["outer__b"]) == []
+    ir, err = _ir(
+        "def outer() -> int:\n"
+        "    def a() -> int:\n"
+        "        return 1\n"
+        "    def b() -> int:\n"
+        "        a = 5\n"
+        "        def c() -> int:\n"
+        "            return a()\n"
+        "        return c()\n"
+        "    return a() + b()\n"
+    )
+    assert ir is None
+    assert "captures" in err
 
 
 def test_a_nested_def_referenced_as_a_value_points_at_its_lifted_name():

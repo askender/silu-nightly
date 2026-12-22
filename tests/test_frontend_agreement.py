@@ -225,6 +225,19 @@ def test_refused_by_every_front_end(tmp_path, source, needle):
     # for/else: the python front end dropped the else clause
     ("r = 0\nfor i in [1, 2]:\n    r += i\nelse:\n    r += 100\nprint(r)\n",
      "'else' on a for loop is not part of Silu"),
+    # a nested function that shares its name with a parameter or a
+    # variable of the function that declares it: a call of the name
+    # reached the nested function and a read of it the variable (2 and 6
+    # where CPython raises TypeError; the third one CPython runs)
+    ("def outer(x: int) -> int:\n    def x(k: int) -> int:\n"
+     "        return k + 1\n\n    return x(x)\n\n\nprint(outer(1))\n",
+     "'x' shares its name with a parameter or a variable"),
+    ("def outer(x: int) -> int:\n    def x(k: int) -> int:\n"
+     "        return k + 1\n\n    return x(1) + x\n\n\nprint(outer(5))\n",
+     "'x' shares its name with a parameter or a variable"),
+    ("def outer() -> int:\n    def b() -> int:\n        return 1\n"
+     "    b = 5\n    return b\n\n\nprint(outer())\n",
+     "'b' shares its name with a parameter or a variable"),
 ])
 def test_refused_by_the_front_ends_and_run_by_the_interpreter(
         tmp_path, source, needle):

@@ -18,6 +18,12 @@ pass over the finished module IR:
   ``self`` directly or by calling one that does gets ``self`` prepended
   (annotated with the class), and every call site in the group passes
   ``self`` along
+- a nested function may not carry the name of a parameter or variable of
+  the function that declares it (refused): a call of the name reached the
+  function while a read of it gave the variable. A name that a nearer
+  function binds, or a comprehension target in effect, is that variable
+  wherever it is used further in - a local, or a capture where a nested
+  function reads it - never a nested def declared further out
 - direct calls to hoisted names are rewritten to the mangled names; the
   nested defs of a function are all known before its body is walked, so
   a sibling may be called ahead of its def
@@ -271,6 +277,16 @@ def _declare(stmts, scope, group):
                     "nested function '%s' is defined twice in the same "
                     "function; give each definition its own name" % name
                 )
+            if name in scope.bound:
+                # the function's own parameter or variable: a call of the
+                # name reached the nested function and a read of it the
+                # variable - two meanings for one name
+                raise HoistError(
+                    "nested function '%s' shares its name with a parameter "
+                    "or a variable of the function that declares it; a call "
+                    "of the name would reach the function and a read of it "
+                    "the variable - rename one of them" % name
+                )
             mangled = "%s__%s" % (scope.mangled, name)
             _unique(group, mangled)
             scope.renames[name] = mangled
@@ -280,10 +296,15 @@ def _declare(stmts, scope, group):
 
 def _lookup(scopes, name):
     """The mangled name of the nested def `name`, innermost function
-    first: `b` inside `a` is a's `b`, never a sibling's."""
+    first: `b` inside `a` is a's `b`, never a sibling's. A function in
+    between that binds the name decides the other way: there the name is
+    its variable, and a use further in is that local or a capture of it
+    - never the nested def declared further out."""
     for scope in reversed(scopes):
         if name in scope.renames:
             return scope.renames[name]
+        if name in scope.bound:
+            return None
     return None
 
 
@@ -462,7 +483,9 @@ def _rec(node, scopes, comp, group):
         return (op, _rec(node[1], scopes, seen, group), tuple(gens))
 
     if op == "call" and _is_node(node[1]) and node[1][0] == "name":
-        mangled = _lookup(scopes, node[1][1])
+        # a comprehension target in effect shadows a nested def like a
+        # variable does
+        mangled = None if node[1][1] in comp else _lookup(scopes, node[1][1])
         if mangled is not None:
             args = tuple(_rec(a, scopes, comp, group) for a in node[2])
             return ("call", ("name", mangled), args, node[3])
@@ -470,11 +493,12 @@ def _rec(node, scopes, comp, group):
     if op == "name" and isinstance(node[1], str):
         # a hoisted function referenced as a VALUE (passed as an
         # argument): point at the mangled name; the typed backend
-        # resolves funcref values statically. A name the function ALSO
-        # binds is a local that shadows the nested def - uses read the
-        # local slot, never the funcref
-        mangled = _lookup(scopes, node[1])
-        if mangled is not None and node[1] not in scope.bound:
+        # resolves funcref values statically. A name a nearer function
+        # binds (or a comprehension target in effect) is a variable that
+        # shadows the nested def - uses read the variable, never the
+        # funcref (_lookup answers None for those)
+        mangled = None if node[1] in comp else _lookup(scopes, node[1])
+        if mangled is not None:
             return ("funcref", mangled)
 
     return tuple(_rec(x, scopes, comp, group) for x in node)

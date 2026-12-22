@@ -340,6 +340,13 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
   嵌套函数可以与外层函数同名、兄弟嵌套函数可以先调用后定义；
   **同一函数里同名嵌套函数只能定义一次**（含 if/else 两支各定义一次）；
   嵌套函数可以作为值传递；类不能定义在函数里（响亮拒绝）。
+  2026-12-23 起：**嵌套函数不得与声明它的函数的参数或变量同名**
+  （`nested function 'x' shares its name with a parameter or a variable
+  of the function that declares it`）。此前 `def outer(x): def x(k): …;
+  return x(x)` 打印 2（CPython 抛 `TypeError`）——按名字调用到的是嵌套
+  函数，把名字当值读到的却是参数。同一条规则：中间一层函数绑定了某个
+  名字，它更里层对这个名字的使用是那个局部量或对它的捕获，绝不是更外层
+  的嵌套函数；推导式目标同理（`[a for a in xs]` 里读到的 `a` 是元素）。
 - 推导式目标只属于推导式（Python 3 作用域）；函数里后赋值的名字是
   整函数局部量（UnboundLocalError 规则）。直线代码里先读后赋是编译期报错；
   赋值在可能没执行到的分支或循环里时，2026-12-08 起编译平面

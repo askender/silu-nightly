@@ -3283,9 +3283,20 @@ fn hs_rename(scope: &HScope, name: &str) -> String {
 
 fn hoist_lookup(scopes: &[HScope], name: &str) -> String {
     // the mangled name of the nested def `name`, innermost function
-    // first: `b` inside `a` is a's `b`, never a sibling's
-    scopes.iter().rev().map(|s| hs_rename(s, name))
-        .find(|m| !m.is_empty()).unwrap_or_default()
+    // first: `b` inside `a` is a's `b`, never a sibling's. A function in
+    // between that binds the name decides the other way: there the name is
+    // its variable, and a use further in is that local or a capture of it
+    // - never the nested def declared further out
+    for scope in scopes.iter().rev() {
+        let m = hs_rename(scope, name);
+        if !m.is_empty() {
+            return m;
+        }
+        if hg_in_list(&scope.bound, name) {
+            return String::new();
+        }
+    }
+    String::new()
 }
 
 fn hs_enclosing(cur: &HScope, comp: &[String]) -> Vec<String> {
@@ -3440,6 +3451,14 @@ fn hoist_declare(stmts: &Val, scope: &mut HScope, taken: &mut Vec<String>,
                     "M4 hoist error: nested function '{}' is defined twice in the same function; give each definition its own name",
                     name));
             }
+            if hg_in_list(&scope.bound, &name) {
+                // the function's own parameter or variable: a call of the
+                // name reached the nested function and a read of it the
+                // variable - two meanings for one name
+                hoist_error(&format!(
+                    "M4 hoist error: nested function '{}' shares its name with a parameter or a variable of the function that declares it; a call of the name would reach the function and a read of it the variable - rename one of them",
+                    name));
+            }
             let mangled = format!("{}__{}", scope.mangled, name);
             hoist_unique(taken, global_names, &mangled);
             scope.ren_src.push(name);
@@ -3544,7 +3563,14 @@ fn hoist_rec(node: &Val, scopes: &Vec<HScope>, comp: &[String], hoisted: &mut Ve
     if op == "call" {
         let callee = node.get(1);
         if callee.is_node() && callee.head() == "name" {
-            let m2 = hoist_lookup(scopes, &callee.get(1).as_str());
+            // a comprehension target in effect shadows a nested def like a
+            // variable does
+            let cname = callee.get(1).as_str();
+            let m2 = if hg_in_list(comp, &cname) {
+                String::new()
+            } else {
+                hoist_lookup(scopes, &cname)
+            };
             if !m2.is_empty() {
                 let mut new_args2: Vec<Val> = Vec::new();
                 for a in body_list(&node.get(2)) {
@@ -3558,12 +3584,17 @@ fn hoist_rec(node: &Val, scopes: &Vec<HScope>, comp: &[String], hoisted: &mut Ve
     }
     if op == "name" {
         let nm3 = node.get(1).as_str();
-        let m4 = hoist_lookup(scopes, &nm3);
-        if !m4.is_empty() && !hg_in_list(&cur.bound, &nm3) {
-            // a hoisted function referenced as a VALUE (passed as an
-            // argument): the mangled funcref node. A name the function
-            // ALSO binds is a local that shadows the nested def and
-            // reads the local slot instead
+        // a hoisted function referenced as a VALUE (passed as an
+        // argument): the mangled funcref node. A name a nearer function
+        // binds (or a comprehension target in effect) is a variable that
+        // shadows the nested def - uses read the variable, never the
+        // funcref (hoist_lookup answers "" for those)
+        let m4 = if hg_in_list(comp, &nm3) {
+            String::new()
+        } else {
+            hoist_lookup(scopes, &nm3)
+        };
+        if !m4.is_empty() {
             return Some(ns2("funcref", Val::s(&m4)));
         }
     }

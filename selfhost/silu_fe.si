@@ -2991,12 +2991,18 @@ def hoist_push_scope(scopes: object, scope: object) -> object:
 
 def hoist_lookup(scopes: object, name: str) -> str:
     # the mangled name of the nested def `name`, innermost function
-    # first: `b` inside `a` is a's `b`, never a sibling's
+    # first: `b` inside `a` is a's `b`, never a sibling's. A function in
+    # between that binds the name decides the other way: there the name is
+    # its variable, and a use further in is that local or a capture of it
+    # - never the nested def declared further out
     i: int = dyn_len(scopes) - 1
     while i >= 0:
-        m: str = hs_rename(dyn_get(scopes, i), name)
+        s = dyn_get(scopes, i)
+        m: str = hs_rename(s, name)
         if m != "":
             return m
+        if hg_in_list(hs_bound(s), name):
+            return ""
         i -= 1
     return ""
 
@@ -3267,6 +3273,12 @@ def hoist_declare(stmts: object, scope: object, taken: object, global_names: lis
             if hg_in_list(hs_src(scope), name):
                 print("M4 hoist error: nested function '" + name + "' is defined twice in the same function; give each definition its own name")
                 raise SystemExit(1)
+            if hg_in_list(hs_bound(scope), name):
+                # the function's own parameter or variable: a call of the
+                # name reached the nested function and a read of it the
+                # variable - two meanings for one name
+                print("M4 hoist error: nested function '" + name + "' shares its name with a parameter or a variable of the function that declares it; a call of the name would reach the function and a read of it the variable - rename one of them")
+                raise SystemExit(1)
             mangled: str = hs_mangled(scope) + "__" + name
             hoist_unique(taken, global_names, mangled)
             hs_src(scope).append(name)
@@ -3345,7 +3357,12 @@ def hoist_rec(node: object, scopes: object, comp: object, g: HG, hoisted: object
     if op == "call":
         callee = dyn_get(node, 1)
         if hoist_is_node(callee) and dyn_head(callee) == "name":
-            m4: str = hoist_lookup(scopes, str(dyn_get(callee, 1)))
+            # a comprehension target in effect shadows a nested def like a
+            # variable does
+            cname: str = str(dyn_get(callee, 1))
+            m4: str = ""
+            if not hg_in_list(comp, cname):
+                m4 = hoist_lookup(scopes, cname)
             if m4 != "":
                 new_args2 = []
                 for i, a in enumerate(dyn_get(node, 2)):
@@ -3353,13 +3370,15 @@ def hoist_rec(node: object, scopes: object, comp: object, g: HG, hoisted: object
                 return ["call", ["name", m4], new_args2, dyn_get(node, 3)]
     if op == "name":
         nm3: str = str(dyn_get(node, 1))
-        m5: str = hoist_lookup(scopes, nm3)
-        cur3 = dyn_get(scopes, dyn_len(scopes) - 1)
-        if m5 != "" and not hg_in_list(hs_bound(cur3), nm3):
-            # a hoisted function referenced as a VALUE (passed as an
-            # argument): the mangled funcref node. A name the function
-            # ALSO binds is a local that shadows the nested def and reads
-            # the local slot instead
+        # a hoisted function referenced as a VALUE (passed as an
+        # argument): the mangled funcref node. A name a nearer function
+        # binds (or a comprehension target in effect) is a variable that
+        # shadows the nested def - uses read the variable, never the
+        # funcref (hoist_lookup answers "" for those)
+        m5: str = ""
+        if not hg_in_list(comp, nm3):
+            m5 = hoist_lookup(scopes, nm3)
+        if m5 != "":
             return ["funcref", m5]
     if hoist_is_node(node):
         out3 = [op]

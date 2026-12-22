@@ -28,11 +28,12 @@ are refused by name on every compiling plane, while the interpreter -
 the reference plane, which is Python - runs the program as CPython
 does.
 
-Two known wrong answers are pinned as strict xfails that go red when
-fixed (RATTLE_PLAN B8, B9): a user `def fmt`, which is compiled but
-never called (a documented boundary), and a nested function that
-shadows a parameter of its enclosing function - a read of the name
-then gives the parameter where CPython gives the function.
+One known wrong answer is pinned as a strict xfail that goes red when
+fixed (RATTLE_PLAN B8): a user `def fmt`, which is compiled but never
+called (a documented boundary). A second one is closed (B9): a nested
+function that shares its name with a parameter of its enclosing
+function - a call of the name reached the function, a read of it the
+parameter - is refused by name on every front end.
 """
 
 import re
@@ -223,23 +224,24 @@ SHADOWS_A_PARAMETER = [
 ]
 
 
-@pytest.mark.xfail(strict=True, reason="a nested function that shadows a "
-                   "parameter of its enclosing function: a call of the "
-                   "name reaches the function but a read of it gives the "
-                   "parameter (RATTLE_PLAN B9)")
 @pytest.mark.parametrize("src", SHADOWS_A_PARAMETER)
-@pytest.mark.parametrize("plane", COMPILED)
-def test_a_nested_function_shadowing_a_parameter_is_not_answered_wrongly(
-        plane, src, workdir, selfhosted):
+def test_a_nested_function_that_shares_its_name_with_a_parameter_is_refused(
+        src, workdir, selfhosted, oracle):
     """CPython refuses both programs: after the nested `def`, `x` is the
-    function, and a function is not something an int is added to. A
-    compiled plane must refuse too - at compile time or at run time -
-    never print a number."""
+    function, and a function is not something an int is added to. The
+    compiled planes printed 2 and 6 - a call of the name reached the
+    nested function and a read of it the parameter. Every front end
+    refuses it by name now, in the same words, and the interpreter
+    answers what CPython answers (RATTLE_PLAN B9)."""
     program = Program(src, workdir, name="shadow")
     reference = program("cpython")
     assert reference[0] == "refused" and "TypeError" in reference[1], reference
-    got = program(plane)
-    assert got[0] == "refused", f"{plane} answers {got} where CPython refuses"
+    got = program("interp")
+    assert got[0] == "refused", f"the interpreter answers {got}"
+    for plane in COMPILED + FRONT_ENDS:
+        got = program(plane)
+        assert got[0] == "refused", f"{plane} answers {got} where CPython refuses"
+        assert "'x' shares its name with a parameter or a variable" in got[1], got
 
 
 # --- 3. programs that shadow a builtin -----------------------------------

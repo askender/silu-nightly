@@ -217,3 +217,19 @@ B10 是 A5 的探针顺带量到的（2026-12-22 复核，未钉测试）：
   原先指向 `test_frontend_agreement.py` 的那句改实（它只覆盖其中一部分）。
   `tools/gates.sh --no-pytest` 全绿（四平面、前缀快照、电池 2,862 格
   0 发现、HEAD 的 CI）。缺口测试 68 项通过。
+- 2026-12-23 **B9 完成**（三处提升 pass 同改）：①嵌套函数与声明它的函数的
+  参数或变量同名 → 拒绝（`nested function 'x' shares its name with a
+  parameter or a variable of the function that declares it`）；②名字是不是
+  指嵌套函数由最近的一层决定——中间一层函数绑定了它，更里层就用那个局部量
+  或报捕获（此前被静默改写成调用更外层的嵌套函数，连捕获检查都被绕过）；
+  ③推导式目标同样遮蔽。调查时发现缺陷不止 B9 那一种打扮，共三种（同名
+  参数、中间函数的绑定、推导式目标）。另一种修法——把嵌套 def 改写成对
+  局部量的赋值（Python 的真实语义）——会让每个带嵌套函数的程序 IR 都变，
+  神谕拒收 funcref 局部量、整个语料要重钉，所以选拒绝。先扫仓库自己的
+  102 个 `.si` 源：新拒绝 0 个、输出变化 0 个。验证：`test_nested_hoist`
+  28 项（改 2、增 3 组）、`test_name_collisions` 61 passed / 2 xfailed（B9
+  的两枚钉转正）、`test_frontend_agreement` +3；`gates.sh --no-pytest` 全绿；
+  不动点与语料测试 195 项通过。**接受面缩小**（原先答对的 `def b(): …;
+  b = 5; return b` 也拒了——提升 pass 分不清调用的是函数还是读的局部量），
+  已写进 `docs/python_differences.md`；全量逐文件 pytest 等 B 组各面变化项
+  都落地后一起跑。
