@@ -137,6 +137,12 @@ rattle 的第二实现有一节"它不检查什么"与一节"已知译错"，并
 
 B8、B9 是 A2 的撞名扫描在 12-22 抓到的，`tests/test_name_collisions.py` 里各有一枚 strict xfail 钉。
 
+B10 是 A5 的探针顺带量到的（2026-12-22 复核，未钉测试）：
+
+| 编号 | 内容 | 改的是什么 | 我的建议 |
+|---|---|---|---|
+| B10 | `import nosuchmod` 而目录里没有 `nosuchmod.si`：当作"内建/外部模块"原样留下，各平面都不报错（解释器、Python 平面、自举编译器照常跑完并打印后面的输出；CPython 是 `ModuleNotFoundError`）。用到这个名字时才失败，文案是 `NameError: name 'nosuchmod' is not defined` / `call to unknown function 'f'`——说的是名字，不是模块。`docs/python_differences.md` 把 `import` 记作"接受（模块功能可用性未承诺）"，解释器的 `visit_Import` 注释写着"没有 .si 文件的 import 在每个平面上都是惰性的"，所以这是既定边界 | 编译期接受面缩小（现在只认 `c` 这一个外部模块的话，其余都能在 import 处按 CPython 文案拒绝） | 做，排在 B9 之后、B8 之前。是静默跑偏而非静默错答案：程序少了模块还继续跑。先查仓库自己的 `.si` 源码与示例 import 了哪些没有 `.si` 的名字（`c` 之外还有没有），再定"已知外部模块"的清单 |
+
 ## 3. 进度
 
 每完成一项在这里记一行：日期、提交、验证了什么。

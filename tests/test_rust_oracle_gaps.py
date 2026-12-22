@@ -21,11 +21,12 @@ in tools/probe_battery_baseline.json (the keys ending in `/rust`).
 
 Refusals that are Silu's own rules - default parameter values, `del`
 of a name, `else` on a loop, inheritance, ... - are not gaps of the
-oracle: its front end refuses them where the other two front ends do
-(tests/test_frontend_agreement.py).
+oracle: its front end refuses them where the self-hosted front end
+does, in the same words (SILU_RULES below).
 """
 
 import os
+import re
 
 import pytest
 
@@ -239,3 +240,65 @@ def test_the_readme_shows_this_table():
     start = readme.index(TABLE_HEAD)
     end = readme.index("\n\n", start)
     assert readme[start:end] == render_table()
+
+
+# Silu's own rules, not gaps of the oracle: its front end refuses each of
+# these where the self-hosted front end does, and in the same words.
+SILU_RULES = [
+    ("default parameter values",
+     "def f(x=1):\n    return x\nprint(f())\n"),
+    ("`del` of a name",
+     "x = 1\ndel x\n"),
+    ("`else` on a `for`",
+     "for i in range(2):\n    pass\nelse:\n    print(\"done\")\n"),
+    ("`else` on a `while`",
+     "i = 0\nwhile i < 2:\n    i += 1\nelse:\n    print(\"done\")\n"),
+    ("inheritance",
+     "class A:\n    pass\nclass B(A):\n    pass\nprint(1)\n"),
+    ("a decorator other than `@export`",
+     "class C:\n    @staticmethod\n    def f():\n        return 1\nprint(C.f())\n"),
+    ("a user decorator",
+     "def deco(f):\n    return f\n@deco\ndef g():\n    return 1\nprint(g())\n"),
+    ("a `def` inside a control-flow statement at module level",
+     "if True:\n    def f():\n        return 1\nprint(f())\n"),
+    ("a class inside a function",
+     "def f():\n    class C:\n        pass\n    return 1\nprint(f())\n"),
+    ("a nested function that captures",
+     "def outer(n):\n    def inner(k):\n        return k + n\n    return inner(1)\nprint(outer(3))\n"),
+    ("`try`",
+     "try:\n    x = 1\nexcept NameError:\n    x = 2\nprint(x)\n"),
+    ("`async def`",
+     "async def f():\n    return 1\nprint(1)\n"),
+    ("`yield`",
+     "def g():\n    yield 1\nprint(1)\n"),
+    ("`global`",
+     "x = 1\ndef f():\n    global x\n    x = 2\nf()\nprint(x)\n"),
+    ("`with`",
+     "with open(\"x\") as f:\n    pass\n"),
+    ("a generator expression",
+     "print(sum(x for x in [1, 2]))\n"),
+    ("an f-string with a format spec",
+     "x = 1.5\nprint(f\"{x:.1f}\")\n"),
+]
+
+_FRONT_END_PREFIX = re.compile(
+    r"^(silu-fe error line \d+: |M4 error line \d+ : |M4 hoist error: )")
+
+
+def _same_words(message):
+    """A front end's message without its prefix: the two front ends
+    print the same words after `silu-fe error line 2: ` and
+    `M4 error line 2 : `."""
+    return _FRONT_END_PREFIX.sub("", message)
+
+
+@pytest.mark.parametrize("label, source", SILU_RULES, ids=[r[0] for r in SILU_RULES])
+def test_silus_own_rules_are_refused_by_the_oracles_front_end_too(
+        label, source, workdir, selfhosted, oracle):  # noqa: F811
+    """Not gaps of the oracle: these are Silu's rules. The README lists
+    them apart from the gap table; this holds the list to the fact."""
+    program = Program(source, workdir, name="rule")
+    shipped = program("silu_fe")
+    rust = program("rustfe")
+    assert shipped[0] == rust[0] == "refused", (shipped, rust)
+    assert _same_words(rust[1]) == _same_words(shipped[1]), (shipped, rust)
