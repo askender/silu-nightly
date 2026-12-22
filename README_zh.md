@@ -100,7 +100,7 @@ print(greet("Silu Programming"))
 | 命令 | 功能 |
 |---|---|
 | `silu program.si` | 直接解释执行源码 |
-| `silu check program.py` | 校验 Python 兼容性，给出精确的错误原因 |
+| `silu check program.py` | 校验 Python 兼容性，给出精确的错误原因（文件不被接受时退出码为 1） |
 | `silu ir program.si --output program.ir.json` | 生成 IR（支持 JSON 与 Python 字面量格式） |
 | `silu exec program.ir.json` | 直接执行 IR |
 | `silu to-source program.ir.json` | 将 IR 转回可读源码 |

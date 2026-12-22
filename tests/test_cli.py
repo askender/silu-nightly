@@ -100,6 +100,77 @@ def test_ir_mode_with_source_string_and_format(capsys):
             mock_generate.assert_called_once_with("x = 5", "json", record_types=True)
 
 
+def _check(tmp_path, capsys, content, name="p.si"):
+    """`silu check <file>` in this process: (exit status, stdout)."""
+    path = tmp_path / name
+    if isinstance(content, bytes):
+        path.write_bytes(content)
+    else:
+        path.write_text(content)
+    code = 0
+    with patch.object(sys, "argv", ["silu", "check", str(path)]):
+        try:
+            main()
+        except SystemExit as e:
+            code = e.code
+    return code, capsys.readouterr().out
+
+
+def test_check_exit_status_says_which_it_is(tmp_path, capsys):
+    """`silu check` answers with its exit status: 0 for a file the
+    interpreter takes, 1 for one it does not, the reason printed either
+    way. It used to exit 0 on a bad file, and a script took it for a
+    good one (RATTLE_PLAN B2)."""
+    code, out = _check(tmp_path, capsys, "x = 1\nprint(x)\n")
+    assert code == 0
+    assert out.strip().endswith(" ok")
+
+
+@pytest.mark.parametrize("content,words", [
+    ("def f(:\n", "bad:"),
+    # refused before anything runs: no interpreter for it
+    ("try:\n    pass\nexcept:\n    pass\n", "bad:"),
+    # the check runs the file: a program that fails while it runs is bad
+    ("x = 1\nprint(x // 0)\n", "bad:"),
+    ("", "bad: empty file"),
+    ("\n\n   \n", "bad: empty file"),
+    ("import nosuchmod\n", "No module named 'nosuchmod'"),
+    (b"\xff\xfe x = 1\n", "bad: file encoding error"),
+], ids=["syntax", "refused", "runs-and-fails", "empty", "blank",
+        "missing-module", "not-utf8"])
+def test_check_exits_one_on_a_bad_file(tmp_path, capsys, content, words):
+    code, out = _check(tmp_path, capsys, content)
+    assert code == 1
+    assert words in out
+
+
+def test_check_exits_one_on_a_missing_file(tmp_path, capsys):
+    with patch.object(sys, "argv",
+                      ["silu", "check", str(tmp_path / "nosuch.si")]):
+        with pytest.raises(SystemExit) as exc_info:
+            main()
+    assert exc_info.value.code == 1
+    assert "bad: file not found" in capsys.readouterr().out
+
+
+def test_check_exit_status_reaches_a_shell(tmp_path):
+    """End to end, as a script asks it."""
+    import subprocess
+
+    good = tmp_path / "good.si"
+    good.write_text("x = 1\nprint(x)\n")
+    bad = tmp_path / "bad.si"
+    bad.write_text("def f(:\n")
+    for path, expected in ((good, 0), (bad, 1)):
+        r = subprocess.run(
+            [sys.executable, "-m", "silu", "check", str(path)],
+            capture_output=True, text=True, timeout=120,
+        )
+        assert r.returncode == expected, (path, r.returncode, r.stdout, r.stderr)
+        # the reason is printed either way
+        assert (" bad: " in r.stdout) == (expected == 1), r.stdout
+
+
 def test_verify_mode_passes_for_matching_program(tmp_path):
     """silu verify compiles and diffs against the interpreter."""
     import shutil

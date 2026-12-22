@@ -114,16 +114,26 @@ def check_interpreter_tree(tree, **kwargs) -> tuple[bool, str]:
         return False, str(e)
 
 
+def _check_failed(filename: str, reason: str) -> None:
+    # a file the interpreter does not take: the reason, and exit status
+    # 1 (the command used to exit 0 here, and a script took a bad file
+    # for a good one)
+    print(f"{filename} bad: {reason}")
+    sys.exit(1)
+
+
 def run_check(filename: str) -> None:
-    """Check if a file can be interpreted by Silu and print result."""
+    """Check if a file can be interpreted by Silu and print result.
+
+    The exit status is the answer - 0 for a file the interpreter takes,
+    1 for one it does not - and the reason is printed either way."""
     try:
         # Read file directly without using read_source_file to avoid sys.exit
         with open(filename, "r", encoding="utf-8") as file:
             source_code = file.read()
 
         if not source_code.strip():
-            print(f"{filename} bad: empty file")
-            return
+            _check_failed(filename, "empty file")
 
         from silu.importer import expand_imports_tree
 
@@ -135,15 +145,15 @@ def run_check(filename: str) -> None:
         if success:
             print(f"{filename} ok")
         else:
-            print(f"{filename} bad: {error_reason}")
+            _check_failed(filename, error_reason)
     except FileNotFoundError:
-        print(f"{filename} bad: file not found")
+        _check_failed(filename, "file not found")
     except PermissionError:
-        print(f"{filename} bad: permission denied")
+        _check_failed(filename, "permission denied")
     except UnicodeDecodeError:
-        print(f"{filename} bad: file encoding error")
+        _check_failed(filename, "file encoding error")
     except Exception as e:
-        print(f"{filename} bad: {str(e)}")
+        _check_failed(filename, str(e))
 
 
 def generate_ir(source_code: str, output_format: str = "pretty", **kwargs) -> None:

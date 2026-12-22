@@ -112,7 +112,7 @@ print(greet("Silu Programming"))
 | Command | What it does |
 |---|---|
 | `silu program.si` | Interpret source directly |
-| `silu check program.py` | Verify Python compatibility, with precise error reasons |
+| `silu check program.py` | Verify Python compatibility, with precise error reasons (exit status 1 when the file is rejected) |
 | `silu ir program.si --output program.ir.json` | Generate IR (JSON or Python-literal format) |
 | `silu exec program.ir.json` | Execute IR directly |
 | `silu to-source program.ir.json` | Convert IR back to readable source |
