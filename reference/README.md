@@ -41,9 +41,8 @@ language's behavior. It exists to answer three questions with data:
   and the flat converter under selfhost/) for IR comparison; the same
   minus the flat converter for .ll comparison (python plane too slow on
   it). Every shape in the corpus has a Rust mirror; shapes outside it
-  bail loudly (typed dict parameters and loops, typed comprehension
-  shadows, a module-level str `+=`, printing a whole str-valued dict, an
-  attribute store on an instance read out of a typed list, `str.rfind`).
+  bail loudly, never approximated - which ones is measured and held as
+  data under "Alphabet gaps" below.
   One known byte divergence outside the corpus: `print(s[i])` prints
   through `printf` here and through a boxed `pyobj_print` on the python
   planes.
@@ -66,6 +65,143 @@ language's behavior. It exists to answer three questions with data:
 - NOT the product compiler; NOT a bootstrap dependency.
 - NOT kept in sync with Silu evolution.
 - NOT shipped in any release artifact.
+
+## What it does not do
+
+- **It implements the shapes of its corpus, not the language.** What
+  Silu compiles and this oracle refuses is the next section.
+- **It does not reimplement the runtime.** The pyobj runtime of every
+  `.ll` is the embedded `rt.ll` (see Contract), so the oracle can never
+  disagree with the Python plane about a runtime behaviour - overflow
+  checks, `repr`, the string and container internals are the same bytes
+  by construction - and it cannot find a bug in them.
+- **It does not run anything.** It answers with IR JSON and with `.ll`.
+  Whether an accepted program's answer is right is the probe battery's
+  question: its rust plane compiles the oracle's `.ll` with clang and
+  holds the answer to CPython's (`tools/probe_battery.py -p rust`).
+- **Its refusals are in its own words.** The front end prints
+  `silu-fe error line N: ...` and exits 1; the converter prints
+  `silu-conv: unsupported in R2 milestone: ...` and exits 3. Many
+  converter messages name the construct only by its IR node in Rust's
+  notation (`eval expr: List([Str("&"), ...`).
+- **Known crash: deep nesting overflows the stack.** The process dies
+  with SIGABRT where it should refuse. Measured 2026-12-22 on macOS
+  arm64 (the depth depends on the stack size): 2,000 nested parentheses
+  are taken and 3,000 kill it, 4,000 nested `if`s are taken and 5,000
+  kill it, an 8,000-term chain `a + a + ...` is taken and 12,000 kills
+  it. `tests/test_deep_nesting.py` requires 1,000 of each to work and
+  does not pin the crash.
+- **Known difference inside what it accepts:** `print(s[i])` (Contract).
+
+## Alphabet gaps (measured 2026-12-22)
+
+Both Silu compilers take each construct below and the oracle's
+converter refuses it. The table is data: `tests/test_rust_oracle_gaps.py`
+holds one program per row, requires it to compile with the shipped
+compiler (`siluc1`) and to be refused by the oracle's converter in the
+words of its row, and renders this table from its rows - the two cannot
+drift apart. When the oracle learns a construct its row goes red there:
+delete the row here and in the test.
+
+| Silu compiles | the oracle's converter stops with |
+|---|---|
+| `pass` | `pass` |
+| a keyword argument on a call | `keyword arguments on a call to 'g'` |
+| `print(sep=...)` | `keyword arguments on a call to 'print'` |
+| a tuple assignment | `tuple_assign` |
+| a chained assignment `a = b = 1` | `multi_assign` |
+| `raise` | `raise target` |
+| `del xs[i]` | `delete` |
+| a `for` over a `range` at module level | `range for target` |
+| a `for` over a str at module level | `module-level str for target` |
+| a conditional expression at module level | `main if_expr` |
+| `range` with more than one argument | `range arity` |
+| adding up the elements of an untyped list | `expr_i64 type` |
+| a `match` capture pattern | `enum variant` |
+| a local that may be read before it is bound | `a local of 'f' may be read before any statement that assigns it has run (x)` |
+| a module variable read before its assignment | `a module variable may be read before any statement that assigns it has run (z)` |
+| `**` | `pow exponent` |
+| `-x` on an int name (a negative literal is taken) | `unary minus int` |
+| float `//` and `%` | `float op` |
+| the bitwise operators `&` `|` `^` | `eval expr: List([Str("&"), ...` |
+| the shift operators `<<` `>>` | `eval expr: List([Str("<<"), ...` |
+| a chained comparison | `eval expr: List([Str("chained_compare"), ...` |
+| `is not` | `eval expr: List([Str("is not"), ...` |
+| `is` between two names (`is None` is taken) | `eval expr: List([Str("is"), ...` |
+| `<` on str | `cond types: List([Str("<"), ...` |
+| `==` on dict | `cond types: List([Str("=="), ...` |
+| a list slice | `eval expr: List([Str("slice"), ...` |
+| a set literal | `eval expr: List([Str("set"), ...` |
+| a dict comprehension | `eval expr: List([Str("dict_comp"), ...` |
+| an f-string | `unknown function: fmt` |
+| an int name as a condition | `i1 expr: List([Str("name"), Str("n")])` |
+| a bool local | `auto decl type` |
+| `s += t` on a str | `expr_i64 type` |
+| `sum(...)` | `unknown function: sum` |
+| `list(...)` | `unknown function: list` |
+| `dict(...)` | `unknown function: dict` |
+| a function bound to a name | `unknown name: sq` |
+| printing a typed list | `print instance` |
+| a typed list that is a local of a function | `local list literal elem` |
+| a `for` over a typed dict | `for iter type in : ...` |
+| a field read on an element of a typed list of records | `local list literal elem` |
+| `xs.pop()` `insert` `clear` `reverse` | `method base type` |
+| `xs.count(x)` | `method base in : List([Str("call"), ...` |
+| the dict methods `get` `keys` `items` `values` `pop` `setdefault` `update` `clear` | `method base type` |
+| `s.count(x)` `rfind` | `method base type` |
+| `print(s.split())` | `print instance` |
+| `s.split()[i]` | `subscript base` |
+| a record passed to a function without an annotation | `attribute base p in f: ...` |
+| a field store through a list element | `attribute assign class` |
+| a record constructor with keyword arguments | `class default ctor: non-strbuf field` |
+
+What the same probes found it taking (inside a function as well as at
+module level unless said). This is what a few hundred probes met, not
+a specification - the corpus is; where a program of yours is more
+specific than a line here, expect the row above:
+
+- int and float arithmetic and comparisons; `==` and `!=` on str and
+  list; `in` and `not in`; a negative literal; `not`; conditional
+  expressions inside a function; `is None`.
+- builtins `len`, `str`, `int`, `float`, `repr`, `chr`, `ord`,
+  `isinstance`, `file_exists`, `read_file`, `input`, and `enumerate`
+  in a `for` with a pair of targets.
+- str: literals, concatenation, repetition, indexing and slicing,
+  `upper`, `lower`, `strip`, `join`, `replace`, `find`, `index`,
+  `startswith`, `endswith`, `isdigit`, `isalpha`, `isspace`; `split`
+  as long as its list is only asked for its length.
+- list: literals, `append`, `index`, repetition, negative index,
+  comprehensions with a filter; dict: literals with int or str keys,
+  subscripting, `len`; loops over a list, a str or a dict.
+- `for i in range(n)` inside a function, with one argument, `break`,
+  `continue`, `while`,
+  `if` / `elif` / `else`, `match` with literal patterns, nested calls,
+  a nested `def` that captures nothing, `print(end=...)`, early
+  `return`, recursion, `import`.
+- parameters with or without annotations (`int`, `float`, `str`,
+  `list[...]`, `dict[...]`, a record), a typed list or dict declared at
+  module level, local annotations of a scalar, and record
+  classes: annotated fields, the positional constructor, methods, an
+  instance at module level, a field store on a name.
+
+The battery records more than the table: every probe its rust plane
+refuses is listed with the oracle's answer in
+`tools/probe_battery_baseline.json` (the keys ending in `/rust` - 223
+on 2026-12-22).
+
+Not gaps of this oracle, so not in the table - Silu refuses them as
+well, and its front ends refuse them where the oracle's does
+(`tests/test_frontend_agreement.py`): default parameter values, `del`
+of a name, `else` on a loop, inheritance, decorators other than
+`@export`, a `def` inside a control-flow statement at module level, a
+class inside a function, a nested function that captures, `try`,
+`async`, `yield`, `global`, `with`, generator expressions, f-string
+format specs. Neither are the constructs no Silu compiler takes, which
+the oracle refuses as well - as `unknown function: ...` for calls of
+`bool`, `any`, `all`, `zip`, `sorted`, `min`, `max`, `abs`, `type`,
+`round`, `hex`, and as a method it has no arm for: `sort`, `extend`,
+`remove`, `zfill`, `expandtabs`, `removeprefix`, `removesuffix`;
+`assert` and the dynamic layer (`json_*`) too.
 
 ## Layout
 

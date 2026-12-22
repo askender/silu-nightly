@@ -2,8 +2,10 @@
 
 `Program(src, workdir)` writes a source and runs it on a plane: CPython
 (the reference, run by the test itself), the interpreter, the Python
-plane's compiler, the shipped compiler (`siluc`) and the two other front
-ends. A verdict is one of
+plane's compiler, the shipped compiler (`siluc`, or `siluc1` for the
+`.ll` alone), and the two other front
+ends (`silu_fe`, `silu-fe`), plus the Rust oracle's converter
+(`rustconv`, which runs `silu-fe` first). A verdict is one of
 
     ("ok", stdout)                  accepted; the program's stdout
                                     (the IR, for a front end)
@@ -26,7 +28,9 @@ import pytest
 
 from tests import REPO
 
-RUST_FE = os.path.join(REPO, "reference", "rust", "target", "debug", "silu-fe")
+RUST_DIR = os.path.join(REPO, "reference", "rust", "target", "debug")
+RUST_FE = os.path.join(RUST_DIR, "silu-fe")
+RUST_CONV = os.path.join(RUST_DIR, "silu-conv")
 
 # the planes that produce a program and run it
 COMPILED = ("pybuild", "siluc")
@@ -50,10 +54,10 @@ def classify(returncode, out, err):
     return "refused", last_line(err) or last_line(out)
 
 
-def run(cmd, stdin=None, timeout=300):
+def run(cmd, stdin=None, timeout=300, cwd=REPO):
     try:
         r = subprocess.run(cmd, input=stdin, capture_output=True,
-                           cwd=REPO, timeout=timeout)
+                           cwd=cwd, timeout=timeout)
     except subprocess.TimeoutExpired:
         return "timeout", f"after {timeout} s"
     return classify(r.returncode,
@@ -87,6 +91,13 @@ class Program:
         return run([sys.executable, "-m", "silu", "interpret", self.path],
                    timeout=timeout)
 
+    def _siluc1(self, timeout):
+        """The shipped compiler stopping before clang: the `.ll`, on
+        stdout. A program that compiles and then fails at run time is
+        `ok` here."""
+        return run([os.path.join(REPO, "siluc1")], stdin=self.src.encode(),
+                   timeout=timeout, cwd=os.path.dirname(self.path))
+
     def _pybuild(self, timeout):
         def build(exe):
             return [sys.executable, "-m", "silu", "build", self.path, "-o", exe]
@@ -103,6 +114,9 @@ class Program:
 
     def _rustfe(self, timeout):
         return run([RUST_FE, self.path], timeout=timeout)
+
+    def _rustconv(self, timeout):
+        return run([RUST_CONV, self.path], timeout=timeout)
 
 
 @pytest.fixture(scope="module")
@@ -121,11 +135,12 @@ def selfhosted():
 
 @pytest.fixture(scope="module")
 def oracle():
-    """The Rust front end, built by cargo; skipped where it cannot be."""
+    """The Rust oracle's front end and converter, built by cargo;
+    skipped where they cannot be."""
     sys.path.insert(0, os.path.join(REPO, "reference"))
     try:
         import diff_harness as dh
-        ready = dh._ensure_planes({"rustfe"}, dh.CORPUS_IR)
+        ready = dh._ensure_planes({"rustconv"}, dh.CORPUS_IR)
     except OSError:                      # no cargo on this machine
         ready = False
     if not ready:

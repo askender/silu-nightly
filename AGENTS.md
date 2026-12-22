@@ -53,7 +53,7 @@
 | `PROPOSALS.md` | 六条提案——**P6+P2+P5 已落地（1.17.0）；P1→1b-lite 已实施（1.18.0 strbuf，RFC docs/strbuf_rfc.md，Oracle 全同步 ll 19/19）；P3b/P4 维持缓议**（见文档头部"实施后进展"） |
 | `DYNAMIC_SHAPES.md` | 动态层（pyobj/Json）形状蓝图 |
 | `P1_STRING_RESEARCH.md` | P1 前置研究：窄窗实证（字段/跨函数 1000×）、470× strbuf 基准、自举源码普查（无窄窗外热循环） |
-| `README.md` | Oracle 契约（钉住版本、语料、非目标） |
+| `README.md` | Oracle 契约（钉住版本、语料、非目标）；**它不做什么**与**字母表缺口**（Silu 编得了而神谕拒的构造，按构造列、附实测文案；表由 `tests/test_rust_oracle_gaps.py` 的数据渲染，神谕学会某个构造时该行变红） |
 | `STATUS.md` | **会话交接锚点**：当前状态、TODO、环境关键、教训（compact/换客户端后先读这个） |
 | `RATTLE_PLAN.md` | 对照 rattle 的借鉴计划：A 组（深嵌套门禁、撞名门禁、覆盖率工具的对照、可复现构建、神谕缺口表）逐项验收与进度；B 组待用户裁决，裁决前不动 |
 
