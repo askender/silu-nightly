@@ -74,7 +74,10 @@ python3 tools/regen_rust_prefix.py            # 改运行时发射器后重生�
 python3 tools/si_coverage.py                  # 自举 .si 行覆盖率：源码级探针 + atexit 计数器（约 13 分钟；
                                              #   report / uncovered 子命令重看上次结果，产物在 /tmp/silu-si-cov）
 tools/rust_coverage.sh                        # Rust 神谕行覆盖率：cargo 原位插桩构建，退出时还原并核对
-                                             #   sha（约半小时；期间别在这棵树跑门禁——神谕是插桩版）
+                                             #   sha（约半小时；期间别在这棵树跑门禁——神谕是插桩版）。
+                                             #   收尾有对照（tools/cov_control.py）："必须被执行"的函数表
+                                             #   在完整 profile 上全过、在只含末尾几个分片的 profile 上
+                                             #   报红，否则这次测量就是红的；`--cases` 只跑对照
 export PATH="$HOME/.cargo/bin:$PATH"        # cargo 常不在默认 PATH
 $PY312 reference/diff_harness.py ir fe rustfe    # 前端 IR 平面，36/36
 $PY312 reference/diff_harness.py ir fe pyir      # 自举前端 vs Python 前端，36/36

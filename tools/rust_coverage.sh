@@ -5,7 +5,16 @@
 #
 #   tools/rust_coverage.sh             measure (about half an hour) and report
 #   tools/rust_coverage.sh report      print the last measurement again
+#   tools/rust_coverage.sh --cases     only the control, on the last measurement
 #   tools/rust_coverage.sh --missing   say what is not installed (exit 1)
+#
+# The run ends with a control (tools/cov_control.py). A merged profile
+# cannot say whether all of the run reached it, so functions that only
+# one known part of the workload executes must appear executed in it;
+# the same check is then run on a profile of the last few parts alone,
+# where it must FAIL - a control that passes on a truncated profile has
+# no teeth, and the run is red then too. A listed test that writes no
+# profile is red as well. `--cases` runs just that control.
 #
 # cargo builds the oracle IN PLACE with RUSTFLAGS=-Cinstrument-coverage.
 # The tests find it at reference/rust/target/debug/silu-{fe,conv} and
@@ -148,6 +157,30 @@ if [ "${1:-}" = "report" ]; then
     exit $?
 fi
 
+# the control on the merged profile and on a profile of the last parts
+# alone, which it must fail (tools/cov_control.py both)
+control_of_the_run() {
+    mkdir -p "$W/logs"
+    last=$(ls "$W"/parts/*.profdata | sort | tail -n 6)
+    "$LLVM_BIN/llvm-profdata" merge -sparse -o "$W/truncated.profdata" $last || return 2
+    "$PY" tools/cov_control.py both "$W/cov.profdata" "$W/truncated.profdata" \
+        --llvm-bin "$LLVM_BIN" --fe "$W/inst/silu-fe" --conv "$W/inst/silu-conv" \
+        > "$W/logs/control.log" 2>&1 || bad=1
+    cat "$W/logs/control.log" | tee -a "$SUMMARY"
+    return ${bad:-0}
+}
+
+if [ "${1:-}" = "--cases" ]; then
+    if [ ! -f "$W/cov.profdata" ] || [ ! -d "$W/parts" ]; then
+        echo "rust_coverage: --cases needs a measurement under $W (run tools/rust_coverage.sh first)" >&2
+        exit 2
+    fi
+    SUMMARY=$W/logs/cases.txt
+    : > "$SUMMARY"
+    control_of_the_run
+    exit $?
+fi
+
 mkdir -p "$W/prof" "$W/logs"
 SUMMARY=$W/logs/summary.txt
 : > "$SUMMARY"
@@ -199,7 +232,11 @@ for f in $ORACLE_TESTS; do
     printf '%s\t%s\t%ss\t%s\n' "$n" "$rc" "$(( $(date +%s) - t0 ))" \
         "$(grep -E '^(=+ )?[0-9]+ (passed|failed|error|skipped)|no tests ran' "$W/logs/$n.log" | tail -1 | cut -c1-100)" \
         | tee -a "$SUMMARY"
-    archive "$n" | tee -a "$SUMMARY"
+    written=$(archive "$n" | tee -a "$SUMMARY" | sed -n 's/.*profiles: \([0-9]*\)$/\1/p')
+    if [ "$written" = "0" ]; then
+        echo "    $f is listed but wrote no profile: it did not run the oracle" | tee -a "$SUMMARY"
+        red=$((red + 1))
+    fi
 done
 
 # the battery's rust plane is a gate of its own (tools/gates.sh runs it
@@ -228,4 +265,5 @@ done
 "$LLVM_BIN/llvm-profdata" merge -sparse -o "$W/cov.profdata" "$W"/parts/*.profdata || exit 2
 echo "profiles: $(find "$W/prof" -name '*.profraw' | wc -l | tr -d ' ') in $(ls "$W/parts" | wc -l | tr -d ' ') parts;   red test files: $red" | tee -a "$SUMMARY"
 report
-[ "$red" -eq 0 ]
+control_of_the_run || bad=1
+[ "$red" -eq 0 ] && [ "${bad:-0}" -eq 0 ]

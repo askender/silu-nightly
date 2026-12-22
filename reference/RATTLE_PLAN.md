@@ -165,3 +165,16 @@ B8、B9 是 A2 的撞名扫描在 12-22 抓到的，`tests/test_name_collisions.
   `test_build_reproducible` / `test_build_lock` / `test_bootstrap_cache` /
   `test_runtime_cache` / lint 共 11 项通过；四个差分平面 37/37、37/37、
   36/36、36/36。
+- 2026-12-22 **A3 完成**：`tools/cov_control.py`——"必须被执行"的函数表
+  23 项，每项注明负载的哪一部分到达它；`check` 查一份 profile，`both` 是
+  测量的收尾（完整 profile 必须过，只含末尾 6 个分片的残缺 profile 必须
+  红）。`tools/rust_coverage.sh` 收尾调用 `both`，清单里的测试写出 0 份
+  profile 即红，退出码包含对照的结果；`--cases` 只跑对照。
+  `tests/test_rust_coverage_tool.py` 18 项，全部用替身（llvm-cov、`$PY`、
+  llvm-profdata）：完整过、残缺红、读不了红、同名的另一个文件里的函数不
+  算执行、没牙的对照报红；shell 函数确实把两份 profile 都交给对照、退出码
+  是对照的；表的自检（每个函数在源码里恰是一个 `fn`、同源的其它 `fn`
+  改写后不会命中同一模式、清单里的文件都在）。**23 条逐条变异全部验红**
+  （对照恒过、count 0 当执行、漏看路径、去掉 `|| bad=1`、`both` 换成
+  `check`、`--cases` 无测量时返回 0……）。在上一份测量上 `--cases`：完整
+  23/23 通过，残缺 14/23 未执行而红，rc=0。
