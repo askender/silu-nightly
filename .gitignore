@@ -166,4 +166,10 @@ wasm/web/fe.wasm
 wasm/web/interp.wasm
 wasm/web/backend.wasm
 .silu_build.lock
+# staging directories of tools/selfhost_build._land (a killed build
+# leaves one behind; the next build reuses it)
+silu_fe.tmp/
+silu_conv.tmp/
+siluc.tmp/
+siluc1.tmp/
 wasm/web/wat2wasm.wasm

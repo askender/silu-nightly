@@ -94,12 +94,17 @@ rattle 的自举要求末两级可执行文件逐字节相同。Silu 两次构�
 （LC_UUID 16 + 代码签名 35），全部来自 `_build` 的 `siluc1.tmp<pid>` 链接
 名；用固定名字链接两次，sha256 相同（`STATUS.md` 第 7 条 ⑰）。
 
-- `_build` 与 `siluc` 驱动的链接输出名改成固定的 `<名字>.tmp`（仍在
-  `build_lock` 里落盘、仍用 `os.replace` 换入）。
-- `.gitignore` 补上这几个固定的临时名。
-- 测试：同一个源用 `_build` 构建两次，sha256 相同；仓库根现有的
-  `silu_fe` 与新构建的 `silu_fe` sha256 相同（证明已有二进制也是这个
-  构建的确定函数）。
+- 新增 `selfhost_build._land(out, make)`：链接输出**保留最终的文件名**，放在
+  旁边的暂存目录 `<名字>.tmp/` 里，再 `os.replace` 换入。`_build` 与 `siluc`
+  驱动的构建都走它；`_build` 自己持 `build_lock`（暂存目录名字固定，同一
+  目标的两次构建不能重叠）。签名标识符于是是干净的 `siluc1`，不是
+  `siluc1.tmp<pid>`。
+- `.gitignore` 补上四个暂存目录。
+- 测试 `tests/test_build_reproducible.py`：前端与驱动各构建两次，sha256
+  相同；构建失败时目标文件原封不动。不把"仓库根现有的二进制 == 新构建"
+  写成测试——按 mtime 判新旧的树上，旧命名下构建的二进制要等一次重建才
+  换成新字节，写成测试会让长期存活的检出无端变红（本树已重建并手工核
+  对：根 `siluc1` 与另建的一份同为 `ab30a51e…`，输出的 `.ll` 与改动前相同）。
 - 不新加"两级构建逐字节相同"的重测试：现有的不动点门禁已经比到 Silu
   自己的最底层（`.ll`），再往下是 clang。
 
@@ -153,3 +158,10 @@ B8、B9 是 A2 的撞名扫描在 12-22 抓到的，`tests/test_name_collisions.
   程序各平面同 CPython。扫描抓到两个静默错答案（B8、B9），已钉为 strict
   xfail 并确认钉在原因上。测试文件已加进 `tools/rust_coverage.sh` 的负载
   清单。
+- 2026-12-22 **A4 完成**：`tools/selfhost_build.py` 的 `_land`；
+  `tests/test_build_reproducible.py` 3 项通过。四个根目录二进制经新路径
+  重建（83 秒），标识符为 `silu_fe` / `silu_conv` / `siluc1` / `siluc`；
+  根 `siluc1` 与另建的一份逐字节相同，输出与改动前相同。验证：
+  `test_build_reproducible` / `test_build_lock` / `test_bootstrap_cache` /
+  `test_runtime_cache` / lint 共 11 项通过；四个差分平面 37/37、37/37、
+  36/36、36/36。

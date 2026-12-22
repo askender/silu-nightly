@@ -66,6 +66,34 @@ def _atomic_write(path, data):
         h.write(data)
     _replace(tmp, path)
 
+
+def _land(out, make):
+    """Put a linked executable at `out`; `make(path)` builds it there.
+
+    The link output keeps `out`'s file name, in a staging directory
+    beside it, and is moved into place by rename: a reader never sees a
+    torn file, and a killed build never leaves a half `out`.
+
+    The file name matters. macOS signs an executable as it links it and
+    takes the output's basename for the signature's identifier; the
+    LC_UUID follows. A staging name holding the pid (what this did until
+    2026-12-22) made every build differ from the last in 51 bytes, with
+    code and data identical, so no two builds of one source were
+    byte-identical.
+
+    The staging directory has a fixed name, so two builds of one `out`
+    must not overlap: every caller holds build_lock().
+    """
+    staging = out + ".tmp"
+    os.makedirs(staging, exist_ok=True)
+    tmp = os.path.join(staging, os.path.basename(out))
+    make(tmp)
+    _replace(tmp, out)
+    try:
+        os.rmdir(staging)
+    except OSError:
+        pass
+
 SELFHOST = os.path.join(REPO, "selfhost")
 FE_BIN = os.path.join(REPO, "silu_fe")
 CONV_BIN = os.path.join(REPO, "silu_conv")
@@ -98,12 +126,15 @@ def _newer(a, b):
 
 def _build(src, out, what):
     print(f"building {what} (source newer)...", file=sys.stderr)
-    tmp = out + f".tmp{os.getpid()}"
-    subprocess.run(
-        [sys.executable, "-m", "silu", "build", src, "-o", tmp],
-        check=True, capture_output=True, cwd=REPO,
-    )
-    _replace(tmp, out)
+
+    def compile_(tmp):
+        subprocess.run(
+            [sys.executable, "-m", "silu", "build", src, "-o", tmp],
+            check=True, capture_output=True, cwd=REPO,
+        )
+
+    with build_lock():
+        _land(out, compile_)
 
 
 def ensure_frontend():
@@ -143,12 +174,13 @@ def ensure_siluc():
             _build(SILUC_SRC, SILUC1_BIN, "siluc1 (one-shot, ~25s)")
         driver_deps = [DRIVER_SRC] + [SILUC1_BIN]
         if any(_newer(d, SILUC_BIN) for d in driver_deps):
-            tmp = SILUC_BIN + f".tmp{os.getpid()}"
-            subprocess.run(
-                ["clang", "-O2", DRIVER_SRC, "-o", tmp],
-                check=True, capture_output=True, cwd=REPO,
-            )
-            _replace(tmp, SILUC_BIN)
+            def compile_driver(tmp):
+                subprocess.run(
+                    ["clang", "-O2", DRIVER_SRC, "-o", tmp],
+                    check=True, capture_output=True, cwd=REPO,
+                )
+
+            _land(SILUC_BIN, compile_driver)
     return SILUC_BIN
 
 
