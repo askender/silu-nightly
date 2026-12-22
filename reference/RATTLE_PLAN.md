@@ -362,3 +362,11 @@ B10 是 A5 的探针顺带量到的（2026-12-22 复核，未钉测试）：
   `--no-pytest` 答 ALL GATES GREEN、坏开关下门禁照跑（两条都红）。B3b 的门禁实跑已用
   新末行（`=== GATES GREEN - ran: …, probe battery; not run: wasm (…)、pytest
   (--no-pytest); ci: not pushed yet ===`）。只动工具，不动语言。
+- 2026-12-23 **B5 完成（现状）**：`docs/python_differences.md` §6 的表加了"递归深度
+  （运行期）"一行，表后加了"编译期的嵌套深度"一段。量到的现状：CPython 1,000 帧
+  （3.12 实测 `f(998)` 可运行、`f(999)` 抛）；解释器约 139 层就报 `maximum recursion
+  depth exceeded`（每个 Silu 调用约 7 个 Python 帧）；编译平面不检查——尾递归是循环，
+  一千万层约 1 秒，非尾递归 8 MB 栈上 173,827 层可运行、175,585 层 SIGSEGV（每帧约
+  48 字节）。编译期：参考平面的运算符链在 493（解释器）/487–489（`silu build`）项、
+  `elif` 链在 329/245 支处先撞 Python 的递归上限。嵌套上限（括号 200、缩进 99、不带
+  括号的嵌套）B1 已写。B6 落地后这两处再改。
