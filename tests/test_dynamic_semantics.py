@@ -467,6 +467,25 @@ MUST_REJECT = [
     # --- an integer literal outside i64: the Rust front end answered 0
     ("int_literal_out_of_i64_range",
      "print(9223372036854775808)\n", "out of i64 range", None),
+    # --- a record is built with one argument per field. The oracle's
+    # converter indexed the argument that was not there (a panic, exit
+    # 101) and dropped an extra one without a word (a .ll for a program
+    # the typed planes refuse); it refuses both since 2026-12-23.
+    ("record_built_with_too_few_arguments",
+     "class P:\n    x: int\n    y: int\n\nprint(P(1).x)\n",
+     "P() missing required argument: 'y'",
+     "P() missing required argument: 'y'"),
+    ("record_built_with_too_many_arguments",
+     "class P:\n    x: int\n    y: int\n\nprint(P(1, 2, 3).x)\n",
+     "P() takes at most 2 arguments but 3 given",
+     "P() takes at most 2 arguments but 3 given"),
+    # (the interpreter builds the record field by field and refuses the
+    # second x's value first)
+    ("record_field_declared_twice",
+     "class P:\n    x: int\n    x: int\n    name: str\n\n"
+     "p = P(1, \"a\")\nprint(p.name)\n",
+     "P() missing required argument: 'name'",
+     "field annotated 'int' received value 'a'"),
 ]
 
 # The self-hosted front end (the selfhosted plane, and the driver plane
@@ -497,6 +516,9 @@ RUST_MIRROR = {
     "falls_off_the_end_one_path": "function 'g' can fall off the end",
     "falls_off_the_end_after_break": "function 'f' can fall off the end",
     "int_literal_out_of_i64_range": "integer literal out of i64 range",
+    "record_built_with_too_few_arguments": "class ctor P: 1 args for 2 fields",
+    "record_built_with_too_many_arguments": "class ctor P: 3 args for 2 fields",
+    "record_field_declared_twice": "class ctor P: 2 args for 3 fields",
 }
 
 # (id, source, text): refused by the Rust oracle alone - the product

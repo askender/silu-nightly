@@ -12904,6 +12904,14 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
                     }
                     return Typed::Inst(format!("%\"{}\"", c));
                 }
+                if args.len() != fields.len() {
+                    // the typed planes refuse it in CPython's words
+                    // (`C() missing required argument: 'y'`); indexing
+                    // the argument that is not there panicked, and an
+                    // extra one was dropped without a word
+                    bail(&format!("class ctor {}: {} args for {} fields",
+                                  cls, args.len(), fields.len()));
+                }
                 for (i, (_, fty)) in fields.iter().enumerate() {
                     let av = if args[i].head() == "list"
                         && fty.starts_with("list:") {

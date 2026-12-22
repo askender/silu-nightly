@@ -399,3 +399,16 @@ B10 是 A5 的探针顺带量到的（2026-12-22 复核，未钉测试）：
   37/37 ×2、ll 36/36 ×2、前缀快照、电池 477×6=2,862 格 0 发现、wasm 层）。
   **留心**：测试里比较两棵上万层的树不要用 `==`（`list`/`tuple` 的比较递归经过 C，
   同样在约 10,000 层处 RecursionError），逐层走下去比。
+- 2026-12-23 **B 组之后：神谕转换器对实参数不符的记录类构造响亮拒绝**。拿电池探针
+  的变异体模糊测试神谕（`silu-fe` 与 `silu-conv`，四个种子约 2.6 万次运行）只找到
+  这一族崩溃：两个字段的 `P(1)` 让 `silu-conv` 在构造臂按字段下标取实参——
+  `index out of bounds`、退出码 101；`P(1, 2, 3)` 静默丢掉多余实参、退出 0，给一个
+  两个 typed 平面都拒绝的程序出了 `.ll`；字段名声明两次（`x: int` 两遍）让字段数与
+  实参数错开，同样 panic。typed 平面的文案是 `P() missing required argument: 'y'` /
+  `P() takes at most 2 arguments but 3 given`。现在构造臂在默认构造那一路之后核对
+  `args.len() == fields.len()`，不符就 `bail("class ctor P: 1 args for 2 fields")`
+  （退出 3）。钉在 `tests/test_dynamic_semantics.py` 的 MUST_REJECT（三行）与
+  RUST_MIRROR（三个平面都拒绝，神谕的文案）。另扫过实参数不对的 109 个
+  内建/方法/用户函数形状与 88 个类型不符形状：神谕都是退出 0 或 3，没有别的 panic。
+  **仍开着**：None 字面量作操作数的四个形状（`len(None)`、`int(None)`、`'a' * None`、
+  `for x in None`）神谕静默接受（typed 平面 2026-12-09 起按 CPython 文案拒绝）。
