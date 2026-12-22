@@ -75,6 +75,7 @@ tests/test_wave11_pydict_unbox.py
 tests/test_call_arity.py
 tests/test_deep_nesting.py
 tests/test_inline_policy.py
+tests/test_name_collisions.py
 tests/test_dynamic_semantics.py
 tests/test_bind_edges.py
 tests/test_probe_battery.py

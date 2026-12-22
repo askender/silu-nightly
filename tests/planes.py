@@ -1,0 +1,132 @@
+"""One source through every plane, for tests that compare verdicts.
+
+`Program(src, workdir)` writes a source and runs it on a plane: CPython
+(the reference, run by the test itself), the interpreter, the Python
+plane's compiler, the shipped compiler (`siluc`) and the two other front
+ends. A verdict is one of
+
+    ("ok", stdout)                  accepted; the program's stdout
+                                    (the IR, for a front end)
+    ("refused", last message line)  a non-zero exit, by name
+    ("signal", "signal N")          the process died
+    ("timeout", "after N s")
+
+so a test can say "no plane dies", "refused, by name" or "answers what
+CPython answers" without parsing messages itself.
+
+The fixtures `workdir`, `selfhosted` and `oracle` are imported by the
+test modules that use them.
+"""
+
+import os
+import subprocess
+import sys
+
+import pytest
+
+from tests import REPO
+
+RUST_FE = os.path.join(REPO, "reference", "rust", "target", "debug", "silu-fe")
+
+# the planes that produce a program and run it
+COMPILED = ("pybuild", "siluc")
+# the planes that stop at the front end
+FRONT_ENDS = ("silu_fe", "rustfe")
+
+
+def last_line(text):
+    lines = [line for line in text.strip().split("\n") if line.strip()]
+    return lines[-1] if lines else ""
+
+
+def classify(returncode, out, err):
+    """The message of a refusal is the last line of stderr when there is
+    one (a program that printed before it failed has its output after
+    the traceback in a combined stream)."""
+    if returncode < 0:
+        return "signal", f"signal {-returncode}"
+    if returncode == 0:
+        return "ok", out
+    return "refused", last_line(err) or last_line(out)
+
+
+def run(cmd, stdin=None, timeout=300):
+    try:
+        r = subprocess.run(cmd, input=stdin, capture_output=True,
+                           cwd=REPO, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return "timeout", f"after {timeout} s"
+    return classify(r.returncode,
+                    r.stdout.decode("utf-8", "replace"),
+                    r.stderr.decode("utf-8", "replace"))
+
+
+class Program:
+    """A source, ready to be run on any plane: `program("siluc")`."""
+
+    def __init__(self, src, workdir, name="p"):
+        self.src = src
+        self.path = os.path.join(workdir, name + ".si")
+        self.exe = os.path.join(workdir, name)
+        with open(self.path, "w") as h:
+            h.write(src)
+
+    def __call__(self, plane, timeout=300):
+        return getattr(self, "_" + plane)(timeout)
+
+    def _compiled(self, build, timeout):
+        verdict = run(build(self.exe), timeout=timeout)
+        if verdict[0] != "ok":
+            return verdict
+        return run([self.exe], timeout=60)
+
+    def _cpython(self, timeout):
+        return run([sys.executable, self.path], timeout=60)
+
+    def _interp(self, timeout):
+        return run([sys.executable, "-m", "silu", "interpret", self.path],
+                   timeout=timeout)
+
+    def _pybuild(self, timeout):
+        def build(exe):
+            return [sys.executable, "-m", "silu", "build", self.path, "-o", exe]
+        return self._compiled(build, timeout)
+
+    def _siluc(self, timeout):
+        def build(exe):
+            return [os.path.join(REPO, "siluc"), self.path, "-o", exe]
+        return self._compiled(build, timeout)
+
+    def _silu_fe(self, timeout):
+        return run([os.path.join(REPO, "silu_fe")], stdin=self.src.encode(),
+                   timeout=timeout)
+
+    def _rustfe(self, timeout):
+        return run([RUST_FE, self.path], timeout=timeout)
+
+
+@pytest.fixture(scope="module")
+def workdir(tmp_path_factory):
+    return str(tmp_path_factory.mktemp("planes"))
+
+
+@pytest.fixture(scope="module")
+def selfhosted():
+    """`silu_fe`, `siluc1` and the `siluc` driver, rebuilt when stale."""
+    sys.path.insert(0, os.path.join(REPO, "tools"))
+    import selfhost_build
+    selfhost_build.ensure_frontend()
+    selfhost_build.ensure_siluc()
+
+
+@pytest.fixture(scope="module")
+def oracle():
+    """The Rust front end, built by cargo; skipped where it cannot be."""
+    sys.path.insert(0, os.path.join(REPO, "reference"))
+    try:
+        import diff_harness as dh
+        ready = dh._ensure_planes({"rustfe"}, dh.CORPUS_IR)
+    except OSError:                      # no cargo on this machine
+        ready = False
+    if not ready:
+        pytest.skip("the Rust oracle could not be built (is cargo installed?)")

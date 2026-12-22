@@ -124,9 +124,13 @@ rattle 的第二实现有一节"它不检查什么"与一节"已知译错"，并
 | B2 | `silu check` 对坏文件返回非零 | CLI 退出码 | 做。现在的 0 让脚本把它当通过 |
 | B3 | 自举驱动与转换器的拒绝带行号；被调进程死于信号时驱动报出信号 | 报错文案 | 做。`siluc1 failed on the input: ` 后面是空的 |
 | B4 | `tools/gates.sh` 末行写明本次跑了的范围；设了 `SILU_*` 开关时声明或拒绝 | 门禁输出 | 做。只动工具，不动语言 |
-| B5 | 递归深度、嵌套上限写进 `docs/python_differences.md` | 用户文档 | 做。先写现状，B1 / B7 落地后再改 |
-| B6 | Python 平面提高递归上限，让参考平面能跑 CPython 能跑的链 | 参考平面的接受面扩大 | 做。A1 的两枚 xfail 钉就是它的验收 |
+| B5 | 递归深度、嵌套上限写进 `docs/python_differences.md` | 用户文档 | 做。先写现状，B1 / B6 落地后再改 |
+| B6 | Python 平面提高递归上限，让参考平面能跑 CPython 能跑的链 | 参考平面的接受面扩大 | 做。A1 的六枚 xfail 钉就是它的验收 |
 | B7 | `--notes`：装箱回退、放弃优化逐个点名 | 新特性 | 缓议。先看有没有真实需求 |
+| B8 | 用户 `def fmt`：现在被编译但从不调用（`docs/python_differences.md` 里的已知边界），改为编译期响亮拒绝，或让用户的名字生效 | 接受面缩小，或改 f-string 的降级目标 | 建议改为响亮拒绝。按 `silu/typed_call.py` 的注释，转换器自己的源码里既有名为 `fmt` 的局部量又有 f-string，让用户的名字生效要动降级 |
+| B9 | 嵌套函数遮蔽外层函数的形参：按名字调用到的是嵌套函数，把名字当值读却读到形参——`return x(x)` 打印 2，CPython 抛 `TypeError`。两个编译平面同错，解释器对 | 三处提升 pass（`silu/nested_hoist.py`、`silu_fe.si`、Rust `main.rs`）同形新增拒绝，或改正读的解析 | 做，先于其余各条：这是静默错答案。建议响亮拒绝"嵌套函数遮蔽了外层函数的变量"；新增编译期拒绝，落地前跑全量逐文件，并先查仓库自己的 `.si` 源码有没有这个形状 |
+
+B8、B9 是 A2 的撞名扫描在 12-22 抓到的，`tests/test_name_collisions.py` 里各有一枚 strict xfail 钉。
 
 ## 3. 进度
 
@@ -140,3 +144,12 @@ rattle 的第二实现有一节"它不检查什么"与一节"已知译错"，并
   必须答对——插桩版神谕的崩溃阈值实测与普通版相同（括号 2,000 过、3,000
   崩），所以覆盖率负载下也成立；六枚 B6 的钉已确认钉在 `maximum recursion
   depth exceeded` 上。测试文件已加进 `tools/rust_coverage.sh` 的负载清单。
+- 2026-12-22 **A2 完成**：`tests/test_name_collisions.py`，59 passed / 6
+  xfailed，67 秒；两个门禁共用的"一段源码过各平面"帮手在 `tests/planes.py`
+  （深嵌套门禁已改用它）。32 个危险名字归成三类——用户的名字（每个平面
+  答案同 CPython）、生成代码自己的符号（转换器按名拒绝，三个前端接受）、
+  入口点（各 Silu 平面都拒）；嵌套函数与提升名的四种撞名在两个编译平面与
+  两个手写前端上同文案拒绝，解释器照 CPython 把程序跑完；7 个遮蔽内建的
+  程序各平面同 CPython。扫描抓到两个静默错答案（B8、B9），已钉为 strict
+  xfail 并确认钉在原因上。测试文件已加进 `tools/rust_coverage.sh` 的负载
+  清单。

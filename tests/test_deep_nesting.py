@@ -29,21 +29,14 @@ every known floor that another platform or Python build lands on the
 same verdict.
 """
 
-import os
 import subprocess
 import sys
 
 import pytest
 
-REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, REPO)
-sys.path.insert(0, os.path.join(REPO, "reference"))
-sys.path.insert(0, os.path.join(REPO, "tools"))
-
-import diff_harness as dh  # noqa: E402
-import selfhost_build  # noqa: E402
-
-RUST_FE = os.path.join(REPO, "reference", "rust", "target", "debug", "silu-fe")
+from tests.planes import (  # noqa: F401 - the fixtures are used by name
+    COMPILED, FRONT_ENDS, Program, oracle, selfhosted, workdir,
+)
 
 
 # --- the shapes: source, and the one line each program prints ------------
@@ -92,90 +85,9 @@ BEYOND_CPYTHON = {"parens": 3000, "calls": 3000, "left": 10000,
                   "unary": 10000, "strcat": 1000, "ifs": 2000}
 
 
-# --- running one shape on one plane --------------------------------------
-
-def _last_line(text):
-    lines = [line for line in text.strip().split("\n") if line.strip()]
-    return lines[-1] if lines else ""
-
-
-def _classify(returncode, out, err):
-    """('ok', stdout) | ('refused', last message line) | ('signal', N)."""
-    if returncode < 0:
-        return "signal", f"signal {-returncode}"
-    if returncode == 0:
-        return "ok", out
-    return "refused", _last_line(err + out)
-
-
-def _run(cmd, stdin=None, timeout=300):
-    try:
-        r = subprocess.run(cmd, input=stdin, capture_output=True,
-                           cwd=REPO, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return "timeout", f"after {timeout} s"
-    return _classify(r.returncode,
-                     r.stdout.decode("utf-8", "replace"),
-                     r.stderr.decode("utf-8", "replace"))
-
-
-def _built(build, workdir):
-    """A compile-then-run plane: build into workdir, then run the result."""
-    exe = os.path.join(workdir, "prog")
-    verdict = _run(build(exe))
-    if verdict[0] != "ok":
-        return verdict
-    return _run([exe], timeout=60)
-
-
-def _answer(plane, shape, n, workdir):
-    """The plane's verdict on the shape at depth n, and the line the
-    program prints when it runs."""
+def _program(shape, n, workdir):
     src, expected = SHAPES[shape](n)
-    path = os.path.join(workdir, f"{shape}_{n}.si")
-    with open(path, "w") as h:
-        h.write(src)
-
-    def py_build(exe):
-        return [sys.executable, "-m", "silu", "build", path, "-o", exe]
-
-    def siluc_build(exe):
-        return [os.path.join(REPO, "siluc"), path, "-o", exe]
-
-    def front_end(exe):
-        return [exe, path]
-
-    runners = {
-        "cpython": lambda: _run([sys.executable, path], timeout=60),
-        "interp": lambda: _run([sys.executable, "-m", "silu", "interpret", path]),
-        "pybuild": lambda: _built(py_build, workdir),
-        "siluc": lambda: _built(siluc_build, workdir),
-        "silu_fe": lambda: _run([os.path.join(REPO, "silu_fe")],
-                                stdin=src.encode()),
-        "rustfe": lambda: _run(front_end(RUST_FE)),
-    }
-    return runners[plane](), expected
-
-
-@pytest.fixture(scope="module")
-def workdir(tmp_path_factory):
-    return str(tmp_path_factory.mktemp("deep"))
-
-
-@pytest.fixture(scope="module")
-def selfhosted():
-    selfhost_build.ensure_frontend()
-    selfhost_build.ensure_siluc()
-
-
-@pytest.fixture(scope="module")
-def oracle():
-    try:
-        ready = dh._ensure_planes({"rustfe"}, dh.CORPUS_IR)
-    except OSError:                      # no cargo on this machine
-        ready = False
-    if not ready:
-        pytest.skip("the Rust oracle could not be built (is cargo installed?)")
+    return Program(src, workdir, name=f"{shape}_{n}"), expected
 
 
 # --- 1. the regression floor ---------------------------------------------
@@ -184,13 +96,13 @@ def oracle():
 def test_at_moderate_depth_every_plane_answers_what_cpython_answers(
         shape, workdir, selfhosted, oracle):
     n = MODERATE[shape]
-    reference, expected = _answer("cpython", shape, n, workdir)
-    assert reference == ("ok", expected), reference
-    for plane in ("interp", "pybuild", "siluc"):
-        got, _ = _answer(plane, shape, n, workdir)
+    program, expected = _program(shape, n, workdir)
+    assert program("cpython") == ("ok", expected)
+    for plane in COMPILED:
+        got = program(plane)
         assert got == ("ok", expected), f"{plane} on {shape} {n}: {got}"
-    for plane in ("silu_fe", "rustfe"):
-        got, _ = _answer(plane, shape, n, workdir)
+    for plane in FRONT_ENDS:
+        got = program(plane)
         assert got[0] == "ok", f"{plane} on {shape} {n}: {got}"
 
 
@@ -202,18 +114,20 @@ def test_shipped_compiler_past_cpythons_own_limits(shape, workdir, selfhosted):
     compile a 10,000-term chain. The shipped compiler has neither limit,
     and its answer is the one the shape's definition gives."""
     n = BEYOND_CPYTHON[shape]
-    got, expected = _answer("siluc", shape, n, workdir)
+    program, expected = _program(shape, n, workdir)
+    got = program("siluc")
     assert got == ("ok", expected), f"siluc on {shape} {n}: {got}"
-    got, _ = _answer("silu_fe", shape, n, workdir)
+    got = program("silu_fe")
     assert got[0] == "ok", f"silu_fe on {shape} {n}: {got}"
 
 
 @pytest.mark.parametrize("shape", ["parens", "calls", "left", "unary"])
 def test_oracle_front_end_a_thousand_deep(shape, workdir, oracle):
     """The oracle's recursive-descent parser must still answer well
-    below the depth where it overflows its stack (3,000 in a plain
-    build; an instrumented build overflows sooner)."""
-    got, _ = _answer("rustfe", shape, 1000, workdir)
+    below the depth where it overflows its stack (3,000 in a plain and
+    in an instrumented build alike)."""
+    program, _ = _program(shape, 1000, workdir)
+    got = program("rustfe")
     assert got[0] == "ok", f"silu-fe on {shape} 1000: {got}"
 
 
@@ -222,14 +136,11 @@ def test_oracle_front_end_a_thousand_deep(shape, workdir, oracle):
 def _cpython_compiles(shape, n, workdir):
     """What `python file` does with the shape: compile it, as a fresh
     process (the reference planes get a fresh process too)."""
-    src, _ = SHAPES[shape](n)
-    path = os.path.join(workdir, "limit.si")
-    with open(path, "w") as h:
-        h.write(src)
+    program, _ = _program(shape, n, workdir)
     r = subprocess.run(
         [sys.executable, "-c",
          "import sys\ncompile(open(sys.argv[1]).read(), sys.argv[1], 'exec')",
-         path], capture_output=True, timeout=60)
+         program.path], capture_output=True, timeout=60)
     return r.returncode == 0
 
 
@@ -255,10 +166,12 @@ def test_python_planes_refuse_exactly_where_cpython_refuses(
     limit = _cpython_limit(shape, workdir, lo, hi)
     _, expected = SHAPES[shape](limit)
     for plane in ("interp", "pybuild"):
-        got, _ = _answer(plane, shape, limit, workdir)
+        program, _ = _program(shape, limit, workdir)
+        got = program(plane)
         assert got == ("ok", expected), \
             f"{plane} must take what CPython takes ({shape} {limit}): {got}"
-        got, _ = _answer(plane, shape, limit + 1, workdir)
+        program, _ = _program(shape, limit + 1, workdir)
+        got = program(plane)
         assert got[0] == "refused" and got[1], \
             f"{plane} must refuse, by name, what CPython refuses ({shape} {limit + 1}): {got}"
 
@@ -276,10 +189,11 @@ def test_reference_plane_runs_a_thousand_term_chain_like_cpython(
     plane that cannot is weaker than the language it is the reference
     for, and the shipped compiler (20,000 terms, above) disagrees with
     it on programs nobody can check."""
-    reference, expected = _answer("cpython", shape, 1000, workdir)
+    program, expected = _program(shape, 1000, workdir)
+    reference = program("cpython")
     if reference[0] != "ok":
         pytest.skip(f"CPython {sys.version.split()[0]} itself does not "
                     f"compile a 1,000-term {shape} chain on this machine")
     assert reference == ("ok", expected), reference
-    got, _ = _answer(plane, shape, 1000, workdir)
+    got = program(plane)
     assert got == ("ok", expected), f"{plane} on {shape} 1000: {got}"
