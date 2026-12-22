@@ -8,7 +8,10 @@
 #   tools/gates.sh --no-wasm    leave the wasm layer out
 #
 # "All gates green" means this script exited 0 AND the CI run for the
-# pushed HEAD is green (it prints that run's conclusion at the end).
+# pushed HEAD is green. The last line says so only then; a run that left
+# a gate out (--no-pytest, no wasm toolchain) ends with GATES GREEN and
+# the list of what ran, what did not, and CI's verdict - the scope used
+# to be in this header only.
 # A push to main only triggers CI's fast job; the self-hosting gates run
 # here, and so does the wasm layer (tools/wasm_gates.sh - it needs node,
 # wabt and ~/wasi-sdk, and says SKIP, not PASS, without them).
@@ -17,7 +20,9 @@
 #
 # Environment: PY selects the interpreter (must have llvmlite - the bare
 # homebrew python3 hides the build/llvm subcommands and turns every gate
-# red with "invalid choice").
+# red with "invalid choice"). The gates measure the default planes: a
+# SILU_* / SILUC_* switch that selects another one stops the run before
+# any gate (see MEASURED_SWITCHES below).
 set -u
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -47,6 +52,32 @@ if ! "$PY" -c "import llvmlite" 2>/dev/null; then
     echo "FAIL python: $PY has no llvmlite" >&2
     exit 1
 fi
+
+# Switches that change what the gates would measure: SILU_CODEGEN selects
+# the dynamic backend, SILU_LLVM_IR=text the text layer for the Python
+# plane, SILU_CHECKS=0 and SILU_SCALARS=0 another .ll from it,
+# SILUC_DAEMON answers from the daemon's cache, SILUC_DEBUG and SILU_TB
+# add output, SILU_IR2C_SOURCE another C backend. The run used to take
+# whatever they selected and print the same verdict over it.
+MEASURED_SWITCHES="SILU_CODEGEN SILU_LLVM_IR SILU_CHECKS SILU_SCALARS \
+    SILUC_DAEMON SILUC_DEBUG SILU_TB SILU_IR2C_SOURCE"
+for name in $MEASURED_SWITCHES; do
+    eval "value=\${$name:-}"
+    if [ -n "$value" ]; then
+        echo "gates: $name is set to '$value' - it changes what the gates measure; unset it first" >&2
+        exit 2
+    fi
+done
+# the one switch that only slows the run down; the last line says it
+declared=
+case "${SILU_RUNTIME_CACHE:-}" in
+    "" | 1) ;;
+    0) declared="SILU_RUNTIME_CACHE=0 (the runtime cache is off)" ;;
+    *) echo "gates: SILU_RUNTIME_CACHE='${SILU_RUNTIME_CACHE}' - 0 or 1" >&2; exit 2 ;;
+esac
+
+ran="ruff, ir fe/rustfe, ir fe/pyir, ll conv/rustconv, ll conv/pyll, rust prefix snapshot"
+skipped=
 
 fail=0
 step() {
@@ -87,6 +118,7 @@ step "rust prefix snapshot"     "$PY" tools/regen_rust_prefix.py --check
 # live in tools/probe_battery_baseline.json and may only shrink. The
 # summary line is its last: probes, cells, findings, both lists.
 step "probe battery (6 planes)" "$PY" tools/probe_battery.py
+ran="$ran, probe battery"
 # CI runs the wasm layer only on the weekly schedule, on demand and at
 # tags - never for a push - so it is run here (about 2 minutes). A full
 # run skips it only when the toolchain is absent, and says so; --wasm
@@ -94,8 +126,10 @@ step "probe battery (6 planes)" "$PY" tools/probe_battery.py
 if [ "$RUN_WASM" = 1 ] || { [ "$RUN_WASM" = auto ] && [ "$RUN_PYTEST" = 1 ]; }; then
     if need=$(tools/wasm_gates.sh --missing); then
         step "wasm (shim/run/backend/...)" tools/wasm_gates.sh
+        ran="$ran, wasm"
     else
         printf '%-34s' "wasm (shim/run/backend/...)"
+        skipped="$skipped, wasm (not installed:$need)"
         if [ "$RUN_WASM" = 1 ]; then
             echo "FAIL  not installed:$need"
             fail=1
@@ -103,9 +137,20 @@ if [ "$RUN_WASM" = 1 ] || { [ "$RUN_WASM" = auto ] && [ "$RUN_PYTEST" = 1 ]; }; 
             echo "SKIP  not installed:$need (the CI wasm job is not run for a push either)"
         fi
     fi
+else
+    # --no-wasm, or a planes-only run (the wasm layer is added to one
+    # of those with --wasm)
+    if [ "$RUN_WASM" = 0 ]; then
+        skipped="$skipped, wasm (--no-wasm)"
+    else
+        skipped="$skipped, wasm (not in a --no-pytest run unless --wasm)"
+    fi
 fi
 if [ "$RUN_PYTEST" = 1 ]; then
     step "pytest (full)"        "$PY" -m pytest tests/ -q -p no:cacheprovider
+    ran="$ran, pytest (full)"
+else
+    skipped="$skipped, pytest (--no-pytest)"
 fi
 
 # the verdict of the run GitHub actually executed for this commit, when
@@ -117,18 +162,16 @@ if command -v gh >/dev/null 2>&1 && command -v git >/dev/null 2>&1; then
         ci=$(gh run list -R askender/silu-nightly --commit "$head_sha" --json conclusion,name \
              --jq '[.[] | select(.name == "ci") | (.conclusion // "in_progress")] | first // "unknown"' 2>/dev/null)
         case "$ci" in
-            success)                echo "ci   (GitHub, HEAD)            PASS" ;;
-            in_progress|unknown|'') echo "ci   (GitHub, HEAD)            pending / unreachable" ;;
-            *)                      echo "ci   (GitHub, HEAD)            FAIL ($ci)"; fail=1 ;;
+            success)                ci_text=PASS ;;
+            in_progress|unknown|'') ci_text="pending / unreachable" ;;
+            *)                      ci_text="FAIL ($ci)"; fail=1 ;;
         esac
     else
-        echo "ci   (GitHub, HEAD)            not pushed yet"
+        ci_text="not pushed yet"
     fi
+    echo "ci   (GitHub, HEAD)            $ci_text"
+else
+    ci_text="gh not available"
 fi
 
-if [ "$fail" = 0 ]; then
-    echo "=== ALL GATES GREEN ==="
-else
-    echo "=== GATES FAILED ==="
-fi
-exit "$fail"
+tools/gates_verdict.sh "$fail" "$ran" "${skipped#, }" "$ci_text" "$declared"

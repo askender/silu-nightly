@@ -63,7 +63,15 @@
 cd <仓库根>                                  # 以下命令都必须在仓库根执行
 tools/gates.sh                               # 全门禁一条命令：ruff + IR/ll 四个平面 + 探针电池
                                              #   + wasm 层 + 全量 pytest + GitHub 上 HEAD 的 CI
-                                             #   结论；退出 0 才能称"全门禁绿"
+                                             #   结论。末行写明本次的范围（2026-12-23 起）：全部
+                                             #   都跑且 CI 绿才是 === ALL GATES GREEN ===；少了
+                                             #   任何一层（--no-pytest、没装 wasm 工具链、HEAD
+                                             #   还没推送）是 === GATES GREEN - ran: …; not run:
+                                             #   …; ci: … ===，退出码照旧。设了会换掉被测平面
+                                             #   的开关（SILU_CODEGEN、SILU_LLVM_IR、SILU_CHECKS、
+                                             #   SILU_SCALARS、SILUC_DAEMON、SILUC_DEBUG、SILU_TB、
+                                             #   SILU_IR2C_SOURCE）在任何门禁之前拒绝（退出 2）；
+                                             #   SILU_RUNTIME_CACHE=0 只在末行声明
 tools/gates.sh --no-pytest                   # 只跑平面门禁 + 电池（分钟级）
 tools/gates.sh --no-pytest --wasm            # 再加 wasm 层（约 2 分钟）：push 触发的 CI 不跑
                                              #   wasm 作业，只有这里跑；需要 node、wabt 的

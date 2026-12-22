@@ -348,3 +348,17 @@ B10 是 A5 的探针顺带量到的（2026-12-22 复核，未钉测试）：
   的拒绝要带行号，所以行号必须在消息里、两个平面同形——没有走"Python 平面进程内
   不带、CLI 再拼上"的路。Rust 神谕转换器的拒绝不带行号
   （`silu-conv: unsupported in R2 milestone: ...`；它不是产品编译器，不镜像）。
+- 2026-12-23 **B4 完成**：`tools/gates.sh` 末行写明本次跑了的范围。此前 `--no-pytest`、
+  没装 wasm 工具链、全量三种运行都以 `=== ALL GATES GREEN ===` 结束，范围只写在脚本
+  的头注释里；环境里的 `SILU_*` 开关被静默采纳（`SILU_CHECKS=0` 让 Python 转换器发出
+  另一份 .ll、`SILU_CODEGEN=dynamic` 换一个后端、`SILUC_DAEMON=1` 从守护进程的缓存
+  作答），同一个结论打在它们选出的平面上。现在末行由 `tools/gates_verdict.sh` 拼出：
+  每一层都跑过且 CI 绿才是 ALL GATES GREEN，否则是
+  `=== GATES GREEN|FAILED - ran: …; not run: …; ci: … ===`（退出码不变）；八个会换掉
+  被测平面的开关设了就在任何门禁之前拒绝（退出 2，`gates: NAME is set to 'v' - it
+  changes what the gates measure; unset it first`）；`SILU_RUNTIME_CACHE=0` 只在末行
+  声明。新钉 `tests/test_gates_script.py` 17 项：末行的六种形状、八个开关各停一次、
+  坏的缓存开关值、替身解释器下真跑一遍看末行、失败步骤的 FAILED。旧脚本上：
+  `--no-pytest` 答 ALL GATES GREEN、坏开关下门禁照跑（两条都红）。B3b 的门禁实跑已用
+  新末行（`=== GATES GREEN - ran: …, probe battery; not run: wasm (…)、pytest
+  (--no-pytest); ci: not pushed yet ===`）。只动工具，不动语言。
