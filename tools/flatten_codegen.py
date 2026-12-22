@@ -698,6 +698,14 @@ def si_main():
             and st.name == "_pyobj_init"
         )
     ]
+    # the Python sources' imports (os, sys, typing, llvmlite.binding, the
+    # package-relative helpers) bind nothing in the .si: everything they
+    # named is defined in the file or replaced below, and since 2026-12-23
+    # an import that resolves to no .si file is refused by the front ends
+    # (importer._refuse_import). The one import the .si needs, `import
+    # llvmlite` (the shim selfhost/llvmlite.si), is prepended below.
+    tree.body = [st for st in tree.body
+                 if not isinstance(st, (A.Import, A.ImportFrom))]
 
     # constructor call sites go through the factory
     A.fix_missing_locations(tree)

@@ -962,7 +962,8 @@ impl Parser {
             }
             let mut pairs: Vec<Val> = Vec::new();
             loop {
-                // `from os import *`: inert like every foreign import
+                // `from m import *`: kept as the name `*` (as the reference
+                // front end keeps it); expansion inlines m or refuses
                 // (the reference front end keeps the star as a name)
                 let nm = if self.at("*") {
                     self.nxt();
@@ -2389,6 +2390,67 @@ struct Bound {
     owners: Vec<String>,
 }
 
+/// mirrors importer._missing_module: the same words on the three front
+/// ends, so a test can ask for them by one needle
+fn fe_missing_module(name: &str) -> String {
+    let mut text = format!(
+        "import of '{}': there is no {}.si next to the importing file, and Silu has no module of that name (CPython: ModuleNotFoundError: No module named '{}')",
+        name, name, name);
+    if name == "c" {
+        text.push_str("; the C functions are declared with 'from c import ...'");
+    }
+    text
+}
+
+/// an import that resolves to no .si file is refused where it stands
+/// (2026-12-23; mirrors importer._refuse_import). It used to be left in
+/// place as a "foreign module", the program ran on without the module,
+/// and the first use of its name failed as a NameError. Known without a
+/// file: `from c import ...` (a c_extern node by now) and `from
+/// __future__ import ...`
+fn fe_tail_line(out: &[Val]) -> i64 {
+    // the line of the statement about to be handled: its own marker (0
+    // when there is none). A refusal reports this line - the parser's
+    // own prefix, so the front ends' words compare after the prefix goes
+    if let Some(last) = out.last() {
+        if last.is_node() && last.head() == "line" {
+            if let Val::Int(n) = last.get(1) { return n; }
+        }
+    }
+    0
+}
+
+fn fe_refuse_import(line: i64, text: &str) -> ! {
+    eprintln!("silu-fe error line {}: {}", line, text);
+    std::process::exit(1)
+}
+
+/// one name of a plain `import a, b`
+fn fe_refuse_plain_import(line: i64, name: &str) -> ! {
+    if name.contains('.') {
+        fe_refuse_import(line, &format!(
+            "import of '{}': a Silu module is a single name - a .si file next to the importing file; dotted names are not part of Silu",
+            name))
+    } else {
+        fe_refuse_import(line, &fe_missing_module(name))
+    }
+}
+
+/// a `from x import ...` whose module is no .si file: refused unless it
+/// is `from __future__ import ...` (then the caller keeps the node)
+fn fe_refuse_from_import(line: i64, fmod: &Val, level: &Val) {
+    let name = match fmod { Val::Str(s) => s.clone(), _ => String::new() };
+    if matches!(fmod, Val::Null) || !matches!(level, Val::Int(0)) {
+        fe_refuse_import(line, "relative imports are not part of Silu: a module is a .si file next to the importing file");
+    } else if name.contains('.') {
+        fe_refuse_import(line, &format!(
+            "import of '{}': a Silu module is a single name - a .si file next to the importing file; dotted names are not part of Silu",
+            name));
+    } else if name != "__future__" {
+        fe_refuse_import(line, &fe_missing_module(&name));
+    }
+}
+
 fn fe_expand_imports(modv: Val, seen: &mut Vec<String>, stack: &mut Vec<String>,
                      alias_names: &mut Vec<String>, alias_exports: &mut Exports,
                      bound: &mut Bound) -> Val {
@@ -2405,94 +2467,78 @@ fn fe_expand_imports(modv: Val, seen: &mut Vec<String>, stack: &mut Vec<String>,
     for st in &stmts {
         if st.is_node() && st.head() == "import" {
             let pairs = body_list(&st.get(1));
-            let mut kept: Vec<Val> = Vec::new();
-            let mut dropped = false;
-            let mut imp_line = Val::Null;
+            let st_line = fe_tail_line(&out);
+            // the statement's own line marker goes with the statement:
+            // every name inlines (one without a .si file is refused,
+            // and fe_refuse_plain_import never returns), so nothing of
+            // the node stays
+            if !out.is_empty() {
+                let last = out.last().unwrap();
+                if last.is_node() && last.head() == "line" {
+                    out = fe_drop_tail(&out);
+                    is_own.pop();
+                }
+            }
             for pr in &pairs {
                 let nm = pr.get(0).as_str();
                 let path = format!("{}.si", nm);
-                if Path::new(&path).exists() {
-                    fe_check_alias_reuse(&fe_bound_alias(pr), &own);
-                    if !dropped {
-                        dropped = true;
-                        if !out.is_empty() {
-                            let last = out.last().unwrap().clone();
-                            if last.is_node() && last.head() == "line" {
-                                // the statement's own line marker: it goes
-                                // back in front of the node when part of the
-                                // import stays (`import os, a` keeps `import os`)
-                                imp_line = last.get(1);
-                                out = fe_drop_tail(&out);
-                                is_own.pop();
-                            }
-                        }
+                if !Path::new(&path).exists() {
+                    fe_refuse_plain_import(st_line, &nm);
+                }
+                fe_check_alias_reuse(&fe_bound_alias(pr), &own);
+                if stack.iter().any(|s| s == &path) {
+                    eprintln!("M4 import error: import cycle through '{}'", path);
+                    std::process::exit(1);
+                }
+                if !seen.iter().any(|s| s == &path) {
+                    seen.push(path.clone());
+                    stack.push(path.clone());
+                    let sub_mod = parse_file_module(&path);
+                    // the file's OWN names, taken before its imports
+                    // splice into it (a diamond: b and c both inline
+                    // a; a's names are a's, not b's and c's)
+                    let sub_own = fe_scope_names(&body_list(&sub_mod.get(1)));
+                    let sub_mod = fe_expand_imports(sub_mod, seen, stack,
+                                                    alias_names, alias_exports, bound);
+                    stack.pop();
+                    fe_claim_names(bound, &sub_own, &path);
+                    for sst in body_list(&sub_mod.get(1)) {
+                        out.push(sst);
+                        is_own.push(false);
                     }
-                    if stack.iter().any(|s| s == &path) {
-                        eprintln!("M4 import error: import cycle through '{}'", path);
-                        std::process::exit(1);
-                    }
-                    if !seen.iter().any(|s| s == &path) {
-                        seen.push(path.clone());
-                        stack.push(path.clone());
-                        let sub_mod = parse_file_module(&path);
-                        // the file's OWN names, taken before its imports
-                        // splice into it (a diamond: b and c both inline
-                        // a; a's names are a's, not b's and c's)
-                        let sub_own = fe_scope_names(&body_list(&sub_mod.get(1)));
-                        let sub_mod = fe_expand_imports(sub_mod, seen, stack,
-                                                        alias_names, alias_exports, bound);
-                        stack.pop();
-                        fe_claim_names(bound, &sub_own, &path);
-                        for sst in body_list(&sub_mod.get(1)) {
-                            out.push(sst);
-                            is_own.push(false);
-                        }
-                        let sub_exports = fe_collect_exports(&body_list(&sub_mod.get(1)));
-                        let ai = fe_alias_index(alias_names, &nm);
-                        if ai < 0 {
-                            alias_names.push(nm.clone());
-                            alias_exports.push(Rc::new(RefCell::new(sub_exports)));
-                        } else {
-                            for en in sub_exports {
-                                if !export_list_contains(&alias_exports[ai as usize], &en) {
-                                    alias_exports[ai as usize].borrow_mut().push(en);
-                                }
-                            }
-                        }
-                    }
-                    let asn = pr.get(1);
-                    let bound_name = if !matches!(asn, Val::Null) && asn.as_str() != nm {
-                        fe_register_alias(&asn.as_str(), &nm, alias_names, alias_exports);
-                        asn.as_str().to_string()
+                    let sub_exports = fe_collect_exports(&body_list(&sub_mod.get(1)));
+                    let ai = fe_alias_index(alias_names, &nm);
+                    if ai < 0 {
+                        alias_names.push(nm.clone());
+                        alias_exports.push(Rc::new(RefCell::new(sub_exports)));
                     } else {
-                        nm.clone()
-                    };
-                    if !hg_in_list(&visible, &bound_name) {
-                        visible.push(bound_name);
+                        for en in sub_exports {
+                            if !export_list_contains(&alias_exports[ai as usize], &en) {
+                                alias_exports[ai as usize].borrow_mut().push(en);
+                            }
+                        }
                     }
+                }
+                let asn = pr.get(1);
+                let bound_name = if !matches!(asn, Val::Null) && asn.as_str() != nm {
+                    fe_register_alias(&asn.as_str(), &nm, alias_names, alias_exports);
+                    asn.as_str().to_string()
                 } else {
-                    kept.push(pr.clone());
+                    nm.clone()
+                };
+                if !hg_in_list(&visible, &bound_name) {
+                    visible.push(bound_name);
                 }
-            }
-            if !kept.is_empty() {
-                if dropped {
-                    out.push(ns2("line", imp_line));
-                    is_own.push(true);
-                }
-                out.push(ns2("import", Val::List(kept)));
-                is_own.push(true);
             }
         } else if st.is_node() && st.head() == "from_import" {
             let fmod = st.get(1);
             let flevel = st.get(3);
             let fmod_str = match &fmod { Val::Str(s) => s.clone(), _ => String::new() };
-            let keep = matches!(fmod, Val::Null)
-                || !matches!(flevel, Val::Int(0))
-                || fmod_str.contains('.');
-            if keep {
-                out.push(st.clone());
-                is_own.push(true);
-                continue;
+            // relative or dotted: refused (fe_refuse_from_import never
+            // returns when it refuses)
+            if matches!(fmod, Val::Null) || !matches!(flevel, Val::Int(0))
+                || fmod_str.contains('.') {
+                fe_refuse_from_import(fe_tail_line(&out), &fmod, &flevel);
             }
             let fpath = format!("{}.si", fmod_str);
             if Path::new(&fpath).exists() {
@@ -2535,6 +2581,10 @@ fn fe_expand_imports(modv: Val, seen: &mut Vec<String>, stack: &mut Vec<String>,
                     }
                 }
             } else {
+                // `from __future__ import ...` is the one import that
+                // reaches the two lines below: it stays in the tree
+                // without a file. Any other is refused here
+                fe_refuse_from_import(fe_tail_line(&out), &fmod, &flevel);
                 out.push(st.clone());
                 is_own.push(true);
             }
@@ -2603,11 +2653,16 @@ fn fe_load_splice(path: &str, nm: &str, seen: &mut Vec<String>, stack: &mut [Str
 }
 
 fn fe_collect_imports_list(stmts: &[Val], found: &mut Vec<Val>) {
+    // found takes [node, line]: an import inside a body is refused on
+    // the line its own body's marker gives it
+    let mut line: i64 = 0;
     for st in stmts {
         if st.is_node() {
             let op = st.head();
-            if op == "import" || op == "from_import" {
-                found.push(st.clone());
+            if op == "line" {
+                if let Val::Int(n) = st.get(1) { line = n; }
+            } else if op == "import" || op == "from_import" {
+                found.push(Val::List(vec![st.clone(), Val::Int(line)]));
             } else {
                 fe_collect_imports_into(st, found);
             }
@@ -2700,7 +2755,8 @@ fn fe_scope_names(stmts: &[Val]) -> Vec<String> {
     // directly at module level and inside top-level if/while/for/match
     // bodies - not inside a def or class body, which is another scope.
     // Import nodes bind nothing the IR names (`from m import x` of an
-    // inlined module binds m's own name; a foreign import is inert).
+    // inlined module binds m's own name; one kept in the tree binds
+    // none of the inlined program's).
     let mut out = Vec::new();
     fe_scope_names_list(stmts, &mut out);
     out
@@ -2731,30 +2787,21 @@ fn fe_claim_names(bound: &mut Bound, names: &[String], label: &str) {
     }
 }
 
-fn fe_subst_pass_list(stmts: &[Val], consumed: &[Val], partials: &[(Val, Val)]) -> Vec<Val> {
-    stmts.iter().map(|st| fe_subst_pass_stmt(st, consumed, partials)).collect()
+fn fe_subst_pass_list(stmts: &[Val], consumed: &[Val]) -> Vec<Val> {
+    stmts.iter().map(|st| fe_subst_pass_stmt(st, consumed)).collect()
 }
 
-fn fe_subst_pass_stmt(st: &Val, consumed: &[Val], partials: &[(Val, Val)]) -> Val {
+fn fe_subst_pass_stmt(st: &Val, consumed: &[Val]) -> Val {
     if !st.is_node() { return st.clone(); }
     let op = st.head();
     if op == "import" || op == "from_import" {
         if fe_node_in_list(consumed, st) {
             return n0("pass");
         }
-        if op == "import" {
-            // a mixed import (`import os, a`): the resolved names are
-            // gone, the node keeps the foreign ones
-            for (orig, repl) in partials {
-                if orig == st {
-                    return repl.clone();
-                }
-            }
-        }
         return st.clone();
     }
     if op == "func_def" {
-        let new_body = Val::List(fe_subst_pass_list(&body_list(&st.get(3)), consumed, partials));
+        let new_body = Val::List(fe_subst_pass_list(&body_list(&st.get(3)), consumed));
         if st.len() > 6 {
             return Val::node("func_def", vec![st.get(1), st.get(2), new_body,
                                               st.get(4), st.get(5), st.get(6)]);
@@ -2764,27 +2811,27 @@ fn fe_subst_pass_stmt(st: &Val, consumed: &[Val], partials: &[(Val, Val)]) -> Va
     }
     if op == "class_def" {
         return Val::node("class_def", vec![st.get(1), st.get(2),
-                                           Val::List(fe_subst_pass_list(&body_list(&st.get(3)), consumed, partials))]);
+                                           Val::List(fe_subst_pass_list(&body_list(&st.get(3)), consumed))]);
     }
     if op == "if" {
         return Val::node("if", vec![st.get(1),
-                                    Val::List(fe_subst_pass_list(&body_list(&st.get(2)), consumed, partials)),
-                                    Val::List(fe_subst_pass_list(&body_list(&st.get(3)), consumed, partials))]);
+                                    Val::List(fe_subst_pass_list(&body_list(&st.get(2)), consumed)),
+                                    Val::List(fe_subst_pass_list(&body_list(&st.get(3)), consumed))]);
     }
     if op == "while" {
         return Val::node("while", vec![st.get(1),
-                                       Val::List(fe_subst_pass_list(&body_list(&st.get(2)), consumed, partials))]);
+                                       Val::List(fe_subst_pass_list(&body_list(&st.get(2)), consumed))]);
     }
     if op == "for" {
         return Val::node("for", vec![st.get(1), st.get(2),
-                                     Val::List(fe_subst_pass_list(&body_list(&st.get(3)), consumed, partials)),
+                                     Val::List(fe_subst_pass_list(&body_list(&st.get(3)), consumed)),
                                      st.get(4)]);
     }
     if op == "match" {
         let mut ncases: Vec<Val> = Vec::new();
         for cs in body_list(&st.get(2)) {
             ncases.push(Val::node("match_case", vec![cs.get(1), cs.get(2),
-                                                     Val::List(fe_subst_pass_list(&body_list(&cs.get(3)), consumed, partials))]));
+                                                     Val::List(fe_subst_pass_list(&body_list(&cs.get(3)), consumed))]));
         }
         return Val::node("match", vec![st.get(1), Val::List(ncases)]);
     }
@@ -2800,22 +2847,24 @@ fn fe_hoist_nested(modv: Val, seen: &mut Vec<String>, stack: &mut [String],
     let stmts = body_list(&modv.get(1));
     let mut inserts: Vec<Vec<Val>> = Vec::new();
     let mut consumed: Vec<Val> = Vec::new();
-    let mut partials: Vec<(Val, Val)> = Vec::new();
     let mut any_consumed = false;
     for st in &stmts {
         let mut found: Vec<Val> = Vec::new();
         fe_collect_imports_into(st, &mut found);
         let mut spliced: Vec<Val> = Vec::new();
-        for nd in &found {
+        for pair in &found {
+            let nd = pair.get(0);
+            let nd_line = match pair.get(1) { Val::Int(n) => n, _ => 0 };
             let op = nd.head();
             if op == "from_import" {
                 let fmod = nd.get(1);
                 let fnlevel = nd.get(3);
                 let fmod_str = match &fmod { Val::Str(s) => s.clone(), _ => String::new() };
+                // relative or dotted: refused (fe_refuse_from_import
+                // never returns when it refuses)
                 if matches!(fmod, Val::Null) || !matches!(fnlevel, Val::Int(0))
-                    || fmod_str.contains('.')
-                {
-                    continue;
+                    || fmod_str.contains('.') {
+                    fe_refuse_from_import(nd_line, &fmod, &fnlevel);
                 }
                 let fpath = format!("{}.si", fmod_str);
                 if Path::new(&fpath).exists() {
@@ -2825,53 +2874,47 @@ fn fe_hoist_nested(modv: Val, seen: &mut Vec<String>, stack: &mut [String],
                     for s in more { spliced.push(s); }
                     consumed.push(nd.clone());
                     any_consumed = true;
+                } else {
+                    // `from __future__ import ...` is the one import that
+                    // is neither inlined nor refused (nothing of it is
+                    // hoisted; the node stays where it is)
+                    fe_refuse_from_import(nd_line, &fmod, &fnlevel);
                 }
             } else {
+                // every name inlines or the import is refused where it
+                // stands: the node becomes a pass
                 let pairs = body_list(&nd.get(1));
-                let mut kept: Vec<Val> = Vec::new();
                 for pr in &pairs {
                     let nm = pr.get(0).as_str();
                     let path = format!("{}.si", nm);
-                    if Path::new(&path).exists() {
-                        let asn2 = pr.get(1);
-                        if !matches!(asn2, Val::Null) && asn2.as_str() != nm {
-                            fe_check_alias_reuse(&asn2.as_str(), own);
-                        } else {
-                            fe_check_alias_reuse(&nm, own);
-                        }
-                        let more2 = fe_load_splice(&path, &nm, seen, stack,
-                                                   alias_names, alias_exports, bound);
-                        for s2 in more2 { spliced.push(s2); }
-                        let bound_name = if !matches!(asn2, Val::Null) && asn2.as_str() != nm {
-                            asn2.as_str().to_string()
-                        } else {
-                            nm.clone()
-                        };
-                        if !hg_in_list(&visible, &bound_name) {
-                            visible.push(bound_name);
-                        }
-                        // after the splice: fe_load_splice is what registers
-                        // the module's own name the alias refers to
-                        if !matches!(asn2, Val::Null) && asn2.as_str() != nm {
-                            fe_register_alias(&asn2.as_str(), &nm, alias_names, alias_exports);
-                        }
+                    if !Path::new(&path).exists() {
+                        fe_refuse_plain_import(nd_line, &nm);
+                    }
+                    let asn2 = pr.get(1);
+                    if !matches!(asn2, Val::Null) && asn2.as_str() != nm {
+                        fe_check_alias_reuse(&asn2.as_str(), own);
                     } else {
-                        kept.push(pr.clone());
+                        fe_check_alias_reuse(&nm, own);
+                    }
+                    let more2 = fe_load_splice(&path, &nm, seen, stack,
+                                               alias_names, alias_exports, bound);
+                    for s2 in more2 { spliced.push(s2); }
+                    let bound_name = if !matches!(asn2, Val::Null) && asn2.as_str() != nm {
+                        asn2.as_str().to_string()
+                    } else {
+                        nm.clone()
+                    };
+                    if !hg_in_list(&visible, &bound_name) {
+                        visible.push(bound_name);
+                    }
+                    // after the splice: fe_load_splice is what registers
+                    // the module's own name the alias refers to
+                    if !matches!(asn2, Val::Null) && asn2.as_str() != nm {
+                        fe_register_alias(&asn2.as_str(), &nm, alias_names, alias_exports);
                     }
                 }
-                // a mixed import (`import os, leafx` in a function): the
-                // resolved names are inlined at module level and the node
-                // keeps the foreign ones only - it used to keep every
-                // name, where the reference front end drops the resolved
-                // ones from the node
-                if kept.len() < pairs.len() {
-                    if kept.is_empty() {
-                        consumed.push(nd.clone());
-                        any_consumed = true;
-                    } else {
-                        partials.push((nd.clone(), ns2("import", Val::List(kept))));
-                    }
-                }
+                consumed.push(nd.clone());
+                any_consumed = true;
             }
         }
         inserts.push(spliced);
@@ -2894,8 +2937,8 @@ fn fe_hoist_nested(modv: Val, seen: &mut Vec<String>, stack: &mut [String],
         } else {
             for s3 in sp { out.push(s3); out_own.push(false); }
         }
-        if any_consumed || !partials.is_empty() {
-            out.push(fe_subst_pass_stmt(st, &consumed, &partials));
+        if any_consumed {
+            out.push(fe_subst_pass_stmt(st, &consumed));
         } else {
             out.push(st.clone());
         }

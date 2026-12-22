@@ -4,8 +4,6 @@
 # `silu ir --format json` produces for the same program.
 # Pipeline: [this program] -> M2 (ir_interp) / M3 (ir2c) -> C -> clang.
 
-import json
-
 
 class TokKind(Enum):
     NAME = 0
@@ -870,7 +868,8 @@ class Parser:
 
     def parse_import(self) -> object:
         # import x[.y][ as a] / from [.]*mod[.mod] import n[ as a][, ...]
-        # - unresolved names stay inert; .si resolution happens later
+        # - a name without a .si file is refused when imports are
+        #   expanded (fe_refuse_import), naming the module
         if self.cur().text == "from":
             self.nxt()
             level: int = 0
@@ -917,8 +916,8 @@ class Parser:
             pairs = []
             while True:
                 n: str = "*"
-                # `from os import *`: inert like every foreign import
-                # (the reference front end keeps the star as a name)
+                # `from m import *`: kept as the name `*` (as the reference
+                # front end keeps it); expansion inlines m or refuses
                 if not self.at("*"):
                     n = self.expect_kind(TokKind.NAME).text
                 else:
@@ -2108,6 +2107,63 @@ def fe_collect_exports(stmts: object) -> object:
     return out
 
 
+def fe_missing_module(name: str) -> str:
+    # mirrors importer._missing_module: the same words on the three front
+    # ends, so a test can ask for them by one needle
+    text: str = "import of '" + name + "': there is no " + name + ".si next to the importing file, and Silu has no module of that name (CPython: ModuleNotFoundError: No module named '" + name + "')"
+    if name == "c":
+        text = text + "; the C functions are declared with 'from c import ...'"
+    return text
+
+
+def fe_tail_is_line(out: object) -> bool:
+    # is the last thing the statement list put into out a line marker
+    # (the one in front of the statement about to be handled)?
+    if dyn_len(out) > 0:
+        tail: object = dyn_get(out, dyn_len(out) - 1)
+        if hoist_is_node(tail):
+            return dyn_head(tail) == "line"
+    return False
+
+
+def fe_tail_line(out: object) -> object:
+    # the line of the statement about to be handled: its own marker (0
+    # when there is none). A refusal reports this line - the parser's
+    # own prefix, so the reference front end's words compare after the
+    # prefix goes
+    if fe_tail_is_line(out):
+        return dyn_get(dyn_get(out, dyn_len(out) - 1), 1)
+    return 0
+
+
+def fe_refuse_import(line: object, text: str) -> None:
+    # an import that resolves to no .si file is refused where it stands
+    # (2026-12-23; mirrors importer._refuse_import). It used to be left in
+    # place as a "foreign module", the program ran on without the module,
+    # and the first use of its name failed as a NameError. Known without a
+    # file: `from c import ...` (a c_extern node by now) and `from
+    # __future__ import ...`
+    print("M4 error line", line, ":", text)
+    raise SystemExit(1)
+
+
+def fe_refuse_plain_import(line: object, name: str) -> None:
+    # one name of a plain `import a, b`
+    if "." in name:
+        fe_refuse_import(line, "import of '" + name + "': a Silu module is a single name - a .si file next to the importing file; dotted names are not part of Silu")
+    else:
+        fe_refuse_import(line, fe_missing_module(name))
+
+
+def fe_refuse_from_import(line: object, fmod: object, level: object) -> None:
+    if fmod is None or level != 0:
+        fe_refuse_import(line, "relative imports are not part of Silu: a module is a .si file next to the importing file")
+    elif "." in str(fmod):
+        fe_refuse_import(line, "import of '" + str(fmod) + "': a Silu module is a single name - a .si file next to the importing file; dotted names are not part of Silu")
+    elif fmod != "__future__":
+        fe_refuse_import(line, fe_missing_module(str(fmod)))
+
+
 def fe_expand_imports(mod: object, seen: list[str], stack: list[str], alias_names: list[str], alias_exports: object, bound: object) -> object:
     stmts = dyn_get(mod, 1)
     # this file's own module-level names, taken before anything is
@@ -2122,81 +2178,71 @@ def fe_expand_imports(mod: object, seen: list[str], stack: list[str], alias_name
     for i, st in enumerate(stmts):
         if hoist_is_node(st) and dyn_head(st) == "import":
             pairs = dyn_get(st, 1)
-            kept = []
-            dropped: bool = False
-            imp_marker = None
+            st_line: object = fe_tail_line(out)
+            # the statement's own line marker goes with the statement:
+            # every name inlines (one without a .si file is refused, and
+            # fe_refuse_plain_import never returns), so nothing of the
+            # node stays
+            if fe_tail_is_line(out):
+                out = fe_drop_tail(out)
+                is_own = fe_drop_tail(is_own)
             for j, pr in enumerate(pairs):
                 nm: object = dyn_get(pr, 0)
                 path: str = nm + ".si"
-                if file_exists(path):
-                    fe_check_alias_reuse(fe_bound_alias(pr), own)
-                    if not dropped:
-                        dropped = True
-                        if dyn_len(out) > 0 and hoist_is_node(dyn_get(out, dyn_len(out) - 1)) and dyn_head(dyn_get(out, dyn_len(out) - 1)) == "line":
-                            # the statement's own line marker: it goes back
-                            # in front of the node when part of the import
-                            # stays (`import os, a` keeps `import os`)
-                            imp_marker = dyn_get(out, dyn_len(out) - 1)
-                            out = fe_drop_tail(out)
-                            is_own = fe_drop_tail(is_own)
-                    if hg_in_list(stack, path):
-                        print("M4 import error: import cycle through '" + path + "'")
-                        raise SystemExit(1)
-                    if not hg_in_list(seen, path):
-                        seen.append(path)
-                        # the child expands against a COPY of the ancestor
-                        # stack with this module appended (fe_load_splice's
-                        # discipline). Appending to the caller's list and
-                        # undoing it by rebinding (`stack = fe_drop_tail
-                        # (stack)`) left the append in the caller's object:
-                        # after `import a` (a itself importing z) the caller
-                        # went on with [a.si, ...], so a later import that
-                        # touched a.si again - a diamond, or `import a as
-                        # a2` - died with a bogus "import cycle".
-                        nstack: list[str] = fe_copy_str_list(stack)
-                        nstack.append(path)
-                        sub_src: str = read_file(path)
-                        sub_parser: Parser = Parser(tokenize(sub_src), 0)
-                        sub_mod = sub_parser.parse_module()
-                        # the file's OWN names, taken before its imports
-                        # splice into it (a diamond: b and c both inline
-                        # a; a's names are a's, not b's and c's)
-                        sub_own = fe_scope_names(dyn_get(sub_mod, 1))
-                        sub_mod = fe_expand_imports(sub_mod, seen, nstack, alias_names, alias_exports, bound)
-                        fe_claim_names(bound, sub_own, path)
-                        for k, sst in enumerate(dyn_get(sub_mod, 1)):
-                            out.append(sst)
-                            is_own.append(False)
-                        sub_exports = fe_collect_exports(dyn_get(sub_mod, 1))
-                        ai: int = fe_alias_index(alias_names, nm)
-                        if ai < 0:
-                            alias_names.append(nm)
-                            alias_exports.append(sub_exports)
-                        else:
-                            for m, en in enumerate(sub_exports):
-                                if not hg_in_list(dyn_get(alias_exports, ai), en):
-                                    dyn_get(alias_exports, ai).append(en)
-                    asn: object = dyn_get(pr, 1)
-                    if asn is not None and asn != nm:
-                        fe_register_alias(asn, nm, alias_names, alias_exports)
-                        fe_see_alias(visible, asn)
+                if not file_exists(path):
+                    fe_refuse_plain_import(st_line, str(nm))
+                fe_check_alias_reuse(fe_bound_alias(pr), own)
+                if hg_in_list(stack, path):
+                    print("M4 import error: import cycle through '" + path + "'")
+                    raise SystemExit(1)
+                if not hg_in_list(seen, path):
+                    seen.append(path)
+                    # the child expands against a COPY of the ancestor
+                    # stack with this module appended (fe_load_splice's
+                    # discipline). Appending to the caller's list and
+                    # undoing it by rebinding (`stack = fe_drop_tail
+                    # (stack)`) left the append in the caller's object:
+                    # after `import a` (a itself importing z) the caller
+                    # went on with [a.si, ...], so a later import that
+                    # touched a.si again - a diamond, or `import a as
+                    # a2` - died with a bogus "import cycle".
+                    nstack: list[str] = fe_copy_str_list(stack)
+                    nstack.append(path)
+                    sub_src: str = read_file(path)
+                    sub_parser: Parser = Parser(tokenize(sub_src), 0)
+                    sub_mod = sub_parser.parse_module()
+                    # the file's OWN names, taken before its imports
+                    # splice into it (a diamond: b and c both inline
+                    # a; a's names are a's, not b's and c's)
+                    sub_own = fe_scope_names(dyn_get(sub_mod, 1))
+                    sub_mod = fe_expand_imports(sub_mod, seen, nstack, alias_names, alias_exports, bound)
+                    fe_claim_names(bound, sub_own, path)
+                    for k, sst in enumerate(dyn_get(sub_mod, 1)):
+                        out.append(sst)
+                        is_own.append(False)
+                    sub_exports = fe_collect_exports(dyn_get(sub_mod, 1))
+                    ai: int = fe_alias_index(alias_names, nm)
+                    if ai < 0:
+                        alias_names.append(nm)
+                        alias_exports.append(sub_exports)
                     else:
-                        fe_see_alias(visible, nm)
+                        for m, en in enumerate(sub_exports):
+                            if not hg_in_list(dyn_get(alias_exports, ai), en):
+                                dyn_get(alias_exports, ai).append(en)
+                asn: object = dyn_get(pr, 1)
+                if asn is not None and asn != nm:
+                    fe_register_alias(asn, nm, alias_names, alias_exports)
+                    fe_see_alias(visible, asn)
                 else:
-                    kept.append(pr)
-            if dyn_len(kept) > 0:
-                if dropped:
-                    out.append(imp_marker)
-                    is_own.append(True)
-                out.append(["import", kept])
-                is_own.append(True)
+                    fe_see_alias(visible, nm)
         elif hoist_is_node(st) and dyn_head(st) == "from_import":
             fmod: object = dyn_get(st, 1)
             flevel: object = dyn_get(st, 3)
+            st_line: object = fe_tail_line(out)
+            # relative or dotted: refused (fe_refuse_from_import never
+            # returns when it refuses)
             if fmod is None or flevel != 0 or "." in str(fmod):
-                out.append(st)
-                is_own.append(True)
-                continue
+                fe_refuse_from_import(st_line, fmod, flevel)
             fpath: str = fmod + ".si"
             if file_exists(fpath):
                 fe_check_alias_reuse(fmod, own)
@@ -2231,6 +2277,10 @@ def fe_expand_imports(mod: object, seen: list[str], stack: list[str], alias_name
                             if not hg_in_list(dyn_get(alias_exports, fai), en2):
                                 dyn_get(alias_exports, fai).append(en2)
             else:
+                # `from __future__ import ...` is the one import that
+                # reaches the two lines below: it stays in the tree
+                # without a file. Any other is refused here
+                fe_refuse_from_import(st_line, fmod, flevel)
                 out.append(st)
                 is_own.append(True)
         else:
@@ -2308,11 +2358,16 @@ def fe_load_splice(path: str, nm: str, seen: list[str], stack: list[str], alias_
 
 
 def fe_collect_imports_list(stmts: object, found: object) -> None:
+    # found takes [node, line]: an import inside a body is refused on the
+    # line its own body's marker gives it
+    line: object = 0
     for i, st in enumerate(stmts):
         if hoist_is_node(st):
             op: object = dyn_head(st)
-            if op == "import" or op == "from_import":
-                found.append(st)
+            if op == "line":
+                line = dyn_get(st, 1)
+            elif op == "import" or op == "from_import":
+                found.append([st, line])
             else:
                 fe_collect_imports_into(st, found)
 
@@ -2343,45 +2398,39 @@ def fe_node_in_list(xs: object, node: object) -> bool:
     return False
 
 
-def fe_subst_pass_list(stmts: object, consumed: object, partials: object) -> object:
+def fe_subst_pass_list(stmts: object, consumed: object) -> object:
     out = []
     for i, st in enumerate(stmts):
-        out.append(fe_subst_pass_stmt(st, consumed, partials))
+        out.append(fe_subst_pass_stmt(st, consumed))
     return out
 
 
 
-def fe_subst_pass_stmt(st: object, consumed: object, partials: object) -> object:
+def fe_subst_pass_stmt(st: object, consumed: object) -> object:
     if not hoist_is_node(st):
         return st
     op: object = dyn_head(st)
     if op == "import" or op == "from_import":
         if fe_node_in_list(consumed, st):
             return ["pass"]
-        if op == "import":
-            # a mixed import (`import os, a`): the resolved names are
-            # gone, the node keeps the foreign ones
-            for pi, ppr in enumerate(partials):
-                if dyn_get(ppr, 0) == st:
-                    return dyn_get(ppr, 1)
         return st
     if op == "func_def":
         if dyn_len(st) > 6:
-            return ["func_def", dyn_get(st, 1), dyn_get(st, 2), fe_subst_pass_list(dyn_get(st, 3), consumed, partials), dyn_get(st, 4), dyn_get(st, 5), dyn_get(st, 6)]
-        return ["func_def", dyn_get(st, 1), dyn_get(st, 2), fe_subst_pass_list(dyn_get(st, 3), consumed, partials), dyn_get(st, 4), dyn_get(st, 5)]
+            return ["func_def", dyn_get(st, 1), dyn_get(st, 2), fe_subst_pass_list(dyn_get(st, 3), consumed), dyn_get(st, 4), dyn_get(st, 5), dyn_get(st, 6)]
+        return ["func_def", dyn_get(st, 1), dyn_get(st, 2), fe_subst_pass_list(dyn_get(st, 3), consumed), dyn_get(st, 4), dyn_get(st, 5)]
     if op == "class_def":
-        return ["class_def", dyn_get(st, 1), dyn_get(st, 2), fe_subst_pass_list(dyn_get(st, 3), consumed, partials)]
+        return ["class_def", dyn_get(st, 1), dyn_get(st, 2), fe_subst_pass_list(dyn_get(st, 3), consumed)]
     if op == "if":
-        return ["if", dyn_get(st, 1), fe_subst_pass_list(dyn_get(st, 2), consumed, partials), fe_subst_pass_list(dyn_get(st, 3), consumed, partials)]
+        return ["if", dyn_get(st, 1), fe_subst_pass_list(dyn_get(st, 2), consumed), fe_subst_pass_list(dyn_get(st, 3), consumed)]
     if op == "while":
-        return ["while", dyn_get(st, 1), fe_subst_pass_list(dyn_get(st, 2), consumed, partials)]
+        return ["while", dyn_get(st, 1), fe_subst_pass_list(dyn_get(st, 2), consumed)]
     if op == "for":
-        return ["for", dyn_get(st, 1), dyn_get(st, 2), fe_subst_pass_list(dyn_get(st, 3), consumed, partials), dyn_get(st, 4)]
+        return ["for", dyn_get(st, 1), dyn_get(st, 2), fe_subst_pass_list(dyn_get(st, 3), consumed), dyn_get(st, 4)]
     if op == "match":
         ncases = []
         cases = dyn_get(st, 2)
         for k, cs in enumerate(cases):
-            ncases.append(["match_case", dyn_get(cs, 1), dyn_get(cs, 2), fe_subst_pass_list(dyn_get(cs, 3), consumed, partials)])
+            ncases.append(["match_case", dyn_get(cs, 1), dyn_get(cs, 2), fe_subst_pass_list(dyn_get(cs, 3), consumed)])
         return ["match", dyn_get(st, 1), ncases]
     return st
 
@@ -2392,7 +2441,8 @@ def fe_scope_names(stmts: object) -> object:
     # directly at module level and inside top-level if/while/for/match
     # bodies - not inside a def or class body, which is another scope.
     # Import nodes bind nothing the IR names (`from m import x` of an
-    # inlined module binds m's own name; a foreign import is inert).
+    # inlined module binds m's own name; one kept in the tree binds
+    # none of the inlined program's).
     out = []
     fe_scope_names_list(stmts, out)
     return out
@@ -2689,18 +2739,20 @@ def fe_hoist_nested(mod: object, seen: list[str], stack: list[str], alias_names:
     stmts = dyn_get(mod, 1)
     inserts = []
     consumed = []
-    partials = []
     any_consumed: bool = False
     for i, st in enumerate(stmts):
         found = []
         fe_collect_imports_into(st, found)
         spliced = []
-        for j, nd in enumerate(found):
+        for j, nd_pair in enumerate(found):
+            nd: object = dyn_get(nd_pair, 0)
+            nd_line: object = dyn_get(nd_pair, 1)
             op: object = dyn_head(nd)
             if op == "from_import":
                 fmod: object = dyn_get(nd, 1)
                 fnlevel: object = dyn_get(nd, 3)
                 if fmod is None or fnlevel != 0 or "." in str(fmod):
+                    fe_refuse_from_import(nd_line, fmod, fnlevel)
                     continue
                 fpath: str = fmod + ".si"
                 if file_exists(fpath):
@@ -2710,42 +2762,35 @@ def fe_hoist_nested(mod: object, seen: list[str], stack: list[str], alias_names:
                         spliced.append(s)
                     consumed.append(nd)
                     any_consumed = True
+                else:
+                    fe_refuse_from_import(nd_line, fmod, fnlevel)
             else:
+                # every name inlines or the import is refused where it
+                # stands: the node becomes a pass
                 pairs = dyn_get(nd, 1)
-                kept = []
                 for j2, pr in enumerate(pairs):
                     nm: object = dyn_get(pr, 0)
                     path: str = nm + ".si"
-                    if file_exists(path):
-                        asn2: object = dyn_get(pr, 1)
-                        if asn2 is not None and asn2 != nm:
-                            fe_check_alias_reuse(asn2, own)
-                        else:
-                            fe_check_alias_reuse(nm, own)
-                        more2 = fe_load_splice(path, nm, seen, stack, alias_names, alias_exports, bound)
-                        for k2, s2 in enumerate(more2):
-                            spliced.append(s2)
-                        if asn2 is not None and asn2 != nm:
-                            fe_see_alias(visible, asn2)
-                        else:
-                            fe_see_alias(visible, nm)
-                        # after the splice: fe_load_splice is what registers
-                        # the module's own name the alias refers to
-                        if asn2 is not None and asn2 != nm:
-                            fe_register_alias(asn2, nm, alias_names, alias_exports)
+                    if not file_exists(path):
+                        fe_refuse_plain_import(nd_line, str(nm))
+                    asn2: object = dyn_get(pr, 1)
+                    if asn2 is not None and asn2 != nm:
+                        fe_check_alias_reuse(asn2, own)
                     else:
-                        kept.append(pr)
-                # a mixed import (`import os, leafx` in a function): the
-                # resolved names are inlined at module level and the node
-                # keeps the foreign ones only - it used to keep every
-                # name, where the reference front end drops the resolved
-                # ones from the node
-                if dyn_len(kept) < dyn_len(pairs):
-                    if dyn_len(kept) > 0:
-                        partials.append([nd, ["import", kept]])
+                        fe_check_alias_reuse(nm, own)
+                    more2 = fe_load_splice(path, nm, seen, stack, alias_names, alias_exports, bound)
+                    for k2, s2 in enumerate(more2):
+                        spliced.append(s2)
+                    if asn2 is not None and asn2 != nm:
+                        fe_see_alias(visible, asn2)
                     else:
-                        consumed.append(nd)
-                        any_consumed = True
+                        fe_see_alias(visible, nm)
+                    # after the splice: fe_load_splice is what registers
+                    # the module's own name the alias refers to
+                    if asn2 is not None and asn2 != nm:
+                        fe_register_alias(asn2, nm, alias_names, alias_exports)
+                consumed.append(nd)
+                any_consumed = True
         inserts.append(spliced)
     out = []
     out_own = []
@@ -2768,8 +2813,8 @@ def fe_hoist_nested(mod: object, seen: list[str], stack: list[str], alias_names:
             for m, s3 in enumerate(sp):
                 out.append(s3)
                 out_own.append(False)
-        if any_consumed or dyn_len(partials) > 0:
-            out.append(fe_subst_pass_stmt(st, consumed, partials))
+        if any_consumed:
+            out.append(fe_subst_pass_stmt(st, consumed))
         else:
             out.append(st)
         out_own.append(is_own[i])

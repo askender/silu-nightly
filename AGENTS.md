@@ -1048,6 +1048,8 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   放语句"的站点要同步维护平行标志（弹出/放回 line 标志时两边同动）。
   改的是接受面 → 落地前跑全量逐文件，并用矩阵对拍新旧两棵树。
 
+- **没有 `.si` 的 import 在 import 处拒绝（2026-12-23）**：三处同形——`silu/importer.py`的 `_refuse_import`（`front_end=False` 即解释器的路保留节点，由 `visit_Import` / `visit_ImportFrom` 执行到时抛 `ModuleNotFoundError`；带点的名字报第一个分量，同 CPython）、`silu_fe.si` 的 `fe_refuse_import` 一族（模块级展开与函数体内提升两处）、`main.rs` 的同名函数。已知的不用文件的 import 只有两个：`from c import ...`、`from __future__ import ...`（`_KNOWN_FROM_MODULES`；自举源码带着它；`from __future__ import x as y` 仍按改名规则拒）。文案由 `_missing_module` / `fe_missing_module` 拼出，测试用一个共有的片段找它；拒绝带行号——Python 前端 `… (line N)`，两个手写前端用解析器自己的前缀（`M4 error line N : ` / `silu-fe error line N: `；行号取语句表里紧挨着的 `line` 标记，函数体内的由 `fe_collect_imports_list` 随节点一起带出）。自举前端读 stdin、按**自己的 cwd** 找 `.si`（Rust 前端拿到路径后自己 chdir 到文件所在目录）——`tests/planes.py` 的 `silu_fe` 平面因此在程序所在目录运行。**改「拒绝什么」之前，扫仓库自己的 `.si` 要连生成文件一起扫**：`typed_codegen_flat.si` 顶部留着原 Python 源的 `import os` / `from typing import …`（惰性），当时我的扫描把它排除在外，第一次重建自举链就断了——修在压平器（`--si` 模式去掉 AST 里的 import 节点），不手改生成文件。用 `import os` 当「外部导入」替身的测试（`test_frontend_malformed`、`test_frontend_agreement`、`test_import`）已改成 `.si` 模块或 `from __future__ import`。
+
 - **int-only 平面没有静默答案（2026-12-13）**：`tools/irvm`（Rust 字节码
   VM）、`selfhost/ir_vm.si`（孪生，字节码必须逐字节相同）、
   `selfhost/ir_interp.si`（树解释器）在 int 子集上答 CPython 的答案

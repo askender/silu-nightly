@@ -792,9 +792,15 @@ class SiluInterpreter(BaseASTProcessor):
         return None
 
     def visit_Import(self, node) -> Any:
-        """`import os` resolving to no .si file: inert on every plane
-        (the use site fails on the undefined name)."""
-        return None
+        """An import is expanded away when it resolves to a .si file; one
+        left in the tree names no module Silu has, and CPython raises
+        here too. (Until 2026-12-23 it was inert on every plane and the
+        program went on without the module; the compilers refuse it when
+        they expand imports, naming the module.)"""
+        # CPython imports `a.b.c` one name at a time and reports the
+        # first one it cannot find
+        raise ModuleNotFoundError(
+            f"No module named '{node.names[0].name.split('.')[0]}'")
 
     # ================== Abstract Method Implementations ==================
 
@@ -1430,18 +1436,21 @@ class SiluInterpreter(BaseASTProcessor):
         return None
 
     def visit_ImportFrom(self, node):
-        """from c import ...: bind ctypes externs (every other module
-        falls through to the base class)."""
+        """from c import ...: bind ctypes externs; from __future__
+        import ...: nothing to do; any other module left in the tree is
+        one Silu does not have."""
         if node.module == "c" and node.level == 0:
             names = [
                 (a.name, a.asname or a.name) for a in node.names
             ]
             self._bind_c_externs(names)
             return None
-        # the base NodeVisitor has no visit_ImportFrom; imports are
-        # expanded before interpretation, reaching this only unexpanded
-        # (foreign modules) - a no-op
-        return None
+        if node.level:
+            raise ImportError(
+                "attempted relative import with no known parent package")
+        if node.module == "__future__":
+            return None
+        raise ModuleNotFoundError(f"No module named '{node.module}'")
 
     def _match_ast_pattern(self, pattern: ast.AST, value: Any, bindings: dict) -> bool:
         """Match one pattern against a value, collecting captures.

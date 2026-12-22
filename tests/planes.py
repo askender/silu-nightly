@@ -109,8 +109,11 @@ class Program:
         return self._compiled(build, timeout)
 
     def _silu_fe(self, timeout):
+        # it reads stdin and resolves imports relative to its working
+        # directory (the Rust one chdirs to the file's directory itself):
+        # run it where the program's files are
         return run([os.path.join(REPO, "silu_fe")], stdin=self.src.encode(),
-                   timeout=timeout)
+                   timeout=timeout, cwd=os.path.dirname(self.path))
 
     def _rustfe(self, timeout):
         return run([RUST_FE, self.path], timeout=timeout)

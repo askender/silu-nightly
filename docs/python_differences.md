@@ -577,7 +577,7 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
 | 反斜杠续行 | 有 | 支持 | 响亮拒绝 |
 | `raise` | 有 | 支持 | **支持**（运行时响亮 panic，退出码非 0，无捕获） |
 | `assert` | 有 | 支持 | 响亮拒绝 |
-| `import` | 有 | 支持 | 接受（`import math` 探针通过；模块功能可用性未承诺） |
+| `import` | 有 | 支持；没有对应 `.si` 的模块在执行到 import 时抛 `ModuleNotFoundError`（与 CPython 同） | 只认两种：同目录的 `<m>.si`（内联）与 `from c import ...`；`from __future__ import ...` 惰性保留。其余——`import math` 这类标准库、带点的名字、相对导入、裸 `import c`——三个前端在 import 处同文案拒绝（`import of 'x': there is no x.si next to the importing file ...`；2026-12-23 起。此前原样留下：用到名字时才报 `NameError`，没用到的照常跑完，程序少了模块还继续） |
 | `lambda` | 有 | 支持 | 仅函数体内（提升为模块级函数；无默认参数、无捕获；零参 `lambda: e` 2026-12-06 起三个前端一致）；模块级 / 作实参 / 立即调用响亮拒绝 |
 | 海象 `:=` | 有 | 响亮拒绝 | 响亮拒绝 |
 | `match` | 完整模式匹配 | 值 / 或 / 捕获 / 通配 / 单例 / 序列 / 类模式 + 守卫，按 CPython 运行（序列模式至多一个星号项，星号绑定其余项组成的新列表——2026-12-10 起；此前星号项按 1 个计，长度不同就不匹配）；映射模式响亮拒绝 | 字面量 case、捕获、通配、类模式；动态主题不支持序列模式（响亮拒绝）；或模式与负数字面量 case 自举前端在解析期拒绝（Python 前端与解释器按 CPython 运行）；全 int 字面量降 switch |
@@ -618,6 +618,8 @@ NameError（编译平面编译期拒绝，解释器运行期抛出；此前别�
 （`import collision: the name 'X' is bound at module level in both ...`）、
 导入模块的名字在模块级再次被绑定（`import alias reused`）是编译期错误：
 内联成同一个模块保不住两个名字。
+
+**没有 `.si` 的 import**（2026-12-23）：Silu 没有 Python 标准库。`import m` 找的是导入方文件旁边的 `m.si`，找不到就不是 Silu 的模块——三个前端在 import 处拒绝，文案点名那个模块并指出行号（`import of 'm': there is no m.si next to the importing file, and Silu has no module of that name`），函数体内的 import 同样（它被提升到模块级）。已知的不用文件的 import 只有`from c import ...` 与 `from __future__ import ...`。参考解释器照 CPython：执行到那一行才抛。
 
 **裸名共享**：被导入文件的模块级名字（函数、类、变量）并入导入方的
 模块——`import silu_fe` 之后可以直接裸名调用 `fe_compile(...)`（`siluc.si`、

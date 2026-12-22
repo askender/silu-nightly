@@ -233,3 +233,33 @@ B10 是 A5 的探针顺带量到的（2026-12-22 复核，未钉测试）：
   b = 5; return b` 也拒了——提升 pass 分不清调用的是函数还是读的局部量），
   已写进 `docs/python_differences.md`；全量逐文件 pytest 等 B 组各面变化项
   都落地后一起跑。
+- 2026-12-23 **B10 完成**：没有 `.si` 的 import 在 import 处拒绝。三个前端
+  同文案、点名模块、带行号（`import of 'nosuchmod': there is no
+  nosuchmod.si next to the importing file, and Silu has no module of that
+  name (CPython: ModuleNotFoundError: No module named 'nosuchmod')`）；
+  带点的名字、相对导入另有文案；裸 `import c` 附一句该用 `from c import
+  ...`。已知的不用文件的 import 定为两个：`from c import ...`（C ABI）与
+  `from __future__ import ...`（惰性，自举源码带着）。**解释器（参考平面）
+  照 CPython**：执行到那一行才抛 `ModuleNotFoundError`，没执行到就不抛；
+  函数体内没人调的 import，CPython 与解释器跑完，编译平面拒绝（它要把
+  import 提升到模块级内联）。先扫仓库自己的 `.si`（入库的 100 个 +
+  生成文件）：import 的只有真实存在的 `.si` 模块（`silu_fe`、
+  `typed_codegen_flat`、`llvmlite`）、`from __future__` 与 `from c
+  import`——新拒绝 0 个。过程中断过一次自举链：生成的
+  `typed_codegen_flat.si` 顶部带着原 Python 源的 `import os` /
+  `from typing import …`（扫描时把它排除在外），修在压平器（`--si` 模式
+  去掉 import 节点）。顺带关掉的缺口：①`silu_fe.si` 顶上从没用过的
+  `import json` 去掉；②`from __future__ import annotations as a` 三个
+  前端一致拒绝（改名的 from-import 规则本来就该管它）；③解释器对
+  `import a.b.c` 报第一个分量（同 CPython）；④两个手写前端里"半个 plain
+  import 留在树里"的脚手架（`kept` / `partials` / 标记放回）随规则删掉；
+  ⑤`tests/planes.py` 的 `silu_fe` 平面原先在仓库根运行（自举前端读
+  stdin、按自己的 cwd 找 `.si`），现在在程序所在目录运行。验证：新
+  `tests/test_missing_module.py` 22 项；连同 `test_frontend_malformed` /
+  `test_import` / `test_rust_oracle_gaps` / `test_frontend_agreement` /
+  `test_name_collisions` / `test_nested_hoist` / `test_deep_nesting` 共
+  576 项通过（另 8 枚 xfail 是 B6、B8 的钉）；`gates.sh --no-pytest`
+  全绿（四平面 37/37、37/37、36/36、36/36，电池 2,862 格 0 发现）；
+  `wasm_gates.sh` 全绿。测试文件已加进 `tools/rust_coverage.sh` 的负载
+  清单。**接受面缩小**，已写进 `docs/python_differences.md`；全量逐文件
+  pytest 等 B 组各面变化项都落地后一起跑。

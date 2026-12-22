@@ -92,9 +92,13 @@ CASES = {
         ),
         "expected": "32\n",
     },
-    "builtin_untouched": {
+    # an import Silu knows without a .si file: inert on every plane. An
+    # import of any other module without a .si file is refused where it
+    # stands since 2026-12-23 - `import sys` here used to be left in
+    # place and every plane ran on without the module
+    "known_inert_import": {
         "main.si": (
-            "import sys\n\n"
+            "from __future__ import annotations\n\n"
             "def main() -> int:\n"
             "    print(\"ok\")\n"
             "    return 0\n"

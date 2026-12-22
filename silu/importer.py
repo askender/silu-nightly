@@ -117,6 +117,39 @@ def _reject_alias_reuse(name, own: set, node) -> None:
             f"variable")
 
 
+# the modules a `from` import reaches without a .si file next to the
+# importing file: the C ABI (`from c import f`), and the compiler
+# directive `from __future__ import ...`, which the self-hosted sources
+# carry and no backend reads. Every other import resolves to a .si file
+# or is refused where it stands (2026-12-23): it used to be left in
+# place as a "builtin/foreign module", the program ran on without the
+# module, and the first use of its name failed as a NameError.
+_KNOWN_FROM_MODULES = ("c", "__future__")
+
+_RELATIVE_IMPORT = ("relative imports are not part of Silu: a module is "
+                    "a .si file next to the importing file")
+
+
+def _missing_module(name: str) -> str:
+    """Why an import of `name` is refused. The same words on the three
+    front ends (the hand-written ones print them after
+    `M4 import error: `), so a test can ask for them by one needle."""
+    text = (f"import of '{name}': there is no {name}.si next to the "
+            f"importing file, and Silu has no module of that name "
+            f"(CPython: ModuleNotFoundError: No module named '{name}')")
+    if name == "c":
+        text += "; the C functions are declared with 'from c import ...'"
+    return text
+
+
+def _refuse_import(text: str, node, front_end: bool) -> None:
+    """The compilers refuse the import here, naming the module. The
+    interpreter keeps the node and raises ModuleNotFoundError when
+    execution reaches it - as CPython does, and only then."""
+    if front_end:
+        raise SyntaxError(f"{text} (line {getattr(node, 'lineno', '?')})")
+
+
 def _resolve_import_node(node, base_dir: str, seen: set, stack: tuple,
                          aliases: dict, bound: dict, own: set,
                          front_end: bool, visible: set):
@@ -151,16 +184,24 @@ def _resolve_import_node(node, base_dir: str, seen: set, stack: tuple,
         # self-hosted and Rust front ends bind it as c_extern outright
         specs = [(node.module, a.name, a.asname) for a in node.names]
     else:
+        if isinstance(node, ast.ImportFrom) and node.level != 0:
+            _refuse_import(_RELATIVE_IMPORT, node, front_end)
         return [], node
     remaining = []
     spliced = []
     for module_name, alias, source_alias in specs:
         if not module_name or "." in module_name:
+            _refuse_import(
+                f"import of '{module_name}': a Silu module is a single name "
+                f"- a .si file next to the importing file; dotted names "
+                f"are not part of Silu", node, front_end)
             remaining.append((module_name, alias, source_alias))
             continue
         path = os.path.join(base_dir, module_name + ".si")
         if not os.path.exists(path):
-            # a builtin/foreign module: leave the import
+            if not (isinstance(node, ast.ImportFrom)
+                    and module_name in _KNOWN_FROM_MODULES):
+                _refuse_import(_missing_module(module_name), node, front_end)
             remaining.append((module_name, alias, source_alias))
             continue
         path = os.path.abspath(path)
@@ -236,8 +277,10 @@ def _hoist_nested_imports(tree: ast.Module, base_dir: str, seen: set,
                           own: set, front_end: bool, visible: set) -> None:
     """Hoist .si imports found inside function/class bodies: splice the
     module at module level before the enclosing top-level statement;
-    substitute the in-body import with pass. Foreign imports keep their
-    nodes (backends no-op them)."""
+    substitute the in-body import with pass. The imports that need no
+    file (`from c import ...`, `from __future__ import ...`) keep their
+    nodes; any other is refused (front_end) or left for the interpreter
+    to raise on."""
     inserts = {}
     consumed_by_stmt = {}
     for i, stmt in enumerate(tree.body):
@@ -479,7 +522,9 @@ def _file_scope_names(tree: ast.Module) -> set:
     """Names a file binds in its own module scope, as far as the
     inlined program is concerned. Import statements are left out:
     `import m` binds nothing the IR names, a from-import of an inlined
-    module binds that module's own names, a foreign import is inert."""
+    module binds that module's own names, and one kept in the tree
+    (`from c import ...`, `from __future__ import ...`) binds none of
+    the inlined program's."""
     names = set()
 
     def walk(node):

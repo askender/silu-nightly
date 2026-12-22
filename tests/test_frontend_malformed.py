@@ -502,7 +502,10 @@ def test_import_as_alias_agrees(tmp_path):
                 "def main() -> int:\n    print(use(3))\n    return 0\n",
      "leafx.si": LEAF},
     {"main.si": "from os import path as p\n\nprint(\"ok\")\n"},
-], ids=["top-level", "nested", "foreign-module"])
+    # `__future__` is known without a file; its alias is refused all the
+    # same (the reference front end exempted it for a day)
+    {"main.si": "from __future__ import annotations as a\n\nprint(\"ok\")\n"},
+], ids=["top-level", "nested", "foreign-module", "future-module"])
 def test_from_import_alias_rejected(tmp_path, files):
     """`from m import x as y`: inlining leaves x under its own name; the
     alias y never binds. All three front ends used to drop it and emit
@@ -524,23 +527,64 @@ def test_from_c_import_alias_agrees(tmp_path):
     assert '["c_extern",[["putchar","pc"]]]' in _ir_text(ir)
 
 
-@pytest.mark.parametrize("source,node", [
-    ("import os\n\nprint(\"ok\")\n", '["import",[["os",null]]]'),
-    ("import os as o\n\nprint(\"ok\")\n", '["import",[["os","o"]]]'),
-    ("import os, sys\n\nprint(\"ok\")\n",
-     '["import",[["os",null],["sys",null]]]'),
-    ("import a.b as c\n\nprint(\"ok\")\n", '["import",[["a.b","c"]]]'),
-    ("from os import path\n\nprint(\"ok\")\n",
-     '["from_import","os",[["path",null]],0]'),
-    ("from . import x\n\nprint(\"ok\")\n",
-     '["from_import",null,[["x",null]],1]'),
-], ids=["plain", "as", "two", "dotted-as", "from", "relative"])
-def test_foreign_imports_agree(tmp_path, source, node):
-    """A name with no .si file behind it stays an inert import node,
-    alias included, on every front end."""
-    compile(source, "<silu>", "exec")
+def test_the_one_import_known_without_a_si_file_agrees(tmp_path):
+    """`from __future__ import ...` stays an inert import node on every
+    front end: the self-hosted sources carry it and no backend reads it."""
+    source = "from __future__ import annotations\n\nprint(\"ok\")\n"
     ir = _assert_agree(tmp_path, {"main.si": source})
-    assert node in _ir_text(ir)
+    assert '["from_import","__future__",[["annotations",null]],0]' in _ir_text(ir)
+
+
+@pytest.mark.parametrize("source,needle", [
+    ("import os\n\nprint(\"ok\")\n",
+     "there is no os.si next to the importing file"),
+    ("import os as o\n\nprint(\"ok\")\n", "import of 'os'"),
+    ("import os, sys\n\nprint(\"ok\")\n", "import of 'os'"),
+    ("import a.b as c\n\nprint(\"ok\")\n",
+     "dotted names are not part of Silu"),
+    ("from os import path\n\nprint(\"ok\")\n",
+     "there is no os.si next to the importing file"),
+    ("from . import x\n\nprint(\"ok\")\n",
+     "relative imports are not part of Silu"),
+    ("import c\n\nprint(\"ok\")\n",
+     "the C functions are declared with 'from c import ...'"),
+    ("def f() -> int:\n    import os\n    return 1\n\n\nprint(f())\n",
+     "there is no os.si next to the importing file"),
+], ids=["plain", "as", "two", "dotted-as", "from", "relative", "plain-c",
+        "in-a-function"])
+def test_an_import_without_a_si_file_is_refused_by_every_front_end(
+        tmp_path, source, needle):
+    """A name with no .si file behind it is refused where it stands, by
+    all three front ends in the same words (2026-12-23). It used to stay
+    an inert import node, alias included, and the program failed at the
+    first use of the name - as a NameError, whatever module was meant;
+    never called, it ran on without the module."""
+    compile(source, "<silu>", "exec")
+    planes = _assert_rejected(tmp_path, {"main.si": source})
+    for name, r in planes.items():
+        text = (r.stdout + r.stderr).decode("utf-8", "replace")
+        assert needle in text, f"the {name} front end says: {text[-400:]}"
+
+
+@pytest.mark.parametrize("source,line", [
+    ("x = 1\ny = 2\nimport os\n\nprint(\"ok\")\n", 3),
+    ("import os\n\nprint(\"ok\")\n", 1),
+    ("def f() -> int:\n    y = 1\n    import os\n    return 1\n\n\nprint(f())\n",
+     3),
+    ("x = 1\nif x:\n    import os\n\nprint(\"ok\")\n", 3),
+    ("for i in range(2):\n    from os import path\n\nprint(\"ok\")\n", 2),
+], ids=["third-statement", "first-statement", "in-a-function", "in-an-if",
+        "in-a-for"])
+def test_the_refusal_names_the_line_of_the_import(tmp_path, source, line):
+    """Where the import stands: the python front end says `(line N)`, the
+    hand-written ones the line in their parser's own prefix."""
+    planes = _assert_rejected(tmp_path, {"main.si": source})
+    text = {name: (r.stdout + r.stderr).decode("utf-8", "replace")
+            for name, r in planes.items()}
+    assert f"(line {line})" in text["py"], text["py"][-300:]
+    assert f"M4 error line {line} :" in text["sh"], text["sh"][-300:]
+    if "rs" in text:
+        assert f"silu-fe error line {line}:" in text["rs"], text["rs"][-300:]
 
 
 @pytest.mark.parametrize("module_name,module,main,rewritten", [

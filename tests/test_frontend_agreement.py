@@ -411,9 +411,8 @@ def test_no_false_import_collision(tmp_path, main, modules):
     {"main.si": "x = \"int\"\n\n\ndef f(a: f\"{x}\") -> int:\n    return a\n\n\n"
                 "print(f(1))\n"},
     {"main.si": "class P:\n    x: int | None\n\n\nprint(\"ok\")\n"},
-    # class keywords, a star import, stacked @export
+    # class keywords, stacked @export
     {"main.si": "class P(metaclass=type):\n    x: int\n\n\nprint(\"ok\")\n"},
-    {"main.si": "from os import *\n\nprint(\"ok\")\n"},
     {"main.si": "@export\n@export\ndef f() -> int:\n    return 1\n\n\nprint(f())\n"},
     # the i64 minimum
     {"main.si": "x = -9223372036854775808\nprint(x)\n"},
@@ -425,25 +424,66 @@ def test_no_false_import_collision(tmp_path, main, modules):
     # an empty tuple target and a two-line else are fine
     {"main.si": "() = ()\nprint(\"ok\")\n"},
     {"main.si": "x = 1\nif x == 1:\n    print(1)\nelse:\n    print(2)\n"},
-    # imports: `import os, a` keeps the foreign name after the inlined module
-    {"main.si": "import os, a\n\nprint(a.fa())\n",
-     "a.si": "def fa() -> int:\n    return 1\n"},
-    {"main.si": "import a, os\n\nprint(a.fa())\n",
-     "a.si": "def fa() -> int:\n    return 1\n"},
-    {"main.si": "import os, a as x\n\nprint(x.fa())\n",
-     "a.si": "def fa() -> int:\n    return 1\n"},
-    {"main.si": "def f() -> int:\n    import os, a\n    return a.fa()\n\n\n"
+    # imports: two modules in one statement, an alias, and the same
+    # inside a function body (`import os, a` used to be the shape here,
+    # with the foreign name kept after the inlined module; an import of
+    # a module without a .si file is refused since 2026-12-23)
+    {"main.si": "import b, a\n\nprint(a.fa(), b.fb())\n",
+     "a.si": "def fa() -> int:\n    return 1\n",
+     "b.si": "def fb() -> int:\n    return 2\n"},
+    {"main.si": "import a, b as x\n\nprint(a.fa(), x.fb())\n",
+     "a.si": "def fa() -> int:\n    return 1\n",
+     "b.si": "def fb() -> int:\n    return 2\n"},
+    {"main.si": "def f() -> int:\n    import b, a\n    return a.fa() + b.fb()\n\n\n"
                 "print(f())\n",
-     "a.si": "def fa() -> int:\n    return 1\n"},
-    {"main.si": "def f() -> int:\n    import os\n    import a\n    return a.fa()\n\n\n"
+     "a.si": "def fa() -> int:\n    return 1\n",
+     "b.si": "def fb() -> int:\n    return 2\n"},
+    {"main.si": "def f() -> int:\n    import b\n    import a\n    return a.fa() + b.fb()\n\n\n"
                 "print(f())\n",
-     "a.si": "def fa() -> int:\n    return 1\n"},
+     "a.si": "def fa() -> int:\n    return 1\n",
+     "b.si": "def fb() -> int:\n    return 2\n"},
     # `c` is the C-ABI module even next to a c.si
     {"main.si": "from c import sqrt\n\nprint(\"ok\")\n",
      "c.si": "def sqrt(x: float) -> float:\n    return x / 4.0\n"},
 ])
 def test_accepted_by_all_three_with_one_ir(tmp_path, files):
     _assert_agree(tmp_path, files)
+
+
+@pytest.mark.parametrize("files,needle", [
+    ({"main.si": "import os, a\n\nprint(a.fa())\n",
+      "a.si": "def fa() -> int:\n    return 1\n"},
+     "import of 'os': there is no os.si next to the importing file"),
+    ({"main.si": "def f() -> int:\n    import os, a\n    return a.fa()\n\n\n"
+                 "print(f())\n",
+      "a.si": "def fa() -> int:\n    return 1\n"},
+     "import of 'os': there is no os.si next to the importing file"),
+    ({"main.si": "from os import *\n\nprint(\"ok\")\n"},
+     "import of 'os': there is no os.si next to the importing file"),
+    ({"main.si": "import a.b\n\nprint(\"ok\")\n"},
+     "dotted names are not part of Silu"),
+    ({"main.si": "from .a import fa\n\nprint(fa())\n",
+      "a.si": "def fa() -> int:\n    return 1\n"},
+     "relative imports are not part of Silu"),
+    # the rule runs on an imported file too
+    ({"main.si": "import b\n\nprint(b.fb())\n",
+      "b.si": "import sys\n\ndef fb() -> int:\n    return 1\n"},
+     "import of 'sys': there is no sys.si next to the importing file"),
+], ids=["mixed", "mixed-in-a-function", "star", "dotted", "relative",
+        "in-an-imported-file"])
+def test_an_import_of_a_module_without_a_si_file_is_refused_by_every_front_end(
+        tmp_path, files, needle):
+    """2026-12-23: named at the import, in the same words on the three
+    front ends. These used to be accepted with the foreign name left in
+    place - and the program failed at the first use of it, as a
+    NameError, or ran on without the module when nothing used it."""
+    planes = _planes(tmp_path, files)
+    for name, result in planes.items():
+        text = _text(result)
+        assert result.returncode != 0, (
+            f"the {name} front end accepted an import of a module Silu "
+            f"does not have:\n{text[:400]}")
+        assert needle in text, f"the {name} front end says:\n{text[-400:]}"
 
 
 # ---------- the compiled planes and the interpreter against CPython ----------
@@ -635,9 +675,10 @@ IMPORTS_MATCH = [
     # CPython: 3 - the module sees its own `total`
     {"main.si": "import a\n\nprint(a.get())\n",
      "a.si": "total = 100\n\n\ndef get() -> int:\n    return total - 97\n"},
-    # CPython: 1 - a foreign name stays in `import os, a`
-    {"main.si": "import os, a\n\nprint(a.fa())\n",
-     "a.si": "def fa() -> int:\n    return 1\n"},
+    # CPython: 1 2 - two modules in one statement
+    {"main.si": "import b, a\n\nprint(a.fa(), b.fb())\n",
+     "a.si": "def fa() -> int:\n    return 1\n",
+     "b.si": "def fb() -> int:\n    return 2\n"},
 ]
 
 
