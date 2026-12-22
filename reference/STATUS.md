@@ -1976,12 +1976,14 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
      fib/hello 正常、桩未被调用；工作流把 strip 放在 smoke 之前，所以打进的
      就是被跑过的那对二进制。运行时前缀 571 KB 只存在于生成的 `.ll` 文本，
      发布二进制不受影响，暂不做结构性删减。
-7. **P2 — 测试强度：对照 rattle 之后的建议（2026-12-20，只分析未动手，待裁决）**：
+7. **P2 — 对照 rattle：一轮测试强度，二轮功能与代码架构（一轮 2026-12-20；二轮 12-20 阅读、12-22 探针与核对落地。只分析未动手，待裁决；二轮含几处实测到的 Silu 缺陷，见 ⑦–⑪）**：
    `rattle/` 是 `anthropics/rattle` 的只读克隆（Anthropic 的研究预览：Rust
    风格依赖类型语言 + AnTT 证明助手 + x86 形式模型；Apache-2.0；已加入
-   `.gitignore`，不进本仓库）。它与 Silu 同为自举编译器，自举同样要求末两级
-   逐字节相同（`rattle/bootstrap/README.md`）——Silu 的不动点门禁已是同一
-   做法。值得参考的是它的**测试方法与文档诚实度**，不是语言。按价值/成本：
+   `.gitignore`，不进本仓库）。它与 Silu 同为自举编译器，自举要求末两级**可
+   执行文件**逐字节相同（`rattle/bootstrap/README.md`）。Silu 的不动点门禁
+   比的不是这一层：`tests/test_selfhost_fixed_point.py` 比的是自举转换器输出
+   的 `.ll` 文本与它自己的构建 `.ll`；可执行文件这一层现在也够了条件，见
+   二轮 ⑰。值得参考的是它的**测试方法与文档诚实度**，不是语言。按价值/成本：
    ①**拒绝用例的"诚实孪生"**（`antt/fixtures/README.md`）：每个拒绝 fixture
    首行写 `-- expect: reject [Kind] <定义名>`——因别的原因被拒等于什么都没
    测——并配一个只差一处、必须被接受的孪生程序成对评审。Silu 的 51 条
@@ -2012,6 +2014,133 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
    构建规模、x86 模型验证。**属于语言面、需用户裁决**：带列号与源码片段的
    诊断、一次编译报多个错（rattle 的 `.stderr` 快照是 rustc 风格）——改的是
    报错文案契约。
+   **二轮（功能与代码架构）**：规模先摆明——编译器本体约 100 万行
+   Rattle（仅后端 47 万）加 217 万行 AnTT 证明，另有 626 万行 AnTT 的 Mathlib
+   翻译，比 Silu 大两个数量级，可借鉴的只在做法。按价值排序（都只分析未动手）：
+   ⑦**深嵌套门禁**（`rattle/tests/deep`：生成 2 万层深的源码，每一步都不能
+   爆栈，对"某个 pass 耗时二次方"的形状打 `*`、只跑四分之一深度；
+   `tests/config/effort.sh`：每个上限在默认值下拒绝、报错点名那个选项、调够
+   后能过、再往上调输出逐字节不变）。拿它的形状探 Silu（12-20 探查，12-22
+   二分到精确值；脚本未入仓）。数字 = 仍然答对的最大深度或项数：
+
+   | 形状 | CPython 3.12 | 解释器 | Python 平面编译 | 自举编译 `siluc` | Rust 神谕前端 |
+   |---|---|---|---|---|---|
+   | 括号嵌套 | 200 | 200 | 200 | ≥3,000 | 2,000，**3,000 崩** |
+   | 嵌套 `if` | 98 | 98 | 98 | ≥5,000 | 4,000，**5,000 崩** |
+   | 嵌套调用 | 200 | 200 | **195** | ≥3,000 | 2,000，**3,000 崩** |
+   | `a + a + …` | 9,997 | **492** | **487** | ≥20,000 | 8,000，**12,000 崩** |
+   | str 拼接链 | 9,997 | **492** | **488** | ≥2,000 | — |
+   | 一元负号链 | 5,959 | **493** | **488** | ≥20,000 | 8,000，**12,000 崩** |
+
+   "崩" = 神谕前端 signal 6（Rust 的栈溢出中止；神谕转换器在 2,000 项链上
+   60 秒超时，更长时报 `fatal runtime error: stack overflow, aborting`）。
+   读法：(a) 括号与缩进的上限，三个 Python 系平面与 CPython 相同。(b) **运算
+   链上参考平面比 CPython 弱约 20 倍**：解释器止于 492–493 项、Python 平面
+   编译器止于 487–488 项，报的是 CPython 的 RecursionError 文案（`maximum
+   recursion depth exceeded`），嵌套调用上编译器还比解释器少 5 层；发行的自举
+   编译器 2 万项照编译。(c) **Rust 神谕前端是崩溃而不是 bail**，同一输入自举
+   平面答对——"宁报 ERROR 不出错误字节"在这里既没有报错也没有字节。(d)
+   **"三前端一致"在括号超过 200 层处不成立**：自举与 Rust 前端接受 Python
+   平面按 CPython 规则拒绝的程序，而 CPython 自己也拒绝它们。(e) 自举前端
+   的深度不是问题，输入大小是：峰值内存约为源码的 37 倍（288 MB → 10.6 GB），
+   2 万层嵌套 `if` 的源码有 800 MB，于是 `silu_fe` 在 92 秒后 signal 11，驱动
+   只报 `siluc1 failed on the input: `（冒号后是空的）。(f) 耗时：自举编译器
+   在 str 拼接链上超线性（500 / 1,000 / 2,000 项：1.4 / 3.2 / 8.6 秒），list
+   拼接链接近线性但每个 `+` 约 2 毫秒，int 链 2,000 项 1.0 秒；原因未查。
+   这些下限既没有文档（`docs/python_differences.md` 不提嵌套与递归深度）也
+   没有测试（`tests/` 里没有钉深度的用例，`silu/` 与 `tools/` 里没有
+   `setrecursionlimit`）。建议：一道深嵌套门禁，每个平面钉下限，到不了的
+   必须是带名字的拒绝而不是崩溃或超时；两个手写解析器加深度计数、在 200 层
+   处按 CPython 文案拒绝；Python 平面提高递归上限；神谕前端给递归下降加
+   深度预算（rattle 的做法见 ⑫）。
+   ⑧**门禁脚本自己的纪律**（`antt/devloop.sh`："这个脚本就是'绿'的定义"）：
+   (a) **末行写明范围**（`devloop green — LANDING RUN: left out …`）。Silu 的
+   `tools/gates.sh --no-pytest` 不跑 pytest、也不跑 wasm 层，两层都不打印
+   任何一行，末行照样是 `=== ALL GATES GREEN ===`——范围只写在脚本头注释里；
+   (b) **在会让测量失效的环境下拒绝运行**（设了 `RUSTFLAGS` 就退出并要求
+   重跑）。Silu 的门禁原样继承会改变输出的 `SILU_CODEGEN` / `SILU_CHECKS` /
+   `SILU_SCALARS` / `SILU_LLVM_IR`，既不置默认也不声明。实测过其中三个对
+   **编译器本体**无害（12-22）：`SILU_CHECKS=0` 与 `SILU_CODEGEN=dynamic` 下
+   `selfhost/siluc.si` 的引导构建响亮失败（前者报 `runtime prefix invariant
+   violated`），`SILU_SCALARS=0` 构建出的 `siluc1` 与默认逐字节相同；所以
+   剩下的风险只在 Python 平面对用户程序的输出上，方向是假红（Python 平面
+   变了而自举与 Rust 平面没变），未实测；(c) 每棵检出目录私有的构建与缓存目录
+   （AGENTS 里"建议私有 `XDG_CACHE_HOME`"仍是建议）；(d) **昂贵检查的陈旧
+   绊线**：Miri 记录所查内容的哈希，输入变了而记录没更新就红——Silu 的 wasm
+   层"本地全绿 + CI wasm 红"已出现两次；(e) 跳过项记账：跳过清单里每一项
+   必须指向真实存在的测试目标，带忽略标记的测试数必须等于清单行数；(f)
+   **门禁工具自己要有对照**：每个工具先跑 `--cases`，用替身证明它在该红的
+   时候会红——`tools/rust_coverage.sh` 没有对照，所以连续三次把 60–79% 当
+   结果报出来而没有任何报错。
+   ⑨**调试专用路径不得改变结论**（`antt/docs/debug-only-checks.md`：每条
+   `debug_assert!` 在表里有一行——条数、条件为假时的最坏结果、为何可以只在
+   调试构建里跑；每晚用带/不带调试断言的两个构建对拍，结论不同即红）。Silu
+   的 ASan 构建与覆盖率插桩都已证明答案不变（4,122 次对拍 0 差异），缺的是
+   把"备用构建 == 普通构建"写成对所有插桩/开关构建的一般要求。
+   ⑩**改名/撞名扫描**（`compiler/driver/tests/collisions`：改名必须因撞名
+   被拒，否则与原名同答或同错；`random_edits`：随机编辑后增量重建，与干净
+   构建逐字节比）。撞名是 Silu 反复出现的缺陷类；这轮 23 个危险名字（`case`、
+   `match`、`outer__helper` 形式的提升名、`__silu_line`、`silu_panic`…）× 三
+   前端加 7 个内建遮蔽程序的迷你版**没有错答案**：除按设计只在转换器拒绝的
+   两个保留名（`__silu_line`、`silu_panic`——解释器照跑、`siluc` 拒绝）外
+   判决一致，用户函数叫 `len`/`str`/`abs`/`min`/`sum`/`range`/`print` 时各
+   平面都按 Python 语义作答（`for i in range(3)` 调到用户自己的 `range`
+   同样抛带行号的 `TypeError`）。顺带一条未入文档的差异：失控递归在 CPython
+   与解释器是 `RecursionError`，编译后的程序是退出码 139 的段错误、没有
+   任何文案（`docs/python_differences.md` 没提递归深度）。值得做成常规
+   门禁，并加一条"冷缓存与热缓存输出逐字节相同"。
+   ⑪**诊断是数据**（`Diagnostics<E>`：span + 各 pass 自己的错误枚举，"只有
+   cli 把它变成文字"；`Limit::message` 点名选项；`Internal(Rule)` 把编译器
+   自身的 bug 与用户错误分开；关联位置的 note："the borrow is" / "you may
+   mean `X`"；AnTT 的 messages-as-data：每条诊断有唯一的码，文档由声明生成）。
+   Silu 的拒绝文案在五个平面的 raise 点各自拼、靠门禁保持相等。小步：自举
+   驱动的转换器拒绝不带行号（`siluc: siluc1 failed on the input: TypeError:
+   None cannot be used as str`），Python 平面的同一拒绝带 `(line 5)`，而三个
+   前端的布局规则拒绝都带行号；**`silu check` 打印 `bad: …` 却退出 0**。
+   ⑫**解析器不递归 + 上限分类**（syntax 的六条 Big ideas：文法是输入到抽象
+   语法的全函数、不回溯、只描述合法输入，所以错误恢复可以独立改；树是一个
+   紧凑数组加类型化视图；**没有递归**——嵌套规则把任务留在堆上的栈里；
+   `tools/recursion-audit`：每个递归环要么查栈预算、要么是循环、要么有登记
+   的理由）。这是 ⑦ 里神谕崩溃的根治办法。`limits` crate 把上限分成两类：
+   改变语义的（全程序必须一致）与纯门禁的 effort 上限（"任何值都合法"，输出
+   不得依赖它）。
+   ⑬**`--notes`：每放弃一次优化都点名**（"names each function that a pass
+   gives up on, with that pass and its reason"；`fallback/` 目录专门放它）。
+   Silu 最大的性能悬崖是静默退回 PyObject 装箱：`silu build --static` 能把
+   回退变成拒绝，但没有"哪个名字、哪个表达式回退了"的报告。
+   ⑭**第二实现的文档骨架**（`reference/README.md`："它不定义语言"、"为可读
+   而写，宁可要朴素的规则也不要快的"；问 → 文件 → 定义 的索引表；"它不
+   检查什么" / "已知错误" / "没有裁决的程序"（`invalid` / `no_fuel` /
+   `internal_error` / `undecided` 四类）；每个 crate 的 README 都有 Big ideas /
+   Reading order / 哪些只是测试过而非证明）。Silu 的 `reference/README.md`
+   只有 Contract 与 Non-goals 两节；按形状列出的"神谕字母表缺口"散在
+   AGENTS.md 与 STATUS / PROGRESS 的日期条目里，没有一处能当作完整清单读。
+   ⑮**孤儿检查**（"没有 `mod` 声明的 .rs 文件静默不编译、测试永远不跑"）。
+   Silu 的对应物：`_base_convert_node` 497 行无调用点、同名顶层定义静默覆盖。
+   ⑯**给代理的写程序技能**（`skills/rattle/SKILL.md`：The loop / What to
+   copy / **Rust habits that fail** / 报错索引 `Seen | Cause | Write`）。Silu
+   的 AGENTS.md 面向仓库协作者，仓库里没有面向"用 Silu 写程序的代理"的入口。
+   ⑰**逐字节的两级构建，Silu 现在也够条件了**（12-22 实测）：
+   `selfhost_build._build` 以 `siluc1.tmp<pid>` 为链接输出名再改名，ad-hoc
+   签名的标识符就是这个名字（仓库根那份是 `Identifier=siluc1.tmp70041`），
+   LC_UUID 也随之不同——同一环境构建两次差 51 个字节（LC_UUID 16 字节 +
+   签名区 35 字节），代码与数据逐字节相同，对同一输入的 `.ll` 也逐字节
+   相同；**用固定文件名链接两次，`siluc1` 的 sha256 完全相同**（`ab30a51e…`）。
+   所以 rattle 的"末两级构建逐字节相同"只差一步：两级都用固定名字链接、
+   比 sha256。
+   **缓存做法 Silu 已经是对的**：rattle 的产物带输入版本、消费者拒绝陈旧
+   （专用化目标文件记录它读过的每份函数体的版本，`link` 拒绝拷贝了旧函数体
+   的目标）；Silu 的 daemon 缓存、运行时槽、`tools/bootstrap.py::_fingerprint`
+   的工具链缓存都已按内容分键，只有仓库根的 `silu_fe`/`silu_conv`/`siluc`
+   按 mtime 判新旧（`selfhost_build._newer`，每棵树各自一份，安全）。
+   **不必借鉴**：依赖类型与证明助手本身、x86 模型、Bazel、按需单态化、
+   增量查询引擎与 `--watch`（Silu 编译 0.3 秒、daemon 重复编译 0 毫秒）、
+   LSP、格式化器、植入证明的测试运行器。**需要裁决**（改的是文案/CLI 契
+   约，或动解析器）：拒绝文案带行号与内部分类、`silu check` 的退出码、门禁
+   末行与净化环境、`--notes`、两个手写解析器加嵌套上限、递归深度写进
+   `docs/python_differences.md`。**不需要裁决、可以直接做的**：深嵌套门禁与
+   撞名扫描（只是加测试）、门禁工具的对照、`_build` 改用固定链接名后加
+   "两级构建 sha256 相同"的检查、给神谕补"不检查什么 / 已知译错"两节。
 
 **当前实现状态说明**：以下长清单包含历史 `[x]` 记录和未关闭事项；条目日期是调查/实现时间，不自动代表 2026-12-17 的现状。选取任何旧 `[ ]` 前必须在当前 HEAD 复现并确认其仍开放。最近一轮交接锚点见本文开头；P0/P1/P2 上述摘要是计划入口，不取代逐条语义证据。
 
