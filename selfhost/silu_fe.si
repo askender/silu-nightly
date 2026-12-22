@@ -710,6 +710,109 @@ def fe_flush_text(out: object, lit: list[str], tag: str, line: int, is_raw: bool
     return lit
 
 
+# `fmt` is the name f-strings are compiled to (fe_items_node makes one
+# call of it per f-string), and nothing after the parser tells that
+# call from a call of a function or a variable of the program that
+# happens to be called `fmt` - the converter answers the builtin for
+# both. The rules that keep the two apart are decided here, where the
+# difference is still visible (importer._flag_fmt_functions):
+#  - the module binds the name and the program calls it somewhere in
+#    the file: fe_layout_walk refuses it (fe_layout_no_fmt);
+#  - a function calls the name and has a parameter or a variable of
+#    it: refused once the function is complete (fe_fmt_check_function);
+#  - a nested function of that name sits in a function with an f-string
+#    anywhere in it: likewise. In the IR that call and the program's
+#    are one node, so only the parser can tell.
+# The state is flat typed lists (typed on purpose: the Rust oracle's
+# converter takes these and not a list of records). Every Parser of a
+# file and of an f-string's braces calls these; parse_module resets the
+# file's part:
+#  - FE_FMT_LINES / FE_FMT_DEPTHS: the line of every call of the name
+#    the program wrote, and the function depth it was written at (0 at
+#    module level); FE_FMT_BASE[0] is where the current file's start;
+#  - FE_FMT_MODULE_CALL[0]: the first line of the file on which the
+#    program calls the name (0 when none);
+#  - FE_FMT_OPEN_F / FE_FMT_OPEN_N: one entry per function being
+#    parsed, innermost last - 1 once an f-string is lowered anywhere
+#    inside it, and the line of the nested function `fmt` it declares
+#    (0 otherwise);
+#  - FE_FMT_FSTR[0]: the line of the f-string whose braces a sub-parser
+#    is reading (0 outside one): its tokens count lines from 1.
+FE_FMT_LINES: list[int] = []
+FE_FMT_DEPTHS: list[int] = []
+FE_FMT_BASE: list[int] = [0]
+FE_FMT_MODULE_CALL: list[int] = [0]
+FE_FMT_OPEN_F: list[int] = []
+FE_FMT_OPEN_N: list[int] = []
+FE_FMT_FSTR: list[int] = [0]
+
+
+def fe_fmt_reset() -> None:
+    # a file of its own (the open-function lists are empty by then:
+    # every parse_func_def closes what it opened)
+    FE_FMT_BASE[0] = len(FE_FMT_LINES)
+    FE_FMT_MODULE_CALL[0] = 0
+    FE_FMT_FSTR[0] = 0
+
+
+def fe_fmt_note_call(line: int) -> None:
+    # a call of the name `fmt` the program wrote (never the one an
+    # f-string is lowered to: fe_items_node builds that itself)
+    if FE_FMT_FSTR[0] != 0:
+        line = FE_FMT_FSTR[0]
+    FE_FMT_LINES.append(line)
+    FE_FMT_DEPTHS.append(len(FE_FMT_OPEN_F))
+    if FE_FMT_MODULE_CALL[0] == 0:
+        FE_FMT_MODULE_CALL[0] = line
+
+
+def fe_fmt_saw_fstring() -> None:
+    # an f-string is lowered to a call: it sits inside every function
+    # being parsed
+    i: int = 0
+    while i < len(FE_FMT_OPEN_F):
+        FE_FMT_OPEN_F[i] = 1
+        i += 1
+
+
+def fe_fmt_is_bound(params: object, body: object) -> bool:
+    # has the function a parameter or a variable of the name? A
+    # comprehension target counts, wherever in the body it stands
+    bound = hoist_bound_names(params, body)
+    hoist_comprehension_names(body, bound)
+    return hg_in_list(bound, "fmt")
+
+
+def fe_fmt_check_function(params: object, body: object) -> None:
+    # the function is complete (importer._flag_fmt_functions)
+    depth: int = len(FE_FMT_OPEN_F)
+    fstring: int = FE_FMT_OPEN_F.pop()
+    nested: int = FE_FMT_OPEN_N.pop()
+    # the first call of the name written in this function's own body
+    first: int = 0
+    i: int = FE_FMT_BASE[0]
+    while i < len(FE_FMT_LINES):
+        if FE_FMT_DEPTHS[i] == depth and first == 0:
+            first = FE_FMT_LINES[i]
+        i += 1
+    if first != 0 and fe_fmt_is_bound(params, body):
+        fe_layout_error(first, "'fmt' is called in a function that has a parameter or a variable of that name: the call reaches the function f-strings are compiled to, never that parameter or variable - rename it")
+    if nested != 0 and fstring == 1:
+        fe_layout_error(nested, "the nested function 'fmt' is declared in a function with an f-string: every f-string there is compiled to a call of the name 'fmt' and would reach the nested function - rename it")
+    if depth > 1 and fstring == 1:
+        # what is inside this function is inside the functions around it
+        FE_FMT_OPEN_F[depth - 2] = 1
+
+
+def fe_layout_no_fmt(binds: object, line: object) -> None:
+    # the module binds the name f-strings are compiled to and the
+    # program calls it somewhere in the file: the call would reach that
+    # function (importer._flag_fmt_functions). A binding nobody calls
+    # stays legal
+    if FE_FMT_MODULE_CALL[0] != 0 and hg_in_list(binds, "fmt"):
+        fe_layout_error(line, "'fmt' is bound at module level and called: the call reaches the function f-strings are compiled to, never what the module bound - rename it")
+
+
 def fe_items_node(items: object) -> object:
     # one fmt(...) call over the pieces of an f-string: exactly the IR of
     # ir_generator.visit_JoinedStr. Text pieces next to each other are
@@ -725,6 +828,7 @@ def fe_items_node(items: object) -> object:
     lit = fe_flush_text(parts, lit, "const", 0, True)
     if len(parts) == 0:
         return ["const", ""]
+    fe_fmt_saw_fstring()
     return ["call", ["name", "fmt"], parts, []]
 
 
@@ -776,6 +880,7 @@ class Parser:
         return self.cur().kind == TokKind.END
 
     def parse_module(self) -> object:
+        fe_fmt_reset()
         stmts = []
         while not self.at_end():
             t = self.cur()
@@ -977,7 +1082,14 @@ class Parser:
         if self.accept("->"):
             ret_anno = self.parse_annotation()
         self.expect(":")
+        FE_FMT_OPEN_F.append(0)
+        FE_FMT_OPEN_N.append(0)
+        if name == "fmt" and len(FE_FMT_OPEN_F) > 1:
+            # a nested function of the name f-strings are compiled to:
+            # the function being parsed below it on the stack declares it
+            FE_FMT_OPEN_N[len(FE_FMT_OPEN_N) - 2] = head.line
         body = self.parse_block(head.col)
+        fe_fmt_check_function(params, body)
         if exported:
             return ["func_def", name, params, body, annos, ret_anno, "export"]
         return ["func_def", name, params, body, annos, ret_anno]
@@ -1340,6 +1452,7 @@ class Parser:
                     if st.kind == TokKind.END:
                         break
                 sub_parser: Parser = Parser(sub_toks, 0)
+                FE_FMT_FSTR[0] = tok.line
                 # mirror ir_generator.visit_JoinedStr: format specs and
                 # conversions are unsupported - LOUD, never silently
                 # dropped (print(f"{x:.2f}") once printed the full value
@@ -1370,6 +1483,7 @@ class Parser:
                             )
                     ti += 1
                 items.append(["expr", sub_parser.parse_expr()])
+                FE_FMT_FSTR[0] = 0
                 if sub_parser.cur().kind != TokKind.END:
                     # f"{x=}" lexes as NAME '=' - silently dropped once
                     self.error(
@@ -1801,7 +1915,10 @@ class Parser:
     def parse_postfix(self) -> object:
         node = self.parse_atom()
         while True:
-            if self.accept("("):
+            if self.at("("):
+                # the line of a call is its `(` (fe_fmt_note_call)
+                open_tok: Token = self.cur()
+                self.nxt()
                 args = []
                 kwargs = []
                 while not (self.cur().kind == TokKind.OP and self.cur().text == ")"):
@@ -1826,6 +1943,8 @@ class Parser:
                     if not self.accept(","):
                         break
                 self.expect(")")
+                if hoist_is_node(node) and dyn_head(node) == "name" and dyn_get(node, 1) == "fmt":
+                    fe_fmt_note_call(open_tok.line)
                 node = ["call", node, args, kwargs]
             elif self.accept("["):
                 if self.accept(":"):
@@ -2658,6 +2777,7 @@ def fe_layout_walk(stmts: object, bound: object, defs: object, defined: object, 
             if dup == 0:
                 defined.append([nm, kind, st])
             binds.append(nm)
+            fe_layout_no_fmt(binds, line)
         elif op == "if" or op == "while":
             fe_layout_flag_uses(dyn_get(st, 1), line, known, defs)
             more = fe_layout_walk(dyn_get(st, 2), known, defs, defined, True)
@@ -2670,6 +2790,7 @@ def fe_layout_walk(stmts: object, bound: object, defs: object, defined: object, 
             target = []
             hoist_target_names(dyn_get(st, 1), target)
             fe_extend(binds, target)
+            fe_layout_no_fmt(target, line)
             inner = []
             fe_extend(inner, known)
             fe_extend(inner, target)
@@ -2686,6 +2807,7 @@ def fe_layout_walk(stmts: object, bound: object, defs: object, defined: object, 
                 captured = []
                 hoist_pattern_names(dyn_get(cs, 1), captured)
                 fe_extend(binds, captured)
+                fe_layout_no_fmt(captured, line)
                 inner = []
                 fe_extend(inner, known)
                 fe_extend(inner, captured)
@@ -2719,6 +2841,7 @@ def fe_layout_walk(stmts: object, bound: object, defs: object, defined: object, 
                         alias = dyn_get(pair, 0)
                     if isinstance(alias, str) and alias != "*":
                         binds.append(alias)
+            fe_layout_no_fmt(binds, line)
         fe_extend(known, binds)
         fe_extend(all_binds, binds)
     return all_binds

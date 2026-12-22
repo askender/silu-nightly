@@ -263,3 +263,28 @@ B10 是 A5 的探针顺带量到的（2026-12-22 复核，未钉测试）：
   `wasm_gates.sh` 全绿。测试文件已加进 `tools/rust_coverage.sh` 的负载
   清单。**接受面缩小**，已写进 `docs/python_differences.md`；全量逐文件
   pytest 等 B 组各面变化项都落地后一起跑。
+- 2026-12-23 **B8 完成**：名字 `fmt` 归编译器。先量后写——把"程序自己的
+  `fmt`"逐个形状过各平面，静默错答案不止"模块级 `def fmt` 不被调用"一种：
+  模块级 def、模块变量持有函数、`from a import fmt` 被调用（打印 7，CPython
+  是 14）；形参、局部量、推导式目标、f-string 花括号里的调用、赋了 lambda
+  的局部量、方法里的局部量、函数里的循环目标叫 `fmt` 而被调用（一律调到
+  内建）；声明了同名嵌套函数的函数里有 f-string（28 应 21）、更里层函数里
+  有 f-string（6 应 3）、嵌套函数自己体内有 f-string（死循环）。**规则按
+  "会不会分叉"划，不按名字划**：f-string 与用户调用到 IR 层是同一个节点，
+  只有解析器分得开；而转换器自己的 `_call_named` 就有六个局部 `fmt` 加
+  f-string（从不调用），一刀切拒名字会断自举。三条：模块绑定且程序调用；
+  函数调用而自己有同名参数、变量或推导式目标；声明同名嵌套函数的函数里
+  有 f-string（任意深度）。三个前端同文案、带行号；解释器照 CPython 跑完
+  全部形状。照旧合法并钉住 17 个形状（没人调用的绑定七种、没人调用的
+  参数与局部量、叫 `fmt` 的方法、没有 f-string 的同名嵌套函数……），各
+  平面同 CPython。第一版自举状态用"记录列表"，神谕转换器不收（`ll conv vs
+  rustconv` 在 `silu_fe.si` 上 bail）——改成带类型的平铺 `list[int]`；
+  中途还踩到神谕不收 `enumerate` 过模块级 typed list。验证：新
+  `tests/test_reserved_fmt.py` 48 项；`test_name_collisions` 的 B8 钉转正
+  （62 passed / 0 xfailed）；`test_frontend_agreement` +4（含被导入文件里
+  的那条）；`test_rust_oracle_gaps` +1（README 的"Silu 自己的规则"17 →
+  18）；`gates.sh --no-pytest` 全绿（四平面 37/37、37/37、36/36、36/36，
+  电池 2,862 格 0 发现）；`wasm_gates.sh` 全绿。测试文件已加进
+  `tools/rust_coverage.sh` 的负载清单。**接受面缩小**，已写进
+  `docs/python_differences.md`；全量逐文件 pytest 等 B 组各面变化项都落地后
+  一起跑。

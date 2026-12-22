@@ -279,6 +279,8 @@ SILU_RULES = [
      "print(sum(x for x in [1, 2]))\n"),
     ("an f-string with a format spec",
      "x = 1.5\nprint(f\"{x:.1f}\")\n"),
+    ("a module that binds the name `fmt` and calls it",
+     "def fmt(n: int) -> int:\n    return n\n\nprint(fmt(1))\n"),
 ]
 
 _FRONT_END_PREFIX = re.compile(

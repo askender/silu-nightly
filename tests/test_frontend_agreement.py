@@ -238,6 +238,17 @@ def test_refused_by_every_front_end(tmp_path, source, needle):
     ("def outer() -> int:\n    def b() -> int:\n        return 1\n"
      "    b = 5\n    return b\n\n\nprint(outer())\n",
      "'b' shares its name with a parameter or a variable"),
+    # the name f-strings are compiled to: a module that binds it and
+    # calls it (7 where CPython answers 14), a function that calls it
+    # under a parameter of that name, and a nested function of that
+    # name in a function with an f-string (28 where CPython answers 21)
+    ("def fmt(n: int) -> int:\n    return n * 2\n\nprint(fmt(7))\n",
+     "'fmt' is bound at module level and called"),
+    ("def g(fmt) -> int:\n    return fmt(7)\n\n\nprint(g(abs))\n",
+     "'fmt' is called in a function"),
+    ("def g(n: int) -> int:\n    def fmt(k: int) -> int:\n        return k * 2\n"
+     "    return fmt(n) + int(f\"{n}\")\n\n\nprint(g(7))\n",
+     "the nested function 'fmt' is declared in a function with an f-string"),
 ])
 def test_refused_by_the_front_ends_and_run_by_the_interpreter(
         tmp_path, source, needle):
@@ -271,8 +282,10 @@ def test_refused_by_the_front_ends_and_run_by_the_interpreter(
      "the operator '**=' is not part of Silu", False),
     ("é = 1\n\n\ndef one() -> int:\n    return é\n",
      "non-ASCII identifiers are not part of Silu", False),
+    ("def fmt(n: int) -> int:\n    return n\n\n\ndef one() -> int:\n    return fmt(1)\n",
+     "'fmt' is bound at module level and called", False),
 ], ids=["default", "semicolon", "for_else", "for_target", "one_line",
-        "walrus", "pow_aug", "non_ascii"])
+        "walrus", "pow_aug", "non_ascii", "fmt"])
 def test_rule_table_runs_on_imported_modules(tmp_path, module, needle,
                                              everywhere):
     """The choke point used to see the entry file alone: `import a` carried

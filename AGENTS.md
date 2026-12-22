@@ -955,7 +955,8 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   位置对它的赋值）→ 内建（`silu/typed_call.py::_callee_is_bound`；神谕 `callee_is_bound` 镜像）。
   **新增任何"按内建名作答"的臂**（调用臂、for 头/推导式迭代对象、折叠、调用答案的种类推断、
   定值分析里的循环必跑证明）都要先问这一句；漏问的后果是把用户的函数/变量当内建（`def sum` 段
-  错误）。`fmt` 是唯一例外（f-string 的降级目标，恒为内建）。被调名字的槽种类装不下函数时编译期
+  错误）。`fmt` 是唯一例外（f-string 的降级目标，恒为内建——程序自己的
+  `fmt` 与它会分叉的形状由前端拒绝，见下面「名字 `fmt` 归编译器」）。被调名字的槽种类装不下函数时编译期
   拒绝，文案用 `_not_callable_text(name, own)`：own=true 是函数自己的变量，false 是模块变量
   （函数体里读模块变量也是 false）。
 - **模块级布局规约在解析期**：def 在模块级复合语句里、同名 def/class 第二次（定义不同）、
@@ -1047,6 +1048,28 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   文件的 import 改写过，**不能再被父文件的表扫一遍**。新增"往语句表里
   放语句"的站点要同步维护平行标志（弹出/放回 line 标志时两边同动）。
   改的是接受面 → 落地前跑全量逐文件，并用矩阵对拍新旧两棵树。
+
+- **名字 `fmt` 归编译器，规则住在解析期（2026-12-23）**：f-string 被前端
+  降级成一次 `fmt(…)` 调用，到了 IR 层它与程序自己写的 `fmt(…)` 调用是
+  同一个节点——**只有解析器分得开**（Python 前端是 AST 的 `JoinedStr`）。
+  所以拒绝定在三处：`silu/importer.py::_flag_fmt_functions`（AST 层，打
+  标记进 `_front_end_refusal`）与两个手写前端的解析器（`silu_fe.si` 的
+  `fe_fmt_*`、`main.rs` 的 `fmt_*`：调用点登记、降级 f-string 时打标、
+  函数解析完时核对）。三种形状：模块绑定且程序调用（`fe_layout_no_fmt` /
+  `_FMT_BOUND`）；函数调用而自己有同名参数/变量/推导式目标（`_FMT_CALLED`）；
+  声明同名嵌套函数的函数里有 f-string，任意深度、含嵌套函数自己的体内
+  （`_FMT_NESTED`）。**拒绝面按"会不会分叉"划，不按名字划**：转换器自己的
+  `_call_named` 就有六个局部 `fmt` 加 f-string（从不调用）——一刀切拒名字
+  会断自举。**自举前端的模块级状态用带类型的平铺 `list[int]`**：神谕转换器
+  收 `list[int]` 全局的 append/pop/下标读写，不收记录列表（`FE_FMT_STACK
+  = [[…]]` 那版让 `ll conv vs rustconv` 在 `silu_fe.si` 上 bail），也不收
+  `enumerate` 过模块级 typed list（`expr_i64 type`）——语料里的自举源码
+  写进新形状前，先拿小程序问一遍神谕（给它 `.si` 路径，不是 IR 文件）。
+  两个手写前端的后两条在函数解析完时就报，早于模块级布局检查；Python
+  前端是全部打标记后取最小行号——一个程序同时有多处违规时，谁先被点名
+  可能不同。f-string 花括号由子解析器解析，其 token 行号从 1 数起：报
+  行号用 f-string 自己的行。钉在 `tests/test_reserved_fmt.py`（48 项，含
+  "照旧合法"的 17 个形状）。
 
 - **没有 `.si` 的 import 在 import 处拒绝（2026-12-23）**：三处同形——`silu/importer.py`的 `_refuse_import`（`front_end=False` 即解释器的路保留节点，由 `visit_Import` / `visit_ImportFrom` 执行到时抛 `ModuleNotFoundError`；带点的名字报第一个分量，同 CPython）、`silu_fe.si` 的 `fe_refuse_import` 一族（模块级展开与函数体内提升两处）、`main.rs` 的同名函数。已知的不用文件的 import 只有两个：`from c import ...`、`from __future__ import ...`（`_KNOWN_FROM_MODULES`；自举源码带着它；`from __future__ import x as y` 仍按改名规则拒）。文案由 `_missing_module` / `fe_missing_module` 拼出，测试用一个共有的片段找它；拒绝带行号——Python 前端 `… (line N)`，两个手写前端用解析器自己的前缀（`M4 error line N : ` / `silu-fe error line N: `；行号取语句表里紧挨着的 `line` 标记，函数体内的由 `fe_collect_imports_list` 随节点一起带出）。自举前端读 stdin、按**自己的 cwd** 找 `.si`（Rust 前端拿到路径后自己 chdir 到文件所在目录）——`tests/planes.py` 的 `silu_fe` 平面因此在程序所在目录运行。**改「拒绝什么」之前，扫仓库自己的 `.si` 要连生成文件一起扫**：`typed_codegen_flat.si` 顶部留着原 Python 源的 `import os` / `from typing import …`（惰性），当时我的扫描把它排除在外，第一次重建自举链就断了——修在压平器（`--si` 模式去掉 AST 里的 import 节点），不手改生成文件。用 `import os` 当「外部导入」替身的测试（`test_frontend_malformed`、`test_frontend_agreement`、`test_import`）已改成 `.si` 模块或 `from __future__ import`。
 

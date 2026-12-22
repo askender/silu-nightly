@@ -28,12 +28,13 @@ are refused by name on every compiling plane, while the interpreter -
 the reference plane, which is Python - runs the program as CPython
 does.
 
-One known wrong answer is pinned as a strict xfail that goes red when
-fixed (RATTLE_PLAN B8): a user `def fmt`, which is compiled but never
-called (a documented boundary). A second one is closed (B9): a nested
-function that shares its name with a parameter of its enclosing
+Two names are refused where they used to answer something else. A
+user `def fmt` was compiled and never called (the name is the one
+f-strings are compiled to; RATTLE_PLAN B8) - refused by every front
+end now, the whole family of it in `tests/test_reserved_fmt.py`. And a
+nested function that shares its name with a parameter of its enclosing
 function - a call of the name reached the function, a read of it the
-parameter - is refused by name on every front end.
+parameter (RATTLE_PLAN B9) - is refused by name on every front end.
 """
 
 import re
@@ -123,15 +124,24 @@ def test_a_module_level_main_with_a_parameter_is_refused_by_every_silu_plane(
         assert got[0] == "refused" and "main()" in got[1], f"main on {plane}: {got}"
 
 
-@pytest.mark.xfail(strict=True, reason="`fmt` is always the f-string builtin: "
-                   "a user `def fmt` is compiled and never called (a "
-                   "documented boundary - RATTLE_PLAN B8)")
-@pytest.mark.parametrize("plane", COMPILED)
-def test_a_user_fmt_is_called_like_cpython_calls_it(plane, workdir, selfhosted):
-    program = Program(renamed("fmt"), workdir, name="renamed")
+# the names that belong to the compiler: the front ends themselves
+# refuse them, in the same words (a program of the shape of BASE under
+# the name calls it)
+COMPILER_OWN = {
+    "fmt": "'fmt' is bound at module level and called",
+}
+
+
+@pytest.mark.parametrize("name,words", sorted(COMPILER_OWN.items()))
+def test_a_name_that_belongs_to_the_compiler_is_refused_by_every_front_end(
+        name, words, workdir, selfhosted, oracle):
+    program = Program(renamed(name), workdir, name="renamed")
     reference = program("cpython")
     assert reference == ("ok", "14\n"), reference
-    assert program(plane) == reference, f"fmt on {plane}"
+    assert program("interp") == reference, "the interpreter is Python"
+    for plane in COMPILED + FRONT_ENDS:
+        got = program(plane)
+        assert got[0] == "refused" and words in got[1], f"{name} on {plane}: {got}"
 
 
 # --- 2. around nested functions ------------------------------------------

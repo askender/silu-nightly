@@ -715,6 +715,17 @@ def _flat_names(target: ast.AST) -> bool:
 # walks the statements the module itself runs and flags each offending
 # node with its message; the table answers a flag first. The hand-written
 # front ends run the same walk over their parsed module.
+#
+# The same goes for the name `fmt`: every f-string is one call of it in
+# the IR, and nothing downstream tells that call from a call of a
+# function or variable of the program that happens to be called `fmt`
+# (the converter answers the builtin for both). So the front ends refuse
+# every program in which the two could differ - where the module binds
+# the name and the program calls it, where a function calls it and has
+# a parameter or variable of that name, and where a nested function of
+# that name sits in a function with an f-string. Only the AST (and the
+# hand-written parsers, as they lower the f-string) knows which is
+# which; a binding nobody calls stays legal.
 
 _DEF_IN_CONTROL = (
     "a def inside a control-flow statement at module level is not "
@@ -724,6 +735,21 @@ _DEFINED_TWICE = "a {} '{}' is defined twice at module level"
 _USED_BEFORE_DEF = (
     "'{}' is used at module level before its def statement: CPython "
     "raises NameError there"
+)
+_FMT_BOUND = (
+    "'fmt' is bound at module level and called: the call reaches the "
+    "function f-strings are compiled to, never what the module bound - "
+    "rename it"
+)
+_FMT_CALLED = (
+    "'fmt' is called in a function that has a parameter or a variable of "
+    "that name: the call reaches the function f-strings are compiled to, "
+    "never that parameter or variable - rename it"
+)
+_FMT_NESTED = (
+    "the nested function 'fmt' is declared in a function with an "
+    "f-string: every f-string there is compiled to a call of the name "
+    "'fmt' and would reach the nested function - rename it"
 )
 
 
@@ -787,8 +813,16 @@ def _flag_uses(expr: ast.AST, bound: frozenset, defs: set) -> None:
             _flag_use(name, bound, defs)
 
 
+def _flag_fmt_binding(st: ast.AST, names, fmt_bindings: list) -> None:
+    """A statement of the module's own scope that binds the name
+    f-strings are compiled to: _flag_fmt_functions refuses it when the
+    program also calls the name."""
+    if "fmt" in names:
+        fmt_bindings.append(st)
+
+
 def _flag_layout_in(stmts, bound: frozenset, defs: set, defined: dict,
-                    nested: bool) -> set:
+                    nested: bool, fmt_bindings: list) -> set:
     """The statements of one block of the module's own scope, in
     source order, with the names the statements before it bound; flags
     the offending nodes (see the comment above) and returns every name
@@ -808,28 +842,31 @@ def _flag_layout_in(stmts, bound: frozenset, defs: set, defined: dict,
             else:
                 defined.setdefault(st.name, (kind, st))
             binds.add(st.name)
+            _flag_fmt_binding(st, binds, fmt_bindings)
         elif isinstance(st, (ast.If, ast.While)):
             _flag_uses(st.test, bound, defs)
-            binds |= _flag_layout_in(st.body, bound, defs, defined, True)
-            binds |= _flag_layout_in(st.orelse, bound, defs, defined, True)
+            binds |= _flag_layout_in(st.body, bound, defs, defined, True, fmt_bindings)
+            binds |= _flag_layout_in(st.orelse, bound, defs, defined, True, fmt_bindings)
         elif isinstance(st, (ast.For, ast.AsyncFor)):
             _flag_uses(st.iter, bound, defs)
             target = _target_set(st.target)
             binds |= target
+            _flag_fmt_binding(st, target, fmt_bindings)
             binds |= _flag_layout_in(st.body, bound | target, defs, defined,
-                                      True)
+                                      True, fmt_bindings)
             binds |= _flag_layout_in(st.orelse, bound | target, defs,
-                                      defined, True)
+                                      defined, True, fmt_bindings)
         elif isinstance(st, ast.Match):
             _flag_uses(st.subject, bound, defs)
             for case in st.cases:
                 captured = set()
                 _pattern_names(case.pattern, captured)
                 binds |= captured
+                _flag_fmt_binding(st, captured, fmt_bindings)
                 if case.guard is not None:
                     _flag_uses(case.guard, bound | captured, defs)
                 binds |= _flag_layout_in(case.body, bound | captured, defs,
-                                         defined, True)
+                                         defined, True, fmt_bindings)
         else:
             own = set()
             for name, is_read in _scope_names(st):
@@ -838,14 +875,92 @@ def _flag_layout_in(stmts, bound: frozenset, defs: set, defined: dict,
                 else:
                     own.add(name.id)
             binds |= own | _imported_names(st)
+            _flag_fmt_binding(st, binds, fmt_bindings)
         bound = bound | binds
     return binds
+
+
+def _own_nodes(nodes):
+    """Each node and everything under it that the scope containing it
+    evaluates or binds itself: not inside a nested function or class,
+    which is another scope."""
+    stack = list(nodes)
+    while stack:
+        node = stack.pop()
+        yield node
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                 ast.Lambda, ast.ClassDef)):
+            stack.extend(ast.iter_child_nodes(node))
+
+
+def _scope_bound(func) -> set:
+    """What a function's own scope binds: its parameters, and every
+    name its body assigns, loops over, opens, captures in a match or
+    imports - comprehension targets included, a nested function's names
+    not."""
+    args = func.args
+    names = {a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
+    names.update(a.arg for a in (args.vararg, args.kwarg) if a is not None)
+    body = [func.body] if isinstance(func, ast.Lambda) else func.body
+    for node in _own_nodes(body):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            names.add(node.id)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            names.update(_imported_names(node))
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)):
+            if node.name:
+                names.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            names.add(node.rest)
+    return names
+
+
+def _calls_fmt(node: ast.AST) -> bool:
+    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "fmt")
+
+
+def _flag_fmt_functions(tree: ast.AST, fmt_bindings: list) -> None:
+    """Three ways a program's own `fmt` and the one f-strings are
+    compiled to could differ, each refused. Inside every function (a
+    method and a lambda too): a call of the name the program wrote
+    where the function has a parameter or a variable of that name, and
+    a nested function of that name in a function with an f-string
+    anywhere in it. And a module that binds the name and calls it
+    somewhere. An f-string is a JoinedStr here and a call of `fmt` in
+    the IR: this is the one place the two can be told apart."""
+    called = False
+    for func in ast.walk(tree):
+        if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                 ast.Lambda)):
+            continue
+        bound = "fmt" in _scope_bound(func)
+        fstrings = any(isinstance(n, ast.JoinedStr) for n in ast.walk(func))
+        body = [func.body] if isinstance(func, ast.Lambda) else func.body
+        for node in _own_nodes(body):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if node.name == "fmt" and fstrings:
+                    node._silu_layout = _FMT_NESTED
+            elif _calls_fmt(node):
+                called = True
+                if bound:
+                    node._silu_layout = _FMT_CALLED
+    if any(_calls_fmt(node) for node in _own_nodes(tree.body)):
+        called = True
+    if called:
+        # a statement already flagged keeps its words: the hand-written
+        # front ends raise their layout refusals in the same order
+        for st in fmt_bindings:
+            if getattr(st, "_silu_layout", None) is None:
+                st._silu_layout = _FMT_BOUND
 
 
 def _flag_module_layout(tree: ast.Module) -> None:
     defs = {st.name for st in tree.body
             if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef))}
-    _flag_layout_in(tree.body, frozenset(), defs, {}, False)
+    fmt_bindings = []
+    _flag_layout_in(tree.body, frozenset(), defs, {}, False, fmt_bindings)
+    _flag_fmt_functions(tree, fmt_bindings)
 
 def _front_end_refusal(node: ast.AST) -> Optional[Tuple[type, str]]:
     """(error class, message) to raise on node, or None: what the
@@ -865,7 +980,9 @@ def _front_end_refusal(node: ast.AST) -> Optional[Tuple[type, str]]:
     A node flagged by _flag_module_layout (a def inside one of the
     module's compound statements, a second def or class of a name the
     module's top level defined, a module-level read of a function the
-    module defines further down) is answered first.
+    module defines further down; a binding of the name `fmt`, a call of
+    it in a function that binds it, a nested function of that name in a
+    function with an f-string) is answered first.
     """
     # the marker _flag_module_layout sets is a str: a mock node (or any
     # other object that manufactures attributes) is not a refusal

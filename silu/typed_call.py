@@ -1623,10 +1623,15 @@ class TypedCallMixin:
         answer for the parameter's.
 
         `fmt` is never the program's: the front end lowers every
-        f-string to a call of that name, which nothing tells from a call
-        of a variable or function of the program that happens to be
-        called `fmt` (the converter's own `_call_named` has a local
-        `fmt` AND f-strings) - it stays the builtin for both."""
+        f-string to a call of that name, which nothing down here tells
+        from a call of a variable or function of the program that
+        happens to be called `fmt` (the converter's own `_call_named`
+        has a local `fmt` AND f-strings) - it stays the builtin for
+        both. The front ends refuse every program in which the two
+        differ (importer._flag_fmt_functions: the module binding the
+        name, a function calling it under a parameter or variable of
+        that name, a nested function of that name in a function with an
+        f-string), so what reaches this is the builtin's call."""
         if name == "fmt":
             return False
         if name in self._scope_rebound:

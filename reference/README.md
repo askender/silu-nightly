@@ -191,7 +191,7 @@ on 2026-12-22).
 
 Not gaps of this oracle, so not in the table - Silu refuses them as
 well, and the self-hosted front end refuses them where the oracle's
-does, in the same words (the seventeen of them are held to that in
+does, in the same words (the eighteen of them are held to that in
 `tests/test_rust_oracle_gaps.py`; `tests/test_frontend_agreement.py`
 holds the three front ends to one verdict on its own list): default
 parameter values, `del`
@@ -199,7 +199,8 @@ of a name, `else` on a loop, inheritance, decorators other than
 `@export`, a `def` inside a control-flow statement at module level, a
 class inside a function, a nested function that captures, `try`,
 `async`, `yield`, `global`, `with`, generator expressions, f-string
-format specs. Neither are the constructs no Silu compiler takes, which
+format specs, a program that calls a `fmt` of its own (the name
+f-strings are compiled to). Neither are the constructs no Silu compiler takes, which
 the oracle refuses as well - as `unknown function: ...` for calls of
 `bool`, `any`, `all`, `zip`, `sorted`, `min`, `max`, `abs`, `type`,
 `round`, `hex`, and as a method it has no arm for: `sort`, `extend`,

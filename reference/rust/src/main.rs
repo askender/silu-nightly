@@ -723,6 +723,125 @@ fn flush_text(out: &mut Vec<Val>, lit: &mut Vec<Val>, tag: &str, line: i64, is_r
     }
 }
 
+// ---------- the name `fmt` ----------
+// `fmt` is the name f-strings are compiled to (items_node makes one call
+// of it per f-string), and nothing after the parser tells that call from
+// a call of a function or a variable of the program that happens to be
+// called `fmt` - the converter answers the builtin for both. The rules
+// that keep the two apart are decided here, where the difference is
+// still visible (importer._flag_fmt_functions; silu_fe.si has the same
+// in its FE_FMT_* lists):
+//  - the module binds the name and the program calls it somewhere in
+//    the file: fe_layout_walk refuses it (fe_layout_no_fmt);
+//  - a function calls the name and has a parameter or a variable of
+//    it: refused once the function is complete (fmt_check_function);
+//  - a nested function of that name sits in a function with an f-string
+//    anywhere in it: likewise. In the IR that call and the program's
+//    are one node, so only the parser can tell.
+// Every Parser of a file and of an f-string's braces calls these;
+// parse_module resets the file's part.
+
+#[derive(Default)]
+struct FmtState {
+    /// the line of every call of the name the program wrote, and the
+    /// function depth it was written at (0 at module level)
+    call_lines: Vec<i64>,
+    call_depths: Vec<i64>,
+    /// where the current file's records start
+    base: usize,
+    /// the first line of the file on which the program calls the name
+    /// (0 when none)
+    module_call: i64,
+    /// one entry per function being parsed, innermost last: 1 once an
+    /// f-string is lowered anywhere inside it
+    open_f: Vec<i64>,
+    /// likewise: the line of the nested function `fmt` it declares
+    open_n: Vec<i64>,
+    /// the line of the f-string whose braces a sub-parser is reading
+    /// (0 outside one); its tokens count lines from 1
+    fstring_line: i64,
+}
+
+thread_local! {
+    static FMT: RefCell<FmtState> = RefCell::new(FmtState::default());
+}
+
+fn fmt_reset() {
+    // a file of its own (the open-function vectors are empty by then:
+    // every parse_func_def closes what it opened)
+    FMT.with(|s| {
+        let mut s = s.borrow_mut();
+        s.base = s.call_lines.len();
+        s.module_call = 0;
+        s.fstring_line = 0;
+    });
+}
+
+fn fmt_note_call(line: i64) {
+    // a call of the name `fmt` the program wrote (never the one an
+    // f-string is lowered to: items_node builds that itself)
+    FMT.with(|s| {
+        let mut s = s.borrow_mut();
+        let line = if s.fstring_line != 0 { s.fstring_line } else { line };
+        let depth = s.open_f.len() as i64;
+        s.call_depths.push(depth);
+        s.call_lines.push(line);
+        if s.module_call == 0 { s.module_call = line; }
+    });
+}
+
+fn fmt_saw_fstring() {
+    // an f-string is lowered to a call: it sits inside every function
+    // being parsed
+    FMT.with(|s| for f in s.borrow_mut().open_f.iter_mut() { *f = 1; });
+}
+
+fn fmt_is_bound(params: &Val, body: &Val) -> bool {
+    // has the function a parameter or a variable of the name? A
+    // comprehension target counts, wherever in the body it stands
+    let mut bound = hoist_bound_names(params, body);
+    hoist_comprehension_names(body, &mut bound);
+    hg_in_list(&bound, "fmt")
+}
+
+fn fmt_check_function(params: &Val, body: &Val) {
+    // the function is complete (importer._flag_fmt_functions)
+    let (depth, fstring, nested, first) = FMT.with(|s| {
+        let mut s = s.borrow_mut();
+        let depth = s.open_f.len() as i64;
+        let fstring = s.open_f.pop().unwrap_or(0);
+        let nested = s.open_n.pop().unwrap_or(0);
+        // the first call of the name written in this function's own body
+        let mut first = 0;
+        for i in s.base..s.call_lines.len() {
+            if s.call_depths[i] == depth && first == 0 {
+                first = s.call_lines[i];
+            }
+        }
+        (depth, fstring, nested, first)
+    });
+    if first != 0 && fmt_is_bound(params, body) {
+        fe_layout_error(first, "'fmt' is called in a function that has a parameter or a variable of that name: the call reaches the function f-strings are compiled to, never that parameter or variable - rename it".into());
+    }
+    if nested != 0 && fstring == 1 {
+        fe_layout_error(nested, "the nested function 'fmt' is declared in a function with an f-string: every f-string there is compiled to a call of the name 'fmt' and would reach the nested function - rename it".into());
+    }
+    if depth > 1 && fstring == 1 {
+        // what is inside this function is inside the functions around it
+        FMT.with(|s| s.borrow_mut().open_f[(depth - 2) as usize] = 1);
+    }
+}
+
+fn fe_layout_no_fmt(binds: &[String], line: i64) {
+    // the module binds the name f-strings are compiled to and the
+    // program calls it somewhere in the file: the call would reach that
+    // function (importer._flag_fmt_functions). A binding nobody calls
+    // stays legal
+    if FMT.with(|s| s.borrow().module_call) != 0 && hg_in_list(binds, "fmt") {
+        fe_layout_error(line, "'fmt' is bound at module level and called: the call reaches the function f-strings are compiled to, never what the module bound - rename it".into());
+    }
+}
+
 fn items_node(items: &[Val]) -> Val {
     // one fmt(...) call over the pieces of an f-string: exactly the IR of
     // ir_generator.visit_JoinedStr. Text pieces next to each other are
@@ -741,6 +860,7 @@ fn items_node(items: &[Val]) -> Val {
     if parts.is_empty() {
         return ns2("const", Val::s(""));
     }
+    fmt_saw_fstring();
     Val::node("call", vec![ns2("name", Val::s("fmt")), Val::List(parts), Val::List(vec![])])
 }
 
@@ -815,6 +935,7 @@ impl Parser {
     fn at_end(&self) -> bool { self.cur().kind == TokKind::End }
 
     fn parse_module(&mut self) -> Val {
+        fmt_reset();
         let mut stmts: Vec<Val> = Vec::new();
         while !self.at_end() {
             let t = self.cur();
@@ -1040,7 +1161,22 @@ impl Parser {
             ret_anno = self.parse_annotation();
         }
         self.expect(":");
+        FMT.with(|s| {
+            let mut s = s.borrow_mut();
+            s.open_f.push(0);
+            s.open_n.push(0);
+        });
+        if name == "fmt" && FMT.with(|s| s.borrow().open_f.len()) > 1 {
+            // a nested function of the name f-strings are compiled to:
+            // the function being parsed below it on the stack declares it
+            FMT.with(|s| {
+                let mut s = s.borrow_mut();
+                let n = s.open_n.len();
+                s.open_n[n - 2] = head.line;
+            });
+        }
         let body = self.parse_block(head.col);
+        fmt_check_function(&Val::List(params.clone()), &body);
         if exported {
             return Val::node("func_def", vec![Val::s(&name), Val::List(params), body,
                                               Val::List(annos), ret_anno, Val::s("export")]);
@@ -1461,7 +1597,9 @@ impl Parser {
                     }
                 }
                 let mut sub_parser = Parser::new(sub_toks);
+                FMT.with(|s| s.borrow_mut().fstring_line = tok.line);
                 items.push(Val::List(vec![Val::s("expr"), sub_parser.parse_expr()]));
+                FMT.with(|s| s.borrow_mut().fstring_line = 0);
                 if sub_parser.cur().kind != TokKind::End {
                     // f"{x=}" lexes as Name '=' - silently dropped once
                     fe_error("f-string expression has trailing tokens (the {x=} debug form is not supported)", tok);
@@ -1950,7 +2088,10 @@ impl Parser {
     fn parse_postfix(&mut self) -> Val {
         let mut node = self.parse_atom();
         loop {
-            if self.accept("(") {
+            if self.at("(") {
+                // the line of a call is its `(` (fmt_note_call)
+                let open_tok = self.cur();
+                self.nxt();
                 let mut args: Vec<Val> = Vec::new();
                 let mut kwargs: Vec<Val> = Vec::new();
                 while !(self.cur().kind == TokKind::Op && self.cur().text == ")") {
@@ -1980,6 +2121,9 @@ impl Parser {
                     if !self.accept(",") { break; }
                 }
                 self.expect(")");
+                if node.is_node() && node.head() == "name" && node.get(1).as_str() == "fmt" {
+                    fmt_note_call(open_tok.line);
+                }
                 node = Val::node("call", vec![node, Val::List(args), Val::List(kwargs)]);
             } else if self.accept("[") {
                 if self.accept(":") {
@@ -3241,6 +3385,7 @@ fn fe_layout_walk(stmts: &[Val], bound: &[String], defs: &[String],
                 defined.push((nm.clone(), kind.to_string(), st.clone()));
             }
             binds.push(nm);
+            fe_layout_no_fmt(&binds, line);
         } else if op == "if" || op == "while" {
             fe_layout_flag_uses(&st.get(1), line, &known, defs);
             binds.extend(fe_layout_walk(&body_list(&st.get(2)), &known, defs, defined, true));
@@ -3252,6 +3397,7 @@ fn fe_layout_walk(stmts: &[Val], bound: &[String], defs: &[String],
             let mut target: Vec<String> = Vec::new();
             hoist_target_names(&st.get(1), &mut target);
             binds.extend(target.iter().cloned());
+            fe_layout_no_fmt(&target, line);
             let mut inner = known.clone();
             inner.extend(target.iter().cloned());
             if st.len() > 3 {
@@ -3267,6 +3413,7 @@ fn fe_layout_walk(stmts: &[Val], bound: &[String], defs: &[String],
                 let mut captured: Vec<String> = Vec::new();
                 hoist_pattern_names(&cs.get(1), &mut captured);
                 binds.extend(captured.iter().cloned());
+                fe_layout_no_fmt(&captured, line);
                 let mut inner = known.clone();
                 inner.extend(captured.iter().cloned());
                 let guard = cs.get(2);
@@ -3300,6 +3447,7 @@ fn fe_layout_walk(stmts: &[Val], bound: &[String], defs: &[String],
                     hoist_collect_bound(&Val::List(vec![st.clone()]), &mut binds);
                 }
             }
+            fe_layout_no_fmt(&binds, line);
         }
         known.extend(binds.iter().cloned());
         all_binds.extend(binds);
