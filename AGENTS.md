@@ -1102,9 +1102,17 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   的标记属于同一个语句表）；语句转换完，把外层的行放回去，并把更深的表项弹出
   （留着的话，下一条语句会被报成内层的行；按表长清零则先深后宽的程序付二次方
   的代价）。整模块的预检在转换任何语句之前拒绝 → 行号是 0，**不带行号也不编
-  一个**。**新增 raise 一律套 `_at`**；`ruff` 不查这个，靠
+  一个**。新增 raise 一律套 `_at`；套过的不许再套**（函数体转换外层曾有一个包装，
+  把内层拒绝的文本再套一次 `_at` 并加上 `in function 'f':` 的前导——B3 落地当天它给
+  函数内每个 `NotImplementedError` 加了两个后缀 `(line 7) (line 7)`；那个前导自举
+  平面从来没有（Silu 没有 try/except，压平器丢掉包装），两个 typed 平面在这一族上
+  文案不同、两处测试靠正则抹平。包装已整个去掉：拒绝在 raise 处带行号，两个平面同
+  一句）。`endswith`/`in` 断言与"结尾行号对不对"的测量都看不出多一个后缀，只有与
+  神谕逐字比的 `tests/test_wave7_alias_call.py` 抓到——**给消息加后缀的改动，验证时
+  数后缀的个数**。`ruff` 不查这些，靠
   `tests/test_refusal_lines.py` 的形状钉住（顶层、函数体在模块语句之后、嵌套 def
-  之后的语句、match 的第二个 case、多行语句报首行、关键字实参、预检无行号）。
+  之后的语句、match 的第二个 case、多行语句报首行、关键字实参、预检无行号、函数内
+  的 `NotImplementedError` 恰好一个后缀；嵌了异常文本的消息不交给 `_at`）。
   逐字钉拒绝文案的测试用 `tests.refusal_words` 去掉行号再比（各文件自己的
   `_norm_refusal` / `_words` / `_refusal_text` 都过它；新增这类测试照此）。Rust
   神谕转换器的拒绝不带行号（`silu-conv: unsupported ...`），不镜像。

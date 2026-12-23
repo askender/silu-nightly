@@ -23226,15 +23226,17 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                                  self._range_is_bound):
             self._declare_unbound_flag(name)
 
-        try:
-            for stmt in func_def[3]:
-                self._convert_statement(stmt)
-                if self.current_builder.block.is_terminated:
-                    break
-        except NotImplementedError as _e:
-            raise NotImplementedError(_at(
-                f"in function '{func_def[1]}': {_e}"
-            )) from None
+        # No wrapper around the body. It used to catch a NotImplementedError
+        # and re-raise it with a lead, `in function 'h': ...`: the
+        # self-hosted twin has no try/except and never had the lead (the
+        # planes disagreed in their words for that one family), and
+        # since the refusals name their line the lead named nothing the
+        # line does not. (Re-running the message through _at there also
+        # put the line twice: `(line 5) (line 5)`.)
+        for stmt in func_def[3]:
+            self._convert_statement(stmt)
+            if self.current_builder.block.is_terminated:
+                break
 
         if not self.current_builder.block.is_terminated:
             self._emit_local_rawstr_drops()

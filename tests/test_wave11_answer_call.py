@@ -761,11 +761,14 @@ def test_the_copy_the_program_sees_apart_is_refused(
 
 
 def test_both_planes_refuse_in_the_same_words(results):
+    # word for word: the Python plane used to put `in function 'f':` in
+    # front of a refusal raised inside a function, and the line was
+    # stripped from both here; both planes name the line since
+    # 2026-12-23 and neither has the lead
     for cid, _src, _fragments in REFUSED:
         python = results[("refused", cid)]["python"][1]
         twin = results[("refused", cid)]["selfhosted"][1]
         python = re.sub(r"^Error building \S+: ", "", python)
-        python = re.sub(r"^in function '[^']*': ", "", python)
         twin = re.sub(r"^[A-Za-z]+Error: ", "", twin)
         assert twin == python, (cid, python, twin)
 

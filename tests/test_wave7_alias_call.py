@@ -1244,8 +1244,10 @@ def test_the_oracle_refuses_the_same_calls_in_the_same_words(
         tmp_path, plain_results, cid, src, fragment):
     """Every program the Python planes refuse, the oracle refuses too;
     where its alphabet reaches the call, with the very same message (a
-    method named Class__method, a call inside a function without the
-    Python plane's `in function` lead)."""
+    method named Class__method). The Python plane used to put
+    `in function 'h':` in front of a refusal raised inside a function,
+    a lead neither the oracle nor the self-hosted plane had; the lead is
+    gone since 2026-12-23, so nothing is stripped here but the line."""
     if _oracle() is None:
         pytest.skip("silu-conv is not built")
     rc, words = _oracle_words(src, tmp_path)
@@ -1257,7 +1259,6 @@ def test_the_oracle_refuses_the_same_calls_in_the_same_words(
         return
     python = plain_results[("refused", cid)]["python"][1]
     python = refusal_words(re.sub(r"^Error building \S+: ", "", python))
-    python = re.sub(r"^in function '[^']*': ", "", python)
     assert words == python, (words, python)
 
 

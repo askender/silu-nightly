@@ -20,12 +20,13 @@ A refusal from a pass over the whole module (before any statement is
 converted) names no line rather than a stale one.
 """
 
+import os
 import re
 
 import pytest
 
 from tests.planes import (  # noqa: F401 - the fixtures are used by name
-    Program, selfhosted, workdir,
+    REPO, Program, selfhosted, workdir,
 )
 
 
@@ -74,6 +75,19 @@ CASES = [
      "def f(a: int, b: int) -> int:\n    return a + b\n\n\nprint(f(1,\n"
      "      b=2,\n      a=3))\n",
      "f() got multiple values for argument 'a'", 5),
+    # a NotImplementedError inside a function, as every other refusal:
+    # the line once, the same words on both planes. The Python plane
+    # used to wrap the body in a re-raise with a lead (`in function 'h':
+    # ...`, a lead the self-hosted plane never had) and run the message
+    # through _at a second time: `(line 7) (line 7)`
+    ("a NotImplementedError inside a function, the line once",
+     "def g(xs, ys):\n    xs[0] = 5\n    return ys[0]\n\n\n"
+     "def h(a: list[int], b: list[int]):\n    return g(a, b)\n\n\n"
+     "print(h([1, 2], [7, 8]))\n",
+     "cannot compile the call of 'g' with the argument "
+     "'a' (a list of another representation inside 'g', where its "
+     "parameter 'xs' is a copy): the function reads its parameter 'ys' "
+     "after changing its copy, and that may be the same list", 7),
     # a pass over the whole module, before any statement is converted:
     # no line, and none made up
     ("a pass over the whole module", "def sqrt(x):\n    return x\n\n\nprint(sqrt(4.0))\n",
@@ -108,6 +122,9 @@ def test_a_converter_refusal_names_its_line_on_both_planes(
         assert "(line " not in tail, tail
     else:
         assert tail.endswith(f"{words} (line {line})"), tail
+        # once: a message that embeds another refusal's message must not
+        # go through _at again
+        assert tail.count(" (line ") == 1, tail
 
 
 def test_an_accepted_program_still_builds_identically_on_both_planes(
@@ -126,3 +143,34 @@ def test_an_accepted_program_still_builds_identically_on_both_planes(
     assert expected[0] == "ok", expected
     for plane in ("pybuild", "siluc"):
         assert program(plane) == expected, plane
+
+
+TYPED = ("silu/typed_codegen.py", "silu/typed_call.py", "silu/typed_expr.py",
+         "silu/typed_match.py", "silu/typed_helpers.py")
+
+
+def _inside_the_parentheses(text, open_at):
+    """The argument text of the call whose `(` is at open_at."""
+    depth = 0
+    for i in range(open_at, len(text)):
+        if text[i] == "(":
+            depth += 1
+        elif text[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_at + 1:i]
+    return text[open_at:]
+
+
+@pytest.mark.parametrize("rel", TYPED)
+def test_no_refusal_passes_another_refusals_message_through_at(rel):
+    """A message that already went through _at ends in `(line N)`. The
+    wrapper around a function's body embedded the caught refusal's
+    message in its own and called _at on that - the line came out twice.
+    A message with a caught exception's text in it is not given to _at."""
+    text = open(os.path.join(REPO, rel), encoding="utf-8").read()
+    for m in re.finditer(r"\b_at\(", text):
+        argument = _inside_the_parentheses(text, m.end() - 1)
+        embedded = re.search(r"\{e\}|\{_e\}|\{exc\}|str\(e\)|str\(_e\)",
+                             argument)
+        assert embedded is None, (rel, argument.strip()[:120])
