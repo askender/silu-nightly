@@ -199,8 +199,12 @@ class IRInterpreter:
             "or",
         }
         if opcode in binary_ops and len(ir_node) >= 3:
-            if opcode in ("and", "or") and len(ir_node) > 3:
-                # n-ary chain (a and b and c): short-circuit fold
+            if opcode in ("and", "or"):
+                # a chain of two or more short-circuits, answering the
+                # operand CPython's does. A two-value chain went through
+                # _execute_binary_op, which evaluates both sides: `x ==
+                # 0 or 10 // x` with x = 0 raised, `False and f()` ran f
+                # (the Silu twin already folded every length; 2026-12-24)
                 acc = self.execute(ir_node[1])
                 for part in ir_node[2:]:
                     if opcode == "and":
@@ -721,10 +725,11 @@ class IRInterpreter:
         evaluated_args = [self.execute(arg) for arg in args]
         evaluated_kwargs = {k: self.execute(v) for k, v in kwargs}
 
-        # Check built-ins first
-        if func_name in self.builtins:
-            return self.builtins[func_name](*evaluated_args, **evaluated_kwargs)
-
+        # CPython's lookup order: the program's own functions and
+        # classes shadow the builtins. The builtins were asked first: a
+        # `def len` of the program was answered by the builtin on this
+        # plane, while CPython, the AST interpreter and the compiled
+        # planes answer the program's (2026-12-24)
         # Check closure functions
         if func_name in self.closures:
             return self._call_closure_function(
@@ -740,6 +745,10 @@ class IRInterpreter:
             return self._instantiate_class(
                 func_name, evaluated_args, evaluated_kwargs
             )
+
+        # Then the built-ins
+        if func_name in self.builtins:
+            return self.builtins[func_name](*evaluated_args, **evaluated_kwargs)
 
         # Check if func_name is actually a callable (lambda / bound method)
         if callable(func_name):

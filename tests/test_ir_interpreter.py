@@ -431,6 +431,44 @@ class TestIRInterpreter:
         self.interpreter.execute_program(ir)
         assert self.interpreter._get_variable("w") is False
 
+    def test_a_two_value_and_or_short_circuits(self):
+        """A chain of two is the shape the front end emits for `a or b`.
+        Only longer chains were folded: a two-value one evaluated both
+        sides (`x == 0 or 10 // x` with x = 0 raised, `False and 10 //
+        0` too). It answers the operand CPython's does and leaves the
+        side it does not need alone (2026-12-24)."""
+        ir = (
+            "module",
+            (
+                ("assign", "x", 0, None),
+                ("assign", "a", ("or", ("==", "x", 0), ("//", 10, "x")), None),
+                ("assign", "b", ("and", False, ("//", 10, 0)), None),
+                ("assign", "c", ("or", 0, 7), None),
+                ("assign", "d", ("and", 2, 3), None),
+                ("assign", "e", ("and", 1, 0, ("//", 10, 0)), None),
+            ),
+        )
+        self.interpreter.execute_program(ir)
+        assert self.interpreter._get_variable("a") is True
+        assert self.interpreter._get_variable("b") is False
+        assert self.interpreter._get_variable("c") == 7
+        assert self.interpreter._get_variable("d") == 3
+        assert self.interpreter._get_variable("e") == 0
+
+    def test_a_function_of_the_program_shadows_a_builtin(self):
+        """CPython looks the program's own functions up before the
+        builtins. The builtins were asked first here: with a `def len`
+        in the program, `len(x)` answered the builtin's len (2026-12-24)."""
+        ir = (
+            "module",
+            (
+                ("func_def", "len", ("x",), (("return", 42),)),
+                ("assign", "result", ("call", "len", (7,), ()), None),
+            ),
+        )
+        self.interpreter.execute_program(ir)
+        assert self.interpreter._get_variable("result") == 42
+
 
 class TestIRExecutionFromString:
     """Test IR execution from string format."""
