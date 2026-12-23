@@ -206,8 +206,10 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   attribute ...`；带非 `object` 返回注解的函数每条路径必须 return（落空
   编译期拒绝）；`INT64_MIN // -1` panic OverflowError、`% -1` 得 0。新
   测试 `tests/test_dynamic_semantics.py`（334 格）、`test_ir_invariants.py`
-  +40。**仍开着**：运行期才出现的 None 作为动态操作数（`len(None)`、
-  `None + 1`、方法调用）段错误——空指针入口检查是用户裁决项；源码里可见的
+  +40。运行期才出现的 None 作为动态操作数（`None + 1`、`n <= 0`、`None[0]`、
+  `1 in None`、`None()`、`for x in None`）曾段错误或静默答 False——**2026-12-24
+  起运行时入口判空，按 CPython 文案报 TypeError**（见"隐式规约速查"的
+  "运行时函数先判空再读 tag"）；源码里可见的
   None 字面量作操作数（`None < 1`、`1 in None`、`-None`…）自 2026-12-09 起
   编译期按 CPython 文案拒绝（STATUS §四）。**Rust 神谕自 2026-12-23 起镜像这一族**
   （`refuse_none_operand`，与 `refuse_instance_operand` 同形：按 IR 节点判
@@ -757,7 +759,9 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   （被监视的只是少数）且集合长度变了才算，分支汇合求交走 dict——2000 个
   模块级赋值的程序曾因此编译 50 秒。**写进转换器的代码要在自举子集里能跑**：
   没有带 `__init__` 的记录类（上下文用元组）、没有 `type()`、没有默认参数
-  （flatten 拒绝，且先重生成孪生再下结论）、没有嵌套 def。Rust 神谕里
+  （flatten 拒绝，且先重生成孪生再下结论）、没有嵌套 def、方法调用的实参
+  全部按位置传（`f(x, tag="ik")` 要到编译新孪生时才被拒：`keyword arguments
+  are not supported for method calls`）。Rust 神谕里
   `Val::head()` 只对 List 有意义，比较 `Val::Str` 元素用 `str_of()`。
 - **按"新种类"为键的原地优化臂，先确认槽**现在**就是这个种类**（2026-12-07）：
   `_conv_assign` 的 `s = s + rhs` 窄窗原地追加只看 annotation_kind——
@@ -1065,7 +1069,24 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   解释器的 for 元组目标与元组赋值共用同一个解包例程（两个解释器
   `interpreter.py`、`ir_interpreter.py` 同改）；它自己也会落后于 CPython，
   修编译平面前先拿它和 CPython 逐形状比。`pyobj_unpack_keys` 对空盒子
-  的检查只是这个入口自己的——迭代入口读空盒子的行为没动（用户裁决项）。
+  的检查只是这个入口自己的；`pyobj_iter_keys` 自己的入口判空是 2026-12-24
+  加的（下一条）。
+- **运行时函数先判空再读 tag（2026-12-24）**：None 是 NULL `pyobj*`。入口就
+  读盒子 tag 字的运行时函数（接收者或实参可能是运行期的 None）必须先过
+  `_null_entry_guard`（`silu/pyobj_runtime.py`：入口块判空，空盒子进自己的
+  块、`pyobj_panic_fmt` 报 CPython 文案；`pyobj_subscript`、
+  `pyobj_subscript_set`、`pyobj_contains`、`pyobj_iter_keys` 在用），已有
+  空操作数分支的（`pyobj_add`、算术模板、四个有序比较）把空操作数送进报错
+  分支——不是读它，也不是答 False（`n <= 0` 里的 None 曾答 False，程序沿着
+  "否"的分支跑下去）。**空指针读是未定义行为，不是"崩"**：普通链接
+  （`silu build`、`siluc --no-lto`）是 SIGSEGV，驱动的 LTO 链接把这次读折叠成
+  poison 后落进任意分支——同一份 `.ll` 上 18 个算术形状碰巧报对了文案、
+  `None + 1` 什么都不打印退出 0、`None[0]` 是 SIGTRAP（51 个形状里 21 个与
+  Python 平面不同）。所以**"在 siluc 下没问题"不是证据**：运行期 None 的形状
+  要在普通链接上测（`pybuild` 平面），两个编译平面都要跑。新增运行时函数时，
+  只要它对某个可能来自动态值的指针参数做 `load`/`gep`，就先问这一句。
+  钉在 `tests/test_dynamic_semantics.py` 的 `runtime_none_*` 行；神谕经前缀
+  快照自动同步（`tools/regen_rust_prefix.py`）。
 - **导入的模块名是文件自己的名字（2026-12-13）**：内联把 `a.X` 改写成
   `X`，改写表只含**本文件**的 import 语句绑定的名字（`import a` 绑定
   `a`、`import a as f` 只绑定 `f`、from-import 不绑定模块名；函数体内

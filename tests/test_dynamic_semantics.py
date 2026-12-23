@@ -280,6 +280,97 @@ MUST_PANIC = [
     ("none_reaches_a_str_slot_in_a_loop",
      'items = ["a", None]\ns: str = "z"\nfor it in items:\n    s = it\n'
      "print(s)\n", "", "None cannot be used as str"),
+    # --- None reaches an operand at run time through a parameter (the
+    # literal is a compile-time error, in MUST_REJECT below). The box is
+    # null and the runtime functions read its tag first: a plain link
+    # died with SIGSEGV, the driver's LTO link folded the load (`None +
+    # 1` printed nothing and exited 0), and an ordering against it
+    # answered False - a missing key's None in `n <= 0` took the "no"
+    # branch and the program ran on. CPython's texts on every compiled
+    # plane since 2026-12-24
+    ("runtime_none_added_on_the_left",
+     "def f(a, b):\n    print(a + b)\nprint('before')\nf(None, 1)\n",
+     "before\n",
+     "TypeError: unsupported operand type(s) for +: 'NoneType' and 'int'"),
+    ("runtime_none_added_on_the_right",
+     "def f(a, b):\n    print(a + b)\nprint('before')\nf(1, None)\n",
+     "before\n",
+     "TypeError: unsupported operand type(s) for +: 'int' and 'NoneType'"),
+    ("runtime_none_subtracted",
+     "def f(a, b):\n    print(a - b)\nprint('before')\nf(1, None)\n",
+     "before\n",
+     "TypeError: unsupported operand type(s) for -: 'int' and 'NoneType'"),
+    ("runtime_none_multiplied",
+     "def f(a, b):\n    print(a * b)\nprint('before')\nf(1, None)\n",
+     "before\n",
+     "TypeError: unsupported operand type(s) for *: 'int' and 'NoneType'"),
+    ("runtime_none_divided",
+     "def f(a, b):\n    print(a / b)\nprint('before')\nf(1, None)\n",
+     "before\n",
+     "TypeError: unsupported operand type(s) for /: 'int' and 'NoneType'"),
+    ("runtime_none_floor_divided",
+     "def f(a, b):\n    print(a // b)\nprint('before')\nf(1, None)\n",
+     "before\n",
+     "TypeError: unsupported operand type(s) for //: 'int' and 'NoneType'"),
+    ("runtime_none_modulo",
+     "def f(a, b):\n    print(a % b)\nprint('before')\nf(1, None)\n",
+     "before\n",
+     "TypeError: unsupported operand type(s) for %: 'int' and 'NoneType'"),
+    ("runtime_none_ordered_lt",
+     "def f(a, b):\n    print(a < b)\nprint('before')\nf(1, None)\n",
+     "before\n",
+     "TypeError: '<' not supported between instances of 'int' and 'NoneType'"),
+    ("runtime_none_ordered_le",
+     "def f(a, b):\n    print(a <= b)\nprint('before')\nf(1, None)\n",
+     "before\n",
+     "TypeError: '<=' not supported between instances of 'int' and 'NoneType'"),
+    ("runtime_none_ordered_gt",
+     "def f(a, b):\n    print(a > b)\nprint('before')\nf(1, None)\n",
+     "before\n",
+     "TypeError: '>' not supported between instances of 'int' and 'NoneType'"),
+    ("runtime_none_ordered_ge",
+     "def f(a, b):\n    print(a >= b)\nprint('before')\nf(1, None)\n",
+     "before\n",
+     "TypeError: '>=' not supported between instances of 'int' and 'NoneType'"),
+    ("runtime_none_ordered_on_the_left",
+     "def f(a, b):\n    print(a < b)\nprint('before')\nf(None, 1)\n",
+     "before\n",
+     "TypeError: '<' not supported between instances of 'NoneType' and 'int'"),
+    ("runtime_none_from_a_container",
+     "def f(a, b):\n    print(a[0] + 1)\nprint('before')\nf([None], 0)\n",
+     "before\n",
+     "TypeError: unsupported operand type(s) for +: 'NoneType' and 'int'"),
+    ("runtime_none_after_a_missing_key",
+     "def get(d, k):\n    if k in d:\n        return d[k]\n"
+     "print('before')\nn = get({'a': 1}, 'b')\nprint(n * 2)\n",
+     "before\n",
+     "TypeError: unsupported operand type(s) for *: 'NoneType' and 'int'"),
+    ("runtime_none_subscript",
+     "def f(a, b):\n    print(a[0])\nprint('before')\nf(None, 0)\n",
+     "before\n", "TypeError: 'NoneType' object is not subscriptable"),
+    ("runtime_none_subscript_store",
+     "def f(a, b):\n    a[0] = 1\nprint('before')\nf(None, 0)\n",
+     "before\n",
+     "TypeError: 'NoneType' object does not support item assignment"),
+    ("runtime_none_membership",
+     "def f(a, b):\n    print(1 in a)\nprint('before')\nf(None, 0)\n",
+     "before\n",
+     "TypeError: argument of type 'NoneType' is not iterable"),
+    ("runtime_none_loop",
+     "def f(a, b):\n    for x in a:\n        print(x)\nprint('before')\nf(None, 0)\n",
+     "before\n", "TypeError: 'NoneType' object is not iterable"),
+    ("runtime_none_comprehended",
+     "def f(a):\n    print([x for x in a])\nprint('before')\nf(None)\n",
+     "before\n", "TypeError: 'NoneType' object is not iterable"),
+    # str_join_boxed read the tag of its parts argument before the list
+    # test: the last function of the family found (2026-12-24)
+    ("runtime_none_joined",
+     "def f(a):\n    print('-'.join(a))\nprint('before')\nf(None)\n",
+     "before\n", "TypeError: can only join an iterable"),
+    ("runtime_none_augmented",
+     "def f(a, b):\n    print('before')\n    a += b\n    print(a)\nf(1, None)\n",
+     "before\n",
+     "TypeError: unsupported operand type(s) for +: 'int' and 'NoneType'"),
 ]
 
 # (id, source, stdout before the failure, text): product planes and the
@@ -312,6 +403,17 @@ MUST_PANIC_PRODUCT = [
     # unchanged behaviour, pinned: an int slot has no None form either
     ("int_slot_refuses_none_at_run_time",
      "x: int = None\nprint(x)\n", "", "TypeError: expected an int value"),
+    # None called, None folded: the same entry guards as MUST_PANIC's
+    # runtime_none rows (the oracle bails on both constructs)
+    ("runtime_none_called",
+     "def f(a, b):\n    print(a())\nprint('before')\nf(None, 0)\n",
+     "before\n", "TypeError: 'NoneType' object is not callable"),
+    ("runtime_none_summed",
+     "def f(a, b):\n    print(sum(a))\nprint('before')\nf(None, 0)\n",
+     "before\n", "TypeError: 'NoneType' object is not iterable"),
+    ("runtime_none_unpacked",
+     "def f(a, b):\n    x, y = b\nprint('before')\nf(0, None)\n",
+     "before\n", "TypeError: cannot unpack non-iterable NoneType object"),
 ]
 
 # (id, source, stdout before the failure, text): None reaches a str FIELD

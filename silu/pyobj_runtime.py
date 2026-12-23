@@ -250,6 +250,26 @@ class PyobjRuntimeMixin:
 
         left, right = self.pyobj_add.args
 
+        float_check_block = self.pyobj_add.append_basic_block("float_check")
+        str_check_block = self.pyobj_add.append_basic_block("str_check")
+        str_concat_block = self.pyobj_add.append_basic_block("str_concat")
+        error_block = self.pyobj_add.append_basic_block("error")
+        # a null operand (an unboxed None) takes the error arm before
+        # either tag is read: CPython's text names NoneType like any
+        # other type. The read through the pointer was a SIGSEGV on a
+        # plain link, and under LTO (the siluc driver) the folded load
+        # let `None + 1` through - no output, exit 0 (2026-12-24)
+        null_ptr = ir.const_(ir.PointerType(self.pyobj.pyobj_type), None)
+        have_block = self.pyobj_add.append_basic_block("have")
+        builder.cbranch(
+            builder.or_(
+                builder.icmp_signed("==", left, null_ptr),
+                builder.icmp_signed("==", right, null_ptr),
+            ),
+            error_block, have_block,
+        )
+        builder.position_at_end(have_block)
+
         # Get type tags
         left_tag_ptr = builder.gep(
             left, [ir.const_(ir.IntType(32), 0), ir.const_(ir.IntType(32), 0)]
@@ -266,10 +286,6 @@ class PyobjRuntimeMixin:
             _is_numeric_tag(builder, right_tag),
         )
 
-        float_check_block = self.pyobj_add.append_basic_block("float_check")
-        str_check_block = self.pyobj_add.append_basic_block("str_check")
-        str_concat_block = self.pyobj_add.append_basic_block("str_concat")
-        error_block = self.pyobj_add.append_basic_block("error")
         builder.cbranch(both_numeric_cond, float_check_block, str_check_block)
 
         # Any float operand promotes the result to float (Python semantics)
@@ -1121,6 +1137,12 @@ class PyobjRuntimeMixin:
         empty_blk = fn.append_basic_block("as_empty")
         b = ir.builder_(entry)
         (obj_arg,) = fn.args
+        self._null_entry_guard(
+            fn, b, obj_arg,
+            self._create_global_string_with_builder(
+                "TypeError: '%s' object is not iterable", b),
+            "ik",
+        )
         tag = b.load(b.gep(obj_arg, [zero32, zero32]))
         # tag 9 (tuple) joins 4/8: same list struct, iteration reads it
         # identically (for x in (1, 2) used to walk the DICT path)
@@ -4829,6 +4851,12 @@ class PyobjRuntimeMixin:
         type_error = self.pyobj_contains.append_basic_block("type_error")
         builder = ir.builder_(entry)
         container_arg, item_arg = self.pyobj_contains.args
+        self._null_entry_guard(
+            self.pyobj_contains, builder, container_arg,
+            self._create_global_string_with_builder(
+                "TypeError: argument of type '%s' is not iterable", builder),
+            "ct",
+        )
         container_tag = builder.load(
             builder.gep(container_arg, [zero32, zero32])
         )
@@ -6259,6 +6287,12 @@ class PyobjRuntimeMixin:
         error_block = self.pyobj_subscript.append_basic_block("sub_error")
         builder = ir.builder_(entry)
         obj_arg, key_arg = self.pyobj_subscript.args
+        self._null_entry_guard(
+            self.pyobj_subscript, builder, obj_arg,
+            self._create_global_string_with_builder(
+                "TypeError: '%s' object is not subscriptable", builder),
+            "sub",
+        )
         tag = builder.load(builder.gep(obj_arg, [zero32, zero32]))
         is_list = builder.or_(
             builder.icmp_signed("==", tag, ir.const_(i32, 4)),
@@ -6351,6 +6385,13 @@ class PyobjRuntimeMixin:
         error_block = self.pyobj_subscript_set.append_basic_block("sub_error")
         builder = ir.builder_(entry)
         obj_arg, key_arg, value_arg = self.pyobj_subscript_set.args
+        self._null_entry_guard(
+            self.pyobj_subscript_set, builder, obj_arg,
+            self._create_global_string_with_builder(
+                "TypeError: '%s' object does not support item assignment",
+                builder),
+            "sub",
+        )
         tag = builder.load(builder.gep(obj_arg, [zero32, zero32]))
         is_list = builder.icmp_signed("==", tag, ir.const_(i32, 4))
         builder.cbranch(is_list, list_block, dict_check)
@@ -6912,6 +6953,21 @@ class PyobjRuntimeMixin:
         builder = ir.builder_(entry_block)
 
         left, right = func.args
+        # a null operand (an unboxed None) takes the mismatch arm before
+        # either tag is read: CPython's text names NoneType like any
+        # other type. The read through the pointer was a SIGSEGV on a
+        # plain link, and under LTO (the siluc driver) the folded load
+        # let `None + 1` through - no output, exit 0 (2026-12-24)
+        null_ptr = ir.const_(ir.PointerType(self.pyobj.pyobj_type), None)
+        have_block = func.append_basic_block("have")
+        builder.cbranch(
+            builder.or_(
+                builder.icmp_signed("==", left, null_ptr),
+                builder.icmp_signed("==", right, null_ptr),
+            ),
+            error_block, have_block,
+        )
+        builder.position_at_end(have_block)
         left_tag = builder.load(
             builder.gep(
                 left,
@@ -7143,7 +7199,8 @@ class PyobjRuntimeMixin:
 
         left, right = func.args
         # a null operand (an unboxed None) is not dereferenceable: null
-        # == null, null != anything, and no ordering holds against it
+        # == null, null != anything, and an ordering against it raises
+        # (below, CPython's TypeError)
         null_ptr = ir.const_(
             ir.PointerType(self.pyobj.pyobj_type), None
         )
@@ -7156,17 +7213,19 @@ class PyobjRuntimeMixin:
 
         builder.position_at_end(null_block)
         both_null = builder.and_(left_null, right_null)
-        # eq holds on double null; ne holds unless both null; ordering
-        # never holds with a null
+        # eq holds on double null; ne holds unless both null; an
+        # ordering raises, as in CPython (it answered False on both
+        # typed planes: `n <= 0` with a missing key's None took the
+        # "no" branch and the program ran on, 2026-12-24)
         if pred == "==":
             null_result = both_null
         elif pred == "!=":
             null_result = builder.not_(both_null)
         else:
-            null_result = ir.const_(ir.IntType(1), 0)
-        builder.ret(
-            builder.call(self.create_bool, [null_result])
-        )
+            self._panic_unordered(builder, left, right, pred)
+            null_result = None
+        if null_result is not None:
+            builder.ret(builder.call(self.create_bool, [null_result]))
 
         builder.position_at_end(tags_block)
         left_tag = builder.load(
@@ -7425,13 +7484,10 @@ class PyobjRuntimeMixin:
                 )
             )
         else:
-            # ordering on mismatched/unsupported types: Python raises
-            # TypeError; a silent null here used to read as "false"
-            oerr = self._create_global_string_with_builder(
-                "TypeError: '" + pred + "' not supported between these "
-                "operands", builder,
-            )
-            self._emit_panic(builder, oerr)
+            # ordering on mismatched/unsupported types: CPython's
+            # TypeError, both types named (it said "between these
+            # operands", and a silent null before that read as "false")
+            self._panic_unordered(builder, left, right, pred)
         return func
 
     def _create_comparison_operations(self):
@@ -7767,6 +7823,47 @@ class PyobjRuntimeMixin:
         current source line (from the __silu_line global), then exits.
         Replaces the printf(msg); exit(1); unreachable() triple."""
         builder.call(self.silu_panic, [msg_ptr])
+        builder.unreachable()
+
+    def _null_entry_guard(self, func, builder, box, fmt, tag):
+        """The entry guard of a runtime function that reads a box's tag
+        first thing. `builder` sits in the function's entry block; what
+        follows is emitted into a new block that a non-null box reaches.
+        A null box (an unboxed None) goes to a block of its own and
+        panics through pyobj_panic_fmt with `fmt` - the box is the
+        format's %s, which reads NoneType. `tag` names the two blocks.
+        (Each of these functions read
+        through the pointer before any kind test: `1 in None`,
+        `None[0]` and `list(None)` died with SIGSEGV on a plain link,
+        and under LTO - the siluc driver's - the same load folded into
+        whatever branch LLVM picked. 2026-12-24.)"""
+        null_ptr = ir.const_(ir.PointerType(self.pyobj.pyobj_type), None)
+        bad_block = func.append_basic_block(tag + "_null")
+        have_block = func.append_basic_block(tag + "_have")
+        builder.cbranch(
+            builder.icmp_signed("!=", box, null_ptr), have_block, bad_block
+        )
+        builder.position_at_end(bad_block)
+        builder.call(self.pyobj_panic_fmt, [
+            box, fmt,
+            self._create_global_string_with_builder("", builder),
+        ])
+        builder.unreachable()
+        builder.position_at_end(have_block)
+
+    def _panic_unordered(self, builder, left, right, pred):
+        """CPython's TypeError for an ordering between two values it
+        cannot order: None on either side, or two kinds it does not
+        compare. Names both types as pyobj_type_name reads them."""
+        builder.call(self.pyobj_panic_fmt, [
+            left,
+            self._create_global_string_with_builder(
+                "TypeError: '" + pred + "' not supported between "
+                "instances of '%s' and '%s'",
+                builder,
+            ),
+            builder.call(self.pyobj_type_name, [right]),
+        ])
         builder.unreachable()
 
     def _create_panic_helpers(self):

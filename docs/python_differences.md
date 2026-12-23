@@ -309,10 +309,17 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
 - **None 上的属性读写**：`x.attr` / `x.attr = v` →
   `AttributeError: 'NoneType' object has no attribute 'attr'`（2026-12-06
   起）。None 上的方法调用、`len(None)`、`None + 1`、`None < 1`、`1 in None`、
-  `for x in None`、`None[0]` 都是编译期错误，文案同 CPython（2026-12-09 起）；
-  `**` 的两个操作数与一元 `-` 的操作数在运行期是 None 时报 CPython 文案的
-  `TypeError`（2026-12-09 起）；其余运行期才出现的 None 作操作数仍会崩溃——
-  待空指针入口检查。
+  `for x in None`、`None[0]` 都是编译期错误，文案同 CPython（2026-12-09 起）。
+  **None 只在运行期出现**（经未注解的形参、变量、容器元素、缺键的返回值）
+  也是 CPython 文案的 `TypeError`（2026-12-24 起，此前是段错误）：算术与
+  `**`、一元 `-` 报 `unsupported operand type(s) for +: 'NoneType' and
+  'int'`；`<` `>` `<=` `>=` 报 `'<' not supported between instances of
+  'int' and 'NoneType'`（此前静默答 `False`）；`None[0]`、`None[0] = 1`、
+  `1 in None`、`None()`、`for x in None`、`list(None)`、`sum(None)` 同理
+  （`'NoneType' object is not subscriptable` / `does not support item
+  assignment` / `argument of type 'NoneType' is not iterable` / `'NoneType'
+  object is not callable` / `'NoneType' object is not iterable`）。
+  `==`/`!=` 与 None 比较照常。
   **文案**（2026-12-23 核对，410 个 None 字面量操作数形状与 CPython 逐个比）：
   上面列的形状与 CPython 逐字相同；数值运算也是（`None + 1` →
   `unsupported operand type(s) for +: 'NoneType' and 'int'`）。另一个操作数是
@@ -323,8 +330,8 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
   `can only concatenate list (not "NoneType") to list`。动态值（未注解形参、
   `object` 名字）的类型名写作 `'object'`，编译期不知道它运行期是什么。
   `'%s' % None` 也按"None 字面量作操作数"编译期拒绝（CPython 能运行，打印
-  `None`）：同一件事经变量或形参带进来的 None 作 `%` 的右值，编译平面目前
-  会崩溃（同上一条）。
+  `None`）：同一件事经变量或形参带进来的 None 作 `%` 的右值，编译平面在运行期
+  报上面那句通用文案（CPython 打印 `None`）。
 - **`**` 的操作数必须是 int/float/bool**：`[1, 2] ** [1, 2]`、`"a" ** 2` 在
   运行期都是
   `TypeError: unsupported operand type(s) for ** or pow(): 'list' and 'list'`；

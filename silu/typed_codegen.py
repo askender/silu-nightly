@@ -9799,6 +9799,15 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         b = ir.builder_(entry)
         sep_arg, list_arg = fn.args
         self._require_tag(b, sep_arg, 1 << 2, "join")
+        # a null box (an unboxed None) is not a list or a tuple either:
+        # CPython's text for it, before the tag read below ("-".join(x)
+        # with x = None died with SIGSEGV, 2026-12-24)
+        self._null_entry_guard(
+            fn, b, list_arg,
+            self._create_global_string_with_builder(
+                "TypeError: can only join an iterable", b),
+            "sj",
+        )
         # the parts must be a list or a tuple box: any other box (a str
         # for "-".join("abc"), an int) was read as a list - SIGSEGV
         sj_ok = fn.append_basic_block("sjoin_ok")
@@ -21179,9 +21188,20 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         entry = fn.append_basic_block("entry")
         b = ir.builder_(entry)
         box = fn.args[0]
+        # a null box (an unboxed None) is not a function of this module
+        # either: the not-callable panic at the end, before
+        # pyobj_fn_index reads through the pointer (calling a parameter
+        # that arrived as None died with SIGSEGV, 2026-12-24)
+        null_block = fn.append_basic_block("fc_null")
+        have_block = fn.append_basic_block("fc_have")
+        b.cbranch(
+            b.icmp_signed("!=", box, ir.const_(pyobj_ptr, None)),
+            have_block, null_block,
+        )
+        b.position_at_end(have_block)
         idx = b.call(self.pyobj_fn_index, [box])
         self._fn_dispatch_cache[arity] = fn
-        prev = entry
+        prev = have_block
         for t_idx, target in enumerate(list(self._fn_table)):
             want = _fnref_arity(list(target.args))
             if want != arity or want < 0:
@@ -21267,6 +21287,14 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         # (a function the table cannot serve is boxed as its address).
         # CPython's own message, with the type read from the box (it
         # said "object" for an int, a str, a list ... alike)
+        b.call(self.pyobj_panic_fmt, [
+            box,
+            self._create_global_string_with_builder(
+                "TypeError: '%s' object is not callable", b),
+            self._create_global_string_with_builder("", b),
+        ])
+        b.unreachable()
+        b.position_at_end(null_block)
         b.call(self.pyobj_panic_fmt, [
             box,
             self._create_global_string_with_builder(

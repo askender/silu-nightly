@@ -180,8 +180,9 @@
 > **操作数矩阵已基本清空**（主树 `8d037c5`：动态 2,360 / typed 2,783 程序，`/tmp/wave7_repro/
 > kind_matrix2.py`、`typed_matrix.py`，`KM_PLANES=interp,pybuild`）：除 None 操作数外的剩余项
 > 全部归入上面的 ④ 与"其余线索"。
-> **保留给用户裁决、不动**：运行期才出现的 None 的空指针入口检查——`list(None)`/`sum(None)`、
->   `[x for x in None]`、`a, b = None` 仍崩（`**` 与一元 `-` 的操作数已随标签校验变为 TypeError，
+> **运行期才出现的 None 的空指针入口检查——2026-12-24 已落地**（此前"保留给用户裁决、不动"）：
+>   `list(None)`/`sum(None)`、`[x for x in None]`、`a, b = None`、算术、有序比较、下标、`in`、
+>   调用、`for` 都是 CPython 文案的 TypeError（`**` 与一元 `-` 的操作数此前已随标签校验变为 TypeError，
 >   `pop`/`insert` 的下标按"实参种类检查"归 ④，见 §四）。
 >
 > **主会话审计结论（2026-12-09，脚本在 `/tmp/main_sweep/`：`sweep.py` 目标名碰撞 1,170 程序、
@@ -215,7 +216,8 @@
 >     条件表达式与两参 `min`/`max` 在实例化时 trap。
 >   - **.ll 平面**：`list.index` 未命中固定串 `list.index(x): x not in list`（电池 panicmsg 3 条基线）。
 >   - **frontends2 宽松项**：嵌套 import 别名/模块级同名冲突/符号执行器比较链求值。
->   - **用户裁决**：None 作动态操作数空指针入口检查；set 打印/迭代序；版本重钉与 tag（未满足 `CronPauseSelf` 条件）。
+>   - **用户裁决**：set 打印/迭代序；版本重钉与 tag（未满足 `CronPauseSelf` 条件）。None 作动态
+>     操作数的空指针入口检查原在此列，2026-12-24 落地。
 >   - **其它**：AST 解释器跑转换器深嵌套递归超限；Silu `def`/`class` 静态提升差异。
 >
 > **v1.25.0 已重钉（2026-11-26）**：语义轮——容器边迭代边改、

@@ -1,27 +1,26 @@
 """ASan reports that are open on main, pinned - FAST layer (twelve
 tiny builds, about ten seconds of CPU).
 
-Every other gate here is green. This one holds the programs that make
-a real AddressSanitizer report on today's compiler and must keep doing
-so visibly: a report that is not pinned is a report nobody owns. Each
-was found on 2026-12-05 while widening the gates and minimised by hand
-to two lines or fewer.
+Every other gate here is green. This one HELD the programs that made
+a real AddressSanitizer report and had to keep doing so visibly: a
+report that is not pinned is a report nobody owns. Each was found on
+2026-12-05 while widening the gates and minimised by hand to two lines
+or fewer.
 
-None of the root causes is a runtime emitter, so none was fixed here:
+None is open now (2026-12-24). The last one was `subscript_none`:
+`None` is a NULL `pyobj*`, and the boxed runtime read the tag word of
+its receiver or argument before it checked for one. The runtime
+functions that read a box's tag first now start with an entry guard
+(`_null_entry_guard` in silu/pyobj_runtime.py: pyobj_subscript,
+pyobj_subscript_set, pyobj_contains, pyobj_iter_keys; pyobj_add, the
+arithmetic template and the orderings carry their own; pyobj_fn_callN
+in silu/typed_codegen.py) and answer CPython's TypeError. The same
+guards closed two SILENT answers: an ordering against a run-time None
+answered False, and under the driver's LTO link the folded null read
+let `None + 1` print nothing and exit 0 (the runtime_none rows of
+tests/test_dynamic_semantics.py).
 
-- `None` is a NULL `pyobj*`, and the boxed runtime reads the tag word
-  of its receiver or argument before it checks for one (`SEGV on
-  unknown address 0x0`, first frame in the table). The fix is an entry
-  check on every pointer-taking runtime function with a loud TypeError
-  - the "null pointer entry check" item of reference/STATUS.md, a user
-  decision that touches four implementations. `x: str = None` is the
-  same family one layer up: the converter stores None into a typed str
-  slot.
-
-ONE report is still open and pinned: `subscript_none` (`o: object =
-None; print(o[0])`) - a None that is only a RUN-TIME value.
-
-Four programs that used to be pinned here are ordinary tests now:
+Five programs that used to be pinned here are ordinary tests now:
 
 - `d.update()` is a valid no-op in CPython (the argument-count gate of
   silu/typed_call.py no longer pads it with a null the runtime read);
@@ -31,12 +30,13 @@ Four programs that used to be pinned here are ordinary tests now:
   dynamic operand (a binary operand, an iterable, the container of an
   `in`, a subscripted object, an ordering comparison) is a TypeError in
   CPython's words, in the converter's `_refuse_none_node` /
-  `_refuse_none_binop` (tests/test_wave5_none_literal.py). Their pins
-  were dropped the documented way - last column None - so the gate
-  keeps asserting that these two stay refusals. No entry check was
-  added to any runtime function: a None that only appears at run time
-  (`o: object = None`, a parameter, a container element) still fails
-  the old way, by design, until the user decides that item.
+  `_refuse_none_binop` (tests/test_wave5_none_literal.py). The gate
+  keeps asserting that these two stay refusals;
+- `subscript_none`: a None that is only a RUN-TIME value (a parameter,
+  a container element), answered by the runtime's entry guard.
+
+`x: str = None` is the same family one layer up: the converter stores
+None into a typed str slot. It is an ordinary test below.
 
 The contract is the one the language promises for an invalid program:
 a loud, explained, non-zero exit - never a report, never a signal. A
@@ -55,14 +55,6 @@ from tests import asan_programs as ap  # noqa: E402
 
 PLANE = "conv"
 
-NONE_FAMILY = (
-    "`None` is a NULL pyobj* and the boxed runtime reads a tag word "
-    "before it checks for one (SEGV on address 0x0). Fix = an entry "
-    "check on every pointer-taking runtime function with a loud "
-    "TypeError, the null-pointer entry-check item of "
-    "reference/STATUS.md (four implementations); for the typed str slot "
-    "a compile-time refusal of `x: str = None`.")
-
 # (id, source, first frame of today's report, what CPython answers,
 #  why it is open - None once fixed: the entry is then an ordinary test)
 OPEN = [
@@ -75,7 +67,7 @@ OPEN = [
      "o: object = None\nprint(o[0])\n",
      "pyobj_subscript + 12 (tag word of a null receiver)",
      "TypeError: 'NoneType' object is not subscriptable",
-     NONE_FAMILY),
+     None),
     ("add_none",
      "print(None + 1)\n",
      "pyobj_add + 28 (tag word of a null operand)",
