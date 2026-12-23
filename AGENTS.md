@@ -211,7 +211,7 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   None 字面量作操作数（`None < 1`、`1 in None`、`-None`…）自 2026-12-09 起
   编译期按 CPython 文案拒绝（STATUS §四）。**Rust 神谕自 2026-12-23 起镜像这一族**
   （`refuse_none_operand`，与 `refuse_instance_operand` 同形：按 IR 节点判
-  `const None`），接在九个站点——`len`/`int`/`float` 的实参、动态双目臂与 str
+  `const None`），接在十个站点（八条臂）——`len`/`int`/`float` 的实参、动态双目臂与 str
   拼接臂的两侧、两个 pyobj 增强赋值臂的右值、`conv_dyn_for` 的迭代对象；此前
   23 个形状（`len(None)`、`int(None)`、`float(None)`、`'a' * None`、`s + None`、
   `'%d' % None`、`xs[0] += None`、`for x in None`，模块级与函数内）typed 平面

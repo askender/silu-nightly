@@ -450,7 +450,7 @@ B10 是 A5 的探针顺带量到的（2026-12-22 复核，未钉测试）：
   指针：`rawstr_parse_float(i8* null)`、`pyobj_mul(box, null)`、
   `pyobj_iter_keys(null)`。神谕现在有 `refuse_none_operand`（与
   `refuse_instance_operand` 同形：按 IR 节点判 `const None`，模块级写 "the
-  module"），接在九个站点：`len`/`int`/`float` 的实参、动态双目臂与 str 拼接臂
+  module"），接在十个站点（八条臂；提交说明里写成了九个）：`len`/`int`/`float` 的实参、动态双目臂与 str 拼接臂
   的两侧、两个 pyobj 增强赋值臂的右值、`conv_dyn_for` 的迭代对象。修后 394 个
   形状 0 发现；两边都收的 23 个与缺口方向的 62 个判决不变（没有多拒）。四平面
   门禁不变（ir 37/37 ×2、ll 36/36 ×2）。钉在 `tests/test_dynamic_semantics.py`
