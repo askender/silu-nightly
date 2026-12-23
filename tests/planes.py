@@ -65,6 +65,22 @@ def run(cmd, stdin=None, timeout=300, cwd=REPO):
                     r.stderr.decode("utf-8", "replace"))
 
 
+def _fresh_selfhosted():
+    """The self-hosted binaries, rebuilt when a source of theirs is
+    newer. The fixture `selfhosted` does this for the tests that ask
+    for it; a test that runs the binaries without it ran whatever was
+    in the tree - an old front end or converter after an edit to their
+    sources, green or red for the wrong reason (2026-12-24). Fresh, it
+    is a lock and a stat per source (0.2 ms a call)."""
+    tools = os.path.join(REPO, "tools")
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    import selfhost_build  # noqa: E402  (tools/, not a package import)
+
+    selfhost_build.ensure_frontend()
+    selfhost_build.ensure_siluc()
+
+
 class Program:
     """A source, ready to be run on any plane: `program("siluc")`."""
 
@@ -95,6 +111,7 @@ class Program:
         """The shipped compiler stopping before clang: the `.ll`, on
         stdout. A program that compiles and then fails at run time is
         `ok` here."""
+        _fresh_selfhosted()
         return run([os.path.join(REPO, "siluc1")], stdin=self.src.encode(),
                    timeout=timeout, cwd=os.path.dirname(self.path))
 
@@ -104,6 +121,8 @@ class Program:
         return self._compiled(build, timeout)
 
     def _siluc(self, timeout):
+        _fresh_selfhosted()
+
         def build(exe):
             return [os.path.join(REPO, "siluc"), self.path, "-o", exe]
         return self._compiled(build, timeout)
@@ -112,6 +131,7 @@ class Program:
         # it reads stdin and resolves imports relative to its working
         # directory (the Rust one chdirs to the file's directory itself):
         # run it where the program's files are
+        _fresh_selfhosted()
         return run([os.path.join(REPO, "silu_fe")], stdin=self.src.encode(),
                    timeout=timeout, cwd=os.path.dirname(self.path))
 

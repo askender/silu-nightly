@@ -18,10 +18,11 @@ import tools.selfhost_build as repo_builder
 from silu import __version__
 
 REPO = repo_builder.REPO
-_TOOLS = (
-    "silu_ir_to_llvm.py", "typed_codegen.py", "typed_helpers.py",
-    "pyobj_runtime.py", "typed_expr.py", "typed_match.py", "typed_call.py",
-)
+# every module of the package: the Python plane compiles the self-hosted
+# sources and its build path reaches most of them (the list used to be
+# the converter's seven sources alone; see tools/selfhost_build.py,
+# PY_DEPS)
+_TOOLS = tuple(os.path.basename(path) for path in repo_builder.PY_DEPS)
 _WRAPPERS = ("silu_fe_main.si", "silu_conv_main.si", "siluc.si")
 _SELFHOST_SOURCES = ("silu_fe.si", "llvmlite.si")
 

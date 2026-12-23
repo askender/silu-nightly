@@ -37,11 +37,10 @@ _HEADER_RE = re.compile(
 # the text cache keys on the sources' combined content hash. A stale
 # cache cannot silently corrupt a build: split()'s prefix check
 # compares against the CURRENT converter's output and fails loudly.
-_TEXT_SOURCES = (
-    "typed_codegen.py", "typed_helpers.py",
-    "pyobj_runtime.py", "silu_ir_to_llvm.py",
-    "typed_expr.py", "typed_match.py", "typed_call.py",
-)
+# The text is the converter's, rendered by the text layer (llvmlite_text,
+# ir_iface) - a hand-kept list of the seven emitters left the renderer
+# out of the key - so the key covers every module of the package: an
+# edit anywhere costs one recompile of the runtime.
 
 
 def _body(text):
@@ -68,11 +67,19 @@ def _global_type(init_text):
     return t.split()[0]
 
 
+def _text_sources():
+    """The package's modules, by name (the runtime text cache keys on
+    their combined content)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    return sorted(n for n in os.listdir(here) if n.endswith(".py"))
+
+
 def _fingerprint():
     h = hashlib.sha256()
     here = os.path.dirname(os.path.abspath(__file__))
-    for name in _TEXT_SOURCES:
+    for name in _text_sources():
         with open(os.path.join(here, name), "rb") as fh:
+            h.update(name.encode())
             h.update(fh.read())
     return h.hexdigest()[:24]
 

@@ -16,6 +16,7 @@ from the converter .py sources via tools/flatten_codegen.py.
 
 import argparse
 import fcntl
+import glob
 import os
 import subprocess
 import sys
@@ -99,22 +100,44 @@ FE_BIN = os.path.join(REPO, "silu_fe")
 CONV_BIN = os.path.join(REPO, "silu_conv")
 SILUC_BIN = os.path.join(REPO, "siluc")
 
+# The Python plane compiles the self-hosted sources (pybuild): what it
+# runs through decides which programs the binaries accept and the bytes
+# they are built to, so a change in any of its modules is a change to
+# every binary. Only the converter's own sources were listed (and for
+# silu_conv at that): an edit to importer.py or ir_generator.py left a
+# stale silu_fe / siluc1 in the tree for the tests to run. The build
+# path reaches most of the package - the importer pulls the
+# interpreter's refusal table, the IR generator the AST processor and
+# the hoist pass - so the dependency is every module of it; a hand-kept
+# list missed three of them the first time this was written down. A
+# module only another subcommand reaches costs one rebuild when it
+# changes. tests/test_selfhost_deps.py holds the build path's own
+# import closure inside the list.
+PY_DEPS = sorted(glob.glob(os.path.join(REPO, "silu", "*.py")))
+
+# the converter's own sources: they also regenerate the flat twin
+CONVERTER_SOURCES = (
+    "typed_codegen.py", "typed_helpers.py",
+    "pyobj_runtime.py", "silu_ir_to_llvm.py",
+    "typed_expr.py", "typed_match.py", "typed_call.py",
+)
+
 FE_MAIN = os.path.join(SELFHOST, "silu_fe_main.si")
-FE_DEPS = [FE_MAIN, os.path.join(SELFHOST, "silu_fe.si")]
+FE_DEPS = [FE_MAIN, os.path.join(SELFHOST, "silu_fe.si")] + PY_DEPS
 
 CONV_MAIN = os.path.join(SELFHOST, "silu_conv_main.si")
 CONV_FLAT = os.path.join(SELFHOST, "typed_codegen_flat.si")
-CONV_DEPS = [CONV_MAIN, CONV_FLAT, os.path.join(SELFHOST, "llvmlite.si")] + [
-    os.path.join(REPO, "silu", n)
-    for n in (
-        "typed_codegen.py", "typed_helpers.py",
-        "pyobj_runtime.py", "silu_ir_to_llvm.py",
-        "typed_expr.py", "typed_match.py", "typed_call.py",
-    )
-] + [
+# what regenerates the flat twin
+CONV_FLAT_DEPS = [os.path.join(REPO, "silu", n) for n in CONVERTER_SOURCES] + [
     os.path.join(REPO, "tools", "flatten_codegen.py"),
     os.path.join(REPO, "tools", "flatten_si_tail.si"),
 ]
+# CONV_DEPS[:3] is what builds silu_conv from the twin (the fixed-point
+# tests build their own copy from the same three)
+CONV_DEPS = (
+    [CONV_MAIN, CONV_FLAT, os.path.join(SELFHOST, "llvmlite.si")]
+    + PY_DEPS + CONV_FLAT_DEPS[len(CONVERTER_SOURCES):]
+)
 
 SILUC_SRC = os.path.join(SELFHOST, "siluc.si")
 SILUC_DEPS = [SILUC_SRC] + FE_DEPS + CONV_DEPS
@@ -146,7 +169,7 @@ def ensure_frontend():
 
 def ensure_converter():
     with build_lock():
-        if any(_newer(d, CONV_FLAT) for d in CONV_DEPS[3:]):
+        if any(_newer(d, CONV_FLAT) for d in CONV_FLAT_DEPS):
             print("regenerating typed_codegen_flat.si (converter sources newer)...",
                   file=sys.stderr)
             gen = subprocess.run(
@@ -156,7 +179,7 @@ def ensure_converter():
             if gen.returncode != 0:
                 raise RuntimeError(f"flatten failed:\n{gen.stderr[:2000]}")
             _atomic_write(CONV_FLAT, gen.stdout)
-        if any(_newer(d, CONV_BIN) for d in CONV_DEPS[:3]):
+        if any(_newer(d, CONV_BIN) for d in CONV_DEPS):
             _build(CONV_MAIN, CONV_BIN, "silu_conv")
     return CONV_BIN
 
