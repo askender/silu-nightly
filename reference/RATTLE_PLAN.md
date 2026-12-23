@@ -459,3 +459,25 @@ B10 是 A5 的探针顺带量到的（2026-12-22 复核，未钉测试）：
   `unsupported operand type(s) for *: 'str' and 'NoneType'`，CPython 运行期说的是
   `can't multiply sequence by non-int of type 'NoneType'`（`s + None`、`'%d' %
   None` 同）——同一类错误、不同的话；改文案要动两个 typed 平面的钉，单独一轮。
+- 2026-12-23 **运行期 `%` 失败的文案**。追 None 字面量那一族时顺带看到：
+  `print("%d" % b)`（`b` 是列表）在两个 typed 平面上打出
+  `TypeError: unsupported operand type(s) for %s' and '<垃圾>'`——CPython 是
+  `%d format: a real number is required, not list`。根因在
+  `silu/pyobj_runtime.py` 的 `_create_numeric_binary_function`：类型不符的文案是
+  printf 格式 `… for <符号>: '%s' and '%s'`，`_BINOP_SYMBOLS` 里 `%` 运算符的符号
+  原样拼了进去，libc 把 `%:` 当成一次转换——第一个类型名被吞，第二个 `%s` 读的是
+  垃圾指针（ctypes 复现：同一格式串第二个类型名位置是一串地址字节）。不是 None 专属：
+  任何在运行期才相遇的 `%` 类型不符都中。现在那一处把 `mod` 的符号写成 `%%`；
+  `a % b`（`a`、`b` 是 `object` 形参，`f([1], "a")`）的文案与 CPython 逐字相同
+  （`… for %: 'list' and 'str'`），`"%d" % [1]` 是 `… for %: 'str' and 'list'`
+  （CPython 按格式串点名，这一处的文案仍是通用形状）。运行时前缀随之变化（一个
+  全局串常量，const 571370 → 571377 B），`regen_rust_prefix` + `cargo build` 同一
+  提交。钉在 `tests/test_dynamic_semantics.py` 的
+  `test_a_failed_dynamic_mod_names_the_operator`（四个编译平面含神谕、两行）。**自举子集的坑**：第一版写
+  `_BINOP_SYMBOLS[func_name].replace("%", "%%")`，Python 平面能编、自举转换器编不了
+  自己——表里查出来的是动态值，`method 'replace' is not supported on dynamic
+  values`；改成按名字分支。**仍开着**：`"%s" % None` 编译期被拒（None 字面量作
+  操作数），CPython 能运行；经变量或形参来的 None 作 `%` 的右值在编译平面上崩溃
+  （已知的运行期 None 家族，空指针入口检查是用户裁决项）。None 字面量作操作数的
+  文案与 CPython 的异同（410 个形状逐个比：列进文档的形状逐字相同，序列参与的
+  `*`/`+`/`%` 与动态值的类型名是通用形状）写进了 `docs/python_differences.md`。

@@ -956,7 +956,7 @@ int_op:
   %".69" = icmp eq i64 %".68", 0
   br i1 %".69", label %"int_zero", label %"int_ok"
 error:
-  %".86" = getelementptr [60 x i8], [60 x i8]* @"str.TypeError_3a_20unsupported_20operand_20type_28s_29_20for_20_25_3a_20_27_25s_27_20and_20_27_25s_27", i32 0, i32 0
+  %".86" = getelementptr [61 x i8], [61 x i8]* @"str.TypeError_3a_20unsupported_20operand_20type_28s_29_20for_20_25_25_3a_20_27_25s_27_20and_20_27_25s_27", i32 0, i32 0
   %".87" = call i8* @"pyobj_type_name"({i32, i8*}* %".2")
   call void @"pyobj_panic_fmt"({i32, i8*}* %".1", i8* %".86", i8* %".87")
   unreachable
@@ -994,7 +994,7 @@ int_ok:
   ret {i32, i8*}* %".84"
 }
 
-@"str.TypeError_3a_20unsupported_20operand_20type_28s_29_20for_20_25_3a_20_27_25s_27_20and_20_27_25s_27" = constant [60 x i8] c"TypeError: unsupported operand type(s) for %: '%s' and '%s'\00"
+@"str.TypeError_3a_20unsupported_20operand_20type_28s_29_20for_20_25_25_3a_20_27_25s_27_20and_20_27_25s_27" = constant [61 x i8] c"TypeError: unsupported operand type(s) for %%: '%s' and '%s'\00"
 define {i32, i8*}* @"pyobj_bitor"({i32, i8*}* %".1", {i32, i8*}* %".2")
 {
 entry:

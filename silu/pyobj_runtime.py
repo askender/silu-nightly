@@ -7093,12 +7093,18 @@ class PyobjRuntimeMixin:
         builder.position_at_end(error_block)
         # type mismatch on an arithmetic/bitwise/shift op: Python raises
         # TypeError naming the operator symbol and both operand types; a
-        # silent null here used to surface far away as a null dereference
+        # silent null here used to surface far away as a null dereference.
+        # The text is a printf format: the symbol of `%` is doubled (it
+        # used to be pasted in as is, and libc read `%:` as a conversion -
+        # `"%d" % [1]` printed "for %s' and '<garbage>'")
+        symbol = _BINOP_SYMBOLS[func_name]
+        if func_name == "mod":
+            symbol = "%%"
         builder.call(self.pyobj_panic_fmt, [
             left,
             self._create_global_string_with_builder(
                 "TypeError: unsupported operand type(s) for "
-                + _BINOP_SYMBOLS[func_name] + ": '%s' and '%s'",
+                + symbol + ": '%s' and '%s'",
                 builder,
             ),
             builder.call(self.pyobj_type_name, [right]),

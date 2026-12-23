@@ -1033,7 +1033,14 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   住在 `pyobj_iter_keys`，数值折叠的文案只住在 `pyobj_add` /
   `_create_numeric_binary_function` 的公共 error block（
   `_BINOP_SYMBOLS` 把内部名映射成运算符符号）。实例字
-  （list[C] 元素）作实参要用 `_word_value_class` 取类名。
+  （list[C] 元素）作实参要用 `_word_value_class` 取类名。**这些文案是 printf
+  格式**：拼进去的内容含 `%` 就会变成一次转换——`%` 运算符的符号曾原样拼进去，libc
+  把 `%:` 当成非法转换，`"%d" % [1]` 两个 typed 平面都打出
+  `for %s' and '<垃圾>'`（第二个类型名读的是垃圾指针；2026-12-23 起在那一处加倍成
+  `%%`）。新增"把名字/符号拼进 `_create_global_string_with_builder` 的格式串"的
+  站点先问这一句（用户标识符不会含 `%`，运算符、格式串示例会）。自举子集里这张表
+  查出来是动态值，不能对它调 `str.replace`——按名字分支，或先落一个带注解的局部
+  名字。
 - **pyobj_type_name / pyobj_panic_fmt 已提前创建**
   （`_create_panic_helpers`，`_create_pyobj_operations` 的第一条），
   `_create_generic_iter_runtime` 在 `list_sum` 之前调用——这两个

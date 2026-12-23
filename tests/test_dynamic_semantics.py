@@ -713,6 +713,35 @@ def test_a_none_answer_of_a_typed_callee_is_a_loud_attribute_error(plane):
     assert text in out, out
 
 
+# (id, source, text): `%` fails at run time between two dynamic values.
+# The text is a printf format with the operator's symbol in it, and the
+# symbol of `%` was pasted in as is until 2026-12-23: libc read `%:` as
+# a conversion, the first type name went missing and the second came
+# off a garbage pointer (`for %s' and '<junk>'`) - on both typed planes.
+_FAILED_MOD = [
+    # CPython's own text
+    ("list_and_str",
+     "def f(a: object, b: object) -> int:\n    print(a % b)\n    return 0\n\n"
+     "def main() -> int:\n    f([1], \"a\")\n    return 0\n",
+     "TypeError: unsupported operand type(s) for %: 'list' and 'str'"),
+    # a format given a value it cannot take: CPython names the format
+    # (`%d format: a real number is required, not list`); the planes say
+    # which operator met which types
+    ("format_and_list",
+     "def f(a, b) -> int:\n    print(\"%d\" % b)\n    return 0\n\n"
+     "def main() -> int:\n    f(5, [1])\n    return 0\n",
+     "TypeError: unsupported operand type(s) for %: 'str' and 'list'"),
+]
+
+
+@pytest.mark.parametrize("plane", COMPILED)
+@pytest.mark.parametrize("name,src,text", _FAILED_MOD, ids=[c[0] for c in _FAILED_MOD])
+def test_a_failed_dynamic_mod_names_the_operator(plane, name, src, text):
+    rc, out = _RUN[plane](src)
+    assert rc is not None, f"{plane} refused the program: {out}"
+    assert out.startswith(text), out
+
+
 @pytest.mark.parametrize("plane", COMPILED)
 @pytest.mark.parametrize("name,src,text,interp_text", MUST_REJECT,
                          ids=[c[0] for c in MUST_REJECT])
