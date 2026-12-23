@@ -12,6 +12,13 @@ classes mechanically:
 - the flattened module keeps both files' module-level code and the
   typed file's imports
 
+With --si the result is lowered to Silu source (si_main). Silu has no
+try/except and no `with`: two guards in the sources are lowered by
+shape (_is_known_guard - the host's LLVM initialization, the IR JSON
+reader), the host-only pieces (save_to_file, the CLI main) are removed
+whole, and a try or a with still in the tree when it is complete is
+refused (_reject_unlowered) - it used to keep the body and drop the rest.
+
 The output is still Python: the parity gates (flattened vs originals,
 real llvmlite and the text layer, .ll byte-identical on all 16
 programs) prove the merge before any Silu-syntax conversion. Usage:
@@ -67,7 +74,10 @@ def _reject_silent_divergence(tree, src_name):
     """Silu has no default parameter values: a Python default in the
     converter source is silently DROPPED by the .si emission and only
     explodes at runtime (the list_int_apply lesson). Fail at flatten
-    time instead."""
+    time instead.
+
+    (try/except and `with` are checked where the tree to be emitted is
+    complete: see si_main, after the host-only pieces are removed.)"""
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             for arg in list(node.args.posonlyargs) + list(node.args.args):
@@ -84,6 +94,109 @@ def _reject_silent_divergence(tree, src_name):
                     "default (runtime arity errors). Pass every "
                     "argument explicitly."
                 )
+
+
+def _is_host_llvm_guard(node):
+    """The one try/except around LLVM's initialization, lowered on
+    purpose - the base __init__'s
+
+        try:
+            llvm.initialize()
+        except RuntimeError:
+            pass
+
+    (llvmlite >= 0.44 raises on that call). The .si pipeline has no
+    binding to initialize - the whole binding-init block around it is
+    replaced by baked constants - so the guarded body is all the twin
+    keeps."""
+    if not (
+        isinstance(node, ast.Try)
+        and len(node.body) == 1
+        and len(node.handlers) == 1
+        and not node.orelse
+        and not node.finalbody
+    ):
+        return False
+    call = node.body[0]
+    handler = node.handlers[0]
+    return (
+        isinstance(call, ast.Expr)
+        and isinstance(call.value, ast.Call)
+        and isinstance(call.value.func, ast.Attribute)
+        and call.value.func.attr == "initialize"
+        and isinstance(call.value.func.value, ast.Name)
+        and call.value.func.value.id == "llvm"
+        and not call.value.args
+        and not call.value.keywords
+        and isinstance(handler.type, ast.Name)
+        and handler.type.id == "RuntimeError"
+        and handler.name is None
+        and len(handler.body) == 1
+        and isinstance(handler.body[0], ast.Pass)
+    )
+
+
+def _is_host_parse_guard(node):
+    """The other one: convert()'s guard around the IR JSON reader -
+
+        try:
+            ir_data = parse_ir_from_json_string(ir_json)
+        except IRParseError as e:
+            raise ValueError(f"Failed to parse IR: {e}")
+
+    The twin inherits this convert; its reader (flatten_si_tail.si) has
+    no error to catch and fails its own way, and the only text it is
+    ever handed is what the twin's own front end wrote."""
+    if not (
+        isinstance(node, ast.Try)
+        and len(node.body) == 1
+        and len(node.handlers) == 1
+        and not node.orelse
+        and not node.finalbody
+    ):
+        return False
+    handler = node.handlers[0]
+    raised = handler.body[0] if len(handler.body) == 1 else None
+    return (
+        isinstance(node.body[0], ast.Assign)
+        and isinstance(node.body[0].value, ast.Call)
+        and isinstance(node.body[0].value.func, ast.Name)
+        and node.body[0].value.func.id == "parse_ir_from_json_string"
+        and isinstance(handler.type, ast.Name)
+        and handler.type.id == "IRParseError"
+        and isinstance(raised, ast.Raise)
+        and isinstance(raised.exc, ast.Call)
+        and isinstance(raised.exc.func, ast.Name)
+        and raised.exc.func.id == "ValueError"
+    )
+
+
+def _is_known_guard(node):
+    return _is_host_llvm_guard(node) or _is_host_parse_guard(node)
+
+
+def _reject_unlowered(node, where):
+    """Silu has no try/except and no `with`: whatever is still in the
+    tree when it is complete would be emitted as Python text that Silu
+    compiles into something else (the transformer kept a try's body and
+    dropped its handlers, a with's body without its context managers)."""
+    if isinstance(node, (ast.Try, ast.TryStar, ast.With, ast.AsyncWith)):
+        what = (
+            "try/except"
+            if isinstance(node, (ast.Try, ast.TryStar)) else "with"
+        )
+        raise SystemExit(
+            f"flatten: {where}line {node.lineno}: {what} has no form in "
+            "Silu - the .si emission would keep its body and silently "
+            "drop the rest. Keep it out of the converter's sources, or "
+            "lower it here by hand."
+        )
+    if isinstance(node, ast.ClassDef):
+        where = f"{where}{node.name}."
+    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        where = f"{where}{node.name}(): "
+    for child in ast.iter_child_nodes(node):
+        _reject_unlowered(child, where)
 
 
 def method_blocks(tree, class_name):
@@ -554,18 +667,15 @@ def si_main():
             return node
 
         def visit_Try(self, node):
-            # keep the guarded body, drop handlers
-            out = []
-            for st in node.body:
-                out.append(st)
-            return out
-
-        def visit_With(self, node):
-            self.generic_visit(node)
-            out = []
-            for st in node.body:
-                out.append(st)
-            return out
+            # the two try/excepts with a form here (see _is_known_guard)
+            # keep their guarded body; any other is left as it is: the
+            # host-only pieces that hold one (save_to_file, the CLI
+            # main) are removed whole below, and a try still in the
+            # tree when it is complete is refused there. It used to keep
+            # every try's body and drop its handlers
+            if _is_known_guard(node):
+                return node.body
+            return node
 
         def visit_Attribute(self, node):
             self.generic_visit(node)
@@ -708,6 +818,9 @@ def si_main():
                  if not isinstance(st, (A.Import, A.ImportFrom))]
 
     # constructor call sites go through the factory
+    # the tree is complete: nothing Silu has no form for may be emitted
+    # (the one lowered try and the host-only pieces were handled above)
+    _reject_unlowered(tree, "")
     A.fix_missing_locations(tree)
     out = A.unparse(tree)
     out = out.replace("TypedCodegen()", "typed_codegen_new()")
