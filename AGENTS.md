@@ -78,6 +78,10 @@ tools/gates.sh --no-pytest --wasm            # 再加 wasm 层（约 2 分钟）
                                              #   wat2wasm、~/wasi-sdk，缺了明确报 SKIP
 tools/pytest_per_file.sh > /tmp/pytest-each.txt     # 全量 pytest，每个测试文件一个进程（约 2 小时；
                                                    #   新增编译期拒绝的提交落地前必跑），末行列红文件
+LANES=5 tools/pytest_per_file.sh > /tmp/pytest-each.txt  # 五个文件同时跑（实测 51–59 分钟）。车道共用 /tmp 与
+                                                   #   缓存，会相撞：车道里红的文件最后单独重跑，仍红才算红；
+                                                   #   单独绿的另列在 "red in a lane, green alone" 下、不计数——
+                                                   #   相撞或不稳定，别踩着它落地
 python3 tools/regen_rust_prefix.py            # 改运行时发射器后重生成 rs 前缀快照（--check 只校验）
 python3 tools/si_coverage.py                  # 自举 .si 行覆盖率：源码级探针 + atexit 计数器（约 13 分钟；
                                              #   report / uncovered 子命令重看上次结果，产物在 /tmp/silu-si-cov）
@@ -928,7 +932,8 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   判定的浮点性质不要写浮点常量（孪生渲染不同）。改 `pyobj_runtime.py` / `typed_*.py` 后的重建链不变：
   `ensure_siluc()` → `tools/regen_rust_prefix.py` → `cargo build`。
 - **编译期拒绝/接受面变化的提交，落地前跑全量逐文件 pytest（2026-12-10，12-11 补）**：
-  `tools/pytest_per_file.sh`（每个 `tests/test_*.py` 一个 pytest 进程，末行列红文件）。语料
+  `tools/pytest_per_file.sh`（每个 `tests/test_*.py` 一个 pytest 进程，末行列红文件；
+  `LANES=5` 五个同时跑，车道里红的最后单独重跑）。语料
   （36 个 `.ll`）、探针电池、示例与手挑的测试文件集盖不住所有形状——2744198 拒了
   `def f(): return z` 这个 getter，`tests/test_rust_return_types.py` 红、main 的 CI 红了约 13 小时；
   第 11 轮的 dict 解箱（20ceea5）接受了一条旧拒绝形状，`tests/test_wave5_typed_slots.py` 的
