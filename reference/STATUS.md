@@ -1935,6 +1935,25 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 
 ### 当前方向与近期计划（2026-12-17）
 
+**rattle 对照（2026-12-20 → 12-23，`reference/RATTLE_PLAN.md`）**：A 组（测试强度：
+随机差分、植入故障度量门禁、深嵌套门禁、覆盖率对照、神谕缺口表、可复现构建）已落地并
+推送。B 组按用户 12-23 的裁决做完 B9→B10→B8→B1→B2→B3→B4→B5→B6，B7（`--notes`）缓议
+未动——逐项的实测数字在计划文件的「进度」里，提交 `15cc1e1`…`f22bdc5`。两个手写前端
+在 CPython 的括号/缩进上限处同文案同行号拒绝、不再崩；转换器的拒绝带行号；
+`silu check` 对坏文件退出 1；驱动报出子进程的信号；`tools/gates.sh` 末行写明范围、
+设了会换被测平面的开关就拒绝起跑；Python 平面与 CPython 的解析器同深、两个解释器按
+CPython 的 1,000 帧拒绝递归；神谕转换器对实参数不符的记录类构造从 panic（退出码
+101）/静默接受改成 bail。最终验证：平面门禁全绿（ruff、IR 37/37 ×2、ll 36/36 ×2、前缀快照、电池 477×6=2,862 格 0 发现、wasm 层）；全量逐文件 pytest（`LANES=5`）两轮——第一轮 156 个文件 1 个红（函数内拒绝的行号后缀加了两次，B3 的回归，已修，见计划文件的同名条目），第二轮 155/156（唯一的红是车道工具自己那个靠时序的测试，已改成确定性的）。
+**环境发现**：macOS 对每个新编译出的可执行文件的首次运行做安全评估——套件要编译运行
+几千个小程序，今天实测一个刚编出的小程序首跑 0.4–0.8 秒、二跑 0.08 秒（昨晚负载高时
+首跑 1–3 秒，十几个程序同时停在 S 态），`XprotectService` 在跑。全量逐文件 pytest
+因此有一个时间下限：单车道约 2 小时。`tools/pytest_per_file.sh` 现在有了 `LANES=N`
+（N 个文件同时跑，车道里红的最后单独重跑），实测数字见计划条目。想让评估不再收税是
+系统设置，用户的决定：系统设置 → 隐私与安全性 → 开发者工具，把终端加进去（或
+`spctl developer-mode enable-terminal`）。**仍开着**：嵌套 lambda 第 501–2,983 层
+CPython 接受、自举编译器响亮拒绝；转换器整模块预检的拒绝不带行号；神谕对 None 字面量
+作操作数的程序静默出 `.ll`（出的二进制段错误；typed 平面按 CPython 文案拒绝）。
+
 **产品定位**：Silu 是采用 Python 风格语法的自举编译型语言，明确只实现文档化子集；目标是用可预测的静态表示获得原生编译和较低部署负担，不承诺完整 CPython 兼容。解析成功、参考解释器可执行、某一编译后端支持是三种不同结论。用户侧差异与支持边界以 `docs/python_differences.md` 为主；本文保留实现状态和待办。
 
 **依赖边界**：发布版 `siluc` 编译程序时无需 Python，但需要系统 `clang`；从源码 bootstrap / 开发构建仍需要 Python 与 clang。当前发行覆盖 macOS/Linux 四种架构，不等同 Windows、裸机或任意嵌入式平台支持。不要把“零 Python”表述为“零外部工具依赖”。
@@ -1976,7 +1995,7 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
      fib/hello 正常、桩未被调用；工作流把 strip 放在 smoke 之前，所以打进的
      就是被跑过的那对二进制。运行时前缀 571 KB 只存在于生成的 `.ll` 文本，
      发布二进制不受影响，暂不做结构性删减。
-7. **P2 — 对照 rattle：一轮测试强度，二轮功能与代码架构（一轮 2026-12-20；二轮 12-20 阅读、12-22 探针与核对落地。只分析未动手；二轮含几处实测到的 Silu 缺陷，见 ⑦–⑪。执行计划与进度：`reference/RATTLE_PLAN.md`——A 组不需裁决、已在做；B 组待裁决）**：
+7. **P2 — 对照 rattle：一轮测试强度，二轮功能与代码架构（一轮 2026-12-20；二轮 12-20 阅读、12-22 探针与核对落地。只分析未动手；二轮含几处实测到的 Silu 缺陷，见 ⑦–⑪。执行计划与进度：`reference/RATTLE_PLAN.md`——A 组已完成并推送；B 组按用户 12-23 的裁决做完，B7 缓议未动）**：
    `rattle/` 是 `anthropics/rattle` 的只读克隆（Anthropic 的研究预览：Rust
    风格依赖类型语言 + AnTT 证明助手 + x86 形式模型；Apache-2.0；已加入
    `.gitignore`，不进本仓库）。它与 Silu 同为自举编译器，自举要求末两级**可
@@ -2053,6 +2072,14 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
    必须是带名字的拒绝而不是崩溃或超时；两个手写解析器加深度计数、在 200 层
    处按 CPython 文案拒绝；Python 平面提高递归上限；神谕前端给递归下降加
    深度预算（rattle 的做法见 ⑫）。
+   **2026-12-23 更新（都已落地，上表成了历史）**：两个手写前端在 CPython 的括号
+   （200）/缩进（99）上限处同文案同行号拒绝，不带括号的嵌套按解析器帧计（12,000
+   帧，lambda 体计 24），无一再崩（B1，`af05d0a`）；神谕前端的二次方遍历修掉
+   （`Val::List` 改 `Rc`，B0，`99308b6`）；Python 平面与 CPython 的解析器同深，两个
+   解释器按 CPython 的 1,000 帧拒绝递归（B6，`baf00e4`）；深度与递归写进了
+   `docs/python_differences.md`（B5）。门禁 `tests/test_deep_nesting.py`（原 18 项
+   → 55 项，不再有 xfail）。**仍开着**：嵌套 lambda 第 501–2,983 层 CPython 接受、
+   自举编译器响亮拒绝（8 MB 的栈到不了 CPython 的上限）。
    ⑧**门禁脚本自己的纪律**（`antt/devloop.sh`："这个脚本就是'绿'的定义"）：
    (a) **末行写明范围**（`devloop green — LANDING RUN: left out …`）。Silu 的
    `tools/gates.sh --no-pytest` 不跑 pytest、也不跑 wasm 层，两层都不打印
@@ -2886,8 +2913,11 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
   把 `_builtin_all/_builtin_sorted/_builtin_zip/_builtin_repr/_builtin_bool` 各定义两遍，严格版会让
   siluc1 自己建不出来；要严格版得先改 `tools/flatten_codegen.py`（会动语料字节）。b11.si 没有
   `def main`，不是"先用后定义"，三个编译平面照旧以 `call to unknown function 'main'` 拒绝。
-  **仍开着**：`fmt` 永远是内建（用户 `def fmt` 不被调用）；用户 `def pow` 撞 libc；内建 `sum` 作用在
-  非列表上两个 typed 平面 SIGSEGV（`print(sum("ab"))`，早于本轮）；wasm 后端上这一族已基本正确（协调者探针 n01–n08：`def sum`/`def str`/`def int`/用户 `def print`
+  **这三项后来都修了**（2026-12-23 核对）：`fmt`——会分叉的形状自 `39eba64` 起在解析期
+  拒绝；用户 `def pow` 撞 libc——自 `4c65c24` 起按名拒绝；内建 `sum` 作用在非列表上——自
+  `c08ad75` 起在调用点按 CPython 文案拒绝、或由共享的运行时检查报出（`print(sum("ab"))`
+  现在是 `TypeError: unsupported operand type(s) for +: 'int' and 'str' (line 1)`，退出 1）。
+  **仍开着**：wasm 后端上这一族已基本正确（协调者探针 n01–n08：`def sum`/`def str`/`def int`/用户 `def print`
   都答用户的函数；只剩 `sum = 5; sum("abc")`、`len = 5; len("abc")` 以 trap 结束、不是 CPython 的
   TypeError 文案；ir2c 的按词法解析见 C 后端条目）；模块层读**类**名在 class 之前、类体里读后定义的名字、
   函数体里的间接先用后定义不在 B3 内；推导式目标作被调名；神谕的既有字母表缺口（用户函数的关键字

@@ -313,6 +313,18 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
   `**` 的两个操作数与一元 `-` 的操作数在运行期是 None 时报 CPython 文案的
   `TypeError`（2026-12-09 起）；其余运行期才出现的 None 作操作数仍会崩溃——
   待空指针入口检查。
+  **文案**（2026-12-23 核对，410 个 None 字面量操作数形状与 CPython 逐个比）：
+  上面列的形状与 CPython 逐字相同；数值运算也是（`None + 1` →
+  `unsupported operand type(s) for +: 'NoneType' and 'int'`）。另一个操作数是
+  序列时是通用形状，不是 CPython 给序列的专门文案——`'a' * None` 编译期说
+  `unsupported operand type(s) for *: 'str' and 'NoneType'`，CPython 运行期说
+  `can't multiply sequence by non-int of type 'NoneType'`；`[1] + None` 编译期说
+  `… for +: 'object' and 'NoneType'`，CPython 说
+  `can only concatenate list (not "NoneType") to list`。动态值（未注解形参、
+  `object` 名字）的类型名写作 `'object'`，编译期不知道它运行期是什么。
+  `'%s' % None` 也按"None 字面量作操作数"编译期拒绝（CPython 能运行，打印
+  `None`）：同一件事经变量或形参带进来的 None 作 `%` 的右值，编译平面目前
+  会崩溃（同上一条）。
 - **`**` 的操作数必须是 int/float/bool**：`[1, 2] ** [1, 2]`、`"a" ** 2` 在
   运行期都是
   `TypeError: unsupported operand type(s) for ** or pow(): 'list' and 'list'`；
