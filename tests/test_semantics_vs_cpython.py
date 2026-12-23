@@ -951,8 +951,11 @@ MUST_REJECT = [
      "        f = self.twice\n        return f(21)\nc: C = C()\n"
      "print(c.take())\n",
      "signature is not all-boxed is outside the compiled Silu subset"),
+    # the message without the class, like every other refusal: the
+    # self-hosted plane prints the exception's class before it (it said
+    # "TypeError: TypeError: ..."; 2026-12-24)
     ("tuple_unpack_none_literal", "a, b = None\nprint(a, b)\n",
-     "TypeError: cannot unpack non-iterable NoneType object"),
+     "cannot unpack non-iterable NoneType object"),
     ("container_method_on_str_append", "s = 'ab'\nprint(s.append('c'))\n",
      "is not supported on str"),
     ("container_method_on_str_get", "s = 'ab'\nprint(s.get('a'))\n",

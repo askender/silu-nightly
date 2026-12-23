@@ -24335,9 +24335,12 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     # scalar: a null dereference) and subscripted with
                     # ints (a dict answered KeyError where CPython yields
                     # its keys; "hé" counted 3 bytes for 2 characters)
+                    # the message carries no class: the exception is the
+                    # class (the self-hosted plane printed "TypeError:
+                    # TypeError: ..." - the only refusal that did)
                     self._refuse_none_node(
                         value_node,
-                        "TypeError: cannot unpack non-iterable NoneType object",
+                        "cannot unpack non-iterable NoneType object",
                     )
                     boxed = self.current_builder.call(
                         self.pyobj_unpack_keys,
