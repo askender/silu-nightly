@@ -818,10 +818,17 @@ def _func_call_reads(fd: Any, fns: Any, classes: Any, bound: Any) -> Any:
     locals_: List[str] = _params_of(fd[2])
     _locals_of(fd[3], locals_)
     # a builtin name the module (or this body) binds is a value, not the
-    # builtin: the call through it reads what the value holds
+    # builtin: the call through it reads what the value holds.
+    # Membership through a dict: `bound` is every name the module binds,
+    # and asking a growing list about each of them made this walk
+    # quadratic in the module's names - once per function
     shadow: List[str] = list(locals_)
+    seen: Dict[str, bool] = {}
+    for name in shadow:
+        seen[name] = True
     for name in bound:
-        if name not in shadow:
+        if name not in seen:
+            seen[name] = True
             shadow.append(name)
     nodes: List[Any] = []
     _read_nodes(fd[3], nodes, [])
@@ -982,8 +989,16 @@ def _late_module_names(body: Any, fns: Any, range_bound: bool) -> List[str]:
                 classes.append(st[1])
     table = _module_call_reads(body, fns, classes, bound)
     assigned: List[str] = []
+    # membership of `assigned`, kept beside it. The flow walk hands back
+    # the same list or a new one that is a superset of it or (at an
+    # if-join) a subset of it, so an unchanged length is an unchanged
+    # set. Asking the list itself made this walk quadratic: module
+    # statements x late names x the names bound so far (2000 functions
+    # reading 2000 module names compiled for two minutes)
+    have: Dict[str, bool] = {}
     none: Any = ([], False, [], _literal_bound_names(body, []), range_bound)
     out: List[str] = []
+    said: Dict[str, bool] = {}
     for st in body:
         if (
             not isinstance(st, (list, tuple))
@@ -993,11 +1008,17 @@ def _late_module_names(body: Any, fns: Any, range_bound: bool) -> List[str]:
             continue
         reads = _statement_call_reads(st, table, bound, fns, classes)
         for name in late:
-            if name in assigned or name in out:
+            if name in have or name in said:
                 continue
             if reads is None or name in reads:
                 out.append(name)
+                said[name] = True
+        size = len(assigned)
         reaches, assigned = _flow_stmt(st, assigned, none)
+        if len(assigned) != size:
+            have = {}
+            for name in assigned:
+                have[name] = True
         if not reaches:
             break
     return out
@@ -1378,6 +1399,14 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         self._detach_module_live: Any = None
         self._detach_module_table: Dict[str, Any] = {}
         self._detach_module_classes: Dict[str, str] = {}
+        # the module statements that scan reads (see
+        # _detach_module_candidates); None until the first scan
+        self._detach_module_cands: Any = None
+        # the annotated functions' return kinds and the sizes of the
+        # three tables they are read from when the table was built (see
+        # _infer_assign_kinds)
+        self._func_ret_defs: Any = None
+        self._func_ret_defs_at: Any = None
         # the answers of the functions of the dynamic ABI (see
         # _detach_answer): what each may be a detached copy of, and the
         # id every call of a function of the module gets in its note (the
@@ -12837,6 +12866,59 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
                     ):
                         self._detach_annos(case[3], kinds, classes)
 
+    def _detach_module_candidates(self) -> List[Any]:
+        """the module's statements _detach_annos can read a name's class
+        or kind from, collected once. The module scan runs again for
+        every function while no class has been found in it (the tables
+        it asks grow during the conversion), and it used to walk every
+        module statement each time: functions x module statements
+        (2,000 functions reading 2,000 names: 14 s of a 20 s compile).
+        The list is the same whatever the tables hold - only the
+        statement's shape decides - so the walk happens once and each
+        scan asks the same statements again"""
+        if self._detach_module_cands is None:
+            out: List[Any] = []
+            self._collect_detach_candidates(self._module_stmt_list, out)
+            self._detach_module_cands = out
+        return self._detach_module_cands
+
+    def _collect_detach_candidates(self, stmts: Any, out: List[Any]) -> None:
+        """the ann_assigns and the `name = f(...)` assigns of a body, at
+        any depth of if / while / for / match (the shapes _detach_annos
+        descends into)"""
+        for stmt in stmts if isinstance(stmts, (list, tuple)) else []:
+            if not isinstance(stmt, (list, tuple)) or not stmt:
+                continue
+            op = stmt[0]
+            if op == "ann_assign":
+                if isinstance(stmt[1], str) and len(stmt) >= 4:
+                    out.append(stmt)
+            elif op == "assign":
+                if (
+                    isinstance(stmt[1], str) and len(stmt) >= 3
+                    and isinstance(stmt[2], (list, tuple)) and len(stmt[2]) >= 2
+                    and stmt[2][0] == "call"
+                    and isinstance(stmt[2][1], (list, tuple)) and len(stmt[2][1]) >= 2
+                    and stmt[2][1][0] == "name"
+                ):
+                    out.append(stmt)
+            elif op == "if" and len(stmt) >= 4:
+                self._collect_detach_candidates(stmt[2], out)
+                self._collect_detach_candidates(stmt[3], out)
+            elif op == "while" and len(stmt) >= 3:
+                self._collect_detach_candidates(stmt[2], out)
+            elif op == "for" and len(stmt) >= 4:
+                self._collect_detach_candidates(stmt[3], out)
+                if len(stmt) > 4:
+                    self._collect_detach_candidates(stmt[4], out)
+            elif op == "match" and len(stmt) >= 3:
+                for case in stmt[2] if isinstance(stmt[2], (list, tuple)) else []:
+                    if (
+                        isinstance(case, (list, tuple)) and len(case) >= 4
+                        and case[0] == "match_case"
+                    ):
+                        self._collect_detach_candidates(case[3], out)
+
     def _detach_classes(self, fname: Any) -> Dict[str, str]:
         """name -> the class written in its annotation, in the scope
         `fname` (None: the module's own code): the instance names a
@@ -20171,13 +20253,31 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         """
         annotations: Dict[str, str] = dict(param_kinds or {})
         candidates: Dict[str, Optional[str]] = {}
-        func_ret: Dict[str, str] = {}
-        for func_name, func_def in self.function_defs.items():
-            ret_kind = (
-                self._annotation_kind(func_def[5]) if len(func_def) > 5 else None
-            )
-            if ret_kind:
-                func_ret[func_name] = ret_kind
+        # the return kinds of the annotated functions: one table for
+        # every scope. It was rebuilt per scope - functions x functions
+        # calls of _annotation_kind (8,000,000 for 2,000 functions). It
+        # is rebuilt when a function, a class or an enum was registered
+        # since: a nested function joins function_defs while the module
+        # is converted, and an annotation naming a class or an enum
+        # takes its meaning from the table that registers it
+        if (
+            self._func_ret_defs is None
+            or self._func_ret_defs_at[0] != len(self.function_defs)
+            or self._func_ret_defs_at[1] != len(self._class_layouts)
+            or self._func_ret_defs_at[2] != len(self._enums)
+        ):
+            table: Dict[str, str] = {}
+            for func_name, func_def in self.function_defs.items():
+                ret_kind = (
+                    self._annotation_kind(func_def[5]) if len(func_def) > 5 else None
+                )
+                if ret_kind:
+                    table[func_name] = ret_kind
+            self._func_ret_defs = table
+            self._func_ret_defs_at = [
+                len(self.function_defs), len(self._class_layouts), len(self._enums)
+            ]
+        func_ret: Dict[str, str] = dict(self._func_ret_defs)
         # functions promoted to a raw ABI by cross-function inference
         # return raw values too
         for func_name, __ftup in self.static_funcs.items():
@@ -20190,9 +20290,10 @@ class TypedCodegen(SiluToLLVMConverter, TypedExprMixin, TypedMatchMixin, TypedCa
         classes: Dict[str, str] = {}
         if param_kinds is not None:
             if not self._detach_module_classes:
-                self._detach_annos(
-                    self._module_stmt_list, {}, self._detach_module_classes
-                )
+                # asked again while nothing was found (the tables it
+                # asks grow), but only the statements that can answer
+                for stmt in self._detach_module_candidates():
+                    self._detach_annos(stmt, {}, self._detach_module_classes)
             for name in self._detach_module_classes:
                 classes[name] = self._detach_module_classes[name]
         self._detach_annos(stmts, {}, classes)
