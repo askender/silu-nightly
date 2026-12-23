@@ -85,6 +85,26 @@ class TypedCallMixin:
         ))
         b.position_at_end(ok_block)
 
+    def _print_kw_literal(self, text) -> None:
+        """print's `sep=`/`end=` literal, byte for byte. With no '%' it
+        is its own printf format - one global, no value, the shape every
+        print always had. With one it goes through `%.*s` like a string
+        literal argument: the text is never READ as a format
+        (`end="%d\\n"` printed a value out of a dead register and
+        `sep="%s"` died reading one - the class of the `%` operator's
+        symbol, 2026-12-23)."""
+        b = self.current_builder
+        if "%" in text:
+            data = self._create_global_string(text)
+            fmt = self._create_global_string("%.*s")
+            b.call(self.printf, [
+                fmt,
+                ir.const_(ir.IntType(64), _twin_utf8_len(text)),
+                data,
+            ])
+        else:
+            b.call(self.printf, [self._create_global_string(text)])
+
     def _convert_call(self, node: list) -> Tuple[str, Any]:
         func_node = node[1]
         args_node = node[2] if len(node) > 2 else []
@@ -965,8 +985,7 @@ class TypedCallMixin:
             if args_node:
                 for index, arg_node in enumerate(args_node):
                     if index > 0:
-                        sep = self._create_global_string(sep_str)
-                        self.current_builder.call(self.printf, [sep])
+                        self._print_kw_literal(sep_str)
                     # print specialisation: a statically-typed scalar
                     # or string renders straight through printf /
                     # float_repr - no box, no pyobj_print (the only
@@ -1051,8 +1070,7 @@ class TypedCallMixin:
                         if boxed is not None:
                             b.call(self.pyobj_print, [boxed])
             if end_str:
-                end_fmt = self._create_global_string(end_str)
-                self.current_builder.call(self.printf, [end_fmt])
+                self._print_kw_literal(end_str)
             return (OBJ, ir.const_(ir.PointerType(self.pyobj.pyobj_type), None))
 
         if func_name == "input":

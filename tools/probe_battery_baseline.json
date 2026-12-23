@@ -1184,6 +1184,10 @@
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: keyword arguments on a call to 'print'"
     },
+    "pin/match/print_separator_percent/rust": {
+      "verdict": "REJECT",
+      "why": "loud: silu-conv: unsupported in R2 milestone: keyword arguments on a call to 'print'"
+    },
     "pin/match/print_str_valued_dict/rust": {
       "verdict": "REJECT",
       "why": "loud: silu-conv: unsupported in R2 milestone: print instance"

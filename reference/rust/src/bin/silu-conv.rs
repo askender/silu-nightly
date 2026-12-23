@@ -15067,19 +15067,45 @@ fn conv_print(b: &mut FnB, st: &Val) {
                 "  %\"{}\" = call i32 (i8*, ...) @\"printf\"(i8* %\"{}\")", p, g));
         }
     }
-    let no_newline = st.get(3).items().iter().any(|kw| {
-        kw.get(0).str_of() == "end" && kw.get(1).head() == "const"
-            && kw.get(1).get(1).str_of().is_empty()
-    });
-    if no_newline { return; }
-    let nl = add_str("\x0a");
+    // the end literal: "" prints nothing, any other literal is printed
+    // byte for byte (every non-empty literal used to answer "\n": a
+    // program printing `3!` printed `3`). With a '%' the text goes
+    // through `%.*s` - the typed planes' _print_kw_literal: it is never
+    // a format. Anything but a string literal is their refusal.
+    let mut end_text = "\x0a".to_string();
+    for kw in st.get(3).items().iter() {
+        if kw.get(0).str_of() != "end" {
+            continue;
+        }
+        if kw.get(1).head() != "const" || !matches!(kw.get(1).get(1), Val::Str(_)) {
+            bail("print(end=...) takes a string literal");
+        }
+        end_text = kw.get(1).get(1).str_of();
+    }
+    if end_text.is_empty() {
+        return;
+    }
+    let blen = end_text.len();
+    let gname = add_str(&end_text);
     let g2 = b.nx();
     b.line(format!(
-        "  %\"{}\" = getelementptr [2 x i8], [2 x i8]* @\"{}\", i32 0, i32 0",
-        g2, nl));
-    let p2 = b.nx();
-    b.line(format!(
-        "  %\"{}\" = call i32 (i8*, ...) @\"printf\"(i8* %\"{}\")", p2, g2));
+        "  %\"{}\" = getelementptr [{} x i8], [{} x i8]* @\"{}\", i32 0, i32 0",
+        g2, blen + 1, blen + 1, gname));
+    if end_text.contains('%') {
+        let fmt = add_str("%.*s");
+        let fg = b.nx();
+        b.line(format!(
+            "  %\"{}\" = getelementptr [5 x i8], [5 x i8]* @\"{}\", i32 0, i32 0",
+            fg, fmt));
+        let p2 = b.nx();
+        b.line(format!(
+            "  %\"{}\" = call i32 (i8*, ...) @\"printf\"(i8* %\"{}\", i64 {}, i8* %\"{}\")",
+            p2, fg, blen, g2));
+    } else {
+        let p2 = b.nx();
+        b.line(format!(
+            "  %\"{}\" = call i32 (i8*, ...) @\"printf\"(i8* %\"{}\")", p2, g2));
+    }
 }
 
 // dna[s:e] as a dict key: rawstr_slice_parts + a temp str_view

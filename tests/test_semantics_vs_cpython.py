@@ -234,6 +234,15 @@ MATCH_CPYTHON = [
     ("print_separator",
      'print("a", "b", sep="")\nprint("a", "b", sep="-")\n'
      'print("x", end="")\nprint("y")\nprint(1, 2.5, [1], sep=" | ")\n'),
+    # --- a '%' in the sep/end literal went to printf as a format with
+    # no value: `end="%d\n"` printed a register, `sep="%s"` died
+    # reading one (2026-12-23; the literal prints through %.*s now).
+    # The oracle honours `end` and bails on any `sep=`
+    ("print_end_percent",
+     'print(1, end="%d\\n")\nprint(2, end="%%")\nprint("done", end="!\\n")\n'),
+    ("print_separator_percent",
+     'print(1, 2, sep="%s")\nprint(100, "%", sep="%d")\n'
+     'print(3, 4, sep="%%")\nprint("plain")\n'),
     # --- a dict mutated under its own loop. The typed loop hoisted
     # table/keys/vals once: a store in the body that reindexed the table
     # left it walking freed arrays (values skipped, then a segfault) - and
