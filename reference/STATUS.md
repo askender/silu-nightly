@@ -1,9 +1,13 @@
-# 会话状态与 TODO（2026-12-13，交接锚点）
+# 会话状态与 TODO（2026-12-24，交接锚点）
 
 > 交接快照：当前状态、未决事项、调查现场、关键教训。
 > 规约细节锚点仍是 `reference/PROGRESS.md`；本文负责"接下来做什么"。
 >
-> **换客户端第一站 = §四 顶部（2026-12-13，夜间第 12–26 轮已收口）**：
+> **换客户端第一站 = §四 顶部（2026-12-24 夜，"审计后续"条在最前，其下是
+> 2026-12-13 夜间第 12–26 轮的快照）**：审计线索的修复（`d49219d`…`e33e7e9`，十一笔）
+> 已推 `nightly main`——运行期 None 的空指针入口、ir2c 的静默
+> 循环、证明器的过度承诺、转换器的平方级扫描、压平器的静默丢弃、自举依赖表。
+> 上一段（2026-12-13，夜间第 12–26 轮已收口）：
 > 第 12–16 轮已推 `nightly main`（`63c6d94`、`1f393b1`、`3329184`、
 > `1425feb`、`bdf23c4`、`4d623b0`（第 14 轮文档）、`701e4a4`（第 15 轮）、
 > `b7ec43e`（第 16 轮）、`319df10`（第 17 轮）、`d62afbe`（第 18 轮）、`fa25e1c`（第 19 轮）、`e92a50a`（第 20 轮）、`7204232`（第 21 轮）、`11a136a`（第 22 轮）、`eb047dd`（第 23 轮）、`eb1002e`（第 24 轮）、`f67c844`（第 25 轮）、`c55bf2d`（第 26 轮））：
@@ -1936,6 +1940,71 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 ## 四、其余 TODO（优先级序）
 
 ### 当前方向与近期计划（2026-12-17）
+
+**审计后续（2026-12-24 夜；用户指令"今晚持续工作，修复核心质量问题，保持简洁"）**：
+18 个审计代理的线索由主会话逐条实测后动手，每项先对拍 CPython、测过即提交，已推
+`nightly/main`（`d49219d`…`e33e7e9`）。**换客户端先读这一条。**
+- **`print` 的 `sep=`/`end=` 字面量含 `%`**（`d49219d`）：两个 typed 平面把字面量原样
+  交给 `printf`，`print(1, sep="%s")` 读垃圾指针；现按原文打印（`_print_kw_literal`，
+  含 `%` 时走 `%.*s`），神谕的 `end=` 同形（`sep=` 仍是它的 bail）。
+- **运行期才出现的 None**（`523c8e8`；过期测试钉 `1b47dc5`）：None 是空 `pyobj*`，运行时
+  入口先读 tag 字——`n <= 0` 静默答 False、`n * 2` 段错误。入口判空
+  （`_null_entry_guard`：`pyobj_iter_keys`/`contains`/`subscript`/`subscript_set`，
+  有序比较与数值双目的空操作数臂，`str_join_boxed`、`pyobj_fn_call`），按 CPython 文案报
+  `TypeError`；86 个形状两个编译平面 0 崩溃、0 静默，72 个逐字同 CPython。**驱动的 LTO
+  链接会把空指针读折叠成 poison**——"在 siluc 下没问题"不是证据，运行期 None 的形状要在
+  `pybuild` 上测。前缀 577,604 B。`tests/test_asan_open_reports.py` 的三条严格 xfail 钉
+  修好即红、已删；`test_wave5_subscript_key` 把"空接收者段错误"钉成预期的那一条并入
+  ASan 干净表（它让 main 的 CI 红了约 1 小时）。ir2c 同日跟上（`34ff94b`，见下）。
+- **IR 解释器**（`8c2406c`）：两值的 `and`/`or` 短路；程序自己的函数遮蔽同名内建。
+- **发布门禁**（`9b404b9`）：`release.yml` 的 gates 作业补齐慢层六个文件；`promote_release.sh`
+  核对 CI run 的提交与 tag 指向的提交（替身 `gh` 的测试）。
+- **证明器 `silu prove`**（`d99b77d`）：末行只说检查了什么（原来对只含 `xs[i]`、`a ** b` 的
+  程序也说 `ok - no abort reachable`）；不能判定的站点记 `unknown`、整次 `NOT PROVED`
+  （退出 1）；`INT64_MIN // -1` 的溢出能报出来（原来"非零除数永不中止"把它算成安全）；
+  `//` 的两种中止各问一次求解器（一次问析取时，无防护的 `a // b` 只报出"溢出"）；操作数
+  里的检查点不再报两遍；Z3 `unknown` 不再被当成"不可达"而丢路径；`Config` 的三个上限
+  原来定义了两遍（前一遍是改了无效的死设置）。
+- **ir2c（C 后端）**（`34ff94b`）：盒子种类的默认臂不再给 0——`for x in n`（n 到运行期是
+  None/int/float）曾零次循环、推导式答 `[]`、`len(n)` 打 0、`int(n)`/`float(n)` 答 0；
+  现在与 CPython 同文案；双目、比较、一目的失败文案自此带类型名，`1 in 'ab'`（动态名）
+  是 CPython 的 `'in <string>'` 错误、`'a' in 'ab'` 是子串判断。入口
+  `p_iter_count`/`p_size_of`/`p_int_of`/`p_float_of`/`p_type_err(op, a, b)`/`p_cmp_op`。
+  `tests/test_ir2c_semantics.py` 180 项（+30）。44 个形状 42 个与 CPython 同退出码、同输出、
+  报错逐字相同，其余 2 个是原有的编译期响亮拒绝。
+- **转换器编译时间**（`60abe58`）：2000 函数 × 2000 模块名的模块 104.9 秒 → 2.52 秒，
+  `.ll` 逐字节不变。四处都是"每个作用域把一个问题问一个增长的列表"：
+  `_late_module_names`、`_func_call_reads`、`_infer_assign_kinds` 的类扫描、函数返回种类表。
+  `tests/test_compile_time.py` 数步数不数秒（旧转换器上读到 4,500 万次比较）。
+- **压平器**（`eb3ebce`）：`try`/`with` 原来只留体、丢处理分支与上下文管理器；现在发射前
+  拒绝（`_reject_unlowered`，报出所在方法）。按形状降级的只有两个已知守卫（宿主 LLVM
+  初始化、`convert` 的 IR 解析——**审计说"没有活代码走到"不准**：基类 `__init__` 以
+  `_base_init` 之名活着、被派生类 `__init__` 调用；基类 `convert` 就是孪生用的那个）。
+  孪生字节不变。
+- **自举依赖表**（`310b0dc`）：自举二进制是 Python 平面编出来的，依赖现为 `silu/*.py`
+  的全部模块（`PY_DEPS`）——此前只列转换器七个源码、且只挂在 `siluc_conv` 上，改
+  `importer.py`/`ir_generator.py` 不触发重建，`silu_fe` 连转换器变了也不重建。
+  `tools/bootstrap.py` 的内容指纹与 `silu/runtime_cache.py` 的文本缓存键同样覆盖全部
+  模块（后者原先不含文本渲染器）。`tests/planes.py` 的 `siluc1`/`silu_fe`/`siluc` 每次
+  调用先 `ensure_*`（新鲜时 0.2 ms）。`tests/test_selfhost_deps.py` 把构建路径的 import
+  闭包钉在表里。
+- **拒绝文案的双前缀**（`e33e7e9`）：`a, b = None` 在自举平面是 `TypeError: TypeError: …`
+  （全转换器唯一一处消息自带类名）；去掉后两个平面与其余拒绝同一规矩。
+
+**验证**：平面门禁（ruff、IR 37/37 ×2、ll 36/36 ×2、前缀快照、电池 479×6=2,874 格 0 发现、
+parity 32 / panicmsg 7 基线不变）在 `60abe58` 上全绿；wasm 后端对同一族 12 个形状实测
+（`silu_fe` → `wasm_backend` → `wat2wasm` → `host.mjs`）：11 个都是响亮的 trap
+（`RuntimeError: unreachable`，退出 1），没有静默答案，函数值那个编译期拒绝——文案不是
+CPython 的，是 wasm 后端已文档化的边界。全量逐文件 pytest 与 wasm 层的结论见本条末尾的
+"收尾验证"。
+**仍开着（没有动）**：CI 卫生（两个 fast 分片 2,149 s 对 3,324 s、没有 `concurrency`/
+`permissions`、Node 20 弃用、慢层文件名单三处手抄）；三个靠时钟的测试与六个用固定 `/tmp`
+文件名的测试文件；FFI `from c import …` 没有白名单（设计裁决）；`tools/deploy_playground.py`
+会让已提交的 `wasm/web/BUILD_INFO.txt` 变脏（发布流程，用户自己跑）。
+**用户的决定**：公开仓 `silu-lang` 上 v1.19.0、
+v1.20.0、v1.24.0、v1.25.0、v1.25.1 有 tag 与绿的发布流程但没有公开 release；XProtect
+对新生成可执行文件的首跑评估（系统设置 → 隐私与安全性 → 开发者工具）；嵌套 lambda
+第 501 层起的深度边界。
 
 **rattle 对照（2026-12-20 → 12-23，`reference/RATTLE_PLAN.md`）**：A 组（测试强度：
 随机差分、植入故障度量门禁、深嵌套门禁、覆盖率对照、神谕缺口表、可复现构建）已落地并
@@ -5821,3 +5890,22 @@ git push ssh://git@ssh.github.com:443/askender/silu-nightly.git main`
    `clear()` 之后又去 `pop("a")`（CPython 自己 KeyError）；
    `print(d.setdefault(..), d, d.pop(..), d)` 踩到 print 逐个输出的
    设计边界。用例先在四平面脚本里过一遍再入表——这条已经写过。
+22. （2026-12-24 审计后续）**审计代理的"没有活代码走到"要实测再信**：压平器丢
+    `try` 处理分支一事，审计说基类 `__init__`/`convert` 被覆盖或跳过；实测基类
+    `__init__` 以 `_base_init` 之名活在孪生里（被派生类 `__init__` 调用），基类
+    `convert` 就是孪生用的那个。于是守卫放在"最终要发射的树"上、两个已知守卫按
+    形状降级，而不是在中间文本上一刀切（那一刀连宿主专用的 `main`/`save_to_file`
+    一起拒了）。
+23. （同夜）**用脚本替换 `selfhost/ir2c.si` 的运行时行时，C 的引号在 Silu 字符串
+    字面量里要多一层转义**：漏一层，`p_type_err("+", a, b)` 把字面量截断，编出来的
+    ir2c 对任何输入都报 `unsupported operand type(s) for *: 'str' and 'str'`
+    （line 指向 `RUNTIME` 字面量）。改完先用 `ast` 逐行确认 `RUNTIME` 的每个元素是
+    一个字符串。
+24. （同夜）**修一个"保留的未修项"时全仓搜它的钉**：None 修复推送后 main 的 CI 红了
+    约一小时——`test_wave5_subscript_key` 把"空接收者段错误"钉成预期，本地只跑了
+    相关的几个文件。搜 `reserved open`、`expected SEGV` 这类字样，把钉与修复放进同一笔
+    提交。
+25. （同夜）**合成测试程序一律写到 /tmp，脚本里用 `__file__` 定位输出目录**：
+    生成器按相对路径写文件，四个合成模块进了仓库根（`git status` 里才看见）——
+    工具会把每条命令的 cwd 重置回仓库根。**依赖表别手写名单**：第一次誊写就漏了
+    三个模块，改用 `glob`。

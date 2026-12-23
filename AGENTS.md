@@ -1,7 +1,7 @@
 # AGENTS.md
 
 给 AI 代理与本仓库协作者的工作指南。**本文件是代理上下文的唯一权威
-入口**（CLAUDE.md 仅指向本文件）；写作时点：2026-11-07（最近更新 2026-12-05）。
+入口**（CLAUDE.md 仅指向本文件）；写作时点：2026-11-07（最近更新 2026-12-24）。
 
 ## 项目是什么
 
@@ -41,7 +41,8 @@
 差分 Oracle、表达力校准、隐式规约提取。**不是产品编译器，不进自举链，
 不做同步镜像**。
 
-**状态（2026-11-21）：已完成**——前端 IR **31/31**、完整 .ll **30/30**（含 silu_fe/str_methods/dict_ops/record_global/dict_str 全语料）
+**状态（2026-11-21 时已完成；下面的数字是当日的，当前为 IR 37/37、.ll 36/36、
+语料 37 个文件，以 `tools/gates.sh` 的输出为准）**——前端 IR **31/31**、完整 .ll **30/30**（含 silu_fe/str_methods/dict_ops/record_global/dict_str 全语料）
 逐字节一致；语料 29 文件（八枚能力钉板：char_pair/list_ops/pop_clear/dict_ops/record_global/dict_local/str_methods/dict_str——dict[str,str] 四平面表示统一 RAWDICT_SS）。规模对照、参考特性分诊、语言设计建议见校准报告。
 
 **关键文档（都在 reference/）**：
@@ -55,7 +56,7 @@
 | `P1_STRING_RESEARCH.md` | P1 前置研究：窄窗实证（字段/跨函数 1000×）、470× strbuf 基准、自举源码普查（无窄窗外热循环） |
 | `README.md` | Oracle 契约（钉住版本、语料、非目标）；**它不做什么**与**字母表缺口**（Silu 编得了而神谕拒的构造，按构造列、附实测文案；表由 `tests/test_rust_oracle_gaps.py` 的数据渲染，神谕学会某个构造时该行变红） |
 | `STATUS.md` | **会话交接锚点**：当前状态、TODO、环境关键、教训（compact/换客户端后先读这个） |
-| `RATTLE_PLAN.md` | 对照 rattle 的借鉴计划：A 组（深嵌套门禁、撞名门禁、覆盖率工具的对照、可复现构建、神谕缺口表）逐项验收与进度；B 组待用户裁决，裁决前不动 |
+| `RATTLE_PLAN.md` | 对照 rattle 的借鉴计划：A 组（深嵌套门禁、撞名门禁、覆盖率工具的对照、可复现构建、神谕缺口表）逐项验收与进度；B 组已按用户 2026-12-23 的裁决做完（B7 `--notes` 缓议未动） |
 
 **常用命令**：
 
@@ -91,10 +92,10 @@ tools/rust_coverage.sh                        # Rust 神谕行覆盖率：cargo 
                                              #   在完整 profile 上全过、在只含末尾几个分片的 profile 上
                                              #   报红，否则这次测量就是红的；`--cases` 只跑对照
 export PATH="$HOME/.cargo/bin:$PATH"        # cargo 常不在默认 PATH
-$PY312 reference/diff_harness.py ir fe rustfe    # 前端 IR 平面，36/36
-$PY312 reference/diff_harness.py ir fe pyir      # 自举前端 vs Python 前端，36/36
-$PY312 reference/diff_harness.py ll conv rustconv # 完整 .ll 平面，35/35
-$PY312 reference/diff_harness.py ll conv pyll     # 自举转换器 vs Python 转换器，35/35
+$PY312 reference/diff_harness.py ir fe rustfe    # 前端 IR 平面，37/37
+$PY312 reference/diff_harness.py ir fe pyir      # 自举前端 vs Python 前端，37/37
+$PY312 reference/diff_harness.py ll conv rustconv # 完整 .ll 平面，36/36
+$PY312 reference/diff_harness.py ll conv pyll     # 自举转换器 vs Python 转换器，36/36
 $PY312 -m pytest tests/test_asan_runtime.py -q   # 内存安全门禁（真 ASan，约 1 分钟）
 $PY312 -m pytest tests/test_asan_compiler.py -q  # 编译器自身跑真 ASan（慢层，约 3 分钟）
 $PY312 tools/probe_battery.py                 # 探针电池：语义门禁的钉 + 探索探针 × 6 平面对拍
@@ -116,8 +117,21 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
 ——门禁不会再跑在陈旧二进制上。**lint 属于门禁**：`tests/test_lint.py`
 跑的就是 CI 的那条 ruff 命令，pytest 全绿即蕴含 ruff 干净。
 
-## 当前状态锚点（2026-12-08 核对）
+## 当前状态锚点（2026-12-24 核对）
 
+- **审计后续（2026-12-24 夜，`d49219d`…`e33e7e9`，逐条与实测数字在
+  `reference/STATUS.md` §四顶部）**：运行期才出现的 None 在两个 typed 平面上是空指针
+  读（`n <= 0` 静默答 False、`n * 2` 段错误；驱动的 LTO 链接把它折叠成 poison——
+  "在 siluc 下没问题"不是证据）→ 运行时入口判空，按 CPython 文案报 TypeError，ir2c
+  同日跟上（它对不可迭代的盒子静默零次循环、`len`/`int`/`float` 答 0）；
+  `print(sep=/end=)` 字面量含 `%` 曾被当成 printf 格式；证明器的末行只说检查了什么、
+  `INT64_MIN // -1` 能报出来、Z3 unknown 不再丢路径；转换器对"2000 函数 × 2000
+  模块名"的模块 105 秒 → 2.5 秒（字节不变）；压平器对残留的 `try`/`with` 响亮拒绝；
+  自举依赖表 = `silu/*.py` 全部模块（此前改 `importer.py` 不触发任何重建）。
+  **仍开着**：CI 卫生（分片不均、无 `concurrency`、慢层名单三处手抄）、靠时钟的测试、
+  固定 `/tmp` 文件名的测试、FFI 无白名单（设计裁决）；公开仓缺 v1.19.0/v1.20.0/
+  v1.24.0/v1.25.0/v1.25.1 的 release、XProtect 的开发者工具设置、嵌套 lambda 的深度
+  边界——都是用户的决定。
 - **typed 平面 + C 后端（ir2c）"可能未赋值"的读取 → UnboundLocalError /
   NameError（2026-12-08，STATUS §四；12-04 记的"最高优先"项）**：`def f(n):
   if n: x = 1 / return x` 在编译平面上读槽里的残留值（int 打印 `8661696536`，
@@ -361,7 +375,7 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   **wasm 后端同错两个形状**（与 ir2c 线索 6/7 相同：函数内 `w = words[1]`
   得垃圾长度、`for i in range(n)` 之后读循环变量 trap），见 STATUS §四。
 - **打磨轮全清单收口（2026-12-04，STATUS §3.39 / §四）**：v1.26.0 是
-  最新已发 tag（2026-12-12）。
+  当日的最新已发 tag（2026-12-12；其后 v1.27.0 于 2026-12-18 发布）。
   **电池二轮 P1 清单 ①–⑪ + 同名二次 ann_assign + `dict[str,str].get(k)`
   一参响亮拒绝 + 矩阵探针扩充全部完成**：
   - **探针电池 `tools/probe_battery.py`**：已扩充至 **301 个真 Python
@@ -702,8 +716,7 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
    daemon socket 都在槽内；conda LLVM 与 Apple clang 的 LTO 位码互不
    兼容，所以 clang 身份在 key 里；怀疑异常可整目录删）。
 4. pytest 全量失败**先定向重跑再下结论**：定向重跑全绿的多为二进制
-   重建竞态；但**定向重跑仍红的才是真回归**（当前工作树就有 1 个：
-   见最上方"当前状态锚点"）。
+   重建竞态；但**定向重跑仍红的才是真回归**（2026-12-24：没有这样的红）。
 5. SSH 推送降级路径（代理 7897 未开时）：
    `GIT_SSH_COMMAND="ssh -i $HOME/.ssh/lb_ali_18 -o IdentitiesOnly=yes" git push ssh://git@ssh.github.com:443/askender/silu-nightly.git main`
 6. **换客户端后的第一站**：`reference/STATUS.md`（当前状态、TODO、
@@ -761,8 +774,25 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   没有带 `__init__` 的记录类（上下文用元组）、没有 `type()`、没有默认参数
   （flatten 拒绝，且先重生成孪生再下结论）、没有嵌套 def、方法调用的实参
   全部按位置传（`f(x, tag="ik")` 要到编译新孪生时才被拒：`keyword arguments
-  are not supported for method calls`）。Rust 神谕里
+  are not supported for method calls`）。**没有 try/except、没有 `with`**：
+  压平器 2026-12-24 起在发射前拒绝留下来的任何一个（`_reject_unlowered`，
+  报出所在方法；此前它保留 try 的体、丢掉处理分支，`with` 只留体）——只有两个
+  按形状认出的守卫被降级（宿主的 LLVM 初始化、`convert` 的 IR 解析，
+  `_is_known_guard`），宿主专用的 `save_to_file`/`main` 整块删除。Rust 神谕里
   `Val::head()` 只对 List 有意义，比较 `Val::Str` 元素用 `str_of()`。
+- **转换器里"每个作用域都做一遍"的整模块扫描，先量一量（2026-12-24）**：
+  2000 函数 × 2000 模块名的模块转换 105 秒，四处都是把同一个问题问了一个
+  增长的列表，或者每个作用域重答一遍——`_late_module_names`（语句 × 晚绑定
+  名 × 已绑定名）、`_func_call_reads`（每个函数 × 全部模块名）、
+  `_infer_assign_kinds` 的类扫描（没找到类的模块，每个函数重走全部模块语句）、
+  函数返回种类表（每个作用域重建 = 函数 × 函数）。改法：成员判断走 dict
+  （流分析交回的列表要么是原表、要么是超集、要么是 if 汇合处的子集——长度
+  不变即集合不变）；只读形状的收集做一次，按可变表求值的事照旧每次做。输出
+  字节不变，`tests/test_compile_time.py` 数步数不数秒（同一份测试在旧转换器上
+  读到 4,500 万次比较、18 万次调用）。**缓存一次整模块扫描之前先问它读哪些
+  会变的表**：`_class_layouts`、`_call_ret_class` 在转换过程中增长——扫描的
+  代价可以减，求值的时刻不能挪。定位用 `python -m cProfile -m silu llvm
+  X.ir.json`，不用猜。
 - **按"新种类"为键的原地优化臂，先确认槽**现在**就是这个种类**（2026-12-07）：
   `_conv_assign` 的 `s = s + rhs` 窄窗原地追加只看 annotation_kind——
   `def f(r): r: str = r + "b"` 让它按 str 读 pyobj 形参槽（盒子进了
@@ -797,9 +827,20 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   `tests/test_inline_policy.py`。**别写一大串互相调用的 `-> int` 小
   辅助函数再指望编译时间不变**——过线后由 LLVM 决定，通常更好。
 - **测试里的自举二进制新鲜度**：`_ensure_siluc1()` 委托
-  `tools/selfhost_build.py` 的 `ensure_siluc()`（完整依赖表：`.si` +
-  `silu/typed_*.py` 等）；别再按 `selfhost/*.si` 的 mtime 自己判——
-  只改转换器源码后自举平面会跑旧 `siluc1` 出假绿。`ensure_*` 会从
+  `tools/selfhost_build.py` 的 `ensure_siluc()`。**依赖表 = `silu/*.py` 的全部
+  模块（`PY_DEPS`，2026-12-24 起）**——自举二进制是 Python 平面编出来的，
+  importer、IR 生成器、转换器都决定它们接受什么、编成什么字节；此前表里只有
+  转换器的七个源码，而且只挂在 `siluc_conv` 上：改 `importer.py`、
+  `ir_generator.py` 不触发任何重建，`silu_fe` 连转换器变了也不重建，测试跑的是
+  旧二进制。手写名单第一次誊写就漏了三个（importer 带进 interpreter 的拒绝表、
+  IR 生成器带进 ast_processor 与 nested_hoist），所以不再维护名单；
+  `tests/test_selfhost_deps.py` 把构建路径的 import 闭包钉在表里，
+  `tools/bootstrap.py` 的内容指纹与 `silu/runtime_cache.py` 的运行时文本缓存键
+  同样覆盖全部模块（后者原先不含文本渲染器 `llvmlite_text.py`）。
+  `tests/planes.py` 的 `siluc1`/`silu_fe`/`siluc` 三个平面每次调用先 `ensure_*`
+  （新鲜时 0.2 ms）——没挂 `selfhosted` fixture 的测试文件此前直接跑仓库根的
+  二进制。别再按 `selfhost/*.si` 的 mtime 自己判——只改转换器源码后自举平面会跑旧
+  `siluc1` 出假绿。`ensure_*` 会从
   线程池里被调用（`tests/asan_programs.py` 在 WORKERS 个线程上编
   格子）：`build_lock()` 的深度与文件对象属于持锁的那一个线程，
   外面套一把可重入的 `threading.RLock` 让本进程的线程互相等待
@@ -976,6 +1017,16 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   `rec_<类>__<方法>`，运行时不得有 `rec_` / `en_` 开头的标识符。改 `selfhost/ir2c.si` 的运行时后
   把探针电池全量重跑一遍。带副作用的 None 写成 `({ ...; (T*)0; })`（`({ ...; 0; })` 是 int，clang
   拒绝传给指针形参）。
+- **ir2c 盒子种类的默认臂不是 0（2026-12-24）**：ir2c 里 None 是 tag-0 的盒子。`plen` 对
+  非容器答 0，于是 `for x in n`（n 到运行期是 None/int/float）静默零次循环、`len(n)` 打 0，
+  `obj_to_i64`/`obj_to_f64` 对 None 答 0。按 tag 分支的运行时函数，落到默认臂要报 CPython
+  文案（`p_type_name` 给类型名）而不是给 0：入口是 `p_iter_count`（循环）、`p_size_of`
+  （`len`）、`p_int_of`/`p_float_of`/`p_int_of_base`、`p_type_err(op, a, b)`（双目）、
+  `p_cmp_op(a, b, op)`（比较）。新名字先过上一条的子串检查。**运行时行是 Silu 字符串
+  字面量**：里面 C 的引号必须写成 `\"`——用脚本替换时漏一层转义，`p_type_err("+", a, b)`
+  把字面量截断，编出来的 ir2c 对任何输入都报 `unsupported operand type(s) for *: 'str'
+  and 'str'`（line 指向 `RUNTIME` 字面量）。改完先拿 `ast` 逐行确认 `RUNTIME` 的每个
+  元素是一个字符串，再重建。
 - **被调名字 = 读这个名字（2026-12-10）**：调用点 `name(args)` 的 `name` 按 `_load_var` 的规则
   解析——所在函数自己的变量（`_scope_rebound`：形参与体内绑定名）→ 模块级绑定（def，或模块任何
   位置对它的赋值）→ 内建（`silu/typed_call.py::_callee_is_bound`；神谕 `callee_is_bound` 镜像）。
@@ -1042,7 +1093,10 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   把 `%:` 当成非法转换，`"%d" % [1]` 两个 typed 平面都打出
   `for %s' and '<垃圾>'`（第二个类型名读的是垃圾指针；2026-12-23 起在那一处加倍成
   `%%`）。新增"把名字/符号拼进 `_create_global_string_with_builder` 的格式串"的
-  站点先问这一句（用户标识符不会含 `%`，运算符、格式串示例会）。自举子集里这张表
+  站点先问这一句（用户标识符不会含 `%`，运算符、格式串示例会）。**`print` 的
+  `sep=`/`end=` 字面量同理**：它们曾原样交给 `printf`，`print(1, sep="%s")` 读垃圾
+  指针（2026-12-24 起两个 typed 平面按原文打印，含 `%` 时走 `%.*s`；神谕的
+  `end=` 同形，`sep=` 仍是它的 bail）。自举子集里这张表
   查出来是动态值，不能对它调 `str.replace`——按名字分支，或先落一个带注解的局部
   名字。
 - **pyobj_type_name / pyobj_panic_fmt 已提前创建**

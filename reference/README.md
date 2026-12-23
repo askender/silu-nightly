@@ -18,10 +18,14 @@ language's behavior. It exists to answer three questions with data:
 ## Contract
 
 - **Pinned version**: silu 1.27.0. The release re-pin is a formality for
-  this oracle: its corpus IR and .ll and the runtime prefix are
-  byte-identical to the 1.26.0 pin (37/37, 36/36, 571,370 B), because
-  1.27.0's fixes sit outside this oracle's planes (`silu prove`, ir2c,
-  the int-only VMs, the docs). The behavior set it implements is the
+  this oracle: 1.27.0's fixes sit outside its planes (`silu prove`,
+  ir2c, the int-only VMs, the docs). Its corpus IR and .ll agree with
+  the typed planes file for file (37/37, 36/36). Its runtime prefix is
+  regenerated from the Python emitter (`tools/regen_rust_prefix.py`),
+  so it carries every later change to the runtime and to the refusals
+  it mirrors - the None literal as an operand and the `%` operator's
+  panic text (2026-12-23), the null-box entry guards and print's `end=`
+  literal (2026-12-24; the prefix is 577,604 B). The behavior set it implements is the
   1.26.0 one: (the kept-copy scan follows the values
   the program builds around the copy - derived values, tuple targets, a
   keeper's own structural change told apart from a change through its
