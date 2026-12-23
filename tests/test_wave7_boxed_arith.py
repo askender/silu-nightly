@@ -769,6 +769,22 @@ def _field(instructions, box, index):
                 + ", i32 0, i32 " + str(index))
 
 
+def _block_of_field(blocks, box, index):
+    """The label of the block that addresses field `index` of `box`.
+    The entry block until 2026-12-24; since the null guard the entry
+    block of a binary runtime function only branches, and the operands'
+    fields are addressed in the block it lets a non-null box through
+    to."""
+    pattern = (r"^" + _SSA + r" = getelementptr \{i32, i8\*\}, "
+               + re.escape(_BOX) + r" " + re.escape(box)
+               + ", i32 0, i32 " + str(index) + r"$")
+    for label, ins in blocks.items():
+        if any(re.fullmatch(pattern, ln) for ln in ins):
+            return label
+    raise AssertionError(
+        "no block addresses field {} of {}".format(index, box))
+
+
 def _tag_word(instructions, box):
     """The i32 register holding the tag word of the box `box`."""
     return _one(instructions, r"^" + _SSA + r" = load i32, i32\* "
@@ -991,8 +1007,11 @@ def test_bit_operations_of_two_bools_answer_a_bool(modules, plane):
         assert body.count(_BOOL_BOX) == 1, name
         assert body.count(_INT_BOX) == 1, name
         blocks = dict(_blocks(body))
-        left_tag, right_tag = (_tag_word(blocks["entry"], left),
-                               _tag_word(blocks["entry"], right))
+        # the tags are read where the entry's null guard lets a
+        # non-null box through, not in the entry block itself
+        loads = blocks[_block_of_field(blocks, left, 0)]
+        left_tag, right_tag = (_tag_word(loads, left),
+                               _tag_word(loads, right))
         bool_block = _block_making(blocks, _BOOL_BOX)
         int_block = _block_making(blocks, _INT_BOX)
         # exactly one block branches to the bool block, and that same

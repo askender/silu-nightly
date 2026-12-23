@@ -229,7 +229,7 @@ KEEP_LOUD = [
 ]
 
 # ---------------------------------------------------------------------------
-# 4. ASan programs on the run-time-checked path (+ reserved receiver crash)
+# 4. ASan programs on the run-time-checked path
 # ---------------------------------------------------------------------------
 ASAN_CLEAN_CASES = [
     ("pass_all_receivers",
@@ -257,9 +257,12 @@ ASAN_CLEAN_CASES = [
     ("panic_list_float_aug",
      "xs = [10, 20, 30]\nxs[1.5] += 5\n",
      1, "TypeError: list indices must be integers or slices, not float"),
+    # was the "reserved open item" (a null receiver crashed reading the tag
+    # word); 2026-12-24 it is a run-time TypeError like every other bad one
+    ("panic_none_receiver",
+     "o: object = None\nprint(o[0])\n",
+     1, "TypeError: 'NoneType' object is not subscriptable"),
 ]
-
-NULL_RECEIVER_SRC = "o: object = None\nprint(o[0])\n"
 
 
 @pytest.fixture(scope="module")
@@ -294,14 +297,13 @@ def plain_results():
 
 @pytest.fixture(scope="module")
 def asan_built():
-    """ASan + plain binaries for the run-time-checked path and the
-    unchanged null-receiver control, on both `pyll` and `conv`."""
+    """ASan + plain binaries for the run-time-checked path, on both `pyll`
+    and `conv`."""
     ap.ensure_siluc1()
     cells = [
         (cid, src.encode("utf-8"), b"", ap.PLANE_NAMES)
         for cid, src, _rc, _msg in ASAN_CLEAN_CASES
-    ] + [("null_receiver_unchanged", NULL_RECEIVER_SRC.encode("utf-8"),
-          b"", ap.PLANE_NAMES)]
+    ]
     built = ap.build_cells(cells)
     yield built
     ap.discard(built)
@@ -437,18 +439,3 @@ def test_runtime_key_check_is_asan_clean(
     if expected_msg is not None:
         _prefix, panic = _split_runtime_panic(result.stdout.decode("utf-8", "replace"))
         assert panic == expected_msg
-
-
-@pytest.mark.parametrize("plane", ap.PLANE_NAMES)
-def test_null_receiver_remains_unchanged(asan_built, plane):
-    """Reserved open item: pyobj_subscript still loads a null receiver's tag
-    first (no null-pointer entry check was added for receivers; only the key
-    check is null-aware)."""
-    _work, asan_bin, plain_bin = asan_built[("null_receiver_unchanged", plane)]
-    result = asan_run.run(asan_bin, b"", timeout=120)
-    assert result.kind == "SEGV", (
-        f"null receiver [{plane}]: expected SEGV (reserved open item), "
-        f"got kind={result.kind!r} rc={result.returncode} out={result.stdout!r}"
-    )
-    plain_rc, _plain_out = ap.run_plain(plain_bin, b"")
-    assert plain_rc < 0, f"null receiver [{plane}]: expected signal exit, got rc={plain_rc}"
