@@ -320,6 +320,12 @@ print(int("0x1F", 10))     # ValueError: invalid literal for int()
   assignment` / `argument of type 'NoneType' is not iterable` / `'NoneType'
   object is not callable` / `'NoneType' object is not iterable`）。
   `==`/`!=` 与 None 比较照常。
+  **C 后端 ir2c 同日跟上**（此前 `for x in n` 零次循环、`[x for x in n]` 答
+  `[]`、`len(n)` 答 `0`、`int(n)` / `float(n)` 答 `0` / `0.0`，n 到运行期是
+  None 或一个数）：现在是同样文案的 `TypeError`，`len(None)` 是 `object of
+  type 'NoneType' has no len()`，`int(None)` / `float(None)` 是 CPython 的两句；
+  ir2c 上双目、比较、一目与 `in` 的失败文案自此带类型名（此前是
+  `unsupported operand type(s) for +` 这类不带类型的短句）。
   **文案**（2026-12-23 核对，410 个 None 字面量操作数形状与 CPython 逐个比）：
   上面列的形状与 CPython 逐字相同；数值运算也是（`None + 1` →
   `unsupported operand type(s) for +: 'NoneType' and 'int'`）。另一个操作数是

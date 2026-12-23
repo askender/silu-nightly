@@ -1690,6 +1690,95 @@ PROGRAMS = [
     print(f(d), f({3: 4}))
 """),
                  id="dict_argument_to_unannotated_param"),
+    # a value that is no iterable, container or number only at run time:
+    # CPython's TypeError. The dynamic loop ran zero times, len() printed
+    # 0 and int()/float() answered 0 (2026-12-24)
+    pytest.param(textwrap.dedent("""\
+    def walk(n):
+        for x in n:
+            print(x)
+        print("after")
+    walk([1])
+    walk(None)
+    walk(5)
+    """), id="rt_for_none"),
+    pytest.param(textwrap.dedent("""\
+    def f(n):
+        return [x for x in n]
+    print(f([1]))
+    print(f(None))
+    """), id="rt_comprehension_none"),
+    pytest.param(textwrap.dedent("""\
+    def f(n):
+        return len(n)
+    print(f("ab"), f((1, 2)))
+    print(f(None))
+    """), id="rt_len_none"),
+    pytest.param(textwrap.dedent("""\
+    def f(n):
+        return int(n) + float(n)
+    print(f(3), f("12"), f(True))
+    print(f(None))
+    """), id="rt_int_float_none"),
+    pytest.param(textwrap.dedent("""\
+    def f(n):
+        return int(n, 16)
+    print(f("1f"))
+    print(f(None))
+    """), id="rt_int_base_none"),
+    pytest.param(textwrap.dedent("""\
+    def f(n):
+        return 1 in n
+    print(f([1, 2]))
+    print(f(None))
+    """), id="rt_in_none"),
+    pytest.param(textwrap.dedent("""\
+    def f(n):
+        return 1 in n
+    print(f([1, 2]))
+    print(f("ab"))
+    """), id="rt_in_str_with_an_int"),
+    pytest.param(textwrap.dedent("""\
+    def f(n):
+        return "a" in n
+    print(f("ab"), f("bb"))
+    """), id="rt_in_str_with_a_str"),
+    pytest.param(textwrap.dedent("""\
+    def f(n):
+        print(n + 1)
+        print(1 + n)
+        print(n - 1, n * 2)
+        print(n / 2, n // 2, n % 2)
+        print(-n, +n)
+    f(1)
+    f(None)
+    """), id="rt_none_operands"),
+    pytest.param(textwrap.dedent("""\
+    def f(n):
+        print(n < 1)
+    f(0)
+    f(None)
+    """), id="rt_none_lt"),
+    pytest.param(textwrap.dedent("""\
+    def f(n):
+        xs = [1]
+        xs += n
+        print(xs)
+    f([2])
+    f(None)
+    """), id="rt_list_aug_none"),
+    # the values that do go through: a str, a list, a tuple in the
+    # dynamic loop, `in` on them, the numbers in int()/float()
+    pytest.param(textwrap.dedent("""\
+    def f(n):
+        out = []
+        for x in n:
+            out.append(x)
+        return out, len(n), 1 in n
+    print(f([1, 2]), f((1, 2)))
+    print(f("ab"))
+    print(int("12", 16), int(3.9), float("2.5"), int(True), float(False))
+    """), id="rt_dynamic_values_that_go_through"),
 ]
 
 
@@ -1701,6 +1790,77 @@ def test_ir2c_matches_cpython(ir2c_bin, program, tmp_path):
     ref = subprocess.run([sys.executable, str(py)], capture_output=True,
                          text=True, timeout=60)
     _assert_same(_through_ir2c(ir2c_bin, si, tmp_path), ref)
+
+
+# The words of a failure at run time are CPython's too (the class alone
+# is compared for the programs above): "unsupported operand type(s) for
+# +" named neither operand, the comparison said "unsupported
+# comparison", `x in n` said "argument is not iterable" (2026-12-24)
+RUN_TIME_WORDS = [
+    ("for x in None", "TypeError: 'NoneType' object is not iterable",
+     "def f(n):\n    for x in n:\n        print(x)\nf(None)\n"),
+    ("for x in 5", "TypeError: 'int' object is not iterable",
+     "def f(n):\n    for x in n:\n        print(x)\nf([1])\nf(5)\n"),
+    ("len(None)", "TypeError: object of type 'NoneType' has no len()",
+     "def f(n):\n    return len(n)\nf(None)\n"),
+    ("int(None)",
+     "TypeError: int() argument must be a string, a bytes-like object or "
+     "a real number, not 'NoneType'",
+     "def f(n):\n    return int(n)\nf(None)\n"),
+    ("float(None)",
+     "TypeError: float() argument must be a string or a real number, "
+     "not 'NoneType'",
+     "def f(n):\n    return float(n)\nf(None)\n"),
+    ("None + 1",
+     "TypeError: unsupported operand type(s) for +: 'NoneType' and 'int'",
+     "def f(n):\n    return n + 1\nf(None)\n"),
+    ("1 + None",
+     "TypeError: unsupported operand type(s) for +: 'int' and 'NoneType'",
+     "def f(n):\n    return 1 + n\nf(None)\n"),
+    ("None * 2",
+     "TypeError: unsupported operand type(s) for *: 'NoneType' and 'int'",
+     "def f(n):\n    return n * 2\nf(None)\n"),
+    ("True + None",
+     "TypeError: unsupported operand type(s) for +: 'bool' and 'NoneType'",
+     "def f(n):\n    return True + n\nf(None)\n"),
+    ("None < 1",
+     "TypeError: '<' not supported between instances of 'NoneType' "
+     "and 'int'",
+     "def f(n):\n    return n < 1\nf(None)\n"),
+    ("1 <= None",
+     "TypeError: '<=' not supported between instances of 'int' and "
+     "'NoneType'",
+     "def f(n):\n    return 1 <= n\nf(None)\n"),
+    ("[1] < 'a'",
+     "TypeError: '<' not supported between instances of 'list' and 'str'",
+     "def f(n):\n    return [1] < n\nf('a')\n"),
+    ("-None", "TypeError: bad operand type for unary -: 'NoneType'",
+     "def f(n):\n    return -n\nf(None)\n"),
+    ("1 in None", "TypeError: argument of type 'NoneType' is not iterable",
+     "def f(n):\n    return 1 in n\nf(None)\n"),
+    ("1 in 'ab'",
+     "TypeError: 'in <string>' requires string as left operand, not int",
+     "def f(n):\n    return 1 in n\nprint(f([1, 2]))\nf('ab')\n"),
+    ("[1] += None",
+     "TypeError: 'NoneType' object is not iterable",
+     "def f(n):\n    xs = [1]\n    xs += n\nf(None)\n"),
+]
+
+
+@pytest.mark.parametrize("shape,words,src", RUN_TIME_WORDS,
+                         ids=[w[0] for w in RUN_TIME_WORDS])
+def test_ir2c_says_what_cpython_says(ir2c_bin, shape, words, src, tmp_path):
+    py, si = tmp_path / "p.py", tmp_path / "p.si"
+    for path in (py, si):
+        path.write_text(src)
+    ref = subprocess.run([sys.executable, str(py)], capture_output=True,
+                         text=True, timeout=60)
+    assert ref.returncode != 0 and words in ref.stderr.splitlines()[-1], (
+        ref.stderr[-400:])
+    run = _through_ir2c(ir2c_bin, si, tmp_path)
+    assert run[0] == ref.returncode, run[2][-400:]
+    mine = [line for line in run[2].splitlines() if line.strip()][-1]
+    assert mine == words, (shape, mine, ref.stderr[-400:])
 
 
 # Silu record classes: the implicit constructor is not Python, so the
