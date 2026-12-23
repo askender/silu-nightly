@@ -259,3 +259,126 @@ class TestContracts:
             "def f(x: int) -> int:\n    require(x != x)\n    return x\n"
         )
         assert ok
+
+
+# --- i64 has no room for INT64_MIN // -1: an OverflowError on every
+# compiled plane, with a divisor that is not zero. prove called the
+# site proved safe (2026-12-24)
+def test_floor_division_by_minus_one_can_overflow():
+    ok, rep = verify_source("def f(a: int) -> int:\n    return a // -1\n")
+    assert not ok
+    # `-1` reaches the prover as a negated constant, so it takes the
+    # symbolic-divisor road; a divisor that is never zero leaves the
+    # overflow as the one way to abort
+    assert [line.rsplit(" [", 1)[0] for line in rep] == [
+        "f: POSSIBLE ABORT - integer overflow (INT64_MIN // -1) at line 2"
+    ], rep
+    assert "a=-9223372036854775808" in rep[0]
+
+
+def test_both_ways_of_an_unguarded_floor_division_are_reported():
+    """`//` aborts on a zero divisor and on INT64_MIN // -1. One solver
+    query for the two reported whichever half it satisfied first: an
+    unguarded `a // b` came out as "integer overflow" alone."""
+    ok, rep = verify_source("def f(a: int, b: int) -> int:\n    return a // b\n")
+    assert not ok
+    assert [line.rsplit(" [", 1)[0] for line in rep] == [
+        "f: POSSIBLE ABORT - division by zero at line 2",
+        "f: POSSIBLE ABORT - integer overflow (INT64_MIN // -1) at line 2",
+    ], rep
+    assert "[b=0]" in rep[0] and "b=-1" in rep[1], rep
+
+
+def test_a_checked_site_inside_an_operand_is_reported_once():
+    """The operands were evaluated a second time to learn their values,
+    and every site inside them was recorded twice."""
+    ok, rep = verify_source(
+        "def f(a: int, b: int, c: int) -> int:\n    return a // (b // c)\n"
+    )
+    assert not ok
+    assert [line.rsplit(" [", 1)[0] for line in rep] == [
+        "f: POSSIBLE ABORT - division by zero at line 2",
+        "f: POSSIBLE ABORT - integer overflow (INT64_MIN // -1) at line 2",
+        "f: POSSIBLE ABORT - division by zero at line 2",
+        "f: POSSIBLE ABORT - integer overflow (INT64_MIN // -1) at line 2",
+    ], rep
+    ok2, rep2 = verify_source(
+        "def f(a: int, xs: list, n: int) -> int:\n"
+        "    xs = [1, 2, 3]\n    return xs[n] // a\n"
+    )
+    assert not ok2
+    assert [line.rsplit(" [", 1)[0] for line in rep2] == [
+        "f: POSSIBLE ABORT - division by zero at line 3",
+        "f: POSSIBLE ABORT - integer overflow (INT64_MIN // -1) at line 3",
+        "f: POSSIBLE ABORT - index out of range [0, 3) at line 3",
+    ], rep2
+
+
+def test_a_non_zero_guard_does_not_rule_the_overflow_out():
+    ok, rep = verify_source(
+        "def f(a: int, b: int) -> int:\n"
+        "    if b != 0:\n        return a // b\n    return 0\n"
+    )
+    assert not ok
+    assert "overflow" in rep[0] and "b=-1" in rep[0]
+    # a positive divisor does
+    ok2, rep2 = verify_source(
+        "def f(a: int, b: int) -> int:\n"
+        "    if b > 0:\n        return a // b\n    return 0\n"
+    )
+    assert ok2 and "proved safe" in rep2[0]
+
+
+def test_true_division_and_modulo_by_minus_one_do_not_overflow():
+    ok, rep = verify_source("def f(a: int) -> int:\n    return a / -1 + a % -1\n")
+    assert ok, rep
+
+
+def test_the_last_line_says_what_was_checked(tmp_path):
+    """`xs[i]` with a parameter for a length is outside the proof. The
+    last line said `ok - no abort reachable` over it."""
+    p = tmp_path / "p.si"
+    p.write_text("def f(xs: list[int], i: int) -> int:\n    return xs[i]\n")
+    r = subprocess.run([PY, "-m", "silu", "prove", str(p)],
+                       capture_output=True, text=True, cwd=REPO, timeout=120)
+    lines = r.stdout.strip().split("\n")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "no abort reachable at the checked sites" in lines[-2]
+    assert lines[-1].startswith("note: 1 function(s) hold no checked site")
+
+
+def test_a_solver_that_cannot_decide_is_not_an_abort(tmp_path, monkeypatch,
+                                                     capsys):
+    import silu.verify as v
+    monkeypatch.setattr(
+        v, "verify_source",
+        lambda src: (False, ["f: unknown (solver timeout, line 2)"]),
+    )
+    p = tmp_path / "p.si"
+    p.write_text("def f(a: int, b: int) -> int:\n    return a / b\n")
+    assert v.verify_file(str(p)) == 1
+    out = capsys.readouterr().out
+    assert "NOT PROVED" in out and "ABORT REACHABLE" not in out
+
+
+def test_an_unknown_solver_result_keeps_the_path(monkeypatch):
+    """check_satisfiability's False is read as "unreachable" and the
+    path is dropped, with every abort recorded under it. Only unsat
+    may say that."""
+    from silu.symbolic import z3_utils as zu
+
+    class FakeSolver:
+        def __init__(self, answer):
+            self.answer = answer
+
+        def add(self, *args):
+            pass
+
+        def check(self):
+            return self.answer
+
+    monkeypatch.setattr(zu, "to_z3_expr_new", lambda cond, vd: z3.BoolVal(True))
+    for answer, keeps in ((z3.unknown, True), (z3.unsat, False)):
+        monkeypatch.setattr(zu, "Solver", lambda answer=answer: FakeSolver(answer))
+        ok, model = zu.check_path_satisfiability(["x > 0", "x < 5"], {})
+        assert ok is keeps, answer

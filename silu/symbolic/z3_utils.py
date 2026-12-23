@@ -351,8 +351,13 @@ class PathSatisfiabilityChecker:
                     model, var_dict, program_variables
                 )
                 return True, model_values
-            else:
+            if result == z3.unsat:
                 return False, None
+            # unknown - a timeout, or a fragment the solver cannot
+            # decide. The path STAYS: this function's False is read as
+            # "unreachable", the path is dropped, and with it every
+            # abort recorded under it (2026-12-24)
+            return True, None
         # except Exception as e:
         #     logger.error(f"Error checking satisfiability: {e}")
         #     return True, None

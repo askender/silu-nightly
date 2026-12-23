@@ -34,6 +34,10 @@ from silu.symbolic.builtin_utils import (
 
 _ABORT_OPS = ("/", "//", "%")
 
+# i64's least value: `INT64_MIN // -1` has no room and aborts on every
+# plane (OverflowError), though the divisor is not zero
+_INT64_MIN = -9223372036854775808
+
 
 def _z3_of(value: SymbolicValue) -> Optional[z3.ExprRef]:
     """Best-effort Z3 form of a SymbolicValue."""
@@ -136,6 +140,9 @@ class VerifyExecutor(SymbolicExecutor):
         # ("dict", {keys}); invalidated conservatively on any
         # subscript-assign into the name
         self.literal_containers: Dict[str, Tuple[str, Any]] = {}
+        # >0 while an operand is evaluated a second time only for its
+        # value (see _probe): nothing is recorded meanwhile
+        self._probe_depth = 0
 
     def _execute_ir(self, ir_node: Any) -> SymbolicValue:
         if (
@@ -173,7 +180,8 @@ class VerifyExecutor(SymbolicExecutor):
             and len(ir_node) >= 3
             and ir_node[0] == "subscript"
         ):
-            self._record_bounds_obligation(ir_node)
+            if not self._probe_depth:
+                self._record_bounds_obligation(ir_node)
         elif (
             isinstance(ir_node, (list, tuple))
             and ir_node
@@ -188,12 +196,13 @@ class VerifyExecutor(SymbolicExecutor):
             # contract assume: proof-time only, no-op in every other
             # plane. Function-scoped - place at function entry.
             cond = self._execute_ir(ir_node[2][0])
-            if cond is not None and cond.type != SymbolicValueType.CONCRETE:
-                self.preconditions.append(cond)
-            elif cond is not None and cond.type == SymbolicValueType.CONCRETE and not cond.value:
-                self.abort_obligations.append(
-                    ("definite-assume-false", self.current_line, cond, [])
-                )
+            if not self._probe_depth:
+                if cond is not None and cond.type != SymbolicValueType.CONCRETE:
+                    self.preconditions.append(cond)
+                elif cond is not None and cond.type == SymbolicValueType.CONCRETE and not cond.value:
+                    self.abort_obligations.append(
+                        ("definite-assume-false", self.current_line, cond, [])
+                    )
             return create_concrete_value(True)
         elif (
             isinstance(ir_node, (list, tuple))
@@ -215,6 +224,7 @@ class VerifyExecutor(SymbolicExecutor):
             and ir_node[1][0] == "name"
             and self._contracts is not None
             and ir_node[1][1] in self._contracts
+            and not self._probe_depth
         ):
             # call to a contract-bearing function: remember the site;
             # discharge happens after this function's analysis, when
@@ -308,18 +318,42 @@ class VerifyExecutor(SymbolicExecutor):
             ("index", self.current_line, index, snapshot, length)
         )
 
+    def _probe(self, ir_node):
+        """An operand evaluated a second time, only for its value. The
+        checked sites inside it were recorded by the evaluation that
+        already happened - `a // (b // c)` reported the inner division
+        twice, `xs[n] // a` the subscript twice (2026-12-24)."""
+        self._probe_depth += 1
+        try:
+            return self._execute_ir(ir_node)
+        finally:
+            self._probe_depth -= 1
+
     def _execute_binary_op(self, ir_node: Tuple) -> SymbolicValue:  # type: ignore[override]
+        if self._probe_depth:
+            return super()._execute_binary_op(ir_node)
         op = ir_node[0]
         if op in _ABORT_OPS and len(ir_node) >= 3:
+            line = self.current_line
             # the divisor: last operand (n-ary chains end with it)
             right_ir = ir_node[-1]
-            right = self._execute_ir(right_ir)
+            right = self._probe(right_ir)
             if right.type == SymbolicValueType.CONCRETE:
                 if right.value == 0:
                     self.abort_obligations.append(
-                        ("definite", self.current_line, right, [])
+                        ("definite", line, right, [])
                     )
-                # a concrete NON-zero divisor can never abort: no
+                elif op == "//" and right.value == -1:
+                    # a non-zero divisor that can still abort: i64 has no
+                    # room for INT64_MIN // -1 (OverflowError on every
+                    # plane). "A concrete non-zero divisor can never
+                    # abort" called this proved safe (2026-12-24)
+                    left = self._probe(ir_node[1])
+                    snapshot = list(getattr(self.current_path, "conditions", []))
+                    self.abort_obligations.append(
+                        ("overflow", line, left, snapshot)
+                    )
+                # any other concrete divisor can never abort: no
                 # obligation at all
             else:
                 snapshot = list(getattr(self.current_path, "conditions", []))
@@ -333,8 +367,15 @@ class VerifyExecutor(SymbolicExecutor):
                             binds[nm] = env.variables[nm]
                     except Exception:
                         binds = {}
+                # `//` also aborts on INT64_MIN // -1: the dividend
+                # rides along (None when the node is a longer chain,
+                # which is then reported as not expressible)
+                left = (
+                    self._probe(ir_node[1])
+                    if op == "//" and len(ir_node) == 3 else None
+                )
                 self.abort_obligations.append(
-                    (op, self.current_line, right, snapshot, None, binds)
+                    (op, line, right, snapshot, None, binds, left)
                 )
         return super()._execute_binary_op(ir_node)
 
@@ -471,20 +512,29 @@ def _report_one(name: str, ex, report: List[str], ok: bool) -> Tuple[bool, List[
         report.append(f"{name}: ok (no checked operations)")
         return ok, report
 
+    def seen(value, binds):
+        """A value as it is on its path: the snapshot's rebinding of its
+        variable wins (the guard x = 1 on the x == 0 branch makes the
+        divisor concrete there)."""
+        z = _z3_of(value)
+        nm = getattr(value, "name", None)
+        if z is not None and binds and nm in binds:
+            rz = _z3_of(binds[nm])
+            if rz is not None:
+                z = rz
+        return z
+
+    def unknown(what, line):
+        report.append(f"{name}: unknown ({what} at line {line})")
+        return False
+
     fn_ok = True
     checked = 0
     for entry in ex.abort_obligations:
-        op, line, operand, snapshot = entry[0], entry[1], entry[2], entry[3]
+        op, line, operand = entry[0], entry[1], entry[2]
+        snapshot = entry[3]
         length = entry[4] if len(entry) > 4 else None
         binds = entry[5] if len(entry) > 5 else None
-        solver = z3.Solver()
-        for cond in _path_z3_raw(snapshot):
-            solver.add(cond)
-        # function-scoped require() assumes: the declared domain
-        for p in ex.preconditions:
-            z = _z3_of(p)
-            if z is not None:
-                solver.add(z)
         if op == "definite-assume-false":
             report.append(
                 f"{name}: POSSIBLE ABORT - require(false) at line {line} (unsatisfiable domain)"
@@ -497,55 +547,80 @@ def _report_one(name: str, ex, report: List[str], ok: bool) -> Tuple[bool, List[
             )
             fn_ok = False
             continue
+        # The ways this site can abort, each as (label, condition). Every
+        # way is put to the solver on its own: `//` aborts on a zero
+        # divisor and on INT64_MIN // -1, and one query for the
+        # disjunction reported whichever half the solver happened to
+        # satisfy first - an unguarded `a // b` came out as "integer
+        # overflow" alone. A site whose values cannot be put in front
+        # of the solver is `unknown`, never counted among the proved
+        # ones (an index that did not translate was, 2026-12-24)
         if op == "index":
-            iz = _z3_of(operand)
+            iz = seen(operand, binds)
             if iz is None:
-                checked += 1
+                fn_ok = unknown("index not expressible", line)
                 continue
-            # obligation: i < 0 or i >= length (abort condition)
-            solver.add(z3.Or(iz < 0, iz >= length))
-            label = f"index out of range [0, {length})"
+            ways = [
+                (f"index out of range [0, {length})", z3.Or(iz < 0, iz >= length))
+            ]
+        elif op == "overflow":
+            lz = seen(operand, binds)
+            if lz is None:
+                fn_ok = unknown("dividend not expressible", line)
+                continue
+            ways = [("integer overflow (INT64_MIN // -1)", lz == _INT64_MIN)]
         else:
-                dz = _z3_of(operand)
-                # v2 path sensitivity: if the environment snapshot
-                # rebinds the divisor's variable, substitute the
-                # rebinding (the guard x = 1 on the x==0 branch makes
-                # the divisor concrete there)
-                if (
-                    dz is not None
-                    and binds
-                    and getattr(operand, "name", None) in binds
-                ):
-                    rz = _z3_of(binds[getattr(operand, "name", None)])
-                    if rz is not None:
-                        dz = rz
-                if dz is None:
-                    report.append(
-                        f"{name}: unknown (operand not expressible at line {line})"
-                    )
-                    fn_ok = False
+            dz = seen(operand, binds)
+            if dz is None:
+                fn_ok = unknown("operand not expressible", line)
+                continue
+            if not isinstance(dz, z3.ArithRef):
+                dz = z3.If(dz, z3.IntVal(1), z3.IntVal(0))
+            ways = [
+                (("division" if op in ("/", "//") else "modulo") + " by zero",
+                 dz == 0)
+            ]
+            if op == "//":
+                # INT64_MIN // -1 overflows i64: an abort a non-zero
+                # divisor does not rule out (the dividend rides along
+                # in the entry; None for a longer chain)
+                lz = seen(entry[6] if len(entry) > 6 else None, binds)
+                if lz is None:
+                    fn_ok = unknown("dividend not expressible", line)
                     continue
-                if not isinstance(dz, z3.ArithRef):
-                    dz = z3.If(dz, z3.IntVal(1), z3.IntVal(0))
-                solver.add(dz == 0)
-                label = (
-                    "division" if op in ("/", "//") else "modulo"
-                ) + " by zero"
-        res = solver.check()
-        if res == z3.sat:
-            model = solver.model()
-            witness = ", ".join(
-                f"{str(d)}={model[d]}" for d in model
-            )
-            report.append(
-                f"{name}: POSSIBLE ABORT - {label} at line {line} [{witness}]"
-            )
+                ways.append(
+                    ("integer overflow (INT64_MIN // -1)",
+                     z3.And(dz == -1, lz == _INT64_MIN))
+                )
+        path = _path_z3_raw(snapshot)
+        # function-scoped require() assumes: the declared domain
+        domain = [z for z in (_z3_of(p) for p in ex.preconditions) if z is not None]
+        reachable = False
+        proved = True
+        for label, abort_cond in ways:
+            solver = z3.Solver()
+            for cond in path:
+                solver.add(cond)
+            for cond in domain:
+                solver.add(cond)
+            solver.add(abort_cond)
+            res = solver.check()
+            if res == z3.sat:
+                model = solver.model()
+                witness = ", ".join(f"{str(d)}={model[d]}" for d in model)
+                report.append(
+                    f"{name}: POSSIBLE ABORT - {label} at line {line} [{witness}]"
+                )
+                reachable = True
+            elif res == z3.unsat:
+                continue
+            else:
+                unknown("solver timeout", line)
+                proved = False
+        if reachable or not proved:
             fn_ok = False
-        elif res == z3.unsat:
-            checked += 1
         else:
-                report.append(f"{name}: unknown (solver timeout, line {line})")
-                fn_ok = False
+            checked += 1
     if fn_ok:
         report.append(
             f"{name}: ok ({checked} checked abort site(s) proved safe)"
@@ -638,5 +713,30 @@ def verify_file(path: str) -> int:
     ok, report = verify_source(source)
     for line in report:
         print(line)
-    print("verify:", "ok - no abort reachable" if ok else "ABORT REACHABLE")
-    return 0 if ok else 1
+    # The last line says what was established, no more. An ok proves
+    # the sites that were checked - division and modulo by zero, the
+    # overflow of `// -1`, a subscript whose container's length is a
+    # literal - and nothing else: it used to read "ok - no abort
+    # reachable" over a program whose only operation was `xs[i]` or
+    # `a ** b`. A failure that is only "the solver could not decide"
+    # is not an abort either.
+    possible = any(
+        "POSSIBLE ABORT" in line or "CONTRACT VIOLATION" in line
+        for line in report
+    )
+    unchecked = sum("ok (no checked operations)" in line for line in report)
+    if not ok:
+        if possible:
+            print("verify: ABORT REACHABLE")
+        else:
+            print("verify: NOT PROVED - the solver could not decide every "
+                  "checked site (see above)")
+        return 1
+    print("verify: ok - no abort reachable at the checked sites (division "
+          "and modulo by zero, the overflow of `// -1`, subscripts of a "
+          "literal-length container)")
+    if unchecked:
+        print(f"note: {unchecked} function(s) hold no checked site - "
+              "subscripts of a symbolic length, `**`, recursion and what "
+              "a call does are outside this proof")
+    return 0

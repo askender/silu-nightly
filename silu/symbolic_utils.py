@@ -46,11 +46,12 @@ logger.add(
 
 
 class Config:
-    """Configuration constants for symbolic execution"""
+    """Configuration constants for symbolic execution.
 
-    DEFAULT_MAX_PATHS = 100
-    DEFAULT_MAX_LOOP_ITERATIONS = 5
-    DEFAULT_MAX_RECURSION_DEPTH = 50
+    (DEFAULT_MAX_PATHS and its two companions used to be defined twice,
+    100/5/50 and then 50/3/10: the second definition won silently, so
+    the first three lines were a setting that could be edited with no
+    effect. 2026-12-24)"""
 
     DEFAULT_MAX_PATHS = 50
     DEFAULT_MAX_LOOP_ITERATIONS = 3

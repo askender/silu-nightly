@@ -73,9 +73,11 @@ property — and symbolic execution is the right tool for it.
 - For each function: symbolic arguments (respecting annotations —
   annotated `int` gets an unconstrained i64, `str` a symbolic header),
   path exploration, Z3 query "is any abort reachable?"
-- Output: `ok — no abort reachable` / `possible abort: division by
-  zero at line N under [path condition]` — a counterexample path,
-  which is what sampling fuzzers cannot give
+- Output: `verify: ok - no abort reachable at the checked sites (…)` /
+  `POSSIBLE ABORT … division by zero …` with the path condition that
+  reaches it — a counterexample path, which is what sampling fuzzers
+  cannot give. A site the solver cannot decide is reported as `unknown`
+  and the last line is `verify: NOT PROVED` (exit 1), never `ok`
 - Scope control: loops bounded (k-unrolling, as the loop analyzer
   already does), unannotated/pyobj-heavy functions skipped with a note
   (the pyobj heap is out of scope for soundness at first)
