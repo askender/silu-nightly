@@ -15,6 +15,21 @@ actual=$(gh run view "$RUN_ID" --repo askender/silu-nightly \
     exit 1
 }
 
+# And the run must be the one that built the commit the tag points at
+# NOW. The check above matches the tag's NAME - it is the run's branch:
+# a tag moved after a green run would publish the old commit's binaries
+# under the new name (2026-12-24).
+run_sha=$(gh run view "$RUN_ID" --repo askender/silu-nightly \
+    --json headSha --jq .headSha)
+tag_sha=$(git rev-parse --verify --quiet "$TAG^{commit}") || {
+    echo "tag $TAG is not in this repository"
+    exit 1
+}
+[ "$run_sha" = "$tag_sha" ] || {
+    echo "run $RUN_ID built $run_sha, but tag $TAG points at $tag_sha"
+    exit 1
+}
+
 gh run download "$RUN_ID" --repo askender/silu-nightly --dir "$DEST"
 set -- "$DEST"/*/*.tar.gz "$DEST"/*/*.tar.gz.sha256
 [ "$#" -eq 8 ] || { echo "expected four archives and four checksums"; exit 1; }

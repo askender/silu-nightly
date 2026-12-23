@@ -20,8 +20,16 @@ jobs:
     # macos-14-arm64-us-default pool; jobs landing on it were rejected
     # instantly with "The configuration ... is not supported" (7 tag
     # runs cancelled 1-20s in during 11-08/11-10, v1.17.0-v1.18.1).
+    #
+    # The slow layer in full - the fifteen files of ci.yml's gates job,
+    # not only the nine fixed-point ones (until 2026-12-24 the five
+    # AddressSanitizer files and the runtime-reachability invariant were
+    # missing here: the binaries of v1.27.0 shipped without the memory
+    # safety gate ever running on the tag; the weekly schedule that
+    # runs it on ci.yml was reclaimed by its runner twice in a row).
+    # About 20 minutes more on the runner; the timeout leaves room.
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -39,7 +47,13 @@ jobs:
           tests/test_selfhost_m1.py
           tests/test_selfhost_m2.py
           tests/test_selfhost_m3.py
-          tests/test_selfhost_m4.py -q
+          tests/test_selfhost_m4.py
+          tests/test_asan_compiler.py
+          tests/test_asan_reachers.py
+          tests/test_asan_panics.py
+          tests/test_asan_battery.py
+          tests/test_asan_ir2c.py
+          tests/test_runtime_reachability.py -q
 
   binaries:
     needs: gates
