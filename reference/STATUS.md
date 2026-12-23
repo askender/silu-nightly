@@ -1991,12 +1991,15 @@ OverflowError，1 = 浮点打印 ④）。**新坑**：压平孪生里的嵌套�
 - **拒绝文案的双前缀**（`e33e7e9`）：`a, b = None` 在自举平面是 `TypeError: TypeError: …`
   （全转换器唯一一处消息自带类名）；去掉后两个平面与其余拒绝同一规矩。
 
-**验证**：平面门禁（ruff、IR 37/37 ×2、ll 36/36 ×2、前缀快照、电池 479×6=2,874 格 0 发现、
-parity 32 / panicmsg 7 基线不变）在 `60abe58` 上全绿；wasm 后端对同一族 12 个形状实测
-（`silu_fe` → `wasm_backend` → `wat2wasm` → `host.mjs`）：11 个都是响亮的 trap
-（`RuntimeError: unreachable`，退出 1），没有静默答案，函数值那个编译期拒绝——文案不是
-CPython 的，是 wasm 后端已文档化的边界。全量逐文件 pytest 与 wasm 层的结论见本条末尾的
-"收尾验证"。
+**收尾验证（在 `55afc54` 上，覆盖以上全部提交）**：`tools/gates.sh --no-pytest --wasm`
+全绿——ruff、IR 37/37 ×2、ll 36/36 ×2、前缀快照（577,604 B）、电池 479×6=2,874 格 0 发现、
+parity 32 / panicmsg 7 基线不变、wasm 层全部步骤；全量逐文件 pytest（`LANES=5`）159 个
+文件 0 红，没有"车道里红、单跑绿"的文件（`test_symbolic_executor_extra` 收集到 0 个测试、
+退出码 5，不计红——它从首个提交起就没有测试函数）；GitHub CI：`1b47dc5`、`d99b77d`、
+`eb3ebce`、`e33e7e9`、`55afc54` 的 fast 层全绿（慢层不在 push 的 CI 里，本地这一轮已覆盖）。
+wasm 后端对运行期 None 的同一族 12 个形状实测（`silu_fe` → `wasm_backend` → `wat2wasm` →
+`host.mjs`）：11 个都是响亮的 trap（`RuntimeError: unreachable`，退出 1），没有静默答案，
+函数值那个编译期拒绝——文案不是 CPython 的，是 wasm 后端已文档化的边界。
 **仍开着（没有动）**：CI 卫生（两个 fast 分片 2,149 s 对 3,324 s、没有 `concurrency`/
 `permissions`、Node 20 弃用、慢层文件名单三处手抄）；三个靠时钟的测试与六个用固定 `/tmp`
 文件名的测试文件；FFI `from c import …` 没有白名单（设计裁决）；`tools/deploy_playground.py`
