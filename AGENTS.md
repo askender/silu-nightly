@@ -209,7 +209,16 @@ homebrew python3 无 llvmlite，CLI 会静默隐藏 build/llvm/verify 子命令�
   +40。**仍开着**：运行期才出现的 None 作为动态操作数（`len(None)`、
   `None + 1`、方法调用）段错误——空指针入口检查是用户裁决项；源码里可见的
   None 字面量作操作数（`None < 1`、`1 in None`、`-None`…）自 2026-12-09 起
-  编译期按 CPython 文案拒绝（STATUS §四）。
+  编译期按 CPython 文案拒绝（STATUS §四）。**Rust 神谕自 2026-12-23 起镜像这一族**
+  （`refuse_none_operand`，与 `refuse_instance_operand` 同形：按 IR 节点判
+  `const None`），接在九个站点——`len`/`int`/`float` 的实参、动态双目臂与 str
+  拼接臂的两侧、两个 pyobj 增强赋值臂的右值、`conv_dyn_for` 的迭代对象；此前
+  23 个形状（`len(None)`、`int(None)`、`float(None)`、`'a' * None`、`s + None`、
+  `'%d' % None`、`xs[0] += None`、`for x in None`，模块级与函数内）typed 平面
+  拒绝而神谕静默出 `.ll`，出的程序一运行就读空指针（`rawstr_parse_float(i8*
+  null)`、`pyobj_mul(box, null)`、`pyobj_iter_keys(null)`）。typed 平面新增
+  "按字面量拒绝"的规则时，神谕同加一个站点；找漏站点用形状扫描（394 个 None
+  字面量形状，typed 拒绝 ⊆ 神谕拒绝），不是读源码。
   **并行工作树须知**：siluc 驱动的运行时缓存槽已改为按内容分槽
   （`~/.cache/silu-runtime/driver/rt-<key>/`，key = siluc1 字节 + clang
   版本行的哈希；daemon socket 与 builds.log 都在槽内）——不同编译器/不同

@@ -439,3 +439,23 @@ B10 是 A5 的探针顺带量到的（2026-12-22 复核，未钉测试）：
   文本的消息不交给 `_at`"。**教训**：给消息加后缀的改动，验证时要数后缀的个数，
   不只看最后一个对不对；"两个平面同文案"的测试里每一行抹平的差异都是一个待还的
   账。
+- 2026-12-23 **神谕转换器镜像 None 字面量作操作数的拒绝**。两个形状扫描
+  （`sweep_none.py` 238 个、`sweep_none2.py` 156 个：运算、下标、内建与方法实参、
+  for 头、推导式、嵌套函数与方法体、模块级语句）在自举 typed 平面与神谕上逐个
+  对拍。第一批：137 两边都拒、23 两边都收（`str(None)`、动态实参、容器里的
+  None…）、62 typed 收而神谕响亮拒（字母表缺口的方向，未动）、**16 typed 拒而
+  神谕照样出 `.ll`**；第二批（字面量藏在更深处与模块级）另有 7 个。归并成 8 个
+  根形状：`s * None`、`s + None`、`'%d' % None`、列表 `* None`、`xs[0] += None`、
+  `len(None)`、`int(None)`/`float(None)`、`for x in None`。出的程序一运行就读空
+  指针：`rawstr_parse_float(i8* null)`、`pyobj_mul(box, null)`、
+  `pyobj_iter_keys(null)`。神谕现在有 `refuse_none_operand`（与
+  `refuse_instance_operand` 同形：按 IR 节点判 `const None`，模块级写 "the
+  module"），接在九个站点：`len`/`int`/`float` 的实参、动态双目臂与 str 拼接臂
+  的两侧、两个 pyobj 增强赋值臂的右值、`conv_dyn_for` 的迭代对象。修后 394 个
+  形状 0 发现；两边都收的 23 个与缺口方向的 62 个判决不变（没有多拒）。四平面
+  门禁不变（ir 37/37 ×2、ll 36/36 ×2）。钉在 `tests/test_dynamic_semantics.py`
+  的 MUST_REJECT（12 行，五个平面）与 RUST_MIRROR（神谕的文案）。
+  **仍开着**：typed 平面对 `'a' * None` 的编译期文案是
+  `unsupported operand type(s) for *: 'str' and 'NoneType'`，CPython 运行期说的是
+  `can't multiply sequence by non-int of type 'NoneType'`（`s + None`、`'%d' %
+  None` 同）——同一类错误、不同的话；改文案要动两个 typed 平面的钉，单独一轮。

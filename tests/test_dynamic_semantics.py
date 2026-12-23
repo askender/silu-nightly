@@ -486,6 +486,54 @@ MUST_REJECT = [
      "p = P(1, \"a\")\nprint(p.name)\n",
      "P() missing required argument: 'name'",
      "field annotated 'int' received value 'a'"),
+    # --- the None literal in an operand position (2026-12-09 on the typed
+    # planes; CPython's TypeError, at compile time). The oracle's converter
+    # kept answering bytes for eight of the shapes until 2026-12-23 - the
+    # literal became a null box or a null i8*, and the call read it
+    # (rawstr_parse_float(i8* null), pyobj_mul(box, null),
+    # pyobj_iter_keys(null)). The interpreter has no rule here: it runs
+    # the program and answers CPython's own TypeError.
+    ("none_literal_has_no_len",
+     "print(len(None))\n",
+     "object of type 'NoneType' has no len()", None),
+    ("int_of_the_none_literal",
+     "print(int(None))\n",
+     "int() argument must be a string, a bytes-like object or a real "
+     "number, not 'NoneType'", None),
+    ("float_of_the_none_literal",
+     "print(float(None))\n",
+     "float() argument must be a string or a real number, not 'NoneType'",
+     None),
+    ("str_times_the_none_literal",
+     "print('a' * None)\n",
+     "unsupported operand type(s) for *: 'str' and 'NoneType'", None),
+    ("str_concatenated_with_the_none_literal",
+     's = "a"\nprint(s + None)\n',
+     "unsupported operand type(s) for +: 'str' and 'NoneType'", None),
+    ("str_format_with_the_none_literal",
+     "print('%d' % None)\n",
+     "unsupported operand type(s) for %: 'str' and 'NoneType'", None),
+    ("list_times_the_none_literal",
+     "print([1, 2] * None)\n",
+     "unsupported operand type(s) for *: 'object' and 'NoneType'", None),
+    ("for_over_the_none_literal",
+     "for x in None:\n    print(x)\n",
+     "'NoneType' object is not iterable", None),
+    ("augmented_with_the_none_literal",
+     "xs = [1]\nxs[0] += None\nprint(xs)\n",
+     "unsupported operand type(s) for +=: 'object' and 'NoneType'", None),
+    ("augmented_name_with_the_none_literal",
+     "xs = [1]\nxs *= None\nprint(xs)\n",
+     "unsupported operand type(s) for *=: 'object' and 'NoneType'", None),
+    # the same literals where the converter meets them inside a function
+    # (the oracle converts a function through its own paths)
+    ("len_of_none_inside_a_function",
+     "def f() -> int:\n    return len(None)\n\nprint(f())\n",
+     "object of type 'NoneType' has no len()", None),
+    ("for_over_none_inside_a_function",
+     "def f() -> int:\n    for c in None:\n        print(c)\n    return 0\n\n"
+     "print(f())\n",
+     "'NoneType' object is not iterable", None),
 ]
 
 # The self-hosted front end (the selfhosted plane, and the driver plane
@@ -519,6 +567,25 @@ RUST_MIRROR = {
     "record_built_with_too_few_arguments": "class ctor P: 1 args for 2 fields",
     "record_built_with_too_many_arguments": "class ctor P: 3 args for 2 fields",
     "record_field_declared_twice": "class ctor P: 2 args for 3 fields",
+    # the None literal in an operand position: refuse_none_operand in the
+    # oracle's converter, one site per place it meets the literal
+    "none_literal_has_no_len": "len() with the None literal",
+    "int_of_the_none_literal": "int() with the None literal",
+    "float_of_the_none_literal": "float() with the None literal",
+    "str_times_the_none_literal": "a binary operand with the None literal",
+    "str_concatenated_with_the_none_literal":
+        "str concatenation with the None literal",
+    "str_format_with_the_none_literal": "a binary operand with the None literal",
+    "list_times_the_none_literal": "a binary operand with the None literal",
+    "for_over_the_none_literal":
+        "the iterable of a for loop with the None literal",
+    "augmented_with_the_none_literal":
+        "an augmented assignment with the None literal",
+    "augmented_name_with_the_none_literal":
+        "an augmented assignment with the None literal",
+    "len_of_none_inside_a_function": "len() with the None literal",
+    "for_over_none_inside_a_function":
+        "the iterable of a for loop with the None literal",
 }
 
 # (id, source, text): refused by the Rust oracle alone - the product

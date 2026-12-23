@@ -3517,6 +3517,7 @@ fn conv_aug_assign(b: &mut FnB, st: &Val,
             b.line(format!(
                 "  %\"{}\" = call {{i32, i8*}}* @\"pyobj_subscript\"({{i32, i8*}}* {}, {{i32, i8*}}* {})",
                 cur, obj, key));
+            refuse_none_operand(&rhs_e, "an augmented assignment");
             let rv = eval_expr(b, &rhs_e, slot_ref, slot_ref, &fs);
             let rhs = to_pyobj(b, rv);
             let opfn = match op.as_str() {
@@ -3789,6 +3790,7 @@ fn conv_aug_assign(b: &mut FnB, st: &Val,
         // first, load the target slot, then box rhs if needed (so `[2, 3]`
         // builds before the load, while scalar `1` boxes after the load).
         let tgt = py_slot(&slot);
+        refuse_none_operand(&rhs_e, "an augmented assignment");
         let rv = eval_expr(b, &rhs_e, slot_ref, slot_ref, &fs);
         let l = b.nx();
         b.line(format!(
@@ -9477,6 +9479,9 @@ fn conv_dyn_for(b: &mut FnB, st: &Val, loops: &mut Vec<String>) {
     if !st.get(4).items().is_empty() { bail("dynamic for orelse"); }
     let iter_node = if is_enumerate { st.get(2).get(2).get(0) }
                     else { st.get(2) };
+    // `for x in None`: pyobj_iter_keys read the null box the literal
+    // became (the typed planes: CPython's TypeError, at compile time)
+    refuse_none_operand(&iter_node, "the iterable of a for loop");
     if is_enumerate && raw_str_list_expr(&iter_node) {
         conv_rawlist_enum_for(b, st, loops);
         return;
@@ -11788,6 +11793,7 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
         && e.get(1).get(1).str_of() == "int" {
         let ia = e.get(2).items();
         if ia.len() != 1 && ia.len() != 2 { bail("int arity"); }
+        refuse_none_operand(&ia[0], "int()");
         refuse_instance_operand(&ia[0], "int()");
         let v = eval_expr(b, &ia[0], slot_i, slot_f, fslots);
         if ia.len() == 1 {
@@ -11872,6 +11878,7 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
         // (strtod on the validated text, inside the runtime)
         let ia = e.get(2).items();
         if ia.len() != 1 { bail("float arity"); }
+        refuse_none_operand(&ia[0], "float()");
         refuse_instance_operand(&ia[0], "float()");
         let v = eval_expr(b, &ia[0], slot_i, slot_f, fslots);
         let (r, owned) = match v {
@@ -13826,6 +13833,9 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
             // read the instance block as a string (SIGSEGV)
             refuse_instance_operand(&e.get(1), "str concatenation");
             refuse_instance_operand(&e.get(2), "str concatenation");
+            // `s + None`: the literal rode as a null rawstr pointer
+            refuse_none_operand(&e.get(1), "str concatenation");
+            refuse_none_operand(&e.get(2), "str concatenation");
             let _ = slot_f;
             let pause_lhs = e.get(1).head() == "subscript"
                 && is_str_expr(&e.get(1))
@@ -13940,6 +13950,11 @@ fn eval_expr(b: &mut FnB, e: &Val, slot_i: &dyn Fn(&str) -> String,
             Typed::Str(format!("%\"{}\"", cc))
         }
         "+" | "-" | "*" | "/" | "//" | "%" => {
+            // the None literal as either operand ('a' * None, s + None,
+            // '%d' % None): to_pyobj answered a null box for it, and
+            // the call read it (pyobj_mul, pyobj_mod)
+            refuse_none_operand(&e.get(1), "a binary operand");
+            refuse_none_operand(&e.get(2), "a binary operand");
             let lt = eval_expr(b, &e.get(1), slot_i, slot_f, fslots);
             let rt = eval_expr(b, &e.get(2), slot_i, slot_f, fslots);
             let op = e.head();
@@ -14555,6 +14570,29 @@ fn instance_class_of(e: &Val) -> Option<String> {
             .filter(|t| is_class(t));
     }
     None
+}
+
+/// The None literal in an operand position where the typed planes refuse
+/// it at compile time (`len(None)`, `int(None)`, `'a' * None`,
+/// `for x in None`: `_refuse_none_node` / `_refuse_none_binop`): refused
+/// here instead of bytes that crash. It used to become a null box (or a
+/// null i8*), and the call read it - rawstr_parse_float(i8* null),
+/// pyobj_mul(box, null), pyobj_iter_keys(null). The typed planes answer
+/// CPython's TypeError at compile time; this plane bails.
+fn refuse_none_operand(e: &Val, what: &str) {
+    if is_none_literal(e) {
+        // at module level no function is current
+        let scope = CUR_FN.with(|f| f.borrow().clone());
+        let scope = if scope.is_empty() { "the module".to_string() } else { scope };
+        bail(&format!("{} with the None literal in {}", what, scope));
+    }
+}
+
+/// `None` written in the source (`_is_none_node` on the typed planes).
+/// Tested on the IR node, as they test it: a value that merely answers
+/// a null is not the literal.
+fn is_none_literal(e: &Val) -> bool {
+    e.head() == "const" && matches!(e.get(1), Val::Null)
 }
 
 /// An instance operand where the typed planes refuse one too (`'C' + 1`,
@@ -17177,6 +17215,7 @@ fn eval_mod(b: &mut FnB, e: &Val, fslots: &[String]) -> Typed {
         && e.get(1).get(1).str_of() == "len" {
         let ia = e.get(2).items();
         if ia.len() != 1 { bail("len arg"); }
+        refuse_none_operand(&ia[0], "len()");
         if ia[0].head() == "attribute" && ia[0].get(1).head() == "name" {
             // len(h.buf): strbuf field - load chain then field 3
             let bn = ia[0].get(1).get(1).str_of();
