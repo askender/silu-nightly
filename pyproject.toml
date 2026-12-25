@@ -34,13 +34,23 @@ silu = "silu.cli:main"
 [tool.setuptools.dynamic]
 version = {attr = "silu.__version__"}
 
-[tool.setuptools.packages.find]
-where = ["."]
-include = ["silu*", "tools*", "selfhost*"]
+# The wheel installs ONE top-level name: `silu`. The build tools the
+# bootstrap needs and the Silu sources it compiles ship inside the
+# package, at silu/_tools and silu/_selfhost (tools/selfhost_build.py
+# tells the two layouts apart). As top-level `tools` and `selfhost`
+# packages they were importable from every program on the machine:
+# `import tools` picked this directory up in any environment pysilu was
+# installed in (tests/test_wheel_layout.py holds the layout).
+[tool.setuptools]
+packages = ["silu", "silu.symbolic", "silu._tools", "silu._selfhost"]
+
+[tool.setuptools.package-dir]
+"silu._tools" = "tools"
+"silu._selfhost" = "selfhost"
 
 [tool.setuptools.package-data]
-tools = ["*.si", "*.c"]
-selfhost = ["*.si"]
+"silu._tools" = ["*.si", "*.c"]
+"silu._selfhost" = ["*.si"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

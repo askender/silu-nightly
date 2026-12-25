@@ -27,19 +27,27 @@ programs) prove the merge before any Silu-syntax conversion. Usage:
 """
 
 import ast
+import os
 import sys
 
 __SI_MODE = "--si" in sys.argv
 sys.argv = [a for a in sys.argv if a != "--si"]
 
-REPO = __file__.rsplit("/tools/", 1)[0]
-BASE = f"{REPO}/silu/silu_ir_to_llvm.py"
-DERIVED = f"{REPO}/silu/typed_codegen.py"
-HELPERS = f"{REPO}/silu/typed_helpers.py"
-RUNTIME_MIXIN = f"{REPO}/silu/pyobj_runtime.py"
-EXPR_MIXIN = f"{REPO}/silu/typed_expr.py"
-MATCH_MIXIN = f"{REPO}/silu/typed_match.py"
-CALL_MIXIN = f"{REPO}/silu/typed_call.py"
+# This file is <checkout>/tools/flatten_codegen.py in a source checkout
+# and silu/_tools/flatten_codegen.py in an installed wheel (the wheel
+# ships no top-level `tools` package; tools/selfhost_build.py names the
+# layout). The converter sources are <checkout>/silu, or the package the
+# wheel put us in.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(_HERE)
+SILU_DIR = REPO if os.path.basename(_HERE) == "_tools" else os.path.join(REPO, "silu")
+BASE = f"{SILU_DIR}/silu_ir_to_llvm.py"
+DERIVED = f"{SILU_DIR}/typed_codegen.py"
+HELPERS = f"{SILU_DIR}/typed_helpers.py"
+RUNTIME_MIXIN = f"{SILU_DIR}/pyobj_runtime.py"
+EXPR_MIXIN = f"{SILU_DIR}/typed_expr.py"
+MATCH_MIXIN = f"{SILU_DIR}/typed_match.py"
+CALL_MIXIN = f"{SILU_DIR}/typed_call.py"
 
 RENAMES = {
     "__init__": "_base_init",
@@ -981,7 +989,7 @@ def _builtin_bool(x) -> bool:
                       "self._fn_table")
 
     # stdin entry + the JSON leaf parser (template file, plain Silu)
-    out += open(REPO + "/tools/flatten_si_tail.si").read()
+    out += open(os.path.join(_HERE, "flatten_si_tail.si")).read()
     sys.stdout.write(out)
 
 

@@ -23,7 +23,24 @@ import sys
 import threading
 from contextlib import contextmanager
 
-REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Where this file lives decides the layout. In a source checkout it is
+# <checkout>/tools, beside selfhost/ and silu/. An installed wheel has no
+# top-level `tools` or `selfhost` package - as such they were importable
+# from every program on the machine, `import tools` picking this
+# directory up - so the wheel puts this directory at silu/_tools and the
+# .si sources at silu/_selfhost, inside the package (pyproject.toml,
+# package-dir). The three directories are named here once; nothing else
+# derives them.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+TOOLS_DIR = _HERE
+if os.path.basename(_HERE) == "_tools":      # an installed wheel
+    REPO = os.path.dirname(_HERE)             # the silu package itself
+    SELFHOST_DIR = os.path.join(REPO, "_selfhost")
+    PACKAGE_DIR = REPO
+else:                                        # a source checkout
+    REPO = os.path.dirname(_HERE)
+    SELFHOST_DIR = os.path.join(REPO, "selfhost")
+    PACKAGE_DIR = os.path.join(REPO, "silu")
 
 # pytest xdist / parallel builds once produced a real silu_conv SIGSEGV:
 # concurrent ensure_* rebuilt the same binary while another process was
@@ -95,7 +112,7 @@ def _land(out, make):
     except OSError:
         pass
 
-SELFHOST = os.path.join(REPO, "selfhost")
+SELFHOST = SELFHOST_DIR
 FE_BIN = os.path.join(REPO, "silu_fe")
 CONV_BIN = os.path.join(REPO, "silu_conv")
 SILUC_BIN = os.path.join(REPO, "siluc")
@@ -113,7 +130,7 @@ SILUC_BIN = os.path.join(REPO, "siluc")
 # module only another subcommand reaches costs one rebuild when it
 # changes. tests/test_selfhost_deps.py holds the build path's own
 # import closure inside the list.
-PY_DEPS = sorted(glob.glob(os.path.join(REPO, "silu", "*.py")))
+PY_DEPS = sorted(glob.glob(os.path.join(PACKAGE_DIR, "*.py")))
 
 # the converter's own sources: they also regenerate the flat twin
 CONVERTER_SOURCES = (
@@ -128,9 +145,9 @@ FE_DEPS = [FE_MAIN, os.path.join(SELFHOST, "silu_fe.si")] + PY_DEPS
 CONV_MAIN = os.path.join(SELFHOST, "silu_conv_main.si")
 CONV_FLAT = os.path.join(SELFHOST, "typed_codegen_flat.si")
 # what regenerates the flat twin
-CONV_FLAT_DEPS = [os.path.join(REPO, "silu", n) for n in CONVERTER_SOURCES] + [
-    os.path.join(REPO, "tools", "flatten_codegen.py"),
-    os.path.join(REPO, "tools", "flatten_si_tail.si"),
+CONV_FLAT_DEPS = [os.path.join(PACKAGE_DIR, n) for n in CONVERTER_SOURCES] + [
+    os.path.join(TOOLS_DIR, "flatten_codegen.py"),
+    os.path.join(TOOLS_DIR, "flatten_si_tail.si"),
 ]
 # CONV_DEPS[:3] is what builds silu_conv from the twin (the fixed-point
 # tests build their own copy from the same three)
@@ -185,7 +202,7 @@ def ensure_converter():
 
 
 SILUC1_BIN = os.path.join(REPO, "siluc1")
-DRIVER_SRC = os.path.join(REPO, "tools", "siluc_main.c")
+DRIVER_SRC = os.path.join(TOOLS_DIR, "siluc_main.c")
 
 
 def ensure_siluc():

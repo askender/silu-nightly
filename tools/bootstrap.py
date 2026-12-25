@@ -4,6 +4,10 @@ A wheel's Python and Silu files are immutable inputs. Generated converter
 sources and native binaries live in a content-keyed per-user workspace;
 `siluc` and `siluc1` remain adjacent because the C driver locates its
 compiler relative to its own executable.
+
+The wheel installs one top-level name, `silu`: the build tools are
+silu/_tools, the Silu sources silu/_selfhost (tools/selfhost_build.py
+names the three directories, here or in a source checkout).
 """
 
 import hashlib
@@ -14,15 +18,20 @@ import subprocess
 import sys
 import tempfile
 
-import tools.selfhost_build as repo_builder
+from . import selfhost_build as repo_builder
 from silu import __version__
 
+# the working directory of the builds: the checkout, or the installed package
 REPO = repo_builder.REPO
+TOOLS_DIR = repo_builder.TOOLS_DIR       # this directory
+SELFHOST_DIR = repo_builder.SELFHOST_DIR  # the .si inputs
+PACKAGE_DIR = repo_builder.PACKAGE_DIR   # the Python plane's sources
 # every module of the package: the Python plane compiles the self-hosted
 # sources and its build path reaches most of them (the list used to be
 # the converter's seven sources alone; see tools/selfhost_build.py,
 # PY_DEPS)
 _TOOLS = tuple(os.path.basename(path) for path in repo_builder.PY_DEPS)
+_TOOL_FILES = ("flatten_codegen.py", "flatten_si_tail.si", "siluc_main.c")
 _WRAPPERS = ("silu_fe_main.si", "silu_conv_main.si", "siluc.si")
 _SELFHOST_SOURCES = ("silu_fe.si", "llvmlite.si")
 
@@ -33,18 +42,17 @@ def _fingerprint():
     h.update(platform.python_version().encode())
     h.update(__version__.encode())
     for name in _TOOLS:
-        path = os.path.join(REPO, "silu", name)
+        path = os.path.join(PACKAGE_DIR, name)
         h.update(name.encode())
         with open(path, "rb") as f:
             h.update(f.read())
-    for rel in ("tools/flatten_codegen.py", "tools/flatten_si_tail.si",
-                "tools/siluc_main.c"):
-        h.update(rel.encode())
-        with open(os.path.join(REPO, rel), "rb") as f:
+    for name in _TOOL_FILES:
+        h.update(name.encode())
+        with open(os.path.join(TOOLS_DIR, name), "rb") as f:
             h.update(f.read())
     for name in _WRAPPERS + _SELFHOST_SOURCES:
         h.update(name.encode())
-        with open(os.path.join(REPO, "selfhost", name), "rb") as f:
+        with open(os.path.join(SELFHOST_DIR, name), "rb") as f:
             h.update(f.read())
     return h.hexdigest()[:24]
 
@@ -58,7 +66,7 @@ def cache_root():
 
 def _generate_flat(destination):
     result = subprocess.run(
-        [sys.executable, os.path.join(REPO, "tools", "flatten_codegen.py"), "--si"],
+        [sys.executable, os.path.join(TOOLS_DIR, "flatten_codegen.py"), "--si"],
         capture_output=True, text=True, cwd=REPO, check=False,
     )
     if result.returncode:
@@ -88,7 +96,7 @@ def ensure_toolchain(cache=None):
         # Imports resolve beside the wrapper being compiled, so stage the
         # read-only packaged .si inputs in the writable cache workspace.
         for name in _WRAPPERS + _SELFHOST_SOURCES:
-            shutil.copyfile(os.path.join(REPO, "selfhost", name),
+            shutil.copyfile(os.path.join(SELFHOST_DIR, name),
                             os.path.join(work, name))
         _generate_flat(os.path.join(work, "typed_codegen_flat.si"))
         for wrapper, output, description in (
@@ -104,7 +112,7 @@ def ensure_toolchain(cache=None):
             if result.returncode:
                 raise RuntimeError(result.stderr[-4000:])
         subprocess.run(
-            ["clang", "-O2", os.path.join(REPO, "tools", "siluc_main.c"),
+            ["clang", "-O2", os.path.join(TOOLS_DIR, "siluc_main.c"),
              "-o", os.path.join(work, "siluc")],
             capture_output=True, text=True, cwd=REPO, check=True,
         )

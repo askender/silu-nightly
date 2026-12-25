@@ -950,7 +950,13 @@ def _main() -> None:
             )
             sys.exit(1)
         try:
-            from tools.bootstrap import ensure_toolchain
+            # an installed wheel keeps the tools inside the package (there
+            # is no top-level `tools` there); a source checkout has them
+            # beside silu/
+            if importlib.util.find_spec("silu._tools") is not None:
+                from silu._tools.bootstrap import ensure_toolchain
+            else:
+                from tools.bootstrap import ensure_toolchain
             siluc, fe = ensure_toolchain()
         except Exception as e:
             print(f"Error bootstrapping the toolchain: {e}", file=sys.stderr)

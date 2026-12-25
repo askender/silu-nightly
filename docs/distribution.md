@@ -89,3 +89,15 @@ source contents and host. The C driver's runtime cache uses
 
 Developer-mode fixed-point tests intentionally continue to use the
 source checkout's build paths; that is a separate, explicit mode.
+
+## The Python wheel installs one name
+
+`pip install pysilu` puts exactly one top-level package on the path,
+`silu`. The build tools `silu bootstrap` needs are `silu/_tools` and the
+Silu sources it compiles are `silu/_selfhost` (`pyproject.toml`,
+`package-dir`). Until 2026-12-26 they were installed as top-level
+`tools` and `selfhost`, so `import tools` in any program in that
+environment picked up the build scripts. In a source checkout they stay
+at `<checkout>/tools` and `<checkout>/selfhost`; `tools/selfhost_build.py`
+tells the two layouts apart, and `tests/test_wheel_layout.py` builds the
+wheel, checks its layout and bootstraps the toolchain from it.
