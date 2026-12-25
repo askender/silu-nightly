@@ -41,7 +41,7 @@ Examples live in [`examples/`](../examples/) (`hello.si`,
 - **[Class Design](class_design.md)** — classes as record types.
 - **[Self-hosting](selfhosting.md)** — the milestones that brought the
   compiler into Silu; the generated converter and the dialect it is
-  lowered from are described in `AGENTS.md`.
+  lowered from are described in `reference/CONVENTIONS.md` (C02, P16).
 
 ## Verification
 
