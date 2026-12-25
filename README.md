@@ -34,8 +34,11 @@ and methodology.
   tuple-based IR that can be interpreted, converted back to source,
   symbolically analyzed, or compiled to native code via LLVM.
 - **Python-compatible subset** — Silu reuses Python's parser, so most
-  simple Python programs run unchanged. `silu check program.py` tells
-  you exactly what is (and isn't) supported.
+  simple Python programs run unchanged. `silu check program.py` runs a
+  file under the reference interpreter and prints the reason when it is
+  outside the subset; `silu check --build program.py` asks the compiler
+  instead (it stops before clang). Every known difference from CPython
+  is listed in [Python differences](docs/python_differences.md).
 - **Beyond Silu source** — The same IR and symbolic-execution
   toolchain also accepts **C programs** (via pycparser), enabling
   path analysis and test-case generation for existing C code.
@@ -112,7 +115,7 @@ print(greet("Silu Programming"))
 | Command | What it does |
 |---|---|
 | `silu program.si` | Interpret source directly |
-| `silu check program.py` | Verify Python compatibility, with precise error reasons (exit status 1 when the file is rejected) |
+| `silu check program.py` | Run a file under the reference interpreter and report why it is outside the subset; add `--build` to ask the compiler instead (exit status 1 when the file is rejected) |
 | `silu ir program.si --output program.ir.json` | Generate IR (JSON or Python-literal format) |
 | `silu exec program.ir.json` | Execute IR directly |
 | `silu to-source program.ir.json` | Convert IR back to readable source |
@@ -182,25 +185,27 @@ preserved). Strings follow Python's code point semantics throughout —
 text. `SILU_CHECKS=0` switches overflow and bounds panics to the
 Rust release profile for the last few percent in indexed inner loops.
 
-### Analyzing C Programs (experimental)
+### Analyzing C Programs (experimental, untested)
 
-The same IR and symbolic-execution toolchain can consume C source via pycparser:
+`ir_generator_for_c.py` lowers C source to Silu-format IR through
+pycparser, so that `silu symbolic` can walk its paths:
 
 ```bash
-# C source → Silu-format IR → symbolic paths / test cases
-python get_ret_from_json.py my_program.c      # compare IR execution vs compiled C
-python run_symbolic_tool.py my_program.c.ir.json
+python ir_generator_for_c.py my_program.c     # writes my_program.c.ir.json
+silu symbolic my_program.c.ir.json
 ```
 
-This is currently used to analyze embedded/automotive-style state machines (see the `car_*_core*.c` examples and `ir_generator_for_c.py`).
+This is research code from the embedded/automotive state-machine
+experiments (the `car_*_core*.c` files in the repository root). It has
+no tests and no gate, so expect gaps on real C.
 
 ## Language Features
 
-- **Data types**: int, float, str (full code point semantics), bool, bytes, list, dict
+- **Data types**: int, float, str (full code point semantics), bool, list, dict; `bytes` in the interpreters only (the compilers reject bytes literals)
 - **Control flow**: if/elif/else, while, for (with `range()`), match/case (interpreters: full structural patterns; compiled: value/or/capture/wildcard/guard), enums (`class Color(Enum): RED = 1` - bare int discriminants, Rust-style)
 - **Assignment**: simple, chained (`a = b = 1`), tuple unpacking (`for key, value in d.items()`), subscript delete (`del d[k]`)
 - **Operators**: arithmetic/comparison/bitwise, membership `in` / `not in` (strings, lists, dicts), string indexing and slicing with steps
-- **Functions**: user-defined functions, default arguments, and pure closures (read-only capture of the defining scope)
+- **Functions**: user-defined functions, nested functions and lambdas that capture nothing (a nested function that reads a variable of its enclosing function, and a default parameter value, are refused by the compilers)
 - **Classes**: every `class` is a record type with dataclass semantics (the Rust `struct` + `impl` analog) — annotated fields, positional/keyword construction with defaults, methods with `self`; compiles to a flat 8-byte-slot heap block with direct field-offset access (no vtable, no boxing)
 - **Built-ins**: `print`, `type`, `isinstance`, type conversions, `len`, `ord`/`chr`, `input`, `read_file`/`read_stdin`, dict methods (`.keys()`, `.values()`, `.items()`, `.get()`, `.pop()`, `.setdefault()`, `.clear()`), list methods (`.append()`, `.pop()`, `.clear()`), string methods (`.split()`, `.strip()`, `.startswith()`, `.endswith()`, `.isdigit()`, `.isalpha()`, `.isspace()`)
 - **Safety**: bounds/overflow/zero-division panics by default (Rust debug profile), optional release profile via `SILU_CHECKS=0`, plus memory protection against runaway sequence multiplication and oversized `range()`/`extend()` operations
@@ -256,12 +261,18 @@ silu/                    # The language implementation package
 ├── ir_to_source.py      # IR → source (round-trip)
 ├── symbolic_executor.py # Symbolic execution engine (+ silu/symbolic/)
 ├── typed_codegen.py     # Silu IR → LLVM IR (typed backend, main)
-└── silu_ir_to_llvm.py   # Silu IR → LLVM IR (dynamic base runtime)
-tests/                   # 1100+ fast tests plus self-hosting gates
+└── silu_ir_to_llvm.py   # Silu IR → LLVM IR (dynamic base runtime, opt-in)
+selfhost/                # The compiler written in Silu: the front end, the C and
+                         #   wasm backends, the flattened converter
+reference/               # The Rust reference implementation (differential oracle)
+                         #   and its reports
+wasm/                    # The wasm backend's gates and the web playground build
+tools/                   # Gates, probe battery, build and release scripts
+tests/                   # 13,000+ tests plus self-hosting gates
 benchmarks/              # 15-program suite vs CPython and Rust mirrors
 docs/                    # Technical documentation
 examples/                # Demo programs
-ir_generator_for_c.py    # C → Silu IR (pycparser-based)
+ir_generator_for_c.py    # C → Silu IR (pycparser-based, experimental)
 ```
 
 ## Documentation

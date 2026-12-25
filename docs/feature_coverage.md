@@ -65,14 +65,15 @@ capture-rejection case.
   typed land on both sides
 - typed LLVM: null-safe `pyobj_eq`/`isinstance` (null PyObject == None)
 
-## dict Rust-shaped ops (get / iteration; comprehension excluded)
+## dict ops (get / iteration / comprehension)
 
 `d.get(k)`, `d.get(k, default)`, `for k, v in d.items()`,
-`for k in d.keys()`, `for v in d.values()`, `for k in d`.
-Iteration order is hash-slot order (implementation-defined, like
-`HashMap::iter()`); items()/keys()/values() only in the for header,
-no intermediate list. Dict comprehensions are deliberately not
-supported (Python-only idiom).
+`for k in d.keys()`, `for v in d.values()`, `for k in d`, and the
+same views bound to a name first (`ks = d.keys()`). Iteration order
+is insertion order, as in CPython (it was hash-slot order when this
+checklist was written). Dict comprehensions, with and without a
+filter, compile on the typed LLVM planes (checked 2026-12-26; they
+were listed as unsupported here before).
 
 | Surface | Status | Notes |
 |---------|--------|-------|

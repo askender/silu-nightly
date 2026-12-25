@@ -133,6 +133,46 @@ silu symbolic your_program.si --include-function-paths
 - Branch coverage information
 - Symbolic variable states
 
+### 6. Check Command
+
+`silu check` answers one yes-or-no question about a file and prints the
+reason when the answer is no. The exit status is the answer: 0 for a
+file that is taken, 1 for one that is not.
+
+```bash
+# Does the reference interpreter take it?
+silu check your_program.py
+
+# Does the compiler? (stop before clang; run nothing)
+silu check --build your_program.py
+```
+
+The two questions are different, and the plain check is the weaker
+one:
+
+- **`silu check FILE`** runs the file under the reference interpreter.
+  It executes the program to find out, so a program that reads input
+  or fails at run time is reported as bad, and a construct the
+  interpreters run but the compilers refuse (a `bytes` literal) is
+  reported as ok.
+- **`silu check --build FILE`** asks the compiler the same question
+  `silu build` answers, and stops before clang. Nothing is executed and
+  no file is written. The verdict names the first stage that refused
+  the file:
+
+  ```text
+  p.py bad: bytes literals are outside the compiled Silu subset (the interpreters run them) (line 1) (at codegen)
+  ```
+
+  `read` (missing, empty or undecodable file), `front end` (the
+  parse-time refusal tables), `IR` (IR generation), `codegen` (the
+  typed converter). A file that passes is printed as
+  `FILE ok (the compiler takes it)`.
+
+`--build` answers for the LLVM plane of `silu build` (`SILU_CODEGEN` as
+in the build). The C backend (`ir2c`) and the wasm backend have their
+own boundaries; see [Python differences](python_differences.md).
+
 ## Global Options
 
 ```bash

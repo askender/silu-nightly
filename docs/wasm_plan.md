@@ -69,7 +69,7 @@ binaryen 优化后 ~1.5-2.5MB，brotli/gzip 传输 **<1MB**——比 Monaco 编�
 ### L0 在线编译（看 .ll）【已完成 2026-11-10，de58c53】
 
 1. `wasm/build.py` 转正：artifacts 重建脚本（编译器、后续全部 wasm 工件）。
-2. `wasm/shim/wasi_shim.mjs`：stdio-only WASI（fd_read/fd_write/fd_close/
+2. `wasm/shim/host.mjs`（原名 `wasi_shim.mjs`）：stdio-only WASI（fd_read/fd_write/fd_close/
    proc_exit/args/environ/clock），单测。
 3. `wasm/web/index.html`：编辑框 + Compile → 显示 .ll、耗时、尺寸。
 4. `wasm/test_corpus.mjs`：**全语料对拍**——diff_harness 的 ir/ll 语料清单，
@@ -84,7 +84,7 @@ binaryen 优化后 ~1.5-2.5MB，brotli/gzip 传输 **<1MB**——比 Monaco 编�
    read_stdin→print(json)；它以 json_dumps 收尾，形态吻合）与
    `ir_interp.wasm`。
 2. 浏览器管线：.si → silu_fe.wasm → IR JSON → ir_interp.wasm → 输出。
-3. `wasm/test_interp.mjs`：语料程序 wasm 执行输出 ≡ native 执行输出
+3. `wasm/test_run.mjs`（计划里的名字是 `test_interp.mjs`）：语料程序 wasm 执行输出 ≡ native 执行输出
    ≡ CPython（参照 test_selfhost_m4::test_m5 的 CPython 对拍清单）；
    读 stdin 的程序（jsonparse）单列处理（WASI 多 fd 接线）。
 4. web 页加"Run"标签页。

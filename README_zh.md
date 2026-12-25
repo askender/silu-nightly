@@ -25,8 +25,10 @@ Rust 孪生整体为 0.9 倍——部分程序更快，部分更慢。后续工�
 - **一份 IR，多个后端** — 所有程序都会降级到一种轻量的元组式中间表示（IR），
   它可以直接解释执行、反向转回源码、做符号分析，也可以经 LLVM 编译为原生代码。
 - **Python 语法子集** — Silu 直接复用 Python 的解析器，大多数简单的
-  Python 程序无需修改即可运行。`silu check program.py` 会明确告诉你
-  哪些特性受支持、哪些不受支持。
+  Python 程序无需修改即可运行。`silu check program.py` 让参考解释器
+  运行该文件，遇到子集之外的构造时给出原因；`silu check --build
+  program.py` 则改问编译器（在调用 clang 之前停下）。与 CPython 的
+  全部已知差异见 [Python 差异清单](docs/python_differences.md)。
 - **不局限于 Silu 源码** — 同一套 IR 与符号执行工具链也能处理
   **C 语言程序**（基于 pycparser），可对既有 C 代码做路径分析和测试用例生成。
 
@@ -100,7 +102,7 @@ print(greet("Silu Programming"))
 | 命令 | 功能 |
 |---|---|
 | `silu program.si` | 直接解释执行源码 |
-| `silu check program.py` | 校验 Python 兼容性，给出精确的错误原因（文件不被接受时退出码为 1） |
+| `silu check program.py` | 让参考解释器运行该文件，报告它为什么在子集之外；加 `--build` 则改问编译器（文件不被接受时退出码为 1） |
 | `silu ir program.si --output program.ir.json` | 生成 IR（支持 JSON 与 Python 字面量格式） |
 | `silu exec program.ir.json` | 直接执行 IR |
 | `silu to-source program.ir.json` | 将 IR 转回可读源码 |
@@ -159,25 +161,26 @@ silu build program.si -o program   # 一条命令：IR -> LLVM -> clang
 可将溢出与边界检查切换为 Rust release 模式，为下标密集的热循环
 换取最后几个百分点的性能。
 
-### 分析 C 程序（实验性）
+### 分析 C 程序（实验性，无测试）
 
-同一套 IR 与符号执行工具链可通过 pycparser 处理 C 源码：
+`ir_generator_for_c.py` 经 pycparser 把 C 源码降级为 Silu 格式的 IR，
+之后 `silu symbolic` 可以走它的路径：
 
 ```bash
-# C 源码 → Silu 格式 IR → 符号路径 / 测试用例
-python get_ret_from_json.py my_program.c      # 对比 IR 执行结果与编译后 C 的执行结果
-python run_symbolic_tool.py my_program.c.ir.json
+python ir_generator_for_c.py my_program.c     # 写出 my_program.c.ir.json
+silu symbolic my_program.c.ir.json
 ```
 
-目前该能力被用于分析嵌入式/车载风格的状态机代码（参见 `car_*_core*.c` 示例与 `ir_generator_for_c.py`）。
+这是嵌入式/车载状态机实验留下的研究代码（仓库根的 `car_*_core*.c`）。
+它没有测试，也不在任何门禁里；对真实的 C 代码请预期有缺口。
 
 ## 语言特性
 
-- **数据类型**：int、float、str（完整码点语义）、bool、bytes、list、dict
+- **数据类型**：int、float、str（完整码点语义）、bool、list、dict；`bytes` 只在解释器里可用（编译器拒绝 bytes 字面量）
 - **控制流**：if/elif/else、while、for（配合 `range()`）、match/case（解释器：完整结构化模式；编译路径：值/或/捕获/通配/guard）、枚举（`class Color(Enum): RED = 1`——裸 int 判别值，Rust 风格）
 - **赋值**：简单赋值、链式赋值（`a = b = 1`）、元组解包（`for key, value in d.items()`）、下标删除（`del d[k]`）
 - **运算符**：算术/比较/位运算、成员判断 `in` / `not in`（字符串、列表、字典）、字符串索引与含步长切片
-- **函数**：用户自定义函数、默认参数、纯闭包（只读捕获定义作用域的变量）
+- **函数**：用户自定义函数、不捕获任何变量的嵌套函数与 lambda（嵌套函数读取外层函数的变量、带默认值的参数，编译器都会拒绝）
 - **类**：每个 `class` 都是 dataclass 语义的记录类型（对应 Rust 的 `struct` + `impl`）——注解字段、按声明顺序的位置/关键字构造（支持默认值）、带 `self` 的方法；编译为扁平的 8 字节槽堆块，字段按偏移直接访问（无 vtable、无装箱）
 - **内建函数**：`print`、`type`、`isinstance`、类型转换、`len`、`ord`/`chr`、`input`、`read_file`/`read_stdin`、字典方法（`.keys()`、`.values()`、`.items()`、`.get()`、`.pop()`、`.setdefault()`、`.clear()`）、列表方法（`.append()`、`.pop()`、`.clear()`）、字符串方法（`.split()`、`.strip()`、`.startswith()`、`.endswith()`、`.isdigit()`、`.isalpha()`、`.isspace()`）
 - **安全性**：默认开启边界/溢出/除零 panic（Rust debug 模式），可用 `SILU_CHECKS=0` 切换 release 模式；另内置内存保护，阻止失控的序列乘法与超大的 `range()`/`extend()` 操作
@@ -232,12 +235,16 @@ silu/                    # 语言实现包
 ├── ir_to_source.py      # IR → 源码（往返转换）
 ├── symbolic_executor.py # 符号执行引擎（含 silu/symbolic/）
 ├── typed_codegen.py     # Silu IR → LLVM IR（typed 主后端）
-└── silu_ir_to_llvm.py   # Silu IR → LLVM IR（动态基础运行时）
-tests/                   # 1100+ 快速测试及自举门禁
+└── silu_ir_to_llvm.py   # Silu IR → LLVM IR（动态基础运行时，需显式开启）
+selfhost/                # 用 Silu 写的编译器自身：前端、C 后端与 wasm 后端、压平后的转换器
+reference/               # Rust 参照实现（差分 Oracle）及其报告
+wasm/                    # wasm 后端的门禁与网页 playground 的构建
+tools/                   # 门禁、探针电池、构建与发布脚本
+tests/                   # 13,000+ 测试及自举门禁
 benchmarks/              # 11 个程序的基准套件（对比 CPython 与 Rust 镜像）
 docs/                    # 技术文档
 examples/                # 示例程序
-ir_generator_for_c.py    # C → Silu IR（基于 pycparser）
+ir_generator_for_c.py    # C → Silu IR（基于 pycparser，实验性）
 ```
 
 ## 文档

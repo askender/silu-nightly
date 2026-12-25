@@ -84,7 +84,7 @@ silu_fe.si 的热循环继续用 `lit = lit + ch`（已在窄窗内）。好处�
 | Python 转换器（7 文件族） | `_annotation_kind` 增 BUF kind；`strbuf()` 构造 / `push`/`to_str` 方法分派 / `len(buf)`；buf 变量的 assign/传参走指针（无 copy）；buf 上的 str 操作（+、[]、比较）编译期报错 |
 | Rust 参照（silu-conv） | 同步（Oracle 完整性） |
 | 运行时 / 三层 llvmlite | **零改动**（D4） |
-| 语料 | 新增 `benchmarks/strbuf_probe.si` 进差分 corpus（19 个 ll 语料） |
+| 语料 | 新增 `selfhost/strbuf_probe.si` 进差分 corpus（19 个 ll 语料） |
 | 测试 | 单元（构造/push/to_str/len/引用语义/非法操作报错）+ 差分 19/19 |
 
 预期输出变化：**仅新增语料自身**；现有 18 语料逐字节不变。

@@ -122,11 +122,24 @@ def _check_failed(filename: str, reason: str) -> None:
     sys.exit(1)
 
 
-def run_check(filename: str) -> None:
-    """Check if a file can be interpreted by Silu and print result.
+def run_check(filename: str, build: bool = False) -> None:
+    """Check a file and print the result; the exit status is the answer.
 
-    The exit status is the answer - 0 for a file the interpreter takes,
-    1 for one it does not - and the reason is printed either way."""
+    Without `build`, the interpreter's answer: 0 for a file the
+    interpreter takes, 1 for one it does not - the file is run to find
+    out, and the reason is printed either way. With `build`, the
+    compiler's (silu.compile_check): the parse-time refusal tables, the
+    IR and the converter, no clang and nothing executed; the first stage
+    that refuses the file names itself in the reason."""
+    if build:
+        from silu.compile_check import check_source
+
+        verdict = check_source(filename)
+        if verdict.ok:
+            print(f"{filename} ok (the compiler takes it)")
+            return
+        _check_failed(filename,
+                      f"{verdict.reason} (at {verdict.stage})")
     try:
         # Read file directly without using read_source_file to avoid sys.exit
         with open(filename, "r", encoding="utf-8") as file:
@@ -633,6 +646,11 @@ Examples:
         "check", help="Check if Python code can be interpreted by Silu"
     )
     check_parser.add_argument("file", help="Python source file to check")
+    check_parser.add_argument(
+        "--build", action="store_true",
+        help="ask the compiler instead of the interpreter: stop before "
+             "clang, run nothing",
+    )
 
     # IR generation subcommand
     ir_parser = subparsers.add_parser("ir", help="Generate intermediate representation")
@@ -912,7 +930,7 @@ def _main() -> None:
     # Handle check mode separately (doesn't need source code validation)
     if args.mode == "check":
         try:
-            run_check(args.file)
+            run_check(args.file, build=args.build)
         except KeyboardInterrupt:
             print("\nInterrupted by user.", file=sys.stderr)
             sys.exit(1)

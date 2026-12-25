@@ -1,45 +1,74 @@
 # Silu Documentation
 
-This directory contains comprehensive documentation for the Silu programming language.
+The documentation of the Silu programming language, by what you want
+to know. Several files are dated snapshots (a plan, an RFC, a report);
+the date in each title says when it was written. The file kept current
+for what the language accepts is the
+[Python differences](python_differences.md) list.
 
-## Documentation Structure
+## Using Silu
 
-### Core Documentation
-- **[Language Features](language_features.md)** - Complete guide to Silu syntax, data types, control flow, functions, and examples
-- **[CLI Usage Guide](cli_usage.md)** - Detailed command-line interface reference for all modes (interpret, ir, exec, symbolic)
-- **[Development Guide](development.md)** - Installation, setup, testing, contributing, and project architecture
+- **[Python differences](python_differences.md)** — the user-facing
+  source of truth: what each execution plane (reference interpreter,
+  the two LLVM compilers, the C backend, wasm) accepts, refuses or
+  answers differently from CPython. Start here when a program does not
+  compile.
+- **[Language Features](language_features.md)** — syntax and examples.
+- **[CLI Usage Guide](cli_usage.md)** — every command of `silu`.
+- **[Semantics Contract](semantics.md)** — where Silu matches Python
+  and where it deliberately differs (i64, ownership, checks).
+- **[Memory Management](memory.md)** — ownership on the typed paths and
+  the leak-by-design dynamic world (2026-10-25).
+- **[C Interop & the Self-Hosted Toolchain](interop.md)** — `@export`,
+  `from c import`, the `siluc` driver.
+- **[Repository and Release Topology](distribution.md)** — which
+  repository is canonical, how a release is promoted.
 
-### Technical Specifications
-- **[Interpreter Specification](interpreter_spec.md)** - Core interpreter implementation details and architecture
-- **[Simple IR Design](simple_ir_design.md)** - Intermediate representation format and design principles
-- **[Symbolic Execution](symbolic_execution.md)** - Program analysis and path exploration capabilities
+Examples live in [`examples/`](../examples/) (`hello.si`,
+`multiple_assignment.si`, `condition_simplification_demo.si`) and
+[`benchmarks/`](../benchmarks/); larger programs written in Silu are in
+[`selfhost/`](../selfhost/).
 
-## Quick Navigation
+## Inside the compiler
 
-### For New Users
-1. Start with the main [README](../README.md) for quick start
-2. Read [Language Features](language_features.md) to learn the syntax
-3. Check [CLI Usage Guide](cli_usage.md) for command examples
+- **[Simple IR Design](simple_ir_design.md)** — the tuple-based IR.
+- **[IR to Source Conversion](ir_to_source.md)** — round-tripping IR.
+- **[LLVM IR Generation](llvm_ir_generation.md)** — IR to native code.
+- **[Interpreter Specification](interpreter_spec.md)** — the reference
+  interpreter.
+- **[Interpreter vs Compiled](interp_vs_comp.md)** — the execution
+  planes side by side.
+- **[Class Design](class_design.md)** — classes as record types.
+- **[Self-hosting](selfhosting.md)** — the milestones that brought the
+  compiler into Silu; the generated converter and the dialect it is
+  lowered from are described in `AGENTS.md`.
 
-### For Developers
-1. Follow the [Development Guide](development.md) for setup
-2. Review [Interpreter Specification](interpreter_spec.md) for architecture
-3. Understand [IR Design](simple_ir_design.md) for internals
+## Verification
 
-### For Advanced Usage
-1. Learn [Symbolic Execution](symbolic_execution.md) for program analysis
-2. Use [CLI Usage Guide](cli_usage.md) for advanced commands
-3. Check [Development Guide](development.md) for performance tips
+- **[Symbolic Execution](symbolic_execution.md)** — paths, conditions
+  and test inputs.
+- **[Symbolic Execution Roadmap](symbolic_roadmap.md)** — what
+  `silu prove` checks and how it reports.
 
-## Examples Location
+## Plans, proposals and reports
 
-- `../demo.si` - Comprehensive language feature demonstration
-- `../symbolic_demo.si` - Symbolic execution examples
-- `../complex_example.si` - Advanced programming patterns
+- **[Speed Benchmarks](benchmarks.md)** — the measured table against
+  CPython and Rust (2026-10-25, with later notes).
+- **[WASM Plan](wasm_plan.md)** and **[WASM TODO](wasm_todo.md)** — the
+  wasm backend's design and a progress snapshot of 2026-11-14.
+- **[strbuf RFC](strbuf_rfc.md)** and **[Sum Types RFC](rfc_sum_types.md)**
+  — two language decisions.
+- **[Feature Acceptance Checklist](feature_coverage.md)** — a focused
+  historical checklist, not a support matrix.
+- **[AI Development Plan](plan.md)** — the long-term vision, written
+  at v0.7.0.
+- **[Development Guide](development.md)** — setup, testing and the
+  gates a change has to pass.
+- **[History](history/)** — snapshots kept for the record.
 
-## Getting Help
+## Getting help
 
-- Run `silu --help` for command overview
-- Run `silu <command> --help` for specific command help
-- Check the documentation files above for detailed information
-- Review test files in `../tests/` for usage examples
+- `silu --help`, or `silu <command> --help` for one command.
+- `silu check file.py` says why the interpreter refuses a file;
+  `silu check --build file.py` says why the compiler does.
+- The tests under `../tests/` double as usage examples.

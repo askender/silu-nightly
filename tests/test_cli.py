@@ -178,6 +178,78 @@ def test_check_exits_one_on_a_missing_file(tmp_path, capsys):
     assert "bad: file not found" in capsys.readouterr().out
 
 
+def _check_build(tmp_path, capsys, content, name="p.si"):
+    """`silu check --build <file>` in this process: (exit status, stdout)."""
+    path = tmp_path / name
+    path.write_text(content)
+    code = 0
+    with patch.object(sys, "argv",
+                      ["silu", "check", str(path), "--build"]):
+        try:
+            main()
+        except SystemExit as e:
+            code = e.code
+    return code, capsys.readouterr().out
+
+
+def test_check_build_asks_the_compiler_where_the_plain_check_asks_the_interpreter(
+        tmp_path, capsys):
+    """A bytes literal passes `silu check` and fails `silu build`: the
+    plain check runs the file under the interpreter, which takes bytes.
+    `--build` asks the compiler, so it is refused, and the verdict names
+    the stage that refused it (the README used to promise the plain
+    check for exactly this question, 2026-12-26)."""
+    source = "b = b'hi'\nprint(b)\n"
+    code, out = _check(tmp_path, capsys, source)
+    assert code == 0 and out.strip().endswith(" ok")
+    code, out = _check_build(tmp_path, capsys, source)
+    assert code == 1
+    assert "bad:" in out and "bytes" in out and "(at codegen)" in out
+
+
+@pytest.mark.parametrize("content,stage,words", [
+    ("", "read", "empty file"),
+    ("def f(n, m=2):\n    return n * m\n", "front end",
+     "default parameter"),
+    ("x = 1\ntry:\n    pass\nexcept:\n    pass\n", "front end", ""),
+], ids=["empty", "default-argument", "try"])
+def test_check_build_names_the_stage_that_refuses(
+        tmp_path, capsys, content, stage, words):
+    code, out = _check_build(tmp_path, capsys, content)
+    assert code == 1
+    assert "bad:" in out and f"(at {stage})" in out
+    if words:
+        assert words in out
+
+
+def test_check_build_runs_nothing(tmp_path, capsys):
+    """`--build` executes no statement: a file that prints before its
+    refusal leaves stdout to the verdict alone (the plain check would
+    print first)."""
+    code, out = _check_build(tmp_path, capsys, "print('RAN')\nprint(b'x')\n")
+    assert code == 1
+    assert "RAN" not in out
+    assert "(at codegen)" in out
+
+
+def test_check_build_takes_a_file_the_compiler_takes(tmp_path, capsys):
+    code, out = _check_build(
+        tmp_path, capsys,
+        "def f(n: int) -> int:\n    return n + 1\nprint(f(1))\n")
+    assert code == 0
+    assert out.strip().endswith("ok (the compiler takes it)")
+
+
+def test_check_build_exits_one_on_a_missing_file(tmp_path, capsys):
+    path = tmp_path / "nosuch.si"
+    with patch.object(sys, "argv",
+                      ["silu", "check", str(path), "--build"]):
+        with pytest.raises(SystemExit) as exc_info:
+            main()
+    assert exc_info.value.code == 1
+    assert "bad: file not found (at read)" in capsys.readouterr().out
+
+
 def test_check_exit_status_reaches_a_shell(tmp_path):
     """End to end, as a script asks it."""
     import subprocess
