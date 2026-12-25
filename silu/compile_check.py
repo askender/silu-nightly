@@ -15,7 +15,9 @@ only - the C backend and wasm have their own boundaries.
 """
 
 import importlib.util
+import json
 import os
+import sys
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -108,3 +110,27 @@ def check_source(path: str) -> Verdict:
         return Verdict(stage, True, "", llvm_of_ir(ir_json))
     except Exception as e:
         return Verdict(stage, False, str(e))
+
+
+def _main(argv) -> int:
+    """`python -m silu.compile_check FILE`: the verdict as one JSON line,
+    for a caller that wants the compiler's answer out of process - a crash
+    or a hang in the converter must not take the caller with it
+    (tools/acceptance.py measures a few hundred files that way)."""
+    if len(argv) != 2:
+        print("usage: python -m silu.compile_check FILE", file=sys.stderr)
+        return 2
+    # the planes recurse as deep as CPython's parser takes (silu.cli.main)
+    own = sys.getrecursionlimit()
+    sys.setrecursionlimit(max(own, 1_000_000))
+    try:
+        verdict = check_source(argv[1])
+    finally:
+        sys.setrecursionlimit(own)
+    print(json.dumps({"stage": verdict.stage, "ok": verdict.ok,
+                      "reason": verdict.reason}))
+    return 0 if verdict.ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(_main(sys.argv))

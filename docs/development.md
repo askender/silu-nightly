@@ -159,6 +159,29 @@ def test_error_handling():
 - **CLI Tests**: Test command-line interface
 - **Error Handling Tests**: Test error conditions and recovery
 
+### What the Compiler Takes
+
+The gates ask whether the planes agree. `tools/acceptance.py` asks a
+different question - how much ordinary Python the compiler takes - by
+running two corpora down four gates and keeping one verdict per file:
+
+| gate | what it asks |
+|---|---|
+| 1 | the interpreter's parse-time table (`silu check`) |
+| 2 | the compiler's tables (`silu check --build`) |
+| 3 | IR generation |
+| 4 | the typed converter, to `.ll` |
+
+The corpora are the pure-Python modules of the CPython the tool runs on
+and this repository's own Python. Each run prints the funnel, the first
+refusal at each stop ranked by how many files it stops, and a census of
+the constructs the files contain. `tools/acceptance_baseline.json` keeps
+every file's verdict: a file that passes fewer gates than recorded fails
+the run (exit 1), and a file that passes more asks for `--update`. On
+CPython 3.12.11 (2026-12-26) the standard library's 540 files came out
+86 / 25 / 23 / 14 through the four gates; the first blockers are default
+parameter values (72% of the files contain them) and `try/except` (52%).
+
 ### Coverage Requirements
 - Aim for >90% code coverage
 - Critical paths should have 100% coverage

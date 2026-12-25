@@ -119,6 +119,10 @@ $PY312 tools/probe_battery.py                 # 探针电池：语义门禁的�
                                              #   CPython（约 3~8 分钟，看机器负载；-k/-p 取
                                              #   子集；偏离 tools/probe_battery_baseline.json
                                              #   即红）。末行摘要含 parity 与 panicmsg 清单
+$PY312 tools/acceptance.py                   # 真实 Python 接受率：标准库与本仓库的 .py 过四道门的
+                                             #   漏斗、首个拒绝的排名、构造普查（约 15 秒）。与
+                                             #   tools/acceptance_baseline.json 逐文件比：少过一门
+                                             #   即红（退出 1）；多过一门 = 基线陈旧（--update）
 ./siluc1 < benchmarks/fib.si > /tmp/ref.ll                  # Python 平面参考输出
 reference/rust/target/debug/silu-conv benchmarks/fib.si > /tmp/rust.ll
 cmp /tmp/ref.ll /tmp/rust.ll                # 前缀恒定，可整文件比
